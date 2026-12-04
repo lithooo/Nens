@@ -1,0 +1,1174 @@
+//! Ultra-lightweight monitors for Keyboard Layout/Language, Caps Lock, Brightness,
+//! iOS Privacy Indicators (Camera & Microphone), Event-Driven Device Connections (USB / Bluetooth),
+//! and gated Live Mini System & Network Monitor (CPU %, RAM %, Network Down/Up).
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::Devices::Bluetooth::{
+    BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+};
+use windows::Win32::Devices::Display::{DISPLAY_BRIGHTNESS, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Globalization::GetLocaleInfoW;
+use windows::Win32::Media::Audio::{
+    eCapture, eMultimedia, AudioSessionStateActive, IAudioSessionManager2, IMMDeviceEnumerator,
+    MMDeviceEnumerator,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetVolumeInformationW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    PROCESS_MEMORY_COUNTERS_EX2,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, REG_QWORD, REG_SZ,
+};
+use windows::Win32::System::SystemInformation::{
+    GetSystemInfo, GetSystemTimeAsFileTime, GetTickCount, SYSTEM_INFO,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetProcessTimes};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, GetKeyboardLayout, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, RegisterDeviceNotificationW,
+    UnregisterDeviceNotification, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED,
+    DBT_DEVTYP_DEVICEINTERFACE, DBT_DEVTYP_VOLUME, DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
+    DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR,
+    DEV_BROADCAST_VOLUME, HDEVNOTIFY,
+};
+
+use crate::logger;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardLayoutInfo {
+    pub raw_hkl: usize,
+    pub short: String,
+    pub full: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrivacyState {
+    pub camera_active: bool,
+    pub mic_active: bool,
+    pub mic_muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SystemStats {
+    /// MyNotch (`Nens`) process CPU usage in tenths of a percent (e.g. `1` => `0.1%`).
+    pub cpu_tenths: u16,
+    /// MyNotch (`Nens`) process private working set RAM in MiB.
+    pub ram_mb: u32,
+    /// MyNotch (`Nens`) process GPU engine utilization in tenths of a percent (e.g. `5` => `0.5%`).
+    pub proc_gpu_tenths: u16,
+    pub net_down_bps: u64,
+    pub net_up_bps: u64,
+}
+
+impl SystemStats {
+    #[allow(dead_code)]
+    pub fn format_cpu(&self) -> String {
+        format!("{:.1}%", self.cpu_tenths as f32 / 10.0)
+    }
+
+    #[allow(dead_code)]
+    pub fn format_gpu(&self) -> String {
+        format!("{:.1}%", self.proc_gpu_tenths as f32 / 10.0)
+    }
+
+    #[allow(dead_code)]
+    pub fn format_rate(bps: u64) -> String {
+        if bps >= 1_048_576 {
+            format!("{:.1}M/s", bps as f64 / 1_048_576.0)
+        } else if bps >= 1024 {
+            format!("{}K/s", bps / 1024)
+        } else {
+            format!("{bps}B/s")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Usb,
+    Bluetooth,
+    Charger,
+    WiredPhone,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceEventInfo {
+    pub kind: DeviceKind,
+    pub name: String,
+    pub connected: bool,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+}
+
+pub struct SmartHudMonitors {
+    last_hkl: Option<usize>,
+    last_caps: Option<bool>,
+    lcd_handle: Option<HANDLE>,
+    lcd_probed: bool,
+    last_brightness: Option<u8>,
+    #[allow(dead_code)]
+    privacy_state: PrivacyState,
+    #[allow(dead_code)]
+    last_privacy_ms: u64,
+    // App-only resource monitor baseline (only populated while enabled & visible)
+    last_sys_ms: u64,
+    prev_proc_cpu: Option<(u64, u64)>, // (wall_100ns, proc_kernel_plus_user_100ns)
+    num_cpus: u32,
+    proc_gpu: ProcessGpuMonitor,
+    // Event-driven device notifications & Bluetooth state diff
+    dev_notify: Option<HDEVNOTIFY>,
+    connected_bt: HashSet<String>,
+    last_device_event_ms: u64,
+}
+
+impl SmartHudMonitors {
+    pub fn new() -> Self {
+        let initial_caps = read_caps_lock();
+        let initial_hkl = read_foreground_hkl_raw();
+        let mut mon = Self {
+            last_hkl: initial_hkl,
+            last_caps: Some(initial_caps),
+            lcd_handle: None,
+            lcd_probed: false,
+            last_brightness: None,
+            privacy_state: PrivacyState::default(),
+            last_privacy_ms: 0,
+            last_sys_ms: 0,
+            prev_proc_cpu: None,
+            num_cpus: read_logical_cpu_count(),
+            proc_gpu: ProcessGpuMonitor::default(),
+            dev_notify: None,
+            connected_bt: query_connected_bt_names(),
+            last_device_event_ms: 0,
+        };
+        mon.last_brightness = mon.read_brightness();
+        mon
+    }
+
+    pub fn register_device_notifications(&mut self, hwnd: HWND) {
+        if self.dev_notify.is_some() {
+            return;
+        }
+        unsafe {
+            let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+                dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+                dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+                ..Default::default()
+            };
+            let flags = windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS(
+                DEVICE_NOTIFY_WINDOW_HANDLE.0 | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES.0,
+            );
+            match RegisterDeviceNotificationW(
+                HANDLE(hwnd.0),
+                &filter as *const _ as *const _,
+                flags,
+            ) {
+                Ok(h) => {
+                    self.dev_notify = Some(h);
+                    logger::info("[devices] RegisterDeviceNotificationW active (USB/BT/PnP)");
+                }
+                Err(e) => logger::warn(&format!("[devices] RegisterDeviceNotificationW failed: {e}")),
+            }
+        }
+    }
+
+    pub fn poll_caps_changed(&mut self) -> Option<bool> {
+        let cur = read_caps_lock();
+        if self.last_caps != Some(cur) {
+            self.last_caps = Some(cur);
+            return Some(cur);
+        }
+        None
+    }
+
+    pub fn poll_keyboard_layout_changed(&mut self) -> Option<KeyboardLayoutInfo> {
+        let raw = read_foreground_hkl_raw()?;
+        if raw == 0 || self.last_hkl == Some(raw) {
+            return None;
+        }
+        self.last_hkl = Some(raw);
+        let lang_id = (raw & 0xFFFF) as u32;
+        if lang_id == 0 {
+            return None;
+        }
+        let short = query_locale_str(lang_id, 0x0059)
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_else(|| format!("{lang_id:04X}"));
+        let full = query_locale_str(lang_id, 0x006F)
+            .or_else(|| query_locale_str(lang_id, 0x1001))
+            .unwrap_or_else(|| short.clone());
+        Some(KeyboardLayoutInfo { raw_hkl: raw, short, full })
+    }
+
+    pub fn poll_brightness_changed(&mut self) -> Option<u8> {
+        let cur = self.read_brightness()?;
+        if let Some(prev) = self.last_brightness {
+            if prev != cur {
+                self.last_brightness = Some(cur);
+                return Some(cur);
+            }
+        } else {
+            self.last_brightness = Some(cur);
+        }
+        None
+    }
+
+    /// Lightweight privacy poll (~0.1ms): checks camera + microphone ConsentStore and CoreAudio eCapture sessions.
+    #[allow(dead_code)]
+    pub fn poll_privacy_if_enabled(&mut self, enabled: bool, now_ms: u64) -> Option<PrivacyState> {
+        if !enabled {
+            if self.privacy_state != PrivacyState::default() {
+                self.privacy_state = PrivacyState::default();
+                return Some(self.privacy_state);
+            }
+            return None;
+        }
+        if now_ms.saturating_sub(self.last_privacy_ms) < 850 {
+            return None;
+        }
+        self.last_privacy_ms = now_ms;
+        let next = PrivacyState {
+            camera_active: is_consent_capability_active("webcam"),
+            mic_active: is_consent_capability_active("microphone") || is_capture_endpoint_active(),
+            mic_muted: crate::widgets::audio_power::is_default_mic_muted(),
+        };
+        if next != self.privacy_state {
+            self.privacy_state = next;
+            logger::event(&format!(
+                "[privacy] indicator changed: camera={}, mic={}, mic_muted={}",
+                next.camera_active, next.mic_active, next.mic_muted
+            ));
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    /// Gated Nens-process-only CPU, RAM & GPU poll (ZERO cost when `!enabled_and_visible`).
+    pub fn poll_system_stats(
+        &mut self,
+        enabled_and_visible: bool,
+        _include_network: bool,
+        now_ms: u64,
+    ) -> Option<SystemStats> {
+        if !enabled_and_visible {
+            self.last_sys_ms = 0;
+            self.prev_proc_cpu = None;
+            self.proc_gpu.reset();
+            return None;
+        }
+        if self.last_sys_ms != 0 && now_ms.saturating_sub(self.last_sys_ms) < 900 {
+            return None;
+        }
+        self.last_sys_ms = now_ms;
+
+        let cur_cpu = read_process_cpu_times();
+        let cpu_tenths = match (self.prev_proc_cpu, cur_cpu) {
+            (Some((pw, pp)), Some((cw, cp))) => {
+                compute_process_cpu_tenths((pw, pp), (cw, cp), self.num_cpus)
+            }
+            _ => 0,
+        };
+        self.prev_proc_cpu = cur_cpu;
+
+        let ram_mb = read_process_ram_mb();
+        let proc_gpu_tenths = self.proc_gpu.sample_tenths();
+
+        Some(SystemStats {
+            cpu_tenths,
+            ram_mb,
+            proc_gpu_tenths,
+            net_down_bps: 0,
+            net_up_bps: 0,
+        })
+    }
+
+    /// Interprets `WM_DEVICECHANGE` (USB drives, PnP USB interfaces, Bluetooth connect/disconnect).
+    pub fn handle_device_change(
+        &mut self,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        now_ms: u64,
+    ) -> Option<DeviceEventInfo> {
+        let code = wparam.0 as u32;
+        if code != DBT_DEVICEARRIVAL && code != DBT_DEVICEREMOVECOMPLETE && code != DBT_DEVNODES_CHANGED {
+            return None;
+        }
+        let connected = code == DBT_DEVICEARRIVAL;
+
+        // 1. Check Bluetooth connected device state diff (very fast OS cache lookup)
+        let cur_bt = query_connected_bt_names();
+        if cur_bt != self.connected_bt {
+            let added = cur_bt.difference(&self.connected_bt).next().cloned();
+            let removed = self.connected_bt.difference(&cur_bt).next().cloned();
+            self.connected_bt = cur_bt;
+            if let Some(name) = added {
+                self.last_device_event_ms = now_ms;
+                return Some(DeviceEventInfo {
+                    kind: DeviceKind::Bluetooth,
+                    name,
+                    connected: true,
+                    battery_pct: None,
+                    charging: false,
+                });
+            }
+            if let Some(name) = removed {
+                self.last_device_event_ms = now_ms;
+                return Some(DeviceEventInfo {
+                    kind: DeviceKind::Bluetooth,
+                    name,
+                    connected: false,
+                    battery_pct: None,
+                    charging: false,
+                });
+            }
+        }
+
+        if lparam.0 == 0 || (code != DBT_DEVICEARRIVAL && code != DBT_DEVICEREMOVECOMPLETE) {
+            return None;
+        }
+
+        // Debounce rapid burst notifications from composite USB devices
+        if now_ms.saturating_sub(self.last_device_event_ms) < 550 {
+            return None;
+        }
+
+        unsafe {
+            let hdr = &*(lparam.0 as *const DEV_BROADCAST_HDR);
+            if hdr.dbch_devicetype == DBT_DEVTYP_VOLUME {
+                let vol = &*(lparam.0 as *const DEV_BROADCAST_VOLUME);
+                if let Some(letter) = first_drive_letter(vol.dbcv_unitmask) {
+                    let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+                    let mut vol_name = [0u16; 128];
+                    let name = if connected
+                        && GetVolumeInformationW(
+                            PCWSTR(root.as_ptr()),
+                            Some(&mut vol_name),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .is_ok()
+                    {
+                        let n = slice_z_to_string(&vol_name);
+                        if n.is_empty() {
+                            format!("USB Drive ({letter}:)")
+                        } else {
+                            format!("{n} ({letter}:)")
+                        }
+                    } else {
+                        format!("USB Drive ({letter}:)")
+                    };
+                    self.last_device_event_ms = now_ms;
+                    return Some(DeviceEventInfo {
+                        kind: DeviceKind::Usb,
+                        name,
+                        connected,
+                        battery_pct: None,
+                        charging: false,
+                    });
+                }
+            } else if hdr.dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE {
+                let dev = &*(lparam.0 as *const DEV_BROADCAST_DEVICEINTERFACE_W);
+                let name_ptr = dev.dbcc_name.as_ptr();
+                let iface_path = pwstr_to_string_lossy(name_ptr, 260);
+                if let Some((kind, friendly)) = parse_device_interface_friendly_name(&iface_path) {
+                    self.last_device_event_ms = now_ms;
+                    return Some(DeviceEventInfo {
+                        kind,
+                        name: friendly,
+                        connected,
+                        battery_pct: None,
+                        charging: kind == DeviceKind::WiredPhone && connected,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub fn read_brightness(&mut self) -> Option<u8> {
+        if !self.lcd_probed {
+            self.lcd_probed = true;
+            let path: Vec<u16> = "\\\\.\\LCD\0".encode_utf16().collect();
+            unsafe {
+                if let Ok(h) = CreateFileW(
+                    PCWSTR(path.as_ptr()),
+                    0x8000_0000 | 0x4000_0000,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                ) {
+                    self.lcd_handle = Some(h);
+                } else if let Ok(h) = CreateFileW(
+                    PCWSTR(path.as_ptr()),
+                    0x8000_0000,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                ) {
+                    self.lcd_handle = Some(h);
+                }
+            }
+        }
+        let h = self.lcd_handle?;
+        let mut db = DISPLAY_BRIGHTNESS::default();
+        let mut bytes_ret = 0u32;
+        unsafe {
+            if DeviceIoControl(
+                h,
+                IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+                None,
+                0,
+                Some(&mut db as *mut _ as *mut _),
+                std::mem::size_of::<DISPLAY_BRIGHTNESS>() as u32,
+                Some(&mut bytes_ret),
+                None,
+            )
+            .is_ok()
+            {
+                let level = if (db.ucDisplayPolicy & 2) != 0 {
+                    db.ucDCBrightness
+                } else {
+                    db.ucACBrightness
+                };
+                Some(level.min(100))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl Drop for SmartHudMonitors {
+    fn drop(&mut self) {
+        if let Some(h) = self.lcd_handle.take() {
+            unsafe { let _ = CloseHandle(h); }
+        }
+        if let Some(dn) = self.dev_notify.take() {
+            unsafe { let _ = UnregisterDeviceNotification(dn); }
+        }
+    }
+}
+
+fn read_logical_cpu_count() -> u32 {
+    let mut info = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut info) };
+    info.dwNumberOfProcessors.max(1)
+}
+
+pub fn compute_process_cpu_tenths(prev: (u64, u64), cur: (u64, u64), num_cpus: u32) -> u16 {
+    let dw = cur.0.saturating_sub(prev.0);
+    let dp = cur.1.saturating_sub(prev.1);
+    if dw == 0 || num_cpus == 0 {
+        return 0;
+    }
+    let pct = (dp as f64 / (dw as f64 * num_cpus as f64)) * 100.0;
+    (pct * 10.0).round().clamp(0.0, 1000.0) as u16
+}
+
+fn read_process_cpu_times() -> Option<(u64, u64)> {
+    let mut create = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+    unsafe {
+        let proc_h = GetCurrentProcess();
+        GetProcessTimes(proc_h, &mut create, &mut exit, &mut kernel, &mut user).ok()?;
+        let wall = GetSystemTimeAsFileTime();
+        Some((to_u64(wall), to_u64(kernel).saturating_add(to_u64(user))))
+    }
+}
+
+type PdhOpenQueryW = unsafe extern "system" fn(PCWSTR, usize, *mut isize) -> i32;
+type PdhAddEnglishCounterW =
+    unsafe extern "system" fn(isize, PCWSTR, usize, *mut isize) -> i32;
+type PdhCollectQueryData = unsafe extern "system" fn(isize) -> i32;
+type PdhGetFormattedCounterArrayW =
+    unsafe extern "system" fn(isize, u32, *mut u32, *mut u32, *mut u8) -> i32;
+type PdhCloseQuery = unsafe extern "system" fn(isize) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PdhFmtCountervalue {
+    c_status: u32,
+    _pad: u32,
+    double_value: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PdhFmtCountervalueItemW {
+    sz_name: *mut u16,
+    fmt_value: PdhFmtCountervalue,
+}
+
+#[derive(Default)]
+struct ProcessGpuMonitor {
+    unavailable: bool,
+    open_query: Option<PdhOpenQueryW>,
+    add_counter: Option<PdhAddEnglishCounterW>,
+    collect_data: Option<PdhCollectQueryData>,
+    get_array: Option<PdhGetFormattedCounterArrayW>,
+    close_query: Option<PdhCloseQuery>,
+    query: isize,
+    counter: isize,
+    has_baseline: bool,
+}
+
+impl ProcessGpuMonitor {
+    fn ensure_loaded(&mut self) -> bool {
+        if self.unavailable {
+            return false;
+        }
+        if self.open_query.is_some() {
+            return true;
+        }
+        unsafe {
+            let dll: Vec<u16> = "pdh.dll\0".encode_utf16().collect();
+            let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
+                self.unavailable = true;
+                return false;
+            };
+            let Some(p_open) = GetProcAddress(hmod, PCSTR(b"PdhOpenQueryW\0".as_ptr())) else {
+                self.unavailable = true;
+                return false;
+            };
+            let Some(p_add) = GetProcAddress(hmod, PCSTR(b"PdhAddEnglishCounterW\0".as_ptr())) else {
+                self.unavailable = true;
+                return false;
+            };
+            let Some(p_collect) = GetProcAddress(hmod, PCSTR(b"PdhCollectQueryData\0".as_ptr())) else {
+                self.unavailable = true;
+                return false;
+            };
+            let Some(p_arr) =
+                GetProcAddress(hmod, PCSTR(b"PdhGetFormattedCounterArrayW\0".as_ptr()))
+            else {
+                self.unavailable = true;
+                return false;
+            };
+            let Some(p_close) = GetProcAddress(hmod, PCSTR(b"PdhCloseQuery\0".as_ptr())) else {
+                self.unavailable = true;
+                return false;
+            };
+            self.open_query = Some(std::mem::transmute(p_open));
+            self.add_counter = Some(std::mem::transmute(p_add));
+            self.collect_data = Some(std::mem::transmute(p_collect));
+            self.get_array = Some(std::mem::transmute(p_arr));
+            self.close_query = Some(std::mem::transmute(p_close));
+            true
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.query != 0 {
+            if let Some(close_fn) = self.close_query {
+                unsafe {
+                    let _ = close_fn(self.query);
+                }
+            }
+        }
+        self.query = 0;
+        self.counter = 0;
+        self.has_baseline = false;
+    }
+
+    fn sample_tenths(&mut self) -> u16 {
+        if !self.ensure_loaded() {
+            return 0;
+        }
+        let (Some(open_fn), Some(add_fn), Some(collect_fn), Some(arr_fn)) = (
+            self.open_query,
+            self.add_counter,
+            self.collect_data,
+            self.get_array,
+        ) else {
+            return 0;
+        };
+        unsafe {
+            if self.query == 0 {
+                let mut q: isize = 0;
+                if open_fn(PCWSTR::null(), 0, &mut q) != 0 || q == 0 {
+                    return 0;
+                }
+                let pid = GetCurrentProcessId();
+                let path = format!("\\GPU Engine(pid_{pid}_*)\\Utilization Percentage\0");
+                let path_w: Vec<u16> = path.encode_utf16().collect();
+                let mut c: isize = 0;
+                if add_fn(q, PCWSTR(path_w.as_ptr()), 0, &mut c) != 0 || c == 0 {
+                    if let Some(close_fn) = self.close_query {
+                        let _ = close_fn(q);
+                    }
+                    return 0;
+                }
+                self.query = q;
+                self.counter = c;
+                let _ = collect_fn(self.query);
+                self.has_baseline = true;
+                return 0;
+            }
+
+            if collect_fn(self.query) != 0 {
+                self.reset();
+                return 0;
+            }
+            if !self.has_baseline {
+                self.has_baseline = true;
+                return 0;
+            }
+
+            const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+            const PDH_MORE_DATA: i32 = 0x8000_07D2u32 as i32;
+            let mut buf_size = 0u32;
+            let mut count = 0u32;
+            let st = arr_fn(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut count,
+                std::ptr::null_mut(),
+            );
+            if st != PDH_MORE_DATA || buf_size == 0 || count == 0 {
+                return 0;
+            }
+            let item_size = std::mem::size_of::<PdhFmtCountervalueItemW>();
+            let min_bytes = (count as usize).saturating_mul(item_size);
+            let alloc_len = (buf_size as usize).max(min_bytes);
+            let mut buf = vec![0u8; alloc_len];
+            let st2 = arr_fn(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut count,
+                buf.as_mut_ptr(),
+            );
+            if st2 != 0 || count == 0 {
+                return 0;
+            }
+            let items = std::slice::from_raw_parts(
+                buf.as_ptr() as *const PdhFmtCountervalueItemW,
+                (count as usize).min(buf.len() / item_size),
+            );
+            let mut sum = 0.0f64;
+            for item in items {
+                // PDH_CSTATUS_VALID_DATA (0) or PDH_CSTATUS_NEW_DATA (1)
+                if item.fmt_value.c_status <= 1 && item.fmt_value.double_value.is_finite() {
+                    sum += item.fmt_value.double_value.max(0.0);
+                }
+            }
+            (sum.clamp(0.0, 100.0) * 10.0).round() as u16
+        }
+    }
+}
+
+impl Drop for ProcessGpuMonitor {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+pub fn read_process_ram_mb() -> u32 {
+    unsafe {
+        let proc_h = GetCurrentProcess();
+        let mut pmc2 = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            proc_h,
+            &mut pmc2 as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+            pmc2.cb,
+        )
+        .is_ok()
+            && pmc2.PrivateWorkingSetSize > 0
+        {
+            return ((pmc2.PrivateWorkingSetSize as f64) / (1024.0 * 1024.0))
+                .round()
+                .max(1.0) as u32;
+        }
+        let mut pmc_ex = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            proc_h,
+            &mut pmc_ex as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+            pmc_ex.cb,
+        )
+        .is_ok()
+        {
+            let bytes = if pmc_ex.PrivateUsage > 0 {
+                pmc_ex.PrivateUsage
+            } else {
+                pmc_ex.WorkingSetSize
+            };
+            return ((bytes as f64) / (1024.0 * 1024.0)).round().max(1.0) as u32;
+        }
+        0
+    }
+}
+
+#[allow(dead_code)]
+fn is_consent_capability_active(cap: &str) -> bool {
+    let base_path = format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}\0"
+    );
+    if scan_consent_key(&base_path) {
+        return true;
+    }
+    let non_pkg = format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}\\NonPackaged\0"
+    );
+    scan_consent_key(&non_pkg)
+}
+
+#[allow(dead_code)]
+fn scan_consent_key(subkey_nul: &str) -> bool {
+    unsafe {
+        let w: Vec<u16> = subkey_nul.encode_utf16().collect();
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()), Some(0), KEY_READ, &mut hkey).0 != 0 {
+            return false;
+        }
+        let mut active = false;
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let err = RegEnumKeyExW(
+                hkey,
+                idx,
+                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            );
+            if err.0 != 0 {
+                break;
+            }
+            idx += 1;
+            let sub_slice = &name_buf[..name_len as usize];
+            let mut sub_nul = sub_slice.to_vec();
+            sub_nul.push(0);
+            let mut child = HKEY::default();
+            if RegOpenKeyExW(hkey, PCWSTR(sub_nul.as_ptr()), Some(0), KEY_READ, &mut child).0 == 0 {
+                let start = read_reg_qword(child, "LastUsedTimeStart\0");
+                let stop = read_reg_qword(child, "LastUsedTimeStop\0");
+                let _ = RegCloseKey(child);
+                if matches!((start, stop), (Some(st), Some(sp)) if st > 0 && sp == 0) {
+                    active = true;
+                    break;
+                }
+            }
+        }
+        let _ = RegCloseKey(hkey);
+        active
+    }
+}
+
+#[allow(dead_code)]
+unsafe fn read_reg_qword(hkey: HKEY, name_nul: &str) -> Option<u64> {
+    let nw: Vec<u16> = name_nul.encode_utf16().collect();
+    let mut ty = 0u32;
+    let mut buf = [0u8; 8];
+    let mut len = 8u32;
+    let rc = RegQueryValueExW(
+        hkey,
+        PCWSTR(nw.as_ptr()),
+        None,
+        Some(&mut ty as *mut _ as *mut _),
+        Some(buf.as_mut_ptr()),
+        Some(&mut len),
+    );
+    if rc.0 == 0 && ty == REG_QWORD.0 && len == 8 {
+        Some(u64::from_le_bytes(buf))
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+fn is_capture_endpoint_active() -> bool {
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) else {
+            return false;
+        };
+        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
+            return false;
+        };
+        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+            return false;
+        };
+        let count = session_enum.GetCount().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(ctrl) = session_enum.GetSession(i) {
+                if let Ok(state) = ctrl.GetState() {
+                    if state == AudioSessionStateActive {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn query_connected_bt_names() -> HashSet<String> {
+    let mut out = HashSet::new();
+    unsafe {
+        let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+            fReturnAuthenticated: true.into(),
+            fReturnRemembered: true.into(),
+            fReturnConnected: true.into(),
+            fReturnUnknown: false.into(),
+            fIssueInquiry: false.into(),
+            cTimeoutMultiplier: 0,
+            hRadio: HANDLE::default(),
+        };
+        let mut info = BLUETOOTH_DEVICE_INFO {
+            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        if let Ok(hfind) = BluetoothFindFirstDevice(&params, &mut info) {
+            loop {
+                if info.fConnected.as_bool() {
+                    let name = slice_z_to_string(&info.szName);
+                    if !name.is_empty() {
+                        out.insert(name);
+                    }
+                }
+                info = BLUETOOTH_DEVICE_INFO {
+                    dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+                    ..Default::default()
+                };
+                if BluetoothFindNextDevice(hfind, &mut info).is_err() {
+                    break;
+                }
+            }
+            let _ = BluetoothFindDeviceClose(hfind);
+        }
+    }
+    out
+}
+
+fn first_drive_letter(mask: u32) -> Option<char> {
+    for bit in 0..26u32 {
+        if (mask & (1 << bit)) != 0 {
+            return Some((b'A' + bit as u8) as char);
+        }
+    }
+    None
+}
+
+fn parse_device_interface_friendly_name(iface: &str) -> Option<(DeviceKind, String)> {
+    // Typical interface path: \\?\USB#VID_...&PID_...#serial#{guid} or \\?\BTHENUM#... or \\?\SWD#WPDBUSENUM#...
+    let clean = iface.trim_start_matches("\\\\?\\").trim_start_matches("\\??\\");
+    let parts: Vec<&str> = clean.split('#').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let bus = parts[0].to_ascii_uppercase();
+    let hw = parts[1].to_ascii_uppercase();
+    let is_wpd_phone = bus == "SWD" && (hw.contains("WPD") || iface.to_ascii_uppercase().contains("6AC27878-A6FA-4155-BA85-F98F491D4F33"));
+    if bus != "USB" && bus != "HID" && !bus.starts_with("BTH") && !is_wpd_phone {
+        return None;
+    }
+    let enum_sub = format!("SYSTEM\\CurrentControlSet\\Enum\\{}\\{}\\{}\0", parts[0], parts[1], parts[2]);
+    let friendly = read_reg_string_hklm(&enum_sub, "FriendlyName\0")
+        .or_else(|| read_reg_string_hklm(&enum_sub, "DeviceDesc\0"))
+        .map(|s| {
+            // Trim resource prefixes like "@usb.inf,%usbhub.svc%;USB Root Hub"
+            s.rsplit(';').next().unwrap_or(&s).trim().to_string()
+        })
+        .filter(|s| !s.is_empty());
+
+    let friendly_low = friendly.as_deref().unwrap_or("").to_ascii_lowercase();
+    let is_phone_hw = is_wpd_phone
+        || (hw.contains("MI_00") && friendly_low.contains("mtp"))
+        || friendly_low.contains("android")
+        || friendly_low.contains("iphone")
+        || friendly_low.contains("adb")
+        || friendly_low.contains("mtp")
+        || friendly_low.contains("phone");
+
+    let kind = if bus.starts_with("BTH") {
+        DeviceKind::Bluetooth
+    } else if is_phone_hw {
+        DeviceKind::WiredPhone
+    } else {
+        DeviceKind::Usb
+    };
+
+    let label = friendly.unwrap_or_else(|| {
+        match kind {
+            DeviceKind::Bluetooth => "Bluetooth Device".to_string(),
+            DeviceKind::WiredPhone => "Android Phone".to_string(),
+            _ => "USB Device".to_string(),
+        }
+    });
+    Some((kind, label))
+}
+
+fn read_reg_string_hklm(subkey_nul: &str, val_nul: &str) -> Option<String> {
+    unsafe {
+        let sk: Vec<u16> = subkey_nul.encode_utf16().collect();
+        let vn: Vec<u16> = val_nul.encode_utf16().collect();
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sk.as_ptr()), Some(0), KEY_READ, &mut hkey).0 != 0 {
+            return None;
+        }
+        let mut ty = 0u32;
+        let mut len = 512u32;
+        let mut buf = vec![0u8; len as usize];
+        let rc = RegQueryValueExW(
+            hkey,
+            PCWSTR(vn.as_ptr()),
+            None,
+            Some(&mut ty as *mut _ as *mut _),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        );
+        let _ = RegCloseKey(hkey);
+        if rc.0 == 0 && ty == REG_SZ.0 && len >= 2 {
+            let u16s: Vec<u16> = buf[..len as usize]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Some(slice_z_to_string(&u16s))
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn pwstr_to_string_lossy(ptr: *const u16, max_chars: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let slice = std::slice::from_raw_parts(ptr, max_chars);
+    slice_z_to_string(slice)
+}
+
+fn slice_z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+fn read_caps_lock() -> bool {
+    unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
+}
+
+fn read_foreground_hkl_raw() -> Option<usize> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid == 0 {
+            return None;
+        }
+        Some(GetKeyboardLayout(tid).0 as usize)
+    }
+}
+
+fn query_locale_str(lcid: u32, lctype: u32) -> Option<String> {
+    let mut buf = [0u16; 96];
+    let len = unsafe { GetLocaleInfoW(lcid, lctype, Some(&mut buf)) };
+    if len <= 1 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..(len as usize - 1)]))
+}
+
+pub const WM_APP_WEATHER_UPDATED: u32 = 0x8000 + 74;
+
+#[derive(Debug, Clone)]
+pub struct LocalWeatherSnapshot {
+    pub temp_c: f32,
+    pub label: String,
+}
+
+static WEATHER_MAILBOX: OnceLock<Mutex<Option<LocalWeatherSnapshot>>> = OnceLock::new();
+static WEATHER_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+pub fn take_weather_update() -> Option<LocalWeatherSnapshot> {
+    WEATHER_MAILBOX
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()?
+        .take()
+}
+
+pub fn wmo_weather_label(code: i64, is_night: bool) -> &'static str {
+    match code {
+        0 => if is_night { "Clear Night" } else { "Clear" },
+        1..=3 => "Partly Cloudy",
+        45 | 48 => "Fog",
+        51..=57 => "Drizzle",
+        61..=67 => "Rain",
+        71..=77 => "Snow",
+        80..=82 => "Showers",
+        85 | 86 => "Snow Showers",
+        95..=99 => "Thunderstorm",
+        _ => "Cloudy",
+    }
+}
+
+pub fn spawn_fetch_local_weather(hwnd: HWND, lat: f64, lon: f64, now_ms: u64) {
+    let prev = WEATHER_IN_FLIGHT.load(Ordering::Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < 15_000 {
+        return;
+    }
+    WEATHER_IN_FLIGHT.store(now_ms.max(1), Ordering::Relaxed);
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("MyNotchWeather".into())
+        .spawn(move || {
+            let path = format!(
+                "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code,is_day",
+                lat, lon
+            );
+            match crate::widgets::gemini::winhttp_request(
+                "GET",
+                "api.open-meteo.com",
+                &path,
+                "",
+                &[],
+            ) {
+                Ok((status, raw)) if (200..300).contains(&status) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(cur) = val.get("current") {
+                            let temp_c = cur
+                                .get("temperature_2m")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(22.0) as f32;
+                            let code = cur
+                                .get("weather_code")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            let is_night = cur
+                                .get("is_day")
+                                .and_then(|v| v.as_i64())
+                                .map(|d| d == 0)
+                                .unwrap_or(false);
+                            let snap = LocalWeatherSnapshot {
+                                temp_c,
+                                label: wmo_weather_label(code, is_night).to_string(),
+                            };
+                            logger::info(&format!(
+                                "[weather] fetched {:.1}C ({}) from Open-Meteo",
+                                snap.temp_c, snap.label
+                            ));
+                            if let Ok(mut g) = WEATHER_MAILBOX.get_or_init(|| Mutex::new(None)).lock() {
+                                *g = Some(snap);
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as _)),
+                                    WM_APP_WEATHER_UPDATED,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        } else {
+                            logger::warn("[weather] Open-Meteo response missing 'current' object");
+                        }
+                    } else {
+                        logger::warn("[weather] Failed to parse Open-Meteo JSON payload");
+                    }
+                }
+                Ok((status, _)) => {
+                    logger::warn(&format!("[weather] Open-Meteo returned HTTP {status}"));
+                }
+                Err(e) => {
+                    logger::warn(&format!("[weather] Open-Meteo request failed: {e}"));
+                }
+            }
+            WEATHER_IN_FLIGHT.store(0, Ordering::Relaxed);
+        })
+        .ok();
+}
+
+/// Returns milliseconds since the last OS keyboard/mouse input (`GetLastInputInfo`).
+pub fn query_system_idle_ms() -> u64 {
+    unsafe {
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut lii).as_bool() {
+            let now_tick = GetTickCount();
+            now_tick.wrapping_sub(lii.dwTime) as u64
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_cpu_and_formats_net_rates_cleanly() {
+        assert_eq!(compute_process_cpu_tenths((0, 0), (1000, 1000), 4), 250);
+        assert_eq!(compute_process_cpu_tenths((0, 0), (10_000, 10), 1), 1);
+        assert_eq!(SystemStats { cpu_tenths: 1, ..Default::default() }.format_cpu(), "0.1%");
+        assert_eq!(SystemStats { proc_gpu_tenths: 14, ..Default::default() }.format_gpu(), "1.4%");
+        assert_eq!(SystemStats::format_rate(512), "512B/s");
+        assert_eq!(SystemStats::format_rate(153_600), "150K/s");
+        assert_eq!(SystemStats::format_rate(2_621_440), "2.5M/s");
+        assert_eq!(first_drive_letter(0b10000), Some('E'));
+    }
+
+    #[test]
+    fn disabled_system_monitor_performs_no_sampling_and_resets() {
+        let mut mon = SmartHudMonitors::new();
+        assert!(mon.poll_system_stats(false, true, 1000).is_none());
+        let first = mon.poll_system_stats(true, false, 1000);
+        assert!(first.is_some());
+        assert!(mon.poll_system_stats(false, true, 2000).is_none());
+        assert_eq!(mon.last_sys_ms, 0);
+    }
+
+    #[test]
+    fn wmo_weather_code_maps_human_labels() {
+        assert_eq!(wmo_weather_label(0, false), "Clear");
+        assert_eq!(wmo_weather_label(0, true), "Clear Night");
+        assert_eq!(wmo_weather_label(2, false), "Partly Cloudy");
+        assert_eq!(wmo_weather_label(63, false), "Rain");
+        assert_eq!(wmo_weather_label(95, false), "Thunderstorm");
+    }
+}

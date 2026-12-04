@@ -1,0 +1,42 @@
+# Rust / Windows Desktop Build Outputs
+/target/
+**/target/
+*.pdb
+*.exe
+*.dll
+*.lib
+Cargo.lock.bak
+
+# Android / Gradle Caches & Local Secrets
+**/.gradle/
+**/.kotlin/
+**/.idea/
+**/build/
+**/captures/
+**/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+*.p12
+
+# User Configs, Secrets & Runtime Logs
+config.json
+gemini.key
+ai_history.json
+shelf.json
+pinned_clipboard.json
+*.env
+.env*
+*.log
+*.log.*
+*.zip
+
+# OS / Editor Junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.tmp

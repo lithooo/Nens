@@ -255,7 +255,8 @@ pub(super) unsafe fn draw_page_focus(
             }
         }
 
-        dc.SetTransform(&(scale_around_point(bcx, bcy, button_tactile_scale(hov, prs)) * base_tx));
+        let aid = action_control_id(&act);
+        dc.SetTransform(&(scale_around_point(bcx, bcy, button_tactile_scale_bounce(app, aid, hov, prs)) * base_tx));
         fill_rounded(
             dc,
             br,
@@ -297,35 +298,65 @@ pub(super) unsafe fn draw_page_focus(
         }
     }
 
-    // Active Layer Independent Sliders (up to 3 active channels side-by-side)
+    // Active Layer Independent Horizontal Scrollable Mixer Strip (supports all 1..9 active channels cleanly)
     let mix_y = body_y + 52.0;
+    let strip_t = app.focus_mixer_strip_t.value.clamp(0.0, 1.0);
     let active_layers: Vec<FocusSoundKind> = FocusSoundKind::ALL
         .iter()
         .copied()
         .filter(|k| active_mask[k.index()])
         .collect();
-    if !active_layers.is_empty() && !use_custom {
-        let show_n = active_layers.len().min(3);
-        let lg_gap = 6.0;
-        let lw = (w - lg_gap * (show_n as f32 - 1.0)) / show_n as f32;
-        for (li, kind) in active_layers.iter().take(show_n).enumerate() {
-            let lx = x + li as f32 * (lw + lg_gap);
-            let lr = rect(lx, mix_y, lx + lw, mix_y + 21.0);
+    if strip_t > 0.015 && !active_layers.is_empty() && !use_custom {
+        let strip_h = 22.0;
+        let strip_a = fade * strip_t;
+        let card_w = 118.0_f32;
+        let gap = 6.0_f32;
+        let n_active = active_layers.len();
+        let content_w = n_active as f32 * card_w + (n_active.saturating_sub(1) as f32) * gap;
+        let mut chev_pad = if content_w > w { 18.0_f32 } else { 0.0_f32 };
+        let vp_w = (w - chev_pad * 2.0).max(80.0);
+        let max_scroll = (content_w - vp_w).max(0.0);
+        if max_scroll <= 1.0 {
+            chev_pad = 0.0;
+        }
+        app.focus_mixer_max_scroll_x = max_scroll;
+        app.focus_mixer_scroll_x = app.focus_mixer_scroll_x.clamp(0.0, max_scroll);
+        if interactive {
+            app.focus_mixer_bounds_dip = Some(scale_bounds_dip(
+                app.notch_top_y_dip,
+                cx,
+                sc,
+                x,
+                mix_y,
+                x + w,
+                mix_y + strip_h,
+            ));
+        }
+
+        let vp_r = rect(x + chev_pad, mix_y, x + w - chev_pad, mix_y + strip_h);
+        dc.PushAxisAlignedClip(&vp_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        for (li, kind) in active_layers.iter().enumerate() {
+            let lx = vp_r.left + li as f32 * (card_w + gap) - app.focus_mixer_scroll_x;
+            if lx + card_w < vp_r.left - 4.0 || lx > vp_r.right + 4.0 {
+                continue;
+            }
+            let lr = rect(lx, mix_y, lx + card_w, mix_y + strip_h);
             let frac = active_vols[kind.index()].clamp(0.0, 1.0);
-            fill_rounded(dc, lr, 9.0, rgba(18, 18, 20, fade));
-            let fw = ((lw - 4.0) * frac).clamp(8.0, lw - 4.0);
+            fill_rounded(dc, lr, 9.5, rgba(18, 18, 22, strip_a));
+            let fill_max_w = card_w - 22.0;
+            let fw = (fill_max_w * frac).clamp(6.0, fill_max_w);
             fill_rounded(
                 dc,
-                rect(lx + 2.0, mix_y + 2.0, lx + 2.0 + fw, mix_y + 19.0),
+                rect(lx + 2.0, mix_y + 2.0, lx + 2.0 + fw, mix_y + strip_h - 2.0),
                 7.5,
-                rgba_f(acc_r, acc_g, acc_b, 0.28 * fade),
+                rgba_f(acc_r, acc_g, acc_b, 0.30 * strip_a),
             );
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,
                 kind.label(),
-                rect(lx + 8.0, mix_y, lx + lw - 34.0, mix_y + 21.0),
-                rgba(244, 244, 248, 0.94 * fade),
+                rect(lx + 7.0, mix_y, lx + card_w - 46.0, mix_y + strip_h),
+                rgba(244, 244, 248, 0.94 * strip_a),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             );
@@ -334,16 +365,56 @@ pub(super) unsafe fn draw_page_focus(
                 dc,
                 &gpu.styles.caption,
                 &format!("{}%", (frac * 100.0).round() as u32),
-                rect(lx + lw - 36.0, mix_y, lx + lw - 6.0, mix_y + 21.0),
-                rgba(203, 213, 225, 0.88 * fade),
+                rect(lx + card_w - 48.0, mix_y, lx + card_w - 20.0, mix_y + strip_h),
+                rgba(203, 213, 225, 0.88 * strip_a),
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 true,
             );
-            if interactive {
-                push_hit_focus_mix_vol(app, cx, sc, lx, mix_y, lw, 21.0, *kind);
+            let close_r = rect(lx + card_w - 18.0, mix_y + 2.0, lx + card_w - 2.0, mix_y + strip_h - 2.0);
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "×",
+                close_r,
+                rgba(161, 161, 175, 0.85 * strip_a),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if interactive && strip_t > 0.45 {
+                // Drag slider covers label/fill without overlapping '×' toggle-off button
+                push_hit_focus_mix_vol(app, cx, sc, lx, mix_y, card_w - 20.0, strip_h, *kind);
+                push_hit(app, cx, sc, close_r.left, mix_y, 18.0, strip_h, UiAction::ToggleFocusSoundMix(*kind));
+            }
+        }
+        draw_horizontal_edge_fades(
+            dc,
+            vp_r.left,
+            vp_r.top,
+            vp_r.right - vp_r.left,
+            strip_h,
+            14.0,
+            (0, 0, 0),
+            strip_a,
+            app.focus_mixer_scroll_x > 2.0,
+            app.focus_mixer_scroll_x < max_scroll - 2.0,
+        );
+        dc.PopAxisAlignedClip();
+
+        if max_scroll > 2.0 {
+            let l_chev = rect(x, mix_y + 1.0, x + 15.0, mix_y + strip_h - 1.0);
+            fill_rounded(dc, l_chev, 7.0, rgba(22, 22, 28, if app.focus_mixer_scroll_x > 2.0 { 0.92 } else { 0.40 } * strip_a));
+            draw_text_aligned(dc, &gpu.styles.caption, "‹", l_chev, rgba(226, 232, 240, strip_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            let r_chev = rect(x + w - 15.0, mix_y + 1.0, x + w, mix_y + strip_h - 1.0);
+            fill_rounded(dc, r_chev, 7.0, rgba(22, 22, 28, if app.focus_mixer_scroll_x < max_scroll - 2.0 { 0.92 } else { 0.40 } * strip_a));
+            draw_text_aligned(dc, &gpu.styles.caption, "›", r_chev, rgba(226, 232, 240, strip_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if interactive && strip_t > 0.45 {
+                push_hit(app, cx, sc, l_chev.left, mix_y, 16.0, strip_h, UiAction::FocusMixerScroll(-1));
+                push_hit(app, cx, sc, r_chev.left, mix_y, 16.0, strip_h, UiAction::FocusMixerScroll(1));
             }
         }
     } else {
+        app.focus_mixer_max_scroll_x = 0.0;
+        app.focus_mixer_bounds_dip = None;
         let has_cust = !app.config.focus_custom_audio_path.trim().is_empty();
         let cust_lbl = if has_cust { "♫ Custom Track Active — Tap to Toggle" } else { "Tap any sound above to layer & mix · Custom Track" };
         let cust_act = if has_cust { UiAction::FocusToggleCustomAudio } else { UiAction::FocusPickCustomAudio };

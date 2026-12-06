@@ -1,0 +1,21 @@
+name: Nens Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check compilation
+        run: cargo check --tests --locked
+      - name: Run unit tests (skipping GUI visual capture)
+        run: cargo test --locked -- --skip visual_

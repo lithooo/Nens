@@ -379,10 +379,12 @@ pub(super) unsafe fn draw_page_music(
     }
 
     let spk_cx = row_right - 14.0;
-    if vp_c < 0.28 && (row_right - row_left) >= 245.0 {
+    if vp_c < 0.28 && (row_right - row_left) >= 220.0 {
         let app_a = ((1.0 - vp_c * 3.5).clamp(0.0, 1.0)) * ctrl_fade;
         if app_a > 0.03 {
             let apps_r = rect(spk_cx - 56.0, row_cy - 10.0, spk_cx - 18.0, row_cy + 10.0);
+            let apps_id = action_control_id(&UiAction::ToggleAppVolumeDrawer);
+            let (ah, ap) = app.control_anim(apps_id);
             fill_rounded(
                 dc,
                 apps_r,
@@ -390,7 +392,7 @@ pub(super) unsafe fn draw_page_music(
                 if app.app_volume_drawer_open {
                     rgba_f(acc_r, acc_g, acc_b, 0.34 * app_a)
                 } else {
-                    rgba(26, 26, 30, 0.92 * app_a)
+                    rgba(26, 26, 30, lerp(0.92, 1.0, ah) * app_a)
                 },
             );
             draw_text_aligned(
@@ -398,12 +400,40 @@ pub(super) unsafe fn draw_page_music(
                 &gpu.styles.caption,
                 "Apps",
                 apps_r,
-                rgba(240, 240, 248, 0.92 * app_a),
+                rgba(240, 240, 248, (0.92 - ap * 0.12) * app_a),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 true,
             );
             if interactive {
                 push_hit(app, cx, sc, apps_r.left, apps_r.top, 38.0, 20.0, UiAction::ToggleAppVolumeDrawer);
+            }
+
+            if (row_right - row_left) >= 268.0 {
+                let out_r = rect(spk_cx - 106.0, row_cy - 10.0, spk_cx - 60.0, row_cy + 10.0);
+                let out_id = action_control_id(&UiAction::ToggleAudioOutputPopover);
+                let (oh, _) = app.control_anim(out_id);
+                fill_rounded(
+                    dc,
+                    out_r,
+                    10.0,
+                    if app.audio_output_popover_open {
+                        rgba_f(acc_r, acc_g, acc_b, 0.34 * app_a)
+                    } else {
+                        rgba(26, 26, 30, lerp(0.92, 1.0, oh) * app_a)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    "Output",
+                    out_r,
+                    rgba(240, 240, 248, 0.92 * app_a),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                if interactive {
+                    push_hit(app, cx, sc, out_r.left, out_r.top, 46.0, 20.0, UiAction::ToggleAudioOutputPopover);
+                }
             }
         }
     }
@@ -433,59 +463,102 @@ pub(super) unsafe fn draw_page_music(
         draw_music_lyrics_pane(gpu, dc, app, cx, sc, rx, y, rw, h, lyr_alpha, acc_r, acc_g, acc_b, interactive && lm > 0.75);
     }
 
-    // 3. Frameless Per-App Volume Mixer Drawer (WASAPI ISimpleAudioVolume)
-    if app.app_volume_drawer_open {
+    // 3. Spring-Animated Frameless Per-App Volume Mixer Drawer (WASAPI ISimpleAudioVolume + Live IAudioMeterInformation VU)
+    let mix_t = app.app_mixer_t.value.clamp(0.0, 1.0);
+    if mix_t > 0.015 {
+        let m_a = mix_t * fade;
+        let m_scale = lerp(0.92, 1.0, mix_t);
+        let m_slide = lerp(8.0, 0.0, mix_t);
         let dr = rect(x + 6.0, y + 6.0, x + w - 6.0, y + h - 6.0);
-        fill_rounded(dc, dr, 16.0, rgba(14, 14, 18, 0.97 * fade));
-        stroke_rounded(dc, dr, 16.0, rgba(255, 255, 255, 0.10 * fade), 1.0);
+        let base_tx = notch_base_tx(app, cx, sc);
+        let drawer_tx = scale_around_point((dr.left + dr.right) * 0.5, (dr.top + dr.bottom) * 0.5, m_scale)
+            * Matrix3x2::translation(0.0, m_slide)
+            * base_tx;
+        dc.SetTransform(&drawer_tx);
+        if interactive && app.app_volume_drawer_open {
+            app.app_mixer_bounds_dip = Some(scale_bounds_dip(app.notch_top_y_dip, cx, sc, dr.left, dr.top, dr.right, dr.bottom));
+        }
+
+        fill_rounded(dc, dr, 16.0, rgba(14, 14, 18, 0.97 * m_a));
+        stroke_rounded(dc, dr, 16.0, rgba(255, 255, 255, 0.10 * m_a), 1.0);
 
         draw_text_aligned(
             dc,
             &gpu.styles.bold,
             "Per-App Volume Mixer",
             rect(dr.left + 14.0, dr.top + 8.0, dr.right - 98.0, dr.top + 30.0),
-            rgba(248, 250, 252, 0.96 * fade),
+            rgba(248, 250, 252, 0.96 * m_a),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
         let ref_r = rect(dr.right - 88.0, dr.top + 8.0, dr.right - 36.0, dr.top + 28.0);
-        fill_rounded(dc, ref_r, 9.0, rgba(26, 26, 30, fade));
-        draw_text_aligned(dc, &gpu.styles.caption, "Refresh", ref_r, rgba(165, 180, 252, 0.95 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        fill_rounded(dc, ref_r, 9.0, rgba(26, 26, 30, m_a));
+        draw_text_aligned(dc, &gpu.styles.caption, "Refresh", ref_r, rgba(165, 180, 252, 0.95 * m_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
         let cls_r = rect(dr.right - 30.0, dr.top + 8.0, dr.right - 10.0, dr.top + 28.0);
-        fill_rounded(dc, cls_r, 9.0, rgba(30, 30, 34, fade));
-        draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(226, 232, 240, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        if interactive {
+        fill_rounded(dc, cls_r, 9.0, rgba(30, 30, 34, m_a));
+        draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(226, 232, 240, 0.94 * m_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        if interactive && mix_t > 0.55 {
             push_hit(app, cx, sc, dr.left, dr.top, dr.right - dr.left, dr.bottom - dr.top, UiAction::RefreshAppVolumes);
             push_hit(app, cx, sc, ref_r.left, ref_r.top, 52.0, 20.0, UiAction::RefreshAppVolumes);
             push_hit(app, cx, sc, cls_r.left, cls_r.top, 20.0, 20.0, UiAction::ToggleAppVolumeDrawer);
         }
 
         let sessions = app.app_audio_sessions.clone();
+        let list_vp = rect(dr.left + 8.0, dr.top + 34.0, dr.right - 8.0, dr.bottom - 6.0);
         if sessions.is_empty() {
+            app.app_mixer_max_scroll = 0.0;
             draw_text_aligned(
                 dc,
                 &gpu.styles.small,
                 "No active Windows playback apps right now",
                 rect(dr.left + 16.0, dr.top + 48.0, dr.right - 16.0, dr.bottom - 14.0),
-                rgba(148, 163, 184, 0.85 * fade),
+                rgba(148, 163, 184, 0.85 * m_a),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 true,
             );
         } else {
-            let mut ry = dr.top + 38.0;
-            let row_h = 34.0;
-            for ses in sessions.iter().take(4) {
-                let row_r = rect(dr.left + 12.0, ry, dr.right - 12.0, ry + 28.0);
-                fill_rounded(dc, row_r, 11.0, rgba(22, 22, 26, 0.92 * fade));
+            let row_h = 35.0_f32;
+            let row_step = 40.0_f32;
+            let total_h = sessions.len() as f32 * row_step;
+            let vp_h = (list_vp.bottom - list_vp.top).max(40.0);
+            app.app_mixer_max_scroll = (total_h - vp_h).max(0.0);
+            app.app_mixer_scroll = app.app_mixer_scroll.clamp(0.0, app.app_mixer_max_scroll);
+
+            dc.PushAxisAlignedClip(&list_vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            for (si, ses) in sessions.iter().enumerate() {
+                let ry = list_vp.top + 2.0 + si as f32 * row_step - app.app_mixer_scroll;
+                if ry + row_h < list_vp.top || ry > list_vp.bottom {
+                    continue;
+                }
+                let row_r = rect(dr.left + 12.0, ry, dr.right - 12.0, ry + row_h);
+                fill_rounded(dc, row_r, 11.0, rgba(22, 22, 26, 0.92 * m_a));
                 draw_text_aligned(
                     dc,
                     &gpu.styles.small,
                     &ses.display_name,
-                    rect(row_r.left + 10.0, row_r.top, row_r.left + 132.0, row_r.bottom),
-                    rgba(244, 244, 248, 0.95 * fade),
+                    rect(row_r.left + 10.0, row_r.top + 3.0, row_r.left + 132.0, row_r.top + 22.0),
+                    rgba(244, 244, 248, 0.95 * m_a),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     true,
                 );
+                // Live WASAPI IAudioMeterInformation VU peak meter strip beneath app name
+                let vu_w = 114.0_f32;
+                let vu_x = row_r.left + 10.0;
+                let vu_y = row_r.bottom - 8.5;
+                fill_rounded(dc, rect(vu_x, vu_y, vu_x + vu_w, vu_y + 3.0), 1.5, rgba(255, 255, 255, 0.08 * m_a));
+                let peak = if ses.muted { 0.0 } else { ses.peak_level.clamp(0.0, 1.0) };
+                if peak > 0.015 {
+                    let pf = (vu_w * peak.powf(0.65)).max(4.0);
+                    let vu_col = if peak > 0.82 {
+                        rgba(251, 191, 36, 0.92 * m_a)
+                    } else if peak > 0.45 {
+                        rgba(52, 211, 153, 0.90 * m_a)
+                    } else {
+                        rgba(56, 189, 248, 0.88 * m_a)
+                    };
+                    fill_rounded(dc, rect(vu_x, vu_y, vu_x + pf, vu_y + 3.0), 1.5, vu_col);
+                }
+
                 let mute_cx = row_r.left + 148.0;
                 let mute_cy = (row_r.top + row_r.bottom) * 0.5;
                 draw_vector_speaker(
@@ -493,22 +566,22 @@ pub(super) unsafe fn draw_page_music(
                     mute_cx,
                     mute_cy,
                     ses.muted,
-                    if ses.muted { rgba(248, 113, 113, fade) } else { rgba(226, 232, 240, 0.92 * fade) },
+                    if ses.muted { rgba(248, 113, 113, m_a) } else { rgba(226, 232, 240, 0.92 * m_a) },
                 );
-                if interactive {
-                    push_hit(app, cx, sc, mute_cx - 12.0, row_r.top + 2.0, 24.0, 24.0, UiAction::ToggleAppMute(ses.pid));
+                if interactive && mix_t > 0.55 {
+                    push_hit(app, cx, sc, mute_cx - 12.0, row_r.top + 3.0, 24.0, row_h - 6.0, UiAction::ToggleAppMute(ses.pid));
                 }
 
                 let bar_x = row_r.left + 172.0;
                 let bar_w = (row_r.right - bar_x - 46.0).max(60.0);
                 let frac = if ses.muted { 0.0 } else { (ses.volume_pct as f32 / 100.0).clamp(0.0, 1.0) };
-                fill_rounded(dc, rect(bar_x, mute_cy - 3.0, bar_x + bar_w, mute_cy + 3.0), 3.0, rgba(255, 255, 255, 0.14 * fade));
+                fill_rounded(dc, rect(bar_x, mute_cy - 3.0, bar_x + bar_w, mute_cy + 3.0), 3.0, rgba(255, 255, 255, 0.14 * m_a));
                 let fw = (bar_w * frac).max(5.0);
                 fill_rounded(
                     dc,
                     rect(bar_x, mute_cy - 3.0, bar_x + fw, mute_cy + 3.0),
                     3.0,
-                    if ses.muted { rgba(248, 113, 113, fade) } else { rgba_f(acc_r, acc_g, acc_b, 0.95 * fade) },
+                    if ses.muted { rgba(248, 113, 113, m_a) } else { rgba_f(acc_r, acc_g, acc_b, 0.95 * m_a) },
                 );
                 draw_text_tabular(
                     gpu,
@@ -516,19 +589,134 @@ pub(super) unsafe fn draw_page_music(
                     &gpu.styles.caption,
                     &format!("{}%", if ses.muted { 0 } else { ses.volume_pct }),
                     rect(bar_x + bar_w + 4.0, row_r.top, row_r.right - 8.0, row_r.bottom),
-                    rgba(203, 213, 225, 0.9 * fade),
+                    rgba(203, 213, 225, 0.9 * m_a),
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                     true,
                 );
-                if interactive {
-                    push_hit_app_vol(app, cx, sc, bar_x - 2.0, row_r.top, bar_w + 4.0, 28.0, ses.pid);
+                if interactive && mix_t > 0.55 {
+                    push_hit_app_vol(app, cx, sc, bar_x - 2.0, row_r.top, bar_w + 4.0, row_h, ses.pid);
                 }
-                ry += row_h;
-                if ry + 28.0 > dr.bottom - 6.0 {
-                    break;
+            }
+            if app.app_mixer_max_scroll > 1.0 {
+                draw_vertical_edge_fades(
+                    dc,
+                    list_vp.left,
+                    list_vp.top,
+                    list_vp.right - list_vp.left,
+                    vp_h,
+                    12.0,
+                    (14, 14, 18),
+                    m_a,
+                    app.app_mixer_scroll > 2.0,
+                    app.app_mixer_scroll < app.app_mixer_max_scroll - 2.0,
+                );
+            }
+            dc.PopAxisAlignedClip();
+        }
+        dc.SetTransform(&base_tx);
+    } else {
+        app.app_mixer_bounds_dip = None;
+    }
+
+    // 4. Spring-Animated Quick Audio Output Device Switcher Popover
+    let out_t = app.audio_output_t.value.clamp(0.0, 1.0);
+    if out_t > 0.015 {
+        let o_a = out_t * fade;
+        let o_scale = lerp(0.92, 1.0, out_t);
+        let o_slide = lerp(8.0, 0.0, out_t);
+        let devs = app.audio_output_devices.clone();
+        let rows_n = devs.len().clamp(1, 5);
+        let pop_w = (w * 0.58).clamp(240.0, 340.0);
+        let pop_h = 38.0 + rows_n as f32 * 28.0 + 8.0;
+        let pop_r = rect(
+            (x + w - pop_w - 8.0).max(x + 8.0),
+            (y + h - pop_h - 32.0).max(y + 6.0),
+            x + w - 8.0,
+            (y + h - 32.0).max(y + 44.0),
+        );
+        let base_tx = notch_base_tx(app, cx, sc);
+        let pop_tx = scale_around_point((pop_r.left + pop_r.right) * 0.5, (pop_r.top + pop_r.bottom) * 0.5, o_scale)
+            * Matrix3x2::translation(0.0, o_slide)
+            * base_tx;
+        dc.SetTransform(&pop_tx);
+        fill_rounded(dc, pop_r, 15.0, rgba(16, 16, 20, 0.98 * o_a));
+        stroke_rounded(dc, pop_r, 15.0, rgba(255, 255, 255, 0.11 * o_a), 1.0);
+
+        draw_text_aligned(
+            dc,
+            &gpu.styles.bold,
+            "Audio Output",
+            rect(pop_r.left + 12.0, pop_r.top + 8.0, pop_r.right - 72.0, pop_r.top + 28.0),
+            rgba(248, 250, 252, 0.96 * o_a),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        let cls_r = rect(pop_r.right - 28.0, pop_r.top + 8.0, pop_r.right - 8.0, pop_r.top + 26.0);
+        fill_rounded(dc, cls_r, 8.0, rgba(28, 28, 34, o_a));
+        draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(226, 232, 240, 0.9 * o_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        if interactive && out_t > 0.55 {
+            push_hit(app, cx, sc, pop_r.left, pop_r.top, pop_r.right - pop_r.left, pop_r.bottom - pop_r.top, UiAction::RefreshAudioOutputs);
+            push_hit(app, cx, sc, cls_r.left, cls_r.top, 20.0, 18.0, UiAction::ToggleAudioOutputPopover);
+        }
+
+        if devs.is_empty() {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "No active output devices",
+                rect(pop_r.left + 12.0, pop_r.top + 34.0, pop_r.right - 12.0, pop_r.bottom - 8.0),
+                rgba(148, 163, 184, 0.85 * o_a),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        } else {
+            for (di, dev) in devs.iter().take(5).enumerate() {
+                let ry = pop_r.top + 34.0 + di as f32 * 28.0;
+                let rr = rect(pop_r.left + 10.0, ry, pop_r.right - 10.0, ry + 24.0);
+                fill_rounded(
+                    dc,
+                    rr,
+                    9.0,
+                    if dev.is_default {
+                        rgba_f(acc_r, acc_g, acc_b, 0.24 * o_a)
+                    } else {
+                        rgba(24, 24, 30, 0.90 * o_a)
+                    },
+                );
+                if dev.is_default {
+                    fill_rounded(
+                        dc,
+                        rect(rr.left + 8.0, ry + 9.0, rr.left + 14.0, ry + 15.0),
+                        3.0,
+                        rgba(52, 211, 153, o_a),
+                    );
+                }
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    &dev.name,
+                    rect(rr.left + if dev.is_default { 20.0 } else { 10.0 }, ry, rr.right - 22.0, ry + 24.0),
+                    rgba(244, 244, 248, if dev.is_default { 0.98 } else { 0.84 } * o_a),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                if dev.is_default {
+                    draw_text_aligned(
+                        dc,
+                        &gpu.styles.caption,
+                        "✓",
+                        rect(rr.right - 22.0, ry, rr.right - 6.0, ry + 24.0),
+                        rgba(52, 211, 153, o_a),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        true,
+                    );
+                }
+                if interactive && out_t > 0.55 {
+                    push_hit(app, cx, sc, rr.left, rr.top, rr.right - rr.left, 24.0, UiAction::SelectAudioOutput(dev.id.clone()));
                 }
             }
         }
+        dc.SetTransform(&base_tx);
     }
 }
 
@@ -557,7 +745,7 @@ pub(super) unsafe fn draw_music_volume_trigger_and_popover(
         if s_hov > 0.02 {
             paint_radial_glow(dc, spk_cx, row_cy, 15.0, 15.0, rgba(255, 255, 255, 0.14 * s_hov * spk_rest_a));
         }
-        dc.SetTransform(&(scale_around_point(spk_cx, row_cy, button_tactile_scale(s_hov, s_prs)) * notch_base_tx(app, cx, sc)));
+        dc.SetTransform(&(scale_around_point(spk_cx, row_cy, button_tactile_scale_bounce(app, spk_id, s_hov, s_prs)) * notch_base_tx(app, cx, sc)));
         draw_vector_speaker(
             dc,
             spk_cx,
@@ -746,7 +934,7 @@ pub(super) unsafe fn draw_lyrics_icon_button(
     } else {
         rgba(255, 255, 255, lerp(0.72, 0.98, hov) * fade)
     };
-    dc.SetTransform(&(scale_around_point(bx, by, button_tactile_scale(hov, prs)) * notch_base_tx(app, cx, sc)));
+    dc.SetTransform(&(scale_around_point(bx, by, button_tactile_scale_bounce(app, lid, hov, prs)) * notch_base_tx(app, cx, sc)));
     draw_vector_lyrics_quote(dc, bx, by, glyph_col);
     dc.SetTransform(&notch_base_tx(app, cx, sc));
 
@@ -779,8 +967,27 @@ pub(super) unsafe fn draw_music_lyrics_pane(
     }
 
     match app.current_lyrics.state {
-        LyricsState::Idle | LyricsState::Loading => {
+        LyricsState::Idle => {
             draw_text_aligned(dc, &gpu.styles.body, "Finding synced lyrics...", vp, rgba(255, 255, 255, 0.48 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            app.lyrics_max_scroll = 0.0;
+        }
+        LyricsState::Loading => {
+            let vw = (vp.right - vp.left - 36.0).max(80.0);
+            let sy0 = vp.top + ((vp.bottom - vp.top) * 0.25).max(12.0);
+            for (i, wf) in [0.82_f32, 0.68, 0.90, 0.56, 0.72].iter().enumerate() {
+                let sy = sy0 + i as f32 * 22.0;
+                if sy + 12.0 > vp.bottom - 8.0 {
+                    break;
+                }
+                let sw = (vw * *wf).max(40.0);
+                draw_oled_shimmer_rect(
+                    dc,
+                    rect(vp.left + 18.0, sy, vp.left + 18.0 + sw, sy + 12.0),
+                    6.0,
+                    app.phase_radians as f32 + i as f32 * 0.35,
+                    fade,
+                );
+            }
             app.lyrics_max_scroll = 0.0;
         }
         LyricsState::NotFound => {
@@ -1023,7 +1230,7 @@ pub(super) unsafe fn draw_transport_buttons(
         let id = action_control_id(&act);
         let (hov, prs) = app.control_anim(id);
         let (mx, my) = button_magnetic_offset(app, cx_scale, sc, bx, by, bw, bh, hov);
-        let t_scale = button_tactile_scale(hov, prs) * if primary { 1.18 } else { 1.0 };
+        let t_scale = button_tactile_scale_bounce(app, id, hov, prs) * if primary { 1.18 } else { 1.0 };
 
         if hov > 0.02 {
             paint_radial_glow(dc, ic_x + mx, ic_y + my, 16.0, 16.0, rgba(255, 255, 255, 0.16 * hov * fade));

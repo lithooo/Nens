@@ -16,7 +16,9 @@ use crate::util::spring::{exp_lerp, Spring};
 use crate::util::text_editor::MultilineEditor;
 use crate::widgets::audio_capture::{RecordingVisualState, VoiceRecorder};
 use crate::widgets::audio_power::{
-    query_battery_state, AppAudioSession, AudioEndpointMonitor, BatteryState, VolumeState,
+    enumerate_app_audio_sessions, enumerate_audio_outputs, query_battery_state,
+    set_default_audio_output, AppAudioSession, AudioEndpointMonitor, AudioOutputDevice,
+    BatteryState, VolumeState,
 };
 use crate::widgets::audio_visualizer::AudioLoopbackVisualizer;
 use crate::widgets::clipboard_history::{ClipboardHistory, ClipboardPayload, SmartClipKind};
@@ -314,6 +316,71 @@ pub enum PillContentKey {
     MediaTrack(u64),
     ProcessMonitor,
     Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredNotificationSource {
+    Phone,
+    Windows,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredNotification {
+    pub id: u64,
+    pub source: StoredNotificationSource,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub received_at_ms: u64,
+    pub is_read: bool,
+    pub replied: bool,
+    pub can_reply: bool,
+    pub reply_key: String,
+    pub is_call: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShelfFileFilter {
+    #[default]
+    All,
+    Images,
+    Pdfs,
+    Audio,
+    Pinned,
+}
+
+impl ShelfFileFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Images,
+        Self::Pdfs,
+        Self::Audio,
+        Self::Pinned,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Images => "Images",
+            Self::Pdfs => "PDFs",
+            Self::Audio => "Audio",
+            Self::Pinned => "Pinned",
+        }
+    }
+
+    pub fn matches(self, ext: &str, pinned: bool) -> bool {
+        let e = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        match self {
+            Self::All => true,
+            Self::Images => matches!(
+                e.as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "heic"
+            ),
+            Self::Pdfs => e == "pdf",
+            Self::Audio => matches!(e.as_str(), "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma"),
+            Self::Pinned => pinned,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -639,6 +706,17 @@ pub enum UiAction {
     DeleteFocusCustomMix(String),
     CopyAiSelection,
     ToggleMirrorSource(bool),
+    ToggleNotifInbox,
+    NotifInboxMarkAllRead,
+    NotifInboxClearAll,
+    NotifInboxDismiss(u64),
+    NotifInboxOpenReply(u64),
+    NotifInboxSendReply(u64),
+    FocusMixerScroll(i32),
+    SetShelfFileFilter(ShelfFileFilter),
+    ToggleAudioOutputPopover,
+    RefreshAudioOutputs,
+    SelectAudioOutput(String),
 }
 
 #[derive(Debug, Clone)]
@@ -667,10 +745,21 @@ impl HitTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone)]
 pub struct ControlAnim {
     pub hover: f32,
     pub press: f32,
+    pub bounce: Spring,
+}
+
+impl Default for ControlAnim {
+    fn default() -> Self {
+        Self {
+            hover: 0.0,
+            press: 0.0,
+            bounce: Spring::from_freq_damping(1.0, 32.0, 0.52),
+        }
+    }
 }
 
 pub fn action_control_id(act: &UiAction) -> u32 {
@@ -848,6 +937,17 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::DeleteFocusCustomMix(_) => 2957,
         UiAction::CopyAiSelection => 2958,
         UiAction::ToggleMirrorSource(phone) => if *phone { 2959 } else { 2960 },
+        UiAction::ToggleNotifInbox => 2961,
+        UiAction::NotifInboxMarkAllRead => 2962,
+        UiAction::NotifInboxClearAll => 2963,
+        UiAction::NotifInboxDismiss(id) => 3200 + ((*id as u32) % 40),
+        UiAction::NotifInboxOpenReply(id) => 3240 + ((*id as u32) % 40),
+        UiAction::NotifInboxSendReply(id) => 3280 + ((*id as u32) % 40),
+        UiAction::FocusMixerScroll(dir) => if *dir < 0 { 2964 } else { 2965 },
+        UiAction::SetShelfFileFilter(f) => 2966 + (*f as u32 % 8),
+        UiAction::ToggleAudioOutputPopover => 3320,
+        UiAction::RefreshAudioOutputs => 3321,
+        UiAction::SelectAudioOutput(_) => 3322,
     }
 }
 
@@ -1263,6 +1363,38 @@ pub struct AppState {
     pub ai_copied_code_flash_ms: u64,
     pub ai_copied_code_idx: Option<usize>,
     pub float_lyrics_bounds_dip: Option<(f32, f32, f32, f32)>,
+
+    // v0.75-alpha Upgrades: Springs, Audio Outputs, VU Meters, Inbox, Focus Strip, Shelf Filter, Resize
+    pub app_mixer_t: Spring,
+    pub app_mixer_scroll: f32,
+    pub app_mixer_max_scroll: f32,
+    pub app_mixer_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub app_audio_mailbox: Arc<Mutex<Option<Vec<AppAudioSession>>>>,
+    pub app_audio_poll_busy: Arc<std::sync::atomic::AtomicBool>,
+    pub audio_output_popover_open: bool,
+    pub audio_output_t: Spring,
+    pub audio_output_devices: Vec<AudioOutputDevice>,
+    pub last_audio_outputs_poll_ms: u64,
+    pub notif_inbox_open: bool,
+    pub notif_inbox_t: Spring,
+    pub notif_inbox: VecDeque<StoredNotification>,
+    pub next_notif_inbox_id: u64,
+    pub notif_inbox_scroll: f32,
+    pub notif_inbox_max_scroll: f32,
+    pub notif_inbox_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub inbox_reply_id: Option<u64>,
+    pub inbox_reply_text: String,
+    pub onboarding_step_t: Spring,
+    pub onboarding_step_dir: f32,
+    pub focus_mixer_strip_t: Spring,
+    pub focus_mixer_scroll_x: f32,
+    pub focus_mixer_max_scroll_x: f32,
+    pub focus_mixer_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub shelf_file_filter: ShelfFileFilter,
+    pub notch_resizing: bool,
+    pub notch_resize_start_y: f32,
+    pub notch_resize_preview_preset: Option<ExpandedSizePreset>,
+    pub resize_grip_bounds_dip: Option<(f32, f32, f32, f32)>,
 }
 
 impl AppState {
@@ -1298,6 +1430,12 @@ impl AppState {
         let notification_monitor = NotificationMonitor::new();
         notification_monitor.set_muted_apps(&config.muted_notification_apps);
 
+        let initial_focus_strip =
+            if config.focus_mixer_active.iter().any(|&b| b) && !config.focus_custom_audio_enabled {
+                1.0
+            } else {
+                0.0
+            };
         let is_paired = config.phone_drop.paired_device.is_some();
         let mut app = Self {
             config,
@@ -1635,7 +1773,7 @@ impl AppState {
 
             available_update: None,
             update_pill_dismissed: false,
-            update_pill_t: Spring::from_freq_damping(0.0, 20.0, 0.78),
+            update_pill_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
             update_pill_bounds_dip: None,
             onboarding_active: !onboarding_done,
             onboarding_step: 0,
@@ -1661,6 +1799,37 @@ impl AppState {
             ai_copied_code_flash_ms: 0,
             ai_copied_code_idx: None,
             float_lyrics_bounds_dip: None,
+
+            app_mixer_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
+            app_mixer_scroll: 0.0,
+            app_mixer_max_scroll: 0.0,
+            app_mixer_bounds_dip: None,
+            app_audio_mailbox: Arc::new(Mutex::new(None)),
+            app_audio_poll_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            audio_output_popover_open: false,
+            audio_output_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
+            audio_output_devices: Vec::new(),
+            last_audio_outputs_poll_ms: 0,
+            notif_inbox_open: false,
+            notif_inbox_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
+            notif_inbox: VecDeque::with_capacity(28),
+            next_notif_inbox_id: 1,
+            notif_inbox_scroll: 0.0,
+            notif_inbox_max_scroll: 0.0,
+            notif_inbox_bounds_dip: None,
+            inbox_reply_id: None,
+            inbox_reply_text: String::new(),
+            onboarding_step_t: Spring::from_freq_damping(1.0, 24.0, 0.82),
+            onboarding_step_dir: 1.0,
+            focus_mixer_strip_t: Spring::from_freq_damping(initial_focus_strip, 24.0, 0.82),
+            focus_mixer_scroll_x: 0.0,
+            focus_mixer_max_scroll_x: 0.0,
+            focus_mixer_bounds_dip: None,
+            shelf_file_filter: ShelfFileFilter::All,
+            notch_resizing: false,
+            notch_resize_start_y: 0.0,
+            notch_resize_preview_preset: None,
+            resize_grip_bounds_dip: None,
         };
         app.api_key = app.onboarding_api_input.clone();
         if app.onboarding_active {
@@ -1733,6 +1902,81 @@ impl AppState {
             .get(&id)
             .map(|a| (a.hover, a.press))
             .unwrap_or((0.0, 0.0))
+    }
+
+    #[inline]
+    pub fn control_bounce_scale(&self, id: u32) -> f32 {
+        self.control_anims
+            .get(&id)
+            .map(|a| a.bounce.value.clamp(0.90, 1.08))
+            .unwrap_or(1.0)
+    }
+
+    pub fn unread_inbox_count(&self) -> usize {
+        self.notif_inbox.iter().filter(|n| !n.is_read).count()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_inbox_notification(
+        &mut self,
+        source: StoredNotificationSource,
+        app_name: String,
+        title: String,
+        body: String,
+        can_reply: bool,
+        reply_key: String,
+        is_call: bool,
+    ) {
+        let now = get_tick_ms();
+        let dup = self.notif_inbox.front().is_some_and(|f| {
+            f.source == source
+                && f.app_name == app_name
+                && f.title == title
+                && f.body == body
+                && now.saturating_sub(f.received_at_ms) < 5_000
+        });
+        if dup {
+            return;
+        }
+        let id = self.next_notif_inbox_id;
+        self.next_notif_inbox_id += 1;
+        let is_read = self.notif_inbox_open;
+        self.notif_inbox.push_front(StoredNotification {
+            id,
+            source,
+            app_name,
+            title,
+            body,
+            received_at_ms: now,
+            is_read,
+            replied: false,
+            can_reply: can_reply || source == StoredNotificationSource::Windows,
+            reply_key,
+            is_call,
+        });
+        while self.notif_inbox.len() > 25 {
+            self.notif_inbox.pop_back();
+        }
+        self.dirty = true;
+    }
+
+    pub fn trigger_app_audio_poll_async(&mut self) {
+        if self.app_audio_poll_busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        self.last_app_audio_poll_ms = get_tick_ms();
+        let mb = Arc::clone(&self.app_audio_mailbox);
+        let busy = Arc::clone(&self.app_audio_poll_busy);
+        std::thread::Builder::new()
+            .name("NensAppAudioPoll".into())
+            .spawn(move || {
+                let list = enumerate_app_audio_sessions();
+                if let Ok(mut g) = mb.lock() {
+                    *g = Some(list);
+                }
+                busy.store(false, std::sync::atomic::Ordering::Release);
+            })
+            .ok();
     }
 
     #[inline]
@@ -3237,6 +3481,13 @@ impl AppState {
         self.collapsed_via_outside_click = false;
         self.ai_show_history_menu = false;
         self.ai_show_model_menu = false;
+        self.app_volume_drawer_open = false;
+        self.audio_output_popover_open = false;
+        self.notif_inbox_open = false;
+        self.inbox_reply_id = None;
+        self.inbox_reply_text.clear();
+        self.notch_resizing = false;
+        self.notch_resize_preview_preset = None;
         self.mascot_eyes.last_activity_ms = get_tick_ms();
         if resolved == CarouselPage::Shelf
             && self.shelf_mode == ShelfMode::Phone
@@ -3307,6 +3558,13 @@ impl AppState {
         self.collapsed_since = Some(now);
         self.ai_show_history_menu = false;
         self.ai_show_model_menu = false;
+        self.app_volume_drawer_open = false;
+        self.audio_output_popover_open = false;
+        self.notif_inbox_open = false;
+        self.inbox_reply_id = None;
+        self.inbox_reply_text.clear();
+        self.notch_resizing = false;
+        self.notch_resize_preview_preset = None;
         if let Some(mut srv) = self.phone_drop_server.take() {
             srv.stop_now();
         }
@@ -3341,6 +3599,13 @@ impl AppState {
         self.collapsed_since = Some(get_tick_ms());
         self.ai_show_history_menu = false;
         self.ai_show_model_menu = false;
+        self.app_volume_drawer_open = false;
+        self.audio_output_popover_open = false;
+        self.notif_inbox_open = false;
+        self.inbox_reply_id = None;
+        self.inbox_reply_text.clear();
+        self.notch_resizing = false;
+        self.notch_resize_preview_preset = None;
         if let Some(mut srv) = self.phone_drop_server.take() {
             srv.stop_now();
         }
@@ -3389,6 +3654,13 @@ impl AppState {
         self.focused_field = FocusedField::None;
         self.ai_show_history_menu = false;
         self.ai_show_model_menu = false;
+        self.app_volume_drawer_open = false;
+        self.audio_output_popover_open = false;
+        self.notif_inbox_open = false;
+        self.inbox_reply_id = None;
+        self.inbox_reply_text.clear();
+        self.notch_resizing = false;
+        self.notch_resize_preview_preset = None;
         self.mascot_eyes.sleep_t.set_target(0.0);
         self.mascot_eyes.gaze_x.set_target(0.0);
         self.mascot_eyes.gaze_y.set_target(0.0);
@@ -3721,11 +3993,17 @@ impl AppState {
 
     /// Returns the unified `(width, height)` in base DIPs shared across ALL expanded tabs.
     pub fn unified_expanded_dims(&self) -> (f32, f32) {
-        let (pw, ph) = match self.config.expanded_size_preset {
+        let active_preset = self
+            .notch_resize_preview_preset
+            .unwrap_or(self.config.expanded_size_preset);
+        let (pw, ph) = match active_preset {
             ExpandedSizePreset::Compact => (570.0_f32, 288.0_f32),
             ExpandedSizePreset::Standard => (660.0_f32, 340.0_f32),
             ExpandedSizePreset::Spacious => (740.0_f32, 404.0_f32),
         };
+        if self.notch_resize_preview_preset.is_some() {
+            return (pw, ph);
+        }
         let w = if self.config.expanded_width_override >= 420.0 {
             self.config.expanded_width_override.clamp(420.0, 920.0)
         } else {
@@ -4062,6 +4340,22 @@ impl AppState {
             || !self.expanded_sub_trans_t.is_settled()
             || !self.kbd_flip_t.is_settled()
             || !self.update_pill_t.is_settled()
+            || !self.app_mixer_t.is_settled()
+            || !self.audio_output_t.is_settled()
+            || !self.notif_inbox_t.is_settled()
+            || !self.onboarding_step_t.is_settled()
+            || !self.focus_mixer_strip_t.is_settled()
+            || self.notch_resizing
+            || self.app_volume_drawer_open
+            || (self.lifecycle == NotchLifecycle::Expanded
+                && self.active_page == CarouselPage::Music
+                && self.config.lyrics_mode
+                && self.media.has_session
+                && self.current_lyrics.state == LyricsState::Loading)
+            || (self.lifecycle == NotchLifecycle::Expanded
+                && self.active_page == CarouselPage::Shelf
+                && self.shelf_mode == ShelfMode::Phone
+                && self.phone_gallery_loading)
             || self.page_worm_stretch.abs() > 0.005
             || self.page_worm_vel.abs() > 0.005
             || get_tick_ms() < self.ai_copied_code_flash_ms
@@ -4157,6 +4451,8 @@ impl AppState {
     pub fn needs_high_freq_frame(&self) -> bool {
         let springs_moving = self.dirty
             || self.ai_busy
+            || self.notch_resizing
+            || self.app_volume_drawer_open
             || self.edge_pull_engaged
             || self.edge_approach_active
             || self.dragging_volume
@@ -4187,6 +4483,12 @@ impl AppState {
             || !self.shelf_drop_bounce_t.is_settled()
             || self.focus_timer_running
             || !self.lyrics_scroll.is_settled()
+            || !self.app_mixer_t.is_settled()
+            || !self.audio_output_t.is_settled()
+            || !self.notif_inbox_t.is_settled()
+            || !self.onboarding_step_t.is_settled()
+            || !self.focus_mixer_strip_t.is_settled()
+            || !self.update_pill_t.is_settled()
             || !self.control_anims.is_empty()
             || !self.shelf_card_anims.is_empty()
             || !matches!(self.monitor_switch_phase, MonitorSwitchPhase::Idle);
@@ -4414,6 +4716,71 @@ impl AppState {
         self.update_pill_t.set_target(if want_upd_pill { 1.0 } else { 0.0 });
         moved |= self.update_pill_t.step(dt);
 
+        // New v0.75-alpha Panel / Drawer / Popover / Step Springs
+        let music_visible = self.lifecycle == NotchLifecycle::Expanded && self.active_page == CarouselPage::Music;
+        self.app_mixer_t.set_target(if self.app_volume_drawer_open && music_visible { 1.0 } else { 0.0 });
+        moved |= self.app_mixer_t.step(dt);
+
+        self.audio_output_t.set_target(if self.audio_output_popover_open && music_visible { 1.0 } else { 0.0 });
+        moved |= self.audio_output_t.step(dt);
+
+        self.notif_inbox_t.set_target(if self.notif_inbox_open && self.lifecycle == NotchLifecycle::Expanded { 1.0 } else { 0.0 });
+        moved |= self.notif_inbox_t.step(dt);
+
+        self.onboarding_step_t.set_target(1.0);
+        moved |= self.onboarding_step_t.step(dt);
+
+        let want_focus_strip = !self.config.focus_custom_audio_enabled
+            && self.config.focus_mixer_active.iter().any(|&b| b);
+        self.focus_mixer_strip_t.set_target(if want_focus_strip { 1.0 } else { 0.0 });
+        moved |= self.focus_mixer_strip_t.step(dt);
+
+        // Drain async Per-App VU/Volume mailbox and refresh every 120ms ONLY while Apps drawer is open
+        if let Ok(mut mb) = self.app_audio_mailbox.lock() {
+            if let Some(fresh) = mb.take() {
+                // Smooth VU peaks cleanly across refreshes while preserving any active volume edits
+                let prev_peaks: HashMap<u32, f32> = self
+                    .app_audio_sessions
+                    .iter()
+                    .map(|s| (s.pid, s.peak_level))
+                    .collect();
+                self.app_audio_sessions = fresh
+                    .into_iter()
+                    .map(|mut s| {
+                        let prev = prev_peaks.get(&s.pid).copied().unwrap_or(0.0);
+                        s.peak_level = (prev * 0.45 + s.peak_level * 0.55).clamp(0.0, 1.0);
+                        s
+                    })
+                    .collect();
+                moved = true;
+            }
+        }
+        if self.app_volume_drawer_open && music_visible && now.saturating_sub(self.last_app_audio_poll_ms) >= 120 {
+            self.trigger_app_audio_poll_async();
+        }
+        if self.audio_output_popover_open && music_visible && now.saturating_sub(self.last_audio_outputs_poll_ms) >= 2500 {
+            self.audio_output_devices = enumerate_audio_outputs();
+            self.last_audio_outputs_poll_ms = now;
+        }
+
+        // Advance phase_radians continuously during async shimmer states so shimmer sweeps smoothly
+        let shimmer_active = (self.lifecycle == NotchLifecycle::Expanded
+            && self.active_page == CarouselPage::Music
+            && self.config.lyrics_mode
+            && self.media.has_session
+            && self.current_lyrics.state == LyricsState::Loading)
+            || (self.lifecycle == NotchLifecycle::Expanded
+                && self.active_page == CarouselPage::Shelf
+                && self.shelf_mode == ShelfMode::Phone
+                && self.phone_gallery_loading)
+            || (self.lifecycle == NotchLifecycle::Expanded
+                && self.active_page == CarouselPage::Ai
+                && self.ai_busy);
+        if shimmer_active {
+            self.phase_radians = (self.phase_radians + (dt as f64) * 3.2) % std::f64::consts::TAU;
+            moved = true;
+        }
+
         // Elastic Worm Pagination Pill spring + velocity stretch
         let worm_target = self.page_slot(self.active_page).unwrap_or(0) as f32;
         let worm_diff = worm_target - self.page_worm_pos;
@@ -4427,13 +4794,6 @@ impl AppState {
             self.page_worm_pos = worm_target;
             self.page_worm_vel = 0.0;
             self.page_worm_stretch = 0.0;
-        }
-
-        // Refresh Per-App Volume Mixer sessions smoothly while open
-        if self.app_volume_drawer_open && now.saturating_sub(self.last_app_audio_poll_ms) >= 900 {
-            self.app_audio_sessions = crate::widgets::audio_power::enumerate_app_audio_sessions();
-            self.last_app_audio_poll_ms = now;
-            self.dirty = true;
         }
 
         for i in 0..4 {
@@ -4796,13 +5156,21 @@ impl AppState {
         let prs_id = self.pressed_control_id;
         self.control_anims.retain(|&id, anim| {
             let th = if hov_id == Some(id) { 1.0 } else { 0.0 };
-            let tp = if prs_id == Some(id) { 1.0 } else { 0.0 };
+            let is_pressed = prs_id == Some(id);
+            let tp = if is_pressed { 1.0 } else { 0.0 };
+            if is_pressed {
+                anim.bounce.set_target(0.95);
+            } else if anim.bounce.target < 0.98 {
+                anim.bounce.set_target(1.0);
+                anim.bounce.impulse(0.65);
+            }
             let (nh, mh) = exp_lerp(anim.hover, th, 14.5, dt);
             let (np, mp) = exp_lerp(anim.press, tp, 17.5, dt);
+            let mb = anim.bounce.step(dt);
             anim.hover = nh;
             anim.press = np;
-            moved |= mh || mp;
-            hov_id == Some(id) || prs_id == Some(id) || nh > 0.002 || np > 0.002
+            moved |= mh || mp || mb;
+            is_pressed || hov_id == Some(id) || nh > 0.002 || np > 0.002 || !anim.bounce.is_settled()
         });
 
         // Smooth per-card Shelf hover progress (independent of child icon hover so icons never flicker)
@@ -6899,6 +7267,9 @@ impl AppState {
                 }
                 if self.onboarding_step < 2 {
                     self.onboarding_step += 1;
+                    self.onboarding_step_dir = 1.0;
+                    self.onboarding_step_t.snap(0.0);
+                    self.onboarding_step_t.set_target(1.0);
                     if self.onboarding_step == 2 {
                         self.refresh_onboarding_qr();
                     }
@@ -6919,6 +7290,9 @@ impl AppState {
             UiAction::OnboardingPrevStep => {
                 if self.onboarding_step > 0 {
                     self.onboarding_step -= 1;
+                    self.onboarding_step_dir = -1.0;
+                    self.onboarding_step_t.snap(0.0);
+                    self.onboarding_step_t.set_target(1.0);
                     self.focused_field = if self.onboarding_step == 1 {
                         FocusedField::OnboardingApiKey
                     } else {
@@ -6944,14 +7318,15 @@ impl AppState {
             UiAction::ToggleAppVolumeDrawer => {
                 self.app_volume_drawer_open = !self.app_volume_drawer_open;
                 if self.app_volume_drawer_open {
-                    self.app_audio_sessions = crate::widgets::audio_power::enumerate_app_audio_sessions();
-                    self.last_app_audio_poll_ms = get_tick_ms();
+                    self.audio_output_popover_open = false;
+                    self.notif_inbox_open = false;
+                    self.app_mixer_scroll = 0.0;
+                    self.trigger_app_audio_poll_async();
                 }
                 self.dirty = true;
             }
             UiAction::RefreshAppVolumes => {
-                self.app_audio_sessions = crate::widgets::audio_power::enumerate_app_audio_sessions();
-                self.last_app_audio_poll_ms = get_tick_ms();
+                self.trigger_app_audio_poll_async();
                 self.dirty = true;
             }
             UiAction::ToggleAppMute(pid) => {
@@ -7042,6 +7417,167 @@ impl AppState {
                 self.mirror_use_phone_cam = phone;
                 self.sync_webcam_activation(hwnd);
                 self.set_status(if phone { "Mirror: Phone Camera" } else { "Mirror: PC Webcam" });
+                self.dirty = true;
+            }
+            UiAction::ToggleNotifInbox => {
+                self.notif_inbox_open = !self.notif_inbox_open;
+                if self.notif_inbox_open {
+                    self.app_volume_drawer_open = false;
+                    self.audio_output_popover_open = false;
+                    self.notif_inbox_scroll = 0.0;
+                    for item in &mut self.notif_inbox {
+                        item.is_read = true;
+                    }
+                } else {
+                    self.inbox_reply_id = None;
+                    self.inbox_reply_text.clear();
+                    if self.focused_field == FocusedField::NotificationReply && self.active_notification.is_none() && self.phone_notif_banner.is_none() {
+                        self.focused_field = FocusedField::None;
+                    }
+                }
+                self.dirty = true;
+            }
+            UiAction::NotifInboxMarkAllRead => {
+                for item in &mut self.notif_inbox {
+                    item.is_read = true;
+                }
+                self.dirty = true;
+            }
+            UiAction::NotifInboxClearAll => {
+                self.notif_inbox.clear();
+                self.notif_inbox_scroll = 0.0;
+                self.inbox_reply_id = None;
+                self.inbox_reply_text.clear();
+                self.dirty = true;
+            }
+            UiAction::NotifInboxDismiss(id) => {
+                self.notif_inbox.retain(|n| n.id != id);
+                if self.inbox_reply_id == Some(id) {
+                    self.inbox_reply_id = None;
+                    self.inbox_reply_text.clear();
+                    self.focused_field = FocusedField::None;
+                }
+                self.dirty = true;
+            }
+            UiAction::NotifInboxOpenReply(id) => {
+                if self.inbox_reply_id == Some(id) {
+                    self.inbox_reply_id = None;
+                    self.inbox_reply_text.clear();
+                    self.focused_field = FocusedField::None;
+                } else {
+                    self.inbox_reply_id = Some(id);
+                    self.inbox_reply_text.clear();
+                    self.focused_field = FocusedField::NotificationReply;
+                    wants_focus = true;
+                }
+                self.dirty = true;
+            }
+            UiAction::NotifInboxSendReply(id) => {
+                let reply = self.inbox_reply_text.trim().to_string();
+                if reply.is_empty() {
+                    self.set_status("Type a reply first");
+                } else if let Some(item) = self.notif_inbox.iter().find(|n| n.id == id).cloned() {
+                    match item.source {
+                        StoredNotificationSource::Phone => {
+                            if !item.reply_key.is_empty() {
+                                if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+                                    spawn_reply_phone_notification(
+                                        hwnd,
+                                        dev,
+                                        tok,
+                                        item.reply_key,
+                                        reply,
+                                        self.phone_reply_mailbox.clone(),
+                                    );
+                                    if let Some(m) = self.notif_inbox.iter_mut().find(|n| n.id == id) {
+                                        m.replied = true;
+                                        m.is_read = true;
+                                    }
+                                    self.inbox_reply_id = None;
+                                    self.inbox_reply_text.clear();
+                                    self.focused_field = FocusedField::None;
+                                    self.set_status(format!("Replied to {} ✓", item.title));
+                                }
+                            } else {
+                                self.set_status("Direct reply unavailable for this notification");
+                            }
+                        }
+                        StoredNotificationSource::Windows => {
+                            let hwnd_raw = hwnd.0 as usize;
+                            let app_name = item.app_name.clone();
+                            let title = item.title.clone();
+                            std::thread::Builder::new()
+                                .name("NensWinReply".into())
+                                .spawn(move || {
+                                    let _ = send_quick_reply(
+                                        windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                                        &app_name,
+                                        &title,
+                                        &reply,
+                                    );
+                                })
+                                .ok();
+                            if let Some(m) = self.notif_inbox.iter_mut().find(|n| n.id == id) {
+                                m.replied = true;
+                                m.is_read = true;
+                            }
+                            self.inbox_reply_id = None;
+                            self.inbox_reply_text.clear();
+                            self.focused_field = FocusedField::None;
+                            self.set_status(format!("Replied to {}", item.title));
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusMixerScroll(dir) => {
+                let delta = (dir as f32) * 122.0;
+                self.focus_mixer_scroll_x = (self.focus_mixer_scroll_x + delta)
+                    .clamp(0.0, self.focus_mixer_max_scroll_x.max(0.0));
+                self.dirty = true;
+            }
+            UiAction::SetShelfFileFilter(filter) => {
+                if self.shelf_file_filter != filter {
+                    self.shelf_file_filter = filter;
+                    self.shelf_scroll = 0.0;
+                    self.selected_shelf_idx = None;
+                    self.dirty = true;
+                }
+            }
+            UiAction::ToggleAudioOutputPopover => {
+                self.audio_output_popover_open = !self.audio_output_popover_open;
+                if self.audio_output_popover_open {
+                    self.app_volume_drawer_open = false;
+                    self.notif_inbox_open = false;
+                    self.audio_output_devices = enumerate_audio_outputs();
+                    self.last_audio_outputs_poll_ms = get_tick_ms();
+                }
+                self.dirty = true;
+            }
+            UiAction::RefreshAudioOutputs => {
+                self.audio_output_devices = enumerate_audio_outputs();
+                self.last_audio_outputs_poll_ms = get_tick_ms();
+                self.dirty = true;
+            }
+            UiAction::SelectAudioOutput(dev_id) => {
+                match set_default_audio_output(&dev_id) {
+                    Ok(()) => {
+                        for d in &mut self.audio_output_devices {
+                            d.is_default = d.id == dev_id;
+                        }
+                        let dev_name = self
+                            .audio_output_devices
+                            .iter()
+                            .find(|d| d.id == dev_id)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Audio Output".into());
+                        self.audio_output_popover_open = false;
+                        self.set_status(format!("Output: {dev_name}"));
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Switch failed: {e}"));
+                    }
+                }
                 self.dirty = true;
             }
         }
@@ -7143,6 +7679,13 @@ impl AppState {
         self.ai_busy = true;
         self.ai_show_history_menu = false;
         self.ai_show_model_menu = false;
+        self.app_volume_drawer_open = false;
+        self.audio_output_popover_open = false;
+        self.notif_inbox_open = false;
+        self.inbox_reply_id = None;
+        self.inbox_reply_text.clear();
+        self.notch_resizing = false;
+        self.notch_resize_preview_preset = None;
         self.dirty = true;
 
         logger::event(&format!(
@@ -7178,9 +7721,12 @@ impl AppState {
 pub enum WheelZone {
     Ignore,
     ScrollLightbox,
+    ScrollNotifInbox,
+    ScrollAppMixer,
     ScrollModelMenu,
     ScrollAiChat,
     ScrollShelfList,
+    ScrollFocusMixer,
     ScrollLyrics,
     SwitchTab,
 }
@@ -7201,6 +7747,21 @@ impl AppState {
                 return WheelZone::ScrollLightbox;
             }
             return WheelZone::Ignore;
+        }
+        if self.notif_inbox_open && point_in_opt_rect(self.notif_inbox_bounds_dip, lx, ly) {
+            return WheelZone::ScrollNotifInbox;
+        }
+        if self.app_volume_drawer_open
+            && self.active_page == CarouselPage::Music
+            && point_in_opt_rect(self.app_mixer_bounds_dip, lx, ly)
+        {
+            return WheelZone::ScrollAppMixer;
+        }
+        if self.active_page == CarouselPage::Focus
+            && point_in_opt_rect(self.focus_mixer_bounds_dip, lx, ly)
+            && self.focus_mixer_max_scroll_x > 1.0
+        {
+            return WheelZone::ScrollFocusMixer;
         }
         if self.ai_show_model_menu && point_in_opt_rect(self.ai_model_menu_bounds_dip, lx, ly) {
             return WheelZone::ScrollModelMenu;

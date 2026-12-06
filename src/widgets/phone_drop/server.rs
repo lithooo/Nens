@@ -98,6 +98,8 @@ impl PhoneDropDaemon {
         let tcp_prog = Arc::clone(&progress);
         let tcp_cont = Arc::clone(&continuity_mailbox);
         let tcp_rem = Arc::clone(&remote_status);
+        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const MAX_CONCURRENT_TCP_CONNECTIONS: usize = 24;
         let tcp_handle = std::thread::Builder::new()
             .name("MyNotchPhoneDaemonTCP".into())
             .spawn(move || {
@@ -106,10 +108,20 @@ impl PhoneDropDaemon {
                     if tcp_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Ok(stream) = incoming {
+                    if let Ok(mut stream) = incoming {
                         if tcp_stop.load(Ordering::Relaxed) {
                             break;
                         }
+                        let cur = active_conns.load(Ordering::Relaxed);
+                        if cur >= MAX_CONCURRENT_TCP_CONNECTIONS {
+                            use std::io::Write;
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"too_busy\"}",
+                            );
+                            continue;
+                        }
+                        active_conns.fetch_add(1, Ordering::Relaxed);
+                        let conn_counter = Arc::clone(&active_conns);
                         let rt = Arc::clone(&tcp_rt);
                         let dm = Arc::clone(&tcp_drops);
                         let pm = Arc::clone(&tcp_pairs);
@@ -117,12 +129,22 @@ impl PhoneDropDaemon {
                         let cm = Arc::clone(&tcp_cont);
                         let rs = Arc::clone(&tcp_rem);
                         let worker_stop = Arc::clone(&tcp_stop);
-                        std::thread::Builder::new()
+                        if std::thread::Builder::new()
                             .name("MyNotchPhoneWorker".into())
                             .spawn(move || {
+                                struct ConnPermit(Arc<std::sync::atomic::AtomicUsize>);
+                                impl Drop for ConnPermit {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, Ordering::Relaxed);
+                                    }
+                                }
+                                let _permit = ConnPermit(conn_counter);
                                 handle_daemon_tcp_client(stream, hwnd_raw, rt, dm, pm, pg, cm, rs, worker_stop);
                             })
-                            .ok();
+                            .is_err()
+                        {
+                            active_conns.fetch_sub(1, Ordering::Relaxed);
+                        }
                     }
                 }
             })
@@ -1205,6 +1227,45 @@ pub(super) fn handle_daemon_tcp_client(
             Err(e) => {
                 let err = serde_json::json!({"ok": false, "error": e}).to_string();
                 let _ = write_json_response_enc(&mut stream, 404, &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+    if method == "GET" && path_only == "/remote/audio-outputs" {
+        let outputs = crate::widgets::audio_power::enumerate_audio_outputs();
+        let resp = serde_json::json!({
+            "ok": true,
+            "outputs": outputs,
+        })
+        .to_string();
+        let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+        return;
+    }
+
+    if method == "POST" && path_only == "/remote/audio-output" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_nonce.as_ref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid audio-output payload"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if id.is_empty() {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"missing id"}"#, resp_enc);
+            return;
+        }
+        match crate::widgets::audio_power::set_default_audio_output(id) {
+            Ok(()) => {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "active_id": id,
+                })
+                .to_string();
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                let _ = write_json_response_enc(&mut stream, 500, &err, resp_enc);
             }
         }
         return;

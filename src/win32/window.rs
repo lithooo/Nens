@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, CS_DBLCLKS, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CREATE,
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
@@ -41,9 +41,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::{
     get_tick_ms, AiTextSelection, AppState, CarouselPage, FocusedField, HudKind, LightboxTarget,
     MonitorSwitchPhase, NotchLifecycle, PhoneContinuityBanner, PhoneNotifBanner, ShelfMode,
-    UiAction, WheelZone, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    StoredNotificationSource, UiAction, WheelZone, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
-use crate::config::{FocusSoundKind, NotchShapeMode};
+use crate::config::{ExpandedSizePreset, FocusSoundKind, NotchShapeMode};
 use crate::logger;
 use crate::render::gpu::GpuRenderer;
 use crate::util::clipboard;
@@ -1009,6 +1009,7 @@ impl WindowContext {
             || self.dragging_app_vol_pid.is_some()
             || self.app.ai_selecting
             || self.island_dragging.is_some()
+            || self.app.notch_resizing
             || self.app.drag_hover
             || self.app.ai_editor.dragging;
         let want_click_through = !inside_base && !active_drag;
@@ -1748,6 +1749,30 @@ unsafe extern "system" fn wnd_proc(
                     c.app.dirty = true;
                 }
 
+                if c.app.notch_resizing {
+                    let dy = y - c.app.notch_resize_start_y;
+                    let base_h = match c.app.config.expanded_size_preset {
+                        ExpandedSizePreset::Compact => 288.0_f32,
+                        ExpandedSizePreset::Standard => 340.0_f32,
+                        ExpandedSizePreset::Spacious => 404.0_f32,
+                    };
+                    let eff_h = base_h + dy;
+                    let next_preset = if eff_h < 314.0 {
+                        ExpandedSizePreset::Compact
+                    } else if eff_h < 372.0 {
+                        ExpandedSizePreset::Standard
+                    } else {
+                        ExpandedSizePreset::Spacious
+                    };
+                    if c.app.notch_resize_preview_preset != Some(next_preset) {
+                        c.app.notch_resize_preview_preset = Some(next_preset);
+                        c.app.recompute_targets();
+                        c.sync_window_geometry();
+                    }
+                    c.app.dirty = true;
+                    return None;
+                }
+
                 if let Some((sx0, sy0, xf0, yp0, moved)) = c.island_dragging {
                     let mut pt = POINT::default();
                     unsafe {
@@ -1973,6 +1998,14 @@ unsafe extern "system" fn wnd_proc(
         WM_SETCURSOR => {
             let cursor_kind = with_ctx(|c| {
                 let (x, y) = c.app.cursor_pos;
+                if c.app.notch_resizing
+                    || (c.app.lifecycle == NotchLifecycle::Expanded
+                        && c.app.resize_grip_bounds_dip.is_some_and(|(l, t, r, b)| {
+                            x >= l && x <= r && y >= t && y <= b
+                        }))
+                {
+                    return 3;
+                }
                 for t in c.app.hit_targets.iter().rev() {
                     if t.contains(x, y) {
                         return match t.action {
@@ -1985,7 +2018,11 @@ unsafe extern "system" fn wnd_proc(
             })
             .unwrap_or(0);
             if cursor_kind > 0 {
-                let id = if cursor_kind == 2 { IDC_IBEAM } else { IDC_HAND };
+                let id = match cursor_kind {
+                    3 => IDC_SIZENS,
+                    2 => IDC_IBEAM,
+                    _ => IDC_HAND,
+                };
                 if let Ok(hcur) = LoadCursorW(None, id) {
                     SetCursor(Some(hcur));
                     return LRESULT(1);
@@ -2002,6 +2039,18 @@ unsafe extern "system" fn wnd_proc(
                 c.app.cursor_pos = (x, y);
                 c.app.mouse_inside_notch = true;
                 c.app.trigger_press_recoil(x, y);
+
+                if c.app.lifecycle == NotchLifecycle::Expanded
+                    && c.app.resize_grip_bounds_dip.is_some_and(|(l, t, r, b)| {
+                        x >= l && x <= r && y >= t && y <= b
+                    })
+                {
+                    c.app.notch_resizing = true;
+                    c.app.notch_resize_start_y = y;
+                    c.app.notch_resize_preview_preset = Some(c.app.config.expanded_size_preset);
+                    c.app.dirty = true;
+                    return;
+                }
 
                 if let Some(t) = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).cloned()
                 {
@@ -2135,6 +2184,25 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 }
                 c.app.ai_editor.dragging = false;
+                if c.app.notch_resizing {
+                    c.app.notch_resizing = false;
+                    if let Some(p) = c.app.notch_resize_preview_preset.take() {
+                        c.app.config.expanded_size_preset = p;
+                        c.app.config.expanded_width_override = 0.0;
+                        c.app.config.expanded_height_override = 0.0;
+                        let _ = crate::config::save_config(&c.app.config);
+                        let lbl = match p {
+                            ExpandedSizePreset::Compact => "Compact",
+                            ExpandedSizePreset::Standard => "Standard",
+                            ExpandedSizePreset::Spacious => "Wide",
+                        };
+                        c.app.set_status(format!("Notch Size: {lbl}"));
+                        c.app.recompute_targets();
+                        c.sync_window_geometry();
+                        c.app.dirty = true;
+                    }
+                    return;
+                }
                 if let Some((_, _, _, _, moved)) = c.island_dragging.take() {
                     if moved {
                         let _ = crate::config::save_config(&c.app.config);
@@ -2193,6 +2261,7 @@ unsafe extern "system" fn wnd_proc(
                                 | UiAction::ClipFocusSearch
                                 | UiAction::NotificationStartReply
                                 | UiAction::PhoneNotifStartReply
+                                | UiAction::NotifInboxOpenReply(_)
                         );
                         if !keep_focus {
                             c.app.focused_field = FocusedField::None;
@@ -2308,6 +2377,21 @@ unsafe extern "system" fn wnd_proc(
                         WheelZone::Ignore => {}
                         WheelZone::ScrollLightbox => {
                             c.handle_action(UiAction::LightboxScrollDelta(-delta * 28.0));
+                        }
+                        WheelZone::ScrollNotifInbox => {
+                            c.app.notif_inbox_scroll = (c.app.notif_inbox_scroll - delta * 26.0)
+                                .clamp(0.0, c.app.notif_inbox_max_scroll);
+                            c.app.dirty = true;
+                        }
+                        WheelZone::ScrollAppMixer => {
+                            c.app.app_mixer_scroll = (c.app.app_mixer_scroll - delta * 26.0)
+                                .clamp(0.0, c.app.app_mixer_max_scroll);
+                            c.app.dirty = true;
+                        }
+                        WheelZone::ScrollFocusMixer => {
+                            c.app.focus_mixer_scroll_x = (c.app.focus_mixer_scroll_x - delta * 44.0)
+                                .clamp(0.0, c.app.focus_mixer_max_scroll_x);
+                            c.app.dirty = true;
                         }
                         WheelZone::ScrollModelMenu => {
                             c.handle_action(UiAction::AiModelScrollDelta(-delta * 26.0));
@@ -2676,7 +2760,11 @@ unsafe extern "system" fn wnd_proc(
                         }
                     } else if c.app.focused_field == FocusedField::NotificationReply {
                         if let Some(txt) = clipboard::read_text(c.hwnd) {
-                            c.app.notif_reply_text.push_str(&txt);
+                            if c.app.inbox_reply_id.is_some() {
+                                c.app.inbox_reply_text.push_str(&txt);
+                            } else {
+                                c.app.notif_reply_text.push_str(&txt);
+                            }
                             c.app.dirty = true;
                         }
                     }
@@ -2694,6 +2782,8 @@ unsafe extern "system" fn wnd_proc(
                         } else if c.app.focused_field == FocusedField::NotificationReply {
                             c.app.notif_reply_open = false;
                             c.app.phone_notif_reply_open = false;
+                            c.app.inbox_reply_id = None;
+                            c.app.inbox_reply_text.clear();
                             c.app.notif_reply_text.clear();
                             c.app.focused_field = FocusedField::None;
                             c.focus_for_typing(false);
@@ -2806,7 +2896,11 @@ unsafe extern "system" fn wnd_proc(
                             c.app.clip_scroll_x = 0.0;
                             c.app.dirty = true;
                         } else if c.app.focused_field == FocusedField::NotificationReply {
-                            c.app.notif_reply_text.pop();
+                            if c.app.inbox_reply_id.is_some() {
+                                c.app.inbox_reply_text.pop();
+                            } else {
+                                c.app.notif_reply_text.pop();
+                            }
                             c.app.dirty = true;
                         }
                     }
@@ -2818,7 +2912,9 @@ unsafe extern "system" fn wnd_proc(
                             c.focus_for_typing(false);
                             c.app.dirty = true;
                         } else if c.app.focused_field == FocusedField::NotificationReply {
-                            if c.app.phone_notif_reply_open {
+                            if let Some(inbox_id) = c.app.inbox_reply_id {
+                                c.handle_action(UiAction::NotifInboxSendReply(inbox_id));
+                            } else if c.app.phone_notif_reply_open {
                                 c.handle_action(UiAction::PhoneNotifSendReply);
                             } else {
                                 c.handle_action(UiAction::NotificationSendReply);
@@ -2855,7 +2951,12 @@ unsafe extern "system" fn wnd_proc(
                             c.app.dirty = true;
                         }
                     } else if !ch.is_control() && c.app.focused_field == FocusedField::NotificationReply {
-                        if c.app.notif_reply_text.len() < 400 {
+                        if c.app.inbox_reply_id.is_some() {
+                            if c.app.inbox_reply_text.len() < 400 {
+                                c.app.inbox_reply_text.push(ch);
+                                c.app.dirty = true;
+                            }
+                        } else if c.app.notif_reply_text.len() < 400 {
                             c.app.notif_reply_text.push(ch);
                             c.app.dirty = true;
                         }
@@ -3658,14 +3759,26 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_WIN_NOTIFICATION => {
             with_ctx(|c| {
-                let latest = c
+                let batch: Vec<_> = c
                     .app
                     .notification_monitor
                     .mailbox
                     .lock()
                     .ok()
-                    .and_then(|mut g| g.drain(..).last());
-                if let Some(n) = latest {
+                    .map(|mut g| g.drain(..).collect())
+                    .unwrap_or_default();
+                for item in &batch {
+                    c.app.push_inbox_notification(
+                        StoredNotificationSource::Windows,
+                        item.app_name.clone(),
+                        item.title.clone(),
+                        item.body.clone(),
+                        true,
+                        String::new(),
+                        false,
+                    );
+                }
+                if let Some(n) = batch.into_iter().last() {
                     if !c.app.deep_focus_active
                         && c.app.config.notifications_in_notch_enabled
                         && !c.app.fullscreen_hidden
@@ -4110,6 +4223,15 @@ unsafe extern "system" fn wnd_proc(
                             c.sync_window_geometry();
                         }
                         ContinuityEvent::PhoneNotification { phone_name, app_name, title, body, is_call, can_reply, reply_key, via_route } => {
+                            c.app.push_inbox_notification(
+                                StoredNotificationSource::Phone,
+                                app_name.clone(),
+                                title.clone(),
+                                body.clone(),
+                                can_reply,
+                                reply_key.clone(),
+                                is_call,
+                            );
                             if !c.app.deep_focus_active
                                 && c.app.config.phone_drop.phone_notifications_in_notch
                                 && !c.app.fullscreen_hidden

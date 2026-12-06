@@ -26,7 +26,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::app::{
     action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
     LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
-    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    ShelfMode, StoredNotificationSource, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
     AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
@@ -804,7 +804,7 @@ pub(super) unsafe fn draw_detached_update_pill(
     app: &mut AppState,
     cx: f32,
     y: f32,
-    sc: f32,
+    _sc: f32,
     alpha: f32,
 ) {
     let Some(upd) = app.available_update.clone() else {
@@ -816,6 +816,9 @@ pub(super) unsafe fn draw_detached_update_pill(
     let h = 25.0;
     let left = cx - w * 0.5;
     let r = rect(left, y, left + w, y + h);
+    let base_tx = Matrix3x2::identity();
+    let pill_scale = lerp(0.94, 1.0, app.update_pill_t.value.clamp(0.0, 1.0));
+    dc.SetTransform(&scale_around_point(cx, y + h * 0.5, pill_scale));
     paint_radial_glow(dc, cx, y + h * 0.5, w * 0.52, 16.0, rgba(52, 211, 153, 0.22 * alpha));
     fill_rounded(dc, r, 12.5, rgba(4, 4, 6, 0.97 * alpha));
     stroke_rounded(dc, r, 12.5, rgba(52, 211, 153, 0.45 * alpha), 1.0);
@@ -831,7 +834,8 @@ pub(super) unsafe fn draw_detached_update_pill(
         DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
-    push_hit(app, cx, sc, left, y, open_w, h, UiAction::OpenUpdateUrl);
+    let hit_top = y - app.notch_top_y_dip;
+    push_hit(app, cx, 1.0, left, hit_top, open_w, h, UiAction::OpenUpdateUrl);
 
     let cls_r = rect(left + w - 24.0, y + 3.0, left + w - 4.0, y + h - 3.0);
     draw_text_aligned(
@@ -843,14 +847,254 @@ pub(super) unsafe fn draw_detached_update_pill(
         DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
-    push_hit(app, cx, sc, cls_r.left, y, 22.0, h, UiAction::DismissUpdatePill);
+    push_hit(app, cx, 1.0, cls_r.left, hit_top, 22.0, h, UiAction::DismissUpdatePill);
+    dc.SetTransform(&base_tx);
 
     app.update_pill_bounds_dip = Some((
-        cx + (left - cx) * sc - 4.0,
-        y * sc + app.notch_top_y_dip - 4.0,
-        w * sc + 8.0,
-        h * sc + 8.0,
+        left - 4.0,
+        y - 4.0,
+        w + 8.0,
+        h + 8.0,
     ));
+}
+
+fn format_rel_age(now_ms: u64, then_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(then_ms) / 1000;
+    if secs < 15 {
+        "Just now".into()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        format!("{}h ago", secs / 3600)
+    }
+}
+
+/// Spring-animated persistent Notification Inbox overlay inside the expanded Notch.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_notif_inbox_drawer(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    left: f32,
+    pw: f32,
+    ph: f32,
+    fade: f32,
+    acc_r: f32,
+    acc_g: f32,
+    acc_b: f32,
+) {
+    let t = app.notif_inbox_t.value.clamp(0.0, 1.0);
+    if t <= 0.015 {
+        app.notif_inbox_bounds_dip = None;
+        return;
+    }
+    let a = t * fade;
+    let scale = lerp(0.92, 1.0, t);
+    let slide_y = lerp(8.0, 0.0, t);
+    let dr = rect(left + 12.0, 40.0, left + pw - 12.0, (ph - 26.0).max(150.0));
+    let base_tx = notch_base_tx(app, cx, sc);
+    let drawer_tx = scale_around_point((dr.left + dr.right) * 0.5, (dr.top + dr.bottom) * 0.5, scale)
+        * Matrix3x2::translation(0.0, slide_y)
+        * base_tx;
+    dc.SetTransform(&drawer_tx);
+    if app.notif_inbox_open {
+        app.notif_inbox_bounds_dip = Some(scale_bounds_dip(app.notch_top_y_dip, cx, sc, dr.left, dr.top, dr.right, dr.bottom));
+    } else {
+        app.notif_inbox_bounds_dip = None;
+    }
+
+    fill_rounded(dc, dr, 16.0, rgba(12, 12, 16, 0.98 * a));
+    stroke_rounded(dc, dr, 16.0, rgba(255, 255, 255, 0.10 * a), 1.0);
+
+    let items = app.notif_inbox.clone();
+    draw_text_aligned(
+        dc,
+        &gpu.styles.bold,
+        &format!("Notifications ({})", items.len()),
+        rect(dr.left + 14.0, dr.top + 8.0, dr.right - 168.0, dr.top + 30.0),
+        rgba(248, 250, 252, 0.96 * a),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    let read_r = rect(dr.right - 156.0, dr.top + 8.0, dr.right - 92.0, dr.top + 28.0);
+    fill_rounded(dc, read_r, 9.0, rgba(24, 24, 30, a));
+    draw_text_aligned(dc, &gpu.styles.caption, "Read All", read_r, rgba(165, 180, 252, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+
+    let clr_r = rect(dr.right - 86.0, dr.top + 8.0, dr.right - 34.0, dr.top + 28.0);
+    fill_rounded(dc, clr_r, 9.0, rgba(24, 24, 30, a));
+    draw_text_aligned(dc, &gpu.styles.caption, "Clear", clr_r, rgba(248, 113, 113, 0.92 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+
+    let cls_r = rect(dr.right - 28.0, dr.top + 8.0, dr.right - 8.0, dr.top + 28.0);
+    fill_rounded(dc, cls_r, 9.0, rgba(28, 28, 34, a));
+    draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(226, 232, 240, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+
+    if t > 0.55 {
+        // Consume background clicks cleanly inside drawer
+        push_hit(app, cx, sc, dr.left, dr.top, dr.right - dr.left, dr.bottom - dr.top, UiAction::NotifInboxMarkAllRead);
+        push_hit(app, cx, sc, read_r.left, read_r.top, 64.0, 20.0, UiAction::NotifInboxMarkAllRead);
+        push_hit(app, cx, sc, clr_r.left, clr_r.top, 52.0, 20.0, UiAction::NotifInboxClearAll);
+        push_hit(app, cx, sc, cls_r.left, cls_r.top, 20.0, 20.0, UiAction::ToggleNotifInbox);
+    }
+
+    let vp = rect(dr.left + 8.0, dr.top + 34.0, dr.right - 8.0, dr.bottom - 8.0);
+    let vp_h = (vp.bottom - vp.top).max(40.0);
+    if items.is_empty() {
+        app.notif_inbox_max_scroll = 0.0;
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            "No notifications recorded yet. Phone & Windows notifications appear here.",
+            vp,
+            rgba(148, 163, 184, 0.80 * a),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        dc.SetTransform(&base_tx);
+        return;
+    }
+
+    let now_ms = get_tick_ms();
+    let row_heights: Vec<f32> = items
+        .iter()
+        .map(|it| if app.inbox_reply_id == Some(it.id) { 82.0 } else { 52.0 })
+        .collect();
+    let total_h: f32 = row_heights.iter().map(|h| h + 6.0).sum();
+    app.notif_inbox_max_scroll = (total_h - vp_h).max(0.0);
+    app.notif_inbox_scroll = app.notif_inbox_scroll.clamp(0.0, app.notif_inbox_max_scroll);
+
+    dc.PushAxisAlignedClip(&vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let mut cy = vp.top + 2.0 - app.notif_inbox_scroll;
+    for (idx, it) in items.iter().enumerate() {
+        let rh = row_heights[idx];
+        if cy + rh >= vp.top && cy <= vp.bottom {
+            let rr = rect(vp.left + 2.0, cy, vp.right - 2.0, cy + rh);
+            fill_rounded(dc, rr, 12.0, rgba(20, 20, 25, 0.94 * a));
+
+            let src_txt = if it.is_call {
+                "Call"
+            } else {
+                match it.source {
+                    StoredNotificationSource::Phone => "Phone",
+                    StoredNotificationSource::Windows => "Win",
+                }
+            };
+            let src_col = if it.is_call {
+                rgba(52, 211, 153, 0.28 * a)
+            } else {
+                match it.source {
+                    StoredNotificationSource::Phone => rgba(56, 189, 248, 0.24 * a),
+                    StoredNotificationSource::Windows => rgba_f(acc_r, acc_g, acc_b, 0.22 * a),
+                }
+            };
+            let badge_r = rect(rr.left + 8.0, rr.top + 7.0, rr.left + 48.0, rr.top + 22.0);
+            fill_rounded(dc, badge_r, 6.0, src_col);
+            draw_text_aligned(dc, &gpu.styles.caption, src_txt, badge_r, rgba(226, 232, 240, 0.95 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+
+            let hdr_txt = if it.title.is_empty() {
+                it.app_name.clone()
+            } else {
+                format!("{} · {}", it.app_name, it.title)
+            };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &hdr_txt,
+                rect(badge_r.right + 6.0, rr.top + 5.0, rr.right - 134.0, rr.top + 24.0),
+                rgba(248, 250, 252, 0.96 * a),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+
+            let age = format_rel_age(now_ms, it.received_at_ms);
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &age,
+                rect(rr.right - 132.0, rr.top + 5.0, rr.right - 78.0, rr.top + 24.0),
+                rgba(148, 163, 184, 0.85 * a),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                true,
+            );
+
+            if it.replied {
+                let rep_badge = rect(rr.right - 74.0, rr.top + 6.0, rr.right - 26.0, rr.top + 22.0);
+                fill_rounded(dc, rep_badge, 7.0, rgba(52, 211, 153, 0.20 * a));
+                draw_text_aligned(dc, &gpu.styles.caption, "Replied ✓", rep_badge, rgba(167, 243, 208, a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            } else if it.can_reply {
+                let rep_r = rect(rr.right - 74.0, rr.top + 6.0, rr.right - 26.0, rr.top + 22.0);
+                fill_rounded(dc, rep_r, 7.0, rgba(30, 41, 59, 0.90 * a));
+                draw_text_aligned(dc, &gpu.styles.caption, "Reply", rep_r, rgba(186, 230, 253, 0.96 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                if t > 0.55 {
+                    push_hit(app, cx, sc, rep_r.left, rep_r.top, 48.0, 16.0, UiAction::NotifInboxOpenReply(it.id));
+                }
+            }
+
+            let d_r = rect(rr.right - 22.0, rr.top + 6.0, rr.right - 6.0, rr.top + 22.0);
+            fill_rounded(dc, d_r, 7.0, rgba(34, 34, 40, 0.88 * a));
+            draw_text_aligned(dc, &gpu.styles.caption, "×", d_r, rgba(203, 213, 225, 0.90 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if t > 0.55 {
+                push_hit(app, cx, sc, d_r.left, d_r.top, 16.0, 16.0, UiAction::NotifInboxDismiss(it.id));
+            }
+
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &it.body,
+                rect(rr.left + 10.0, rr.top + 25.0, rr.right - 10.0, rr.top + 46.0),
+                rgba(186, 194, 210, 0.86 * a),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+
+            if app.inbox_reply_id == Some(it.id) {
+                let box_r = rect(rr.left + 10.0, rr.top + 48.0, rr.right - 72.0, rr.top + 74.0);
+                fill_rounded(dc, box_r, 9.0, rgba(10, 10, 14, a));
+                stroke_rounded(dc, box_r, 9.0, rgba_f(acc_r, acc_g, acc_b, 0.72 * a), 1.0);
+                let txt = if app.inbox_reply_text.is_empty() {
+                    "Type quick reply & press Enter..."
+                } else {
+                    app.inbox_reply_text.as_str()
+                };
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    txt,
+                    rect(box_r.left + 8.0, box_r.top, box_r.right - 8.0, box_r.bottom),
+                    if app.inbox_reply_text.is_empty() { rgba(113, 113, 128, a) } else { rgba(248, 250, 252, a) },
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                let send_r = rect(rr.right - 66.0, rr.top + 48.0, rr.right - 8.0, rr.top + 74.0);
+                fill_rounded(dc, send_r, 9.0, rgba_f(acc_r, acc_g, acc_b, 0.85 * a));
+                draw_text_aligned(dc, &gpu.styles.caption, "Send", send_r, rgba(255, 255, 255, a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                if t > 0.55 {
+                    push_hit(app, cx, sc, send_r.left, send_r.top, 58.0, 26.0, UiAction::NotifInboxSendReply(it.id));
+                }
+            }
+        }
+        cy += rh + 6.0;
+    }
+    if app.notif_inbox_max_scroll > 1.0 {
+        draw_vertical_edge_fades(
+            dc,
+            vp.left,
+            vp.top,
+            vp.right - vp.left,
+            vp_h,
+            12.0,
+            (12, 12, 16),
+            a,
+            app.notif_inbox_scroll > 2.0,
+            app.notif_inbox_scroll < app.notif_inbox_max_scroll - 2.0,
+        );
+    }
+    dc.PopAxisAlignedClip();
+    dc.SetTransform(&base_tx);
 }
 
 /// Clean 3-step first-run OLED onboarding flow inside the expanded Notch:
@@ -918,8 +1162,15 @@ pub(super) unsafe fn draw_onboarding_wizard(
     );
     push_hit(app, cx, sc, skip_r.left, skip_r.top, 72.0, 22.0, UiAction::OnboardingSkip);
 
+    let step_t = app.onboarding_step_t.value.clamp(0.0, 1.0);
+    let step_a = alpha * step_t;
+    let step_dx = lerp(18.0 * app.onboarding_step_dir, 0.0, step_t);
+    let base_tx = notch_base_tx(app, cx, sc);
+    dc.SetTransform(&(Matrix3x2::translation(step_dx, 0.0) * base_tx));
+
     let body_y = y + 54.0;
     let body_h = (h - 108.0).max(110.0);
+    let alpha = step_a;
 
     match step {
         0 => {
@@ -1056,6 +1307,8 @@ pub(super) unsafe fn draw_onboarding_wizard(
             );
         }
     }
+
+    dc.SetTransform(&notch_base_tx(app, cx, sc));
 
     // Footer Back / Next / Finish buttons
     let foot_y = y + h - 42.0;

@@ -277,28 +277,21 @@ pub fn parse_enc_headers_from_block(header_block: &str) -> Option<[u8; 12]> {
     if is_gcm { nonce } else { None }
 }
 
-unsafe fn open_aes_gcm_alg(
-) -> Result<(windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE, windows::Win32::Security::Cryptography::BCRYPT_KEY_HANDLE, Vec<u8>), ()> {
-    unreachable!()
-}
+struct CachedAesGcmAlg(windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE);
+unsafe impl Send for CachedAesGcmAlg {}
+unsafe impl Sync for CachedAesGcmAlg {}
 
-pub fn aes256_gcm_encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<([u8; 12], Vec<u8>), String> {
+fn cached_aes_gcm_alg(
+) -> Result<windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE, String> {
+    use std::sync::OnceLock;
     use windows::Win32::Security::Cryptography::{
-        BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptEncrypt, BCryptGenRandom,
-        BCryptGenerateSymmetricKey, BCryptOpenAlgorithmProvider, BCryptSetProperty,
-        BCRYPT_ALG_HANDLE, BCRYPT_AES_ALGORITHM, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
-        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE,
-        BCRYPT_CHAIN_MODE_GCM, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        BCryptOpenAlgorithmProvider, BCryptSetProperty, BCRYPT_AES_ALGORITHM,
+        BCRYPT_ALG_HANDLE, BCRYPT_CHAINING_MODE, BCRYPT_CHAIN_MODE_GCM,
+        BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
     };
 
-    unsafe {
-        let mut nonce = [0u8; 12];
-        let st_rng = BCryptGenRandom(None, &mut nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-        if st_rng.is_err() {
-            return Err(format!("BCryptGenRandom failed: {:?}", st_rng));
-        }
-
+    static ALG: OnceLock<Result<CachedAesGcmAlg, String>> = OnceLock::new();
+    let res = ALG.get_or_init(|| unsafe {
         let mut alg = BCRYPT_ALG_HANDLE::default();
         let st_alg = BCryptOpenAlgorithmProvider(
             &mut alg,
@@ -309,17 +302,6 @@ pub fn aes256_gcm_encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<([u8; 12],
         if st_alg.is_err() {
             return Err(format!("BCryptOpenAlgorithmProvider failed: {:?}", st_alg));
         }
-
-        struct AlgGuard(windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE);
-        impl Drop for AlgGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = BCryptCloseAlgorithmProvider(self.0, 0);
-                }
-            }
-        }
-        let _ag = AlgGuard(alg);
-
         let mode_bytes: Vec<u8> = BCRYPT_CHAIN_MODE_GCM
             .as_wide()
             .iter()
@@ -328,15 +310,39 @@ pub fn aes256_gcm_encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<([u8; 12],
             .collect();
         let st_mode = BCryptSetProperty(alg.into(), BCRYPT_CHAINING_MODE, &mode_bytes, 0);
         if st_mode.is_err() {
+            let _ = windows::Win32::Security::Cryptography::BCryptCloseAlgorithmProvider(alg, 0);
             return Err(format!("BCryptSetProperty(GCM) failed: {:?}", st_mode));
         }
+        Ok(CachedAesGcmAlg(alg))
+    });
+    match res {
+        Ok(h) => Ok(h.0),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+pub fn aes256_gcm_encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<([u8; 12], Vec<u8>), String> {
+    use windows::Win32::Security::Cryptography::{
+        BCryptDestroyKey, BCryptEncrypt, BCryptGenRandom, BCryptGenerateSymmetricKey,
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+        BCRYPT_FLAGS, BCRYPT_KEY_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+
+    unsafe {
+        let mut nonce = [0u8; 12];
+        let st_rng = BCryptGenRandom(None, &mut nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        if st_rng.is_err() {
+            return Err(format!("BCryptGenRandom failed: {:?}", st_rng));
+        }
+
+        let alg = cached_aes_gcm_alg()?;
 
         let mut hkey = BCRYPT_KEY_HANDLE::default();
         let st_key = BCryptGenerateSymmetricKey(alg, &mut hkey, None, key, 0);
         if st_key.is_err() {
             return Err(format!("BCryptGenerateSymmetricKey failed: {:?}", st_key));
         }
-        struct KeyGuard(windows::Win32::Security::Cryptography::BCRYPT_KEY_HANDLE);
+        struct KeyGuard(BCRYPT_KEY_HANDLE);
         impl Drop for KeyGuard {
             fn drop(&mut self) {
                 unsafe {
@@ -384,11 +390,9 @@ pub fn aes256_gcm_decrypt(
     ciphertext_and_tag: &[u8],
 ) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
-        BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey,
-        BCryptGenerateSymmetricKey, BCryptOpenAlgorithmProvider, BCryptSetProperty,
-        BCRYPT_ALG_HANDLE, BCRYPT_AES_ALGORITHM, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
-        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE,
-        BCRYPT_CHAIN_MODE_GCM, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
+        BCryptDecrypt, BCryptDestroyKey, BCryptGenerateSymmetricKey,
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+        BCRYPT_FLAGS, BCRYPT_KEY_HANDLE,
     };
 
     if ciphertext_and_tag.len() < 16 {
@@ -401,43 +405,14 @@ pub fn aes256_gcm_decrypt(
     let mut nonce_mut = *nonce;
 
     unsafe {
-        let mut alg = BCRYPT_ALG_HANDLE::default();
-        let st_alg = BCryptOpenAlgorithmProvider(
-            &mut alg,
-            BCRYPT_AES_ALGORITHM,
-            None,
-            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
-        );
-        if st_alg.is_err() {
-            return Err(format!("BCryptOpenAlgorithmProvider failed: {:?}", st_alg));
-        }
-        struct AlgGuard(windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE);
-        impl Drop for AlgGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = BCryptCloseAlgorithmProvider(self.0, 0);
-                }
-            }
-        }
-        let _ag = AlgGuard(alg);
-
-        let mode_bytes: Vec<u8> = BCRYPT_CHAIN_MODE_GCM
-            .as_wide()
-            .iter()
-            .chain(std::iter::once(&0))
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        let st_mode = BCryptSetProperty(alg.into(), BCRYPT_CHAINING_MODE, &mode_bytes, 0);
-        if st_mode.is_err() {
-            return Err(format!("BCryptSetProperty(GCM) failed: {:?}", st_mode));
-        }
+        let alg = cached_aes_gcm_alg()?;
 
         let mut hkey = BCRYPT_KEY_HANDLE::default();
         let st_key = BCryptGenerateSymmetricKey(alg, &mut hkey, None, key, 0);
         if st_key.is_err() {
             return Err(format!("BCryptGenerateSymmetricKey failed: {:?}", st_key));
         }
-        struct KeyGuard(windows::Win32::Security::Cryptography::BCRYPT_KEY_HANDLE);
+        struct KeyGuard(BCRYPT_KEY_HANDLE);
         impl Drop for KeyGuard {
             fn drop(&mut self) {
                 unsafe {

@@ -36,8 +36,9 @@ use crate::app::{
     ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
-    AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
-    MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution, RecTarget,
+    AccentColorMode, AiMode, ExpandedSizePreset, FloatingLyricsStyle, FocusSoundKind,
+    MascotExpression, MediaBgMode, MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat,
+    RecFps, RecResolution, RecTarget,
 };
 use crate::widgets::phone_drop::{friendly_phone_display_name, PhoneConnectionRoute};
 use crate::logger;
@@ -886,7 +887,7 @@ unsafe fn draw_expanded_content(
             let cpu_disp = format!("{:.1}%", (st.cpu_tenths as f32 / 10.0).max(0.0));
             let gpu_disp = format!("{:.1}%", (st.proc_gpu_tenths as f32 / 10.0).max(0.0));
             if app.config.show_telemetry_pill {
-                let pill_r = rect(inner_x + 138.0, hdr_y + 1.0, inner_x + inner_w - 112.0, hdr_y + 19.0);
+                let pill_r = rect(inner_x + 138.0, hdr_y + 1.0, inner_x + inner_w - 138.0, hdr_y + 19.0);
                 fill_rounded(dc, pill_r, 9.0, rgba(18, 18, 20, 0.94 * fade));
                 let mut cx_t = pill_r.left + 10.0;
                 let mid_y = hdr_y + 10.0;
@@ -909,7 +910,7 @@ unsafe fn draw_expanded_content(
                     113,
                     &gpu.styles.caption,
                     &format!("Nens: {ram_disp} MB · {cpu_disp} CPU · {gpu_disp} GPU"),
-                    rect(inner_x + 148.0, hdr_y, inner_x + inner_w - 120.0, hdr_y + 20.0),
+                    rect(inner_x + 148.0, hdr_y, inner_x + inner_w - 146.0, hdr_y + 20.0),
                     rgba(186, 214, 248, 0.80 * fade),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                 );
@@ -926,7 +927,7 @@ unsafe fn draw_expanded_content(
         fill_rounded(dc, rect(gear_cx - 12.0, gear_cy - 11.0, gear_cx + 12.0, gear_cy + 11.0), 11.0, rgba(255, 255, 255, 0.11 * g_hov * fade));
     }
     let gear_col = rgba(255, 255, 255, lerp(0.50, 0.96, g_hov) * fade);
-    dc.SetTransform(&(scale_around_point(gear_cx, gear_cy, button_tactile_scale(g_hov, g_prs)) * notch_base_tx(app, cx, sc)));
+    dc.SetTransform(&(scale_around_point(gear_cx, gear_cy, button_tactile_scale_bounce(app, gear_id, g_hov, g_prs)) * notch_base_tx(app, cx, sc)));
     draw_vector_gear(dc, gear_cx, gear_cy, gear_col);
     dc.SetTransform(&notch_base_tx(app, cx, sc));
     push_hit(app, cx, sc, gear_cx - 12.0, hdr_y - 1.0, 24.0, 22.0, UiAction::OpenSettingsSection(SettingsSection::General));
@@ -945,7 +946,7 @@ unsafe fn draw_expanded_content(
     } else {
         rgba(255, 255, 255, lerp(0.48, 0.92, p_hov) * fade)
     };
-    dc.SetTransform(&(scale_around_point(pin_cx, pin_cy, button_tactile_scale(p_hov, p_prs)) * notch_base_tx(app, cx, sc)));
+    dc.SetTransform(&(scale_around_point(pin_cx, pin_cy, button_tactile_scale_bounce(app, pin_id, p_hov, p_prs)) * notch_base_tx(app, cx, sc)));
     draw_vector_pin(dc, pin_cx, pin_cy, app.pinned, pin_col);
     dc.SetTransform(&notch_base_tx(app, cx, sc));
     push_hit(app, cx, sc, pin_cx - 12.0, hdr_y - 1.0, 24.0, 22.0, UiAction::TogglePin);
@@ -966,14 +967,55 @@ unsafe fn draw_expanded_content(
     } else {
         rgba(255, 255, 255, lerp(0.46, 0.92, c_hov) * fade)
     };
-    dc.SetTransform(&(scale_around_point(cam_cx, cam_cy, button_tactile_scale(c_hov, c_prs)) * notch_base_tx(app, cx, sc)));
+    dc.SetTransform(&(scale_around_point(cam_cx, cam_cy, button_tactile_scale_bounce(app, cam_id, c_hov, c_prs)) * notch_base_tx(app, cx, sc)));
     draw_vector_camera(dc, cam_cx, cam_cy, cam_col);
     dc.SetTransform(&notch_base_tx(app, cx, sc));
     push_hit(app, cx, sc, cam_cx - 12.0, hdr_y - 1.0, 24.0, 22.0, UiAction::WebcamToggleOverlay);
 
-    let mut hdr_left_edge = cam_cx - 16.0;
+    // Persistent Notification Inbox Bell Button + Unread Badge
+    let bell_id = action_control_id(&UiAction::ToggleNotifInbox);
+    let (b_hov, b_prs) = app.control_anim(bell_id);
+    let bell_cx = cam_cx - 26.0;
+    let bell_cy = gear_cy;
+    let unread_cnt = app.unread_inbox_count();
+    if app.notif_inbox_open {
+        paint_radial_glow(dc, bell_cx, bell_cy, 14.0, 14.0, rgba_f(acc_r, acc_g, acc_b, 0.26 * fade));
+    } else if b_hov > 0.02 {
+        fill_rounded(dc, rect(bell_cx - 12.0, bell_cy - 11.0, bell_cx + 12.0, bell_cy + 11.0), 11.0, rgba(255, 255, 255, 0.10 * b_hov * fade));
+    }
+    let bell_col = if app.notif_inbox_open {
+        rgba_f(acc_r, acc_g, acc_b, 0.98 * fade)
+    } else if unread_cnt > 0 {
+        rgba(248, 250, 252, 0.96 * fade)
+    } else {
+        rgba(255, 255, 255, lerp(0.46, 0.92, b_hov) * fade)
+    };
+    dc.SetTransform(&(scale_around_point(bell_cx, bell_cy, button_tactile_scale_bounce(app, bell_id, b_hov, b_prs)) * notch_base_tx(app, cx, sc)));
+    draw_vector_bell(dc, bell_cx, bell_cy, bell_col);
+    if unread_cnt > 0 && !app.notif_inbox_open {
+        let bx = bell_cx + 4.8;
+        let by = bell_cy - 4.8;
+        if unread_cnt > 9 {
+            fill_rounded(dc, rect(bx - 4.0, by - 4.0, bx + 6.0, by + 4.5), 4.0, rgba(244, 63, 94, fade));
+        } else {
+            fill_rounded(dc, rect(bx - 4.0, by - 4.0, bx + 4.5, by + 4.5), 4.2, rgba(244, 63, 94, fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &unread_cnt.to_string(),
+                rect(bx - 5.0, by - 5.0, bx + 5.5, by + 5.0),
+                rgba(255, 255, 255, fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        }
+    }
+    dc.SetTransform(&notch_base_tx(app, cx, sc));
+    push_hit(app, cx, sc, bell_cx - 12.0, hdr_y - 1.0, 24.0, 22.0, UiAction::ToggleNotifInbox);
+
+    let mut hdr_left_edge = bell_cx - 16.0;
     if app.config.visualizer_enabled && app.media.has_session {
-        let wave_x = cam_cx - 38.0;
+        let wave_x = bell_cx - 38.0;
         draw_mini_spectrum(
             dc,
             &app.spectrum,
@@ -1195,26 +1237,29 @@ unsafe fn draw_expanded_content(
         let iy = item_ys[idx];
 
         if dot_fade > 0.015 {
-            let stretch = (ease_t.clamp(0.0, 1.0) * (1.0 - ease_t.clamp(0.0, 1.0)) * 3.6).max(0.0);
-            let cur_w = lerp(5.0, 8.2, dt_clamped) + stretch * 2.8;
-            let cur_h = lerp(5.0, 8.2, dt_clamped);
-            let dot_col = if active && dt_clamped > 0.05 {
-                rgba_f(
-                    lerp(1.0, acc_r, dt_clamped),
-                    lerp(1.0, acc_g, dt_clamped),
-                    lerp(1.0, acc_b, dt_clamped),
-                    lerp(0.26, 0.94, closeness) * dot_fade,
-                )
-            } else {
-                let base_a = if dt_clamped < 0.06 { 0.28 } else { lerp(0.26, 0.94, closeness) };
-                rgba(255, 255, 255, base_a * dot_fade)
-            };
-            fill_rounded(
-                dc,
-                rect(ix - cur_w * 0.5, iy - cur_h * 0.5, ix + cur_w * 0.5, iy + cur_h * 0.5),
-                (cur_h * 0.5).min(cur_w * 0.5),
-                dot_col,
-            );
+            let covered_by_worm = dt_clamped < 0.06 && closeness > 0.85;
+            if !covered_by_worm {
+                let stretch = (ease_t.clamp(0.0, 1.0) * (1.0 - ease_t.clamp(0.0, 1.0)) * 3.6).max(0.0);
+                let cur_w = lerp(5.0, 8.2, dt_clamped) + stretch * 2.8;
+                let cur_h = lerp(5.0, 8.2, dt_clamped);
+                let dot_col = if active && dt_clamped > 0.05 {
+                    rgba_f(
+                        lerp(1.0, acc_r, dt_clamped),
+                        lerp(1.0, acc_g, dt_clamped),
+                        lerp(1.0, acc_b, dt_clamped),
+                        lerp(0.26, 0.94, closeness) * dot_fade,
+                    )
+                } else {
+                    let base_a = if dt_clamped < 0.06 { 0.28 } else { lerp(0.26, 0.94, closeness) };
+                    rgba(255, 255, 255, base_a * dot_fade)
+                };
+                fill_rounded(
+                    dc,
+                    rect(ix - cur_w * 0.5, iy - cur_h * 0.5, ix + cur_w * 0.5, iy + cur_h * 0.5),
+                    (cur_h * 0.5).min(cur_w * 0.5),
+                    dot_col,
+                );
+            }
         }
 
         if icon_alpha > 0.015 {
@@ -1249,7 +1294,7 @@ unsafe fn draw_expanded_content(
             let sc_eff = 0.78
                 * lerp(0.65, 1.0, ease_t.clamp(0.0, 1.05))
                 * mag_scale
-                * button_tactile_scale(ihov * 0.4, iprs);
+                * button_tactile_scale_bounce(app, pid, ihov * 0.4, iprs);
             dc.SetTransform(&(scale_around_point(ix, iy, sc_eff) * base_tx));
             draw_page_dock_icon(
                 dc,
@@ -1281,26 +1326,84 @@ unsafe fn draw_expanded_content(
         }
     }
 
-    // Elastic Worm Active Pagination Pill (stretches cleanly along velocity, settles to capsule)
+    // Elastic Worm Active Pagination Pill (centered strictly on item_ys[i] with zero grey-dot bleed)
     if dot_fade > 0.015 && dt_clamped < 0.28 && !dot_centers.is_empty() {
         let worm_i = app.page_worm_pos.rem_euclid(page_count as f32);
         let i0 = (worm_i.floor() as usize) % page_count;
         let i1 = (i0 + 1) % page_count;
         let frac = worm_i - worm_i.floor();
-        let worm_cx = if (dot_centers[i1] - dot_centers[i0]).abs() < (total_dots_w * 0.65) {
-            lerp(dot_centers[i0], dot_centers[i1], frac)
+        let (worm_cx, worm_cy) = if (dot_centers[i1] - dot_centers[i0]).abs() < (total_dots_w * 0.65) {
+            (lerp(dot_centers[i0], dot_centers[i1], frac), lerp(item_ys[i0], item_ys[i1], frac))
         } else {
-            dot_centers[i0]
+            (dot_centers[i0], item_ys[i0])
         };
         let worm_fade = (1.0 - dt_clamped / 0.28).clamp(0.0, 1.0) * dot_fade;
         let worm_w = 15.0 + 18.0 * app.page_worm_stretch;
-        let worm_h = lerp(5.0, 3.8, (app.page_worm_stretch * 0.5).clamp(0.0, 1.0));
+        let worm_h = lerp(5.4, 4.0, (app.page_worm_stretch * 0.5).clamp(0.0, 1.0));
         fill_rounded(
             dc,
-            rect(worm_cx - worm_w * 0.5, dot_y - worm_h * 0.5, worm_cx + worm_w * 0.5, dot_y + worm_h * 0.5),
+            rect(worm_cx - worm_w * 0.5, worm_cy - worm_h * 0.5, worm_cx + worm_w * 0.5, worm_cy + worm_h * 0.5),
             worm_h * 0.5,
-            rgba(255, 255, 255, 0.95 * worm_fade),
+            rgba(255, 255, 255, 0.96 * worm_fade),
         );
+    }
+
+    // Subtle Bottom-Edge Drag Resize Grip Pill + Preset Tag while Dragging
+    let grip_w = 44.0_f32;
+    let grip_h = 3.0_f32;
+    let grip_y = ph - 5.2;
+    let (gl, gt, gr, gb) = scale_bounds_dip(
+        app.notch_top_y_dip,
+        cx,
+        sc,
+        cx - grip_w * 0.5 - 12.0,
+        ph - 10.0,
+        cx + grip_w * 0.5 + 12.0,
+        ph,
+    );
+    app.resize_grip_bounds_dip = Some((gl, gt, gr, gb));
+    let over_grip = app.cursor_pos.0 >= gl && app.cursor_pos.0 <= gr && app.cursor_pos.1 >= gt && app.cursor_pos.1 <= gb;
+    let grip_a = if app.notch_resizing {
+        0.75 * fade
+    } else if over_grip {
+        0.48 * fade
+    } else {
+        0.16 * fade
+    };
+    fill_rounded(
+        dc,
+        rect(cx - grip_w * 0.5, grip_y, cx + grip_w * 0.5, grip_y + grip_h),
+        1.5,
+        if app.notch_resizing {
+            rgba_f(acc_r, acc_g, acc_b, grip_a)
+        } else {
+            rgba(255, 255, 255, grip_a)
+        },
+    );
+    if app.notch_resizing {
+        if let Some(p) = app.notch_resize_preview_preset {
+            let tag = match p {
+                ExpandedSizePreset::Compact => "Compact",
+                ExpandedSizePreset::Standard => "Standard",
+                ExpandedSizePreset::Spacious => "Wide",
+            };
+            let badge_r = rect(cx + grip_w * 0.5 + 8.0, grip_y - 6.0, cx + grip_w * 0.5 + 68.0, grip_y + 9.0);
+            fill_rounded(dc, badge_r, 6.0, rgba(22, 22, 26, 0.92 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                tag,
+                badge_r,
+                rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        }
+    }
+
+    // 4b. Persistent Notification Inbox Drawer Overlay (spring animated)
+    if app.notif_inbox_t.value > 0.015 {
+        draw_notif_inbox_drawer(gpu, dc, app, cx, sc, left, pw, ph, fade, acc_r, acc_g, acc_b);
     }
 
     // 5. Floating Clipboard Image Quick-View Lightbox Overlay

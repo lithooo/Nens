@@ -80,8 +80,9 @@ pub(super) unsafe fn draw_inline_chip_row<T: Copy + PartialEq>(
         let ix = x + 2.0 + idx as f32 * item_w;
         let ir = rect(ix, y + 2.0, ix + item_w, y + h - 2.0);
         let sel = *val == selected;
-        let (hov, prs) = app.control_anim(action_control_id(act));
-        dc.SetTransform(&(scale_around_point(ix + item_w * 0.5, y + h * 0.5, button_tactile_scale(hov, prs)) * base_tx));
+        let cid = action_control_id(act);
+        let (hov, prs) = app.control_anim(cid);
+        dc.SetTransform(&(scale_around_point(ix + item_w * 0.5, y + h * 0.5, button_tactile_scale_bounce(app, cid, hov, prs)) * base_tx));
         if sel {
             fill_rounded(dc, ir, (h - 4.0) * 0.5, rgba(255, 255, 255, 0.16 * fade));
         } else if hov > 0.03 {
@@ -179,7 +180,8 @@ pub(super) unsafe fn draw_page_record(
     } else {
         (UiAction::RecorderStart, rgba(255, 255, 255, 0.34 * fade), 21.0, 21.0)
     };
-    let (rhov, rprs) = app.control_anim(action_control_id(&rec_act));
+    let rec_cid = action_control_id(&rec_act);
+    let (rhov, rprs) = app.control_anim(rec_cid);
     paint_radial_glow(
         dc,
         btn_cx,
@@ -188,7 +190,7 @@ pub(super) unsafe fn draw_page_record(
         42.0,
         rgba(244, 63, 94, if is_rec || is_counting { 0.28 } else { lerp(0.10, 0.24, rhov) } * fade),
     );
-    dc.SetTransform(&(scale_around_point(btn_cx, btn_cy, button_tactile_scale(rhov, rprs)) * base_tx));
+    dc.SetTransform(&(scale_around_point(btn_cx, btn_cy, button_tactile_scale_bounce(app, rec_cid, rhov, rprs)) * base_tx));
     stroke_rounded(
         dc,
         rect(btn_cx - 28.0, btn_cy - 28.0, btn_cx + 28.0, btn_cy + 28.0),
@@ -329,8 +331,9 @@ pub(super) unsafe fn draw_page_record(
         let tx = right_x + col as f32 * (chip_w + 6.0);
         let ty = row2_y + row as f32 * 30.0;
         let tr = rect(tx, ty, tx + chip_w, ty + 24.0);
-        let (thov, tprs) = app.control_anim(action_control_id(&act));
-        dc.SetTransform(&(scale_around_point(tx + chip_w * 0.5, ty + 12.0, button_tactile_scale(thov, tprs)) * base_tx));
+        let tid = action_control_id(&act);
+        let (thov, tprs) = app.control_anim(tid);
+        dc.SetTransform(&(scale_around_point(tx + chip_w * 0.5, ty + 12.0, button_tactile_scale_bounce(app, tid, thov, tprs)) * base_tx));
         if on || thov > 0.03 {
             fill_rounded(
                 dc,

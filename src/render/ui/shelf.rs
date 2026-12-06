@@ -26,7 +26,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::app::{
     action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
     LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
-    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    ShelfFileFilter, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
     AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
@@ -339,6 +339,48 @@ pub(super) unsafe fn draw_page_shelf(
         body_y += 29.0;
     }
 
+    if app.shelf_mode == ShelfMode::Files {
+        let bar_y = body_y;
+        let gap = 5.0_f32;
+        let filters = ShelfFileFilter::ALL;
+        let chip_w = ((w - 16.0 - gap * (filters.len() as f32 - 1.0)) / filters.len() as f32).max(44.0);
+        for (fi, f) in filters.iter().enumerate() {
+            let fx = x + 8.0 + fi as f32 * (chip_w + gap);
+            let fr = rect(fx, bar_y, fx + chip_w, bar_y + 20.0);
+            let active = app.shelf_file_filter == *f;
+            let act = UiAction::SetShelfFileFilter(*f);
+            let cid = action_control_id(&act);
+            let (ch, _) = app.control_anim(cid);
+            fill_rounded(
+                dc,
+                fr,
+                10.0,
+                if active {
+                    rgba_f(acc_r, acc_g, acc_b, 0.28 * fade)
+                } else {
+                    rgba(18, 18, 22, lerp(0.85, 1.0, ch) * fade)
+                },
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                f.label(),
+                fr,
+                if active {
+                    rgba(255, 255, 255, 0.98 * fade)
+                } else {
+                    rgba(186, 194, 210, lerp(0.74, 0.95, ch) * fade)
+                },
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if allow_hits {
+                push_hit(app, cx, sc, fr.left, fr.top, chip_w, 20.0, act);
+            }
+        }
+        body_y += 24.0;
+    }
+
     let body_h = (y + h - 2.0 - body_y).max(60.0);
     let list_r = rect(x + 6.0, body_y, x + w - 6.0, body_y + body_h);
     if allow_hits && app.shelf_mode != ShelfMode::Clipboard {
@@ -385,8 +427,26 @@ pub(super) unsafe fn draw_page_shelf(
                 .shelf
                 .items
                 .iter()
-                .map(|i| (i.path.clone(), i.name.clone(), i.ext.clone(), i.pinned))
+                .enumerate()
+                .filter(|(_, i)| app.shelf_file_filter.matches(&i.ext, i.pinned))
+                .map(|(orig_idx, i)| (orig_idx, i.path.clone(), i.name.clone(), i.ext.clone(), i.pinned))
                 .collect();
+
+            if paths_snapshot.is_empty() {
+                app.shelf_max_scroll = 0.0;
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.body,
+                    &format!("No {} files in Shelf.", app.shelf_file_filter.label()),
+                    rect(gx + 16.0, gy, gx + gw - 16.0, gy + gh),
+                    rgba(255, 255, 255, 0.44 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                dc.SetTransform(&notch_base_tx(app, cx, sc));
+                dc.PopAxisAlignedClip();
+                return;
+            }
 
             let total_rows = paths_snapshot.len().div_ceil(cols);
             let total_h = total_rows as f32 * (card_h + 6.0);
@@ -396,9 +456,9 @@ pub(super) unsafe fn draw_page_shelf(
             let drop_pop = app.shelf_drop_bounce_t.value.clamp(0.72, 1.15);
             let clip_box = rect(list_r.left - 2.0, list_r.top, list_r.right + 2.0, list_r.bottom);
             dc.PushAxisAlignedClip(&clip_box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            for (idx, (path, name, ext, item_pinned)) in paths_snapshot.into_iter().enumerate() {
-                let row = idx / cols;
-                let col = idx % cols;
+            for (slot_idx, (idx, path, name, ext, item_pinned)) in paths_snapshot.into_iter().enumerate() {
+                let row = slot_idx / cols;
+                let col = slot_idx % cols;
                 let cx_c = gx + col as f32 * (card_w + gap);
                 let cy_c = gy + row as f32 * (card_h + 6.0) - app.shelf_scroll - app.shelf_scroll_overscroll;
                 if cy_c + card_h < list_r.top || cy_c > list_r.bottom {
@@ -1153,16 +1213,25 @@ pub(super) unsafe fn draw_page_shelf(
                 }
             } else if app.phone_gallery_loading && app.phone_gallery_items.is_empty() {
                 app.shelf_max_scroll = 0.0;
-                draw_mini_spinner(dc, cx, gy + gh * 0.42, 11.0, app.spinner_radians, rgba(56, 189, 248, fade));
-                draw_text_aligned(
-                    dc,
-                    &gpu.styles.small,
-                    "Loading recent photos from your phone...",
-                    rect(gx + 16.0, gy + gh * 0.50, gx + gw - 16.0, gy + gh * 0.68),
-                    rgba(255, 255, 255, 0.64 * fade),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
-                );
+                let cols = 4;
+                let gap = 8.0_f32;
+                let cw = (gw - gap * (cols as f32 - 1.0)) / cols as f32;
+                let ch = (gh * 0.45).clamp(52.0, 74.0);
+                for slot in 0..8 {
+                    let r_i = slot / cols;
+                    let c_i = slot % cols;
+                    let sx = gx + c_i as f32 * (cw + gap);
+                    let sy = gy + r_i as f32 * (ch + 6.0);
+                    if sy + ch <= list_r.bottom {
+                        draw_oled_shimmer_rect(
+                            dc,
+                            rect(sx, sy, sx + cw, sy + ch),
+                            13.0,
+                            app.phase_radians as f32 + slot as f32 * 0.25,
+                            fade,
+                        );
+                    }
+                }
             } else if let Some(err) = app.phone_gallery_error.clone().filter(|_| app.phone_gallery_items.is_empty()) {
                 app.shelf_max_scroll = 0.0;
                 let msg = if app.phone_gallery_perm_missing {

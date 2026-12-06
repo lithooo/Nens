@@ -573,23 +573,21 @@ pub(super) unsafe fn draw_page_ai(
                     }
                 }
                 Some(Ok(_)) | None => {
-                    if cur_y + 22.0 >= body_r.top && cur_y <= body_r.bottom {
-                        let pulse = if app.config.motion_preset == MotionPreset::ReducedMotion {
-                            0.85
-                        } else {
-                            0.45 + 0.5 * (app.spinner_radians * 1.5).sin().abs()
-                        };
-                        draw_text_aligned(
-                            dc,
-                            &gpu.styles.body,
-                            "Thinking with Gemini...",
-                            rect(body_r.left + 2.0, cur_y, body_r.left + body_w, cur_y + 22.0),
-                            rgba_f(acc_r, acc_g, acc_b, pulse * fade),
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
-                            true,
-                        );
+                    if cur_y + 44.0 >= body_r.top && cur_y <= body_r.bottom {
+                        let widths = [0.88_f32, 0.74_f32, 0.52_f32];
+                        for (i, wf) in widths.iter().enumerate() {
+                            let sy = cur_y + i as f32 * 13.0;
+                            let sw = (body_w * *wf).max(40.0);
+                            draw_oled_shimmer_rect(
+                                dc,
+                                rect(body_r.left + 2.0, sy, body_r.left + 2.0 + sw, sy + 9.0),
+                                4.5,
+                                app.phase_radians as f32 + i as f32 * 0.45,
+                                fade,
+                            );
+                        }
                     }
-                    cur_y += 24.0;
+                    cur_y += 44.0;
                 }
                 Some(Err(err_txt)) => {
                     let eh = measure_wrapped_height(gpu, &gpu.styles.body, &err_txt, body_w);

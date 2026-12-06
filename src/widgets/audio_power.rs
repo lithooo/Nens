@@ -4,18 +4,21 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use windows::core::{implement, GUID, HRESULT, Interface, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RPC_E_CHANGED_MODE, S_OK, WPARAM};
+use windows::core::{implement, GUID, HRESULT, Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA,
-    EDataFlow, ERole,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
 };
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -453,6 +456,15 @@ pub struct AppAudioSession {
     pub display_name: String,
     pub volume_pct: u32,
     pub muted: bool,
+    #[serde(default)]
+    pub peak_level: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
 }
 
 fn friendly_process_display_name(exe_name: &str, pid: u32) -> String {
@@ -567,13 +579,18 @@ pub fn enumerate_app_audio_sessions() -> Vec<AppAudioSession> {
             let Ok(simple) = ctrl.cast::<ISimpleAudioVolume>() else { continue };
             let vol = simple.GetMasterVolume().unwrap_or(1.0).clamp(0.0, 1.0);
             let muted = simple.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let peak = ctrl
+                .cast::<IAudioMeterInformation>()
+                .and_then(|m| m.GetPeakValue())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
             let exe = query_process_exe_name(pid);
             let raw_disp = ctrl2
                 .GetDisplayName()
                 .ok()
                 .and_then(|pw| {
                     let s = pw.to_string().ok();
-                    windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as *const _));
+                    CoTaskMemFree(Some(pw.0 as *const _));
                     s
                 })
                 .unwrap_or_default();
@@ -582,13 +599,21 @@ pub fn enumerate_app_audio_sessions() -> Vec<AppAudioSession> {
             } else {
                 friendly_process_display_name(&exe, pid)
             };
-            by_pid.entry(pid).or_insert_with(|| AppAudioSession {
-                pid,
-                process_name: if exe.is_empty() { clean_disp.clone() } else { exe },
-                display_name: clean_disp,
-                volume_pct: (vol * 100.0).round() as u32,
-                muted,
-            });
+            by_pid
+                .entry(pid)
+                .and_modify(|existing| {
+                    if peak > existing.peak_level {
+                        existing.peak_level = peak;
+                    }
+                })
+                .or_insert_with(|| AppAudioSession {
+                    pid,
+                    process_name: if exe.is_empty() { clean_disp.clone() } else { exe },
+                    display_name: clean_disp,
+                    volume_pct: (vol * 100.0).round() as u32,
+                    muted,
+                    peak_level: peak,
+                });
         }
         let mut out: Vec<AppAudioSession> = by_pid.into_values().collect();
         out.sort_by(|a, b| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()));
@@ -636,4 +661,158 @@ pub fn set_app_audio_volume(
             Err(format!("No active audio session for PID {pid}"))
         }
     })
+}
+
+const PKEY_DEVICE_FRIENDLY_NAME_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+#[windows::core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: windows::core::IUnknown {
+    fn get_mix_format(&self, dev_id: PCWSTR, fmt: *mut *mut std::ffi::c_void) -> HRESULT;
+    fn get_device_format(&self, dev_id: PCWSTR, default_flag: i32, fmt: *mut *mut std::ffi::c_void) -> HRESULT;
+    fn reset_device_format(&self, dev_id: PCWSTR) -> HRESULT;
+    fn set_device_format(&self, dev_id: PCWSTR, fmt1: *mut std::ffi::c_void, fmt2: *mut std::ffi::c_void) -> HRESULT;
+    fn get_processing_period(&self, dev_id: PCWSTR, default_flag: i32, p1: *mut i64, p2: *mut i64) -> HRESULT;
+    fn set_processing_period(&self, dev_id: PCWSTR, p: *mut i64) -> HRESULT;
+    fn get_share_mode(&self, dev_id: PCWSTR, mode: *mut std::ffi::c_void) -> HRESULT;
+    fn set_share_mode(&self, dev_id: PCWSTR, mode: *mut std::ffi::c_void) -> HRESULT;
+    fn get_property_value(&self, dev_id: PCWSTR, b_fx_store: i32, key: *const std::ffi::c_void, pv: *mut std::ffi::c_void) -> HRESULT;
+    fn set_property_value(&self, dev_id: PCWSTR, b_fx_store: i32, key: *const std::ffi::c_void, pv: *mut std::ffi::c_void) -> HRESULT;
+    fn set_default_endpoint(&self, dev_id: PCWSTR, role: ERole) -> HRESULT;
+    fn set_endpoint_visibility(&self, dev_id: PCWSTR, visible: i32) -> HRESULT;
+}
+
+/// Enumerates all active Windows audio playback endpoints with friendly names and default status.
+pub fn enumerate_audio_outputs() -> Vec<AudioOutputDevice> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok();
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Vec::new();
+        }
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _guard = ComGuard(should_uninit);
+
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia))
+            .ok()
+            .and_then(|dev| {
+                let pw = dev.GetId().ok()?;
+                let s = pw.to_string().ok();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                s
+            })
+            .unwrap_or_default();
+
+        let Ok(coll) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        let count = coll.GetCount().unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let Ok(dev) = coll.Item(i) else { continue };
+            let Ok(pw) = dev.GetId() else { continue };
+            let id = pw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pw.0 as *const _));
+            if id.is_empty() {
+                continue;
+            }
+            let mut friendly = String::new();
+            if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+                if let Ok(mut pv) = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME_KEY) {
+                    if let Ok(pws) = PropVariantToStringAlloc(&pv) {
+                        if let Ok(s) = pws.to_string() {
+                            friendly = s.trim().to_string();
+                        }
+                        CoTaskMemFree(Some(pws.0 as *const _));
+                    }
+                    let _ = PropVariantClear(&mut pv);
+                }
+            }
+            if friendly.is_empty() {
+                friendly = format!("Output Device #{}", i + 1);
+            }
+            let is_default = !default_id.is_empty() && id == default_id;
+            out.push(AudioOutputDevice {
+                id,
+                name: friendly,
+                is_default,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        out
+    }
+}
+
+/// Switches the default Windows audio output endpoint across Console, Multimedia, and Communications roles.
+pub fn set_default_audio_output(device_id: &str) -> Result<(), String> {
+    let trimmed = device_id.trim();
+    if trimmed.is_empty() {
+        return Err("Empty audio output id".into());
+    }
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok();
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Err(format!("CoInitializeEx failed: {hr:?}"));
+        }
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _guard = ComGuard(should_uninit);
+
+        let policy: IPolicyConfig =
+            CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+                .map_err(|e| format!("IPolicyConfig failed: {e}"))?;
+        let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        let pcw = PCWSTR(wide.as_ptr());
+        policy
+            .set_default_endpoint(pcw, eConsole)
+            .ok()
+            .map_err(|e| format!("SetDefaultEndpoint(eConsole) failed: {e}"))?;
+        let _ = policy.set_default_endpoint(pcw, eMultimedia);
+        let _ = policy.set_default_endpoint(pcw, eCommunications);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reapply_current_default_audio_output_succeeds() {
+        let outputs = enumerate_audio_outputs();
+        if let Some(def) = outputs.iter().find(|d| d.is_default) {
+            set_default_audio_output(&def.id)
+                .expect("IPolicyConfig::SetDefaultEndpoint should succeed on current default device");
+        }
+    }
 }

@@ -22,9 +22,13 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, ReleaseDC, SelectObject,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO,
+    SRCCOPY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
@@ -434,6 +438,209 @@ impl Drop for ComInitGuard {
     }
 }
 
+fn draw_fallback_arrow_cursor(bgra: &mut [u8], w: u32, h: u32, px: i32, py: i32) {
+    // Crisp 12x18 standard pointer shape (0=transparent, 1=black outline, 2=white fill)
+    const SPRITE: [&str; 18] = [
+        "1...........",
+        "11..........",
+        "121.........",
+        "1221........",
+        "12221.......",
+        "122221......",
+        "1222221.....",
+        "12222221....",
+        "122222221...",
+        "1222222221..",
+        "12222211111.",
+        "1221221.....",
+        "121.1221....",
+        "11..1221....",
+        "1....1221...",
+        ".....1221...",
+        "......11....",
+        "............",
+    ];
+    for (dy, row) in SPRITE.iter().enumerate() {
+        let yy = py + dy as i32;
+        if yy < 0 || yy >= h as i32 {
+            continue;
+        }
+        for (dx, ch) in row.bytes().enumerate() {
+            if ch == b'.' {
+                continue;
+            }
+            let xx = px + dx as i32;
+            if xx < 0 || xx >= w as i32 {
+                continue;
+            }
+            let off = ((yy as usize * w as usize) + xx as usize) * 4;
+            if off + 3 < bgra.len() {
+                if ch == b'1' {
+                    bgra[off] = 10;
+                    bgra[off + 1] = 10;
+                    bgra[off + 2] = 12;
+                } else {
+                    bgra[off] = 250;
+                    bgra[off + 1] = 250;
+                    bgra[off + 2] = 252;
+                }
+                bgra[off + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Composites the live Windows mouse cursor directly onto a full-res monitor BGRA buffer.
+unsafe fn composite_cursor_onto_bgra(mon: &MonitorDesc, bgra: &mut [u8], w: u32, h: u32) {
+    if w == 0 || h == 0 || bgra.len() < (w as usize * h as usize * 4) {
+        return;
+    }
+    let mut ci = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetCursorInfo(&mut ci).is_err() || (ci.flags.0 & CURSOR_SHOWING.0) == 0 || ci.hCursor.is_invalid() {
+        return;
+    }
+
+    let mut ii = ICONINFO::default();
+    let mut hot_x = 0i32;
+    let mut hot_y = 0i32;
+    let mut cw = 32i32;
+    let mut ch = 32i32;
+    let has_info = GetIconInfo(ci.hCursor.into(), &mut ii).is_ok();
+    if has_info {
+        hot_x = ii.xHotspot as i32;
+        hot_y = ii.yHotspot as i32;
+        let bmp_probe = if !ii.hbmColor.is_invalid() { ii.hbmColor } else { ii.hbmMask };
+        if !bmp_probe.is_invalid() {
+            let mut bm = BITMAP::default();
+            if GetObjectW(bmp_probe.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) > 0 {
+                cw = bm.bmWidth.clamp(16, 64);
+                let raw_h = if ii.hbmColor.is_invalid() && bm.bmHeight >= 2 * cw {
+                    bm.bmHeight / 2
+                } else {
+                    bm.bmHeight
+                };
+                ch = raw_h.clamp(16, 64);
+            }
+        }
+        if !ii.hbmColor.is_invalid() {
+            let _ = DeleteObject(ii.hbmColor.into());
+        }
+        if !ii.hbmMask.is_invalid() {
+            let _ = DeleteObject(ii.hbmMask.into());
+        }
+    }
+
+    let origin_x = ci.ptScreenPos.x - mon.x - hot_x;
+    let origin_y = ci.ptScreenPos.y - mon.y - hot_y;
+    if origin_x >= w as i32 || origin_y >= h as i32 || origin_x + cw <= 0 || origin_y + ch <= 0 {
+        return;
+    }
+
+    // Render cursor onto black AND white 32bpp DIBs to recover accurate alpha even for XOR/monochrome I-beams.
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: cw,
+            biHeight: -ch,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let screen_dc = GetDC(None);
+    let mem_dc = CreateCompatibleDC(Some(screen_dc));
+    if mem_dc.is_invalid() {
+        let _ = ReleaseDC(None, screen_dc);
+        draw_fallback_arrow_cursor(bgra, w, h, ci.ptScreenPos.x - mon.x, ci.ptScreenPos.y - mon.y);
+        return;
+    }
+
+    let mut blk_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut wht_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let blk_bmp = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut blk_ptr, None, 0);
+    let wht_bmp = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut wht_ptr, None, 0);
+
+    let mut blended_any = false;
+    if let (Ok(hb), Ok(hw)) = (&blk_bmp, &wht_bmp) {
+        if !blk_ptr.is_null() && !wht_ptr.is_null() {
+            let px_count = (cw * ch) as usize;
+            let blk_slice = std::slice::from_raw_parts_mut(blk_ptr as *mut u8, px_count * 4);
+            let wht_slice = std::slice::from_raw_parts_mut(wht_ptr as *mut u8, px_count * 4);
+            blk_slice.fill(0);
+            wht_slice.fill(255);
+
+            let old = SelectObject(mem_dc, (*hb).into());
+            let ok_blk = DrawIconEx(mem_dc, 0, 0, ci.hCursor.into(), cw, ch, 0, None, DI_NORMAL).is_ok();
+            SelectObject(mem_dc, (*hw).into());
+            let ok_wht = DrawIconEx(mem_dc, 0, 0, ci.hCursor.into(), cw, ch, 0, None, DI_NORMAL).is_ok();
+            SelectObject(mem_dc, old);
+
+            if ok_blk && ok_wht {
+                for py in 0..ch {
+                    let dy = origin_y + py;
+                    if dy < 0 || dy >= h as i32 {
+                        continue;
+                    }
+                    for px in 0..cw {
+                        let dx = origin_x + px;
+                        if dx < 0 || dx >= w as i32 {
+                            continue;
+                        }
+                        let si = ((py * cw + px) * 4) as usize;
+                        let bb = blk_slice[si] as i32;
+                        let bg = blk_slice[si + 1] as i32;
+                        let br = blk_slice[si + 2] as i32;
+                        let ba = blk_slice[si + 3] as i32;
+
+                        let wb = wht_slice[si] as i32;
+                        let wg = wht_slice[si + 1] as i32;
+                        let wr = wht_slice[si + 2] as i32;
+
+                        // Diff across white vs black backdrop yields background transmittance.
+                        let avg_diff = ((wb - bb) + (wg - bg) + (wr - br)) / 3;
+                        let a = if ba > 0 {
+                            ba.clamp(0, 255)
+                        } else {
+                            (255 - avg_diff).clamp(0, 255)
+                        };
+                        if a == 0 {
+                            continue;
+                        }
+                        blended_any = true;
+                        let di = ((dy as usize * w as usize) + dx as usize) * 4;
+                        let inv_a = 255 - a;
+                        // Source on black already equals (rgb * a / 255) for alpha cursors or straight RGB for opaque parts
+                        let src_b = if ba > 0 { bb } else { (bb * a / 255).clamp(0, 255) };
+                        let src_g = if ba > 0 { bg } else { (bg * a / 255).clamp(0, 255) };
+                        let src_r = if ba > 0 { br } else { (br * a / 255).clamp(0, 255) };
+                        bgra[di] = (src_b + (bgra[di] as i32 * inv_a) / 255).clamp(0, 255) as u8;
+                        bgra[di + 1] = (src_g + (bgra[di + 1] as i32 * inv_a) / 255).clamp(0, 255) as u8;
+                        bgra[di + 2] = (src_r + (bgra[di + 2] as i32 * inv_a) / 255).clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(hb) = blk_bmp {
+        let _ = DeleteObject(hb.into());
+    }
+    if let Ok(hw) = wht_bmp {
+        let _ = DeleteObject(hw.into());
+    }
+    let _ = DeleteDC(mem_dc);
+    let _ = ReleaseDC(None, screen_dc);
+
+    if !blended_any {
+        draw_fallback_arrow_cursor(bgra, w, h, ci.ptScreenPos.x - mon.x, ci.ptScreenPos.y - mon.y);
+    }
+}
+
 /// Captures a single clean JPEG screenshot of `monitor_idx` using DXGI (with GDI fallback).
 pub fn capture_monitor_screenshot_jpeg(
     monitor_idx: usize,
@@ -466,6 +673,7 @@ pub fn capture_monitor_screenshot_jpeg(
 
         let mut raw_bgra = Vec::<u8>::new();
         let (gw, gh) = capture_gdi_monitor_bgra(&mon, &mut raw_bgra)?;
+        composite_cursor_onto_bgra(&mon, &mut raw_bgra, gw, gh);
         let mut bgr_buf = Vec::<u8>::new();
         let (dw, dh) = downscale_bgra_to_bgr24(&raw_bgra, gw, gh, max_w, &mut bgr_buf);
         encode_bgr24_jpeg(&wic, dw, dh, &bgr_buf, q)
@@ -538,6 +746,7 @@ pub fn stream_monitor_mjpeg(
         // Seed initial frame with GDI so client immediately gets frame #0 even on an idle DXGI desktop!
         if let Ok((gw, gh)) = capture_gdi_monitor_bgra(&mon, &mut raw_bgra) {
             last_dims = (gw, gh);
+            composite_cursor_onto_bgra(&mon, &mut raw_bgra, gw, gh);
             let (dw, dh) = downscale_bgra_to_bgr24(&raw_bgra, gw, gh, max_w, &mut bgr_buf);
             if let Ok(jpg) = encode_bgr24_jpeg(&wic, dw, dh, &bgr_buf, q) {
                 last_jpeg = Some(jpg);
@@ -569,6 +778,7 @@ pub fn stream_monitor_mjpeg(
             }
 
             if got_new && !raw_bgra.is_empty() {
+                composite_cursor_onto_bgra(&mon, &mut raw_bgra, last_dims.0, last_dims.1);
                 let (dw, dh) =
                     downscale_bgra_to_bgr24(&raw_bgra, last_dims.0, last_dims.1, max_w, &mut bgr_buf);
                 if let Ok(jpg) = encode_bgr24_jpeg(&wic, dw, dh, &bgr_buf, q) {

@@ -110,6 +110,16 @@ pub(super) fn button_tactile_scale(hover: f32, press: f32) -> f32 {
     1.0 + hover * 0.015 - press * 0.032
 }
 
+#[allow(dead_code)]
+pub(super) fn button_tactile_scale_bounce(app: &AppState, id: u32, hover: f32, press: f32) -> f32 {
+    let base = app.control_bounce_scale(id);
+    if (base - 1.0).abs() > 0.002 {
+        (base + hover * 0.015).clamp(0.92, 1.05)
+    } else {
+        button_tactile_scale(hover, press)
+    }
+}
+
 #[inline]
 pub(super) fn scale_bounds_dip(
     top_y_dip: f32,
@@ -1570,6 +1580,76 @@ pub(super) unsafe fn draw_vector_crescent(dc: &ID2D1DeviceContext, cx: f32, cy: 
                 point: Vector2::new(cx + 2.0, cy - 1.2),
                 radiusX: 2.0,
                 radiusY: 2.0,
+            },
+            &b,
+        );
+    }
+}
+
+/// Soft OLED Skeleton Shimmer: subtle diagonal `#141418 -> #24242B -> #141418` sheen sweep.
+pub(super) unsafe fn draw_oled_shimmer_rect(
+    dc: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    corner_rad: f32,
+    phase_rad: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.02 || r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    fill_rounded(dc, r, corner_rad, rgba(20, 20, 24, alpha));
+    let w = (r.right - r.left).max(1.0);
+    let sweep = ((phase_rad / std::f32::consts::TAU).rem_euclid(1.0) * 1.8) - 0.4;
+    let sx = r.left + w * sweep;
+    let ex = sx + w * 0.55;
+    let stops = [
+        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(20, 20, 24, 0.0) },
+        D2D1_GRADIENT_STOP { position: 0.5, color: rgba(42, 42, 52, 0.85 * alpha) },
+        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(20, 20, 24, 0.0) },
+    ];
+    if let Ok(scol) = ID2D1RenderTarget::CreateGradientStopCollection(
+        dc,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    ) {
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: sx, Y: r.top },
+            endPoint: Vector2 { X: ex, Y: r.bottom },
+        };
+        if let Ok(br) = dc.CreateLinearGradientBrush(&props, None, &scol) {
+            let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: corner_rad,
+                radiusY: corner_rad,
+            };
+            dc.FillRoundedRectangle(&rr, &br);
+        }
+    }
+}
+
+/// Crisp vector Bell icon for Notification Inbox toggle in Notch header.
+pub(super) unsafe fn draw_vector_bell(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        // Dome & body
+        dc.DrawLine(Vector2::new(cx - 4.0, cy + 2.5), Vector2::new(cx - 3.6, cy - 2.0), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 3.6, cy - 2.0), Vector2::new(cx - 1.8, cy - 4.6), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 1.8, cy - 4.6), Vector2::new(cx + 1.8, cy - 4.6), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 1.8, cy - 4.6), Vector2::new(cx + 3.6, cy - 2.0), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 3.6, cy - 2.0), Vector2::new(cx + 4.0, cy + 2.5), &b, 1.35, None);
+        // Bottom rim flare
+        dc.DrawLine(Vector2::new(cx - 5.2, cy + 2.5), Vector2::new(cx + 5.2, cy + 2.5), &b, 1.4, None);
+        // Clapper dot
+        dc.FillEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy + 4.4),
+                radiusX: 1.35,
+                radiusY: 1.35,
             },
             &b,
         );

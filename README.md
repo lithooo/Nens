@@ -4,8 +4,9 @@
 
 **A native Rust + Direct2D OLED Dynamic Notch & productivity hub for Windows 10/11.**
 
-[![Release](https://img.shields.io/badge/Release-Alpha%20v0.70-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases/tag/v0.70-alpha)
-[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows)](https://github.com/lithooo/Nens/releases/tag/v0.70-alpha)
+[![Release](https://img.shields.io/badge/Release-Alpha%20v0.75-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases)
+[![CI](https://github.com/lithooo/Nens/actions/workflows/ci.yml/badge.svg)](https://github.com/lithooo/Nens/actions/workflows/ci.yml)
+[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows)](https://github.com/lithooo/Nens/releases)
 [![Rust](https://img.shields.io/badge/Desktop-Rust%20%2B%20Direct2D-F97316?style=for-the-badge&logo=rust)](#build-from-source)
 [![Companion](https://img.shields.io/badge/Android%20Companion-Nens--Companion-34D399?style=for-the-badge&logo=android)](https://github.com/lithooo/Nens-Companion)
 [![License: MIT](https://img.shields.io/badge/License-MIT-94A3B8?style=for-the-badge)](LICENSE)
@@ -14,7 +15,7 @@
 
 ---
 
-**Nens** brings GPU-accelerated DirectComposition spring physics to the top edge of your Windows desktop in pure `#000000` OLED style — uniting live media controls, synced lyrics, WASAPI per-app volume mixing, a drag-and-drop shelf with horizontal clipboard history, Lightshot-style annotation & OCR, multi-channel Focus soundscapes, Ask AI with selectable Markdown/code text, multi-format local file transforms, and encrypted real-time continuity with **[Nens Companion for Android](https://github.com/lithooo/Nens-Companion)**.
+**Nens** brings GPU-accelerated DirectComposition spring physics to the top edge of your Windows desktop in pure `#000000` OLED style — uniting live media controls, synced lyrics, WASAPI per-app volume mixing with live VU peak meters & audio output switching, a drag-and-drop shelf with category filters and horizontal clipboard history, Lightshot-style annotation & OCR, a persistent Notification Inbox with inline Quick Reply, a multi-channel Focus soundscapes mixer, Ask AI with selectable Markdown/code text, multi-format local file transforms, and encrypted real-time continuity with **[Nens Companion for Android](https://github.com/lithooo/Nens-Companion)**.
 
 > **Looking for the Android Companion app?** Get it from the dedicated companion repository: **[github.com/lithooo/Nens-Companion](https://github.com/lithooo/Nens-Companion)**.
 
@@ -40,22 +41,23 @@
 
 ---
 
-## Key Features (`v0.70-alpha`)
+## Key Features (`v0.75-alpha`)
 
-- **Dynamic Notch & Horizontal Side Dynamic Islands**: Pure `#000000` OLED + borderless `#121214`/`#1A1A1D` squircles powered by D3D11/Direct2D/DirectComposition spring physics, localized magnetic edge pull, strict `WM_NCHITTEST` click-through outside unstretched borders, per-digit rolling odometer numerals, and lockstep fullscreen auto-hide.
-- **Per-App WASAPI Volume Mixer & Media Controls**: Built-in Windows SMTC multi-session switcher, synced LRC lyrics (English LTR & Arabic RTL, `Ctrl+Wheel` resize, edge fade masks, scrub timestamp tooltip), active-only 5-band WASAPI loopback visualizer, beat-reactive ambient glow, and an inline **Per-App Volume Mixer** (`IAudioSessionManager2` / `ISimpleAudioVolume`) synchronized live with Android Companion.
+- **Dynamic Notch, Drag-to-Resize & Horizontal Side Islands**: Pure `#000000` OLED + borderless `#121214`/`#1A1A1D` squircles powered by D3D11/Direct2D/DirectComposition spring physics, localized magnetic edge pull, strict `WM_NCHITTEST` click-through outside unstretched borders, **bottom-edge Drag-to-Resize Notch height** (`Compact` / `Standard` / `Wide`), elastic worm pagination dots aligned cleanly to dock dots, tactile button bounce springs, and lockstep fullscreen auto-hide.
+- **Persistent Notification Inbox & Inline Quick Reply**: Header Bell icon with unread badge opens a spring-animated drawer collecting up to 25 recent phone, Windows, and call notifications (5s dedup) with inline Quick Reply, Dismiss, and Clear All actions.
+- **Audio Output Switcher, Per-App VU Meters & Synced Lyrics**: Built-in Windows SMTC multi-session switcher, synced LRC lyrics (English LTR & Arabic RTL, `Ctrl+Wheel` resize, edge fade masks, scrub timestamp tooltip), active-only 5-band WASAPI loopback visualizer, beat-reactive ambient glow, spring-animated **Per-App WASAPI Volume Mixer** (`IAudioSessionManager2` / `ISimpleAudioVolume`) with real-time **VU peak meters** (`IAudioMeterInformation`), and an inline **Audio Output Switcher** (`IPolicyConfig`) synchronized live with Android Companion (`GET /remote/audio-outputs`, `POST /remote/audio-output`).
 - **Floating Mouse-Jiggle Basket & Multi-Format Transform Studio**: Shake your cursor while dragging files/images to pop open the frameless OLED basket (`Drop`, `Transform`, `Send to Phone`, `Ask AI`). Transform Studio dynamically adapts to **Images**, **PDFs** (via WinRT `Windows.Data.Pdf`), **Videos/Audio** (native WAV + auto-detected `ffmpeg`), and **Archives/General** files with live rolling-odometer size readouts.
-- **Multi-Channel Ambient Focus Mixer**: Simultaneous 9-sound equal-power crossfaded audio mixer (`Cafe`, `Fireplace`, `Ocean`, `Rain Light`, `Rain Heavy`, `Rain Indoor`, `Rain Forest`, `Thunder`, `Wind`) with independent per-sound volume sliders, custom mixes, custom local audio track support, Pomodoro timer, and DND sync.
+- **Shelf Category Filters & OLED Skeleton Shimmer**: Filter Shelf files (`All | Images | PDFs | Audio | Pinned`) while preserving underlying indices, paired with smooth OLED skeleton shimmer loaders during async phone gallery fetches, Ask AI first-token streaming, and lyrics loading.
+- **Multi-Channel Ambient Focus Mixer**: Simultaneous 9-sound equal-power crossfaded audio mixer (`Cafe`, `Fireplace`, `Ocean`, `Rain Light`, `Rain Heavy`, `Rain Indoor`, `Rain Forest`, `Thunder`, `Wind`) in a **horizontal scrollable OLED mixer strip** with independent per-sound volume sliders, custom mixes, custom local audio track support, Pomodoro timer, and DND sync.
 - **Ask AI (`Chat` & `Live`) with Selectable Text**: Markdown, LaTeX math, syntax-highlighted code blocks, Arabic RTL & English LTR **mouse-selectable AI response text** (`Ctrl+C` + right-click Copy), inline AR↔EN translator capsule, Gemini Neural TTS, and full-duplex WebSocket Gemini Live screen share.
-- **First-Run Onboarding, Search Settings & Auto-Updater**: Clean 3-step onboarding wizard on fresh installs, live `Search Settings...` cross-tab filter bar in Settings Studio (`850×570`), elastic worm pagination dots, app-tinted notification glow, wireless phone webcam support in `Mirror` tab, and non-blocking GitHub Releases update checker (`Update Available` Sub-Notch pill).
-- **Authenticated LAN AES-256-GCM Encryption**: Optional Windows CNG BCrypt AES-256-GCM HTTP payload encryption (`X-Nens-Enc: aes256gcm`, `X-Nens-Nonce`) derived from your 256-bit `pair_token`, protecting LAN transfers while maintaining full backward compatibility.
+- **Live Cursor Compositing, Security Hardening & CI**: Remote screenshots and MJPEG screen streams composite the real Windows mouse cursor (DIB black/white mask alpha recovery + vector fallback) over both DXGI Desktop Duplication and GDI paths; cached Windows CNG BCrypt `BCRYPT_ALG_HANDLE` speeds up `AES-256-GCM` LAN payloads (`X-Nens-Enc: aes256gcm`), alongside a 24-connection concurrent TCP cap and GitHub Actions CI (`cargo check` + `cargo test`).
 
 ---
 
 ## Quick Start & Installation
 
-1. Download **`Nens-v0.70-alpha-Windows.zip`** from **[Releases](https://github.com/lithooo/Nens/releases/tag/v0.70-alpha)** (and grab the APK from **[Nens Companion Releases](https://github.com/lithooo/Nens-Companion/releases/tag/v0.70-alpha)**).
-2. Extract `Nens-v0.70-alpha-Windows.zip` into any folder (keeping `Nens.exe` and `assets/` together).
+1. Download **`Nens.exe`** (or the latest release archive) from **[Releases](https://github.com/lithooo/Nens/releases)** (and grab the APK from **[Nens Companion Releases](https://github.com/lithooo/Nens-Companion/releases)**).
+2. **`Nens.exe` is standalone (single-file portable)**: all 9 ambient Focus audio loops in `assets/sounds/` are embedded into the binary at compile time via `include_bytes!`, so **no external `assets/` folder is required beside `Nens.exe`**.
 3. Launch **`Nens.exe`** (if Windows SmartScreen prompts for an unsigned Alpha binary, choose **More info → Run anyway**).
 4. Follow the **3-step onboarding wizard** to pick Notch vs. Dynamic Island style, optionally add your **[Google Gemini API Key](https://aistudio.google.com/apikey)** (stored encrypted via Windows DPAPI), and pair your Android phone.
 
@@ -91,7 +93,7 @@
    cargo test -- --skip visual_
    cargo build --release
    ```
-3. Binary output: `target\release\my_notch.exe`. Run it alongside `assets/`.
+3. Binary output: `target\release\my_notch.exe` (completely standalone single-file executable; all 9 Focus audio assets in `assets/` are embedded at compile time via `include_bytes!`).
 
 ---
 
@@ -99,9 +101,10 @@
 
 ```text
 Nens/
-├── assets/         # Bundled 9 ambient Focus MP3 loops
-├── docs/media/     # Desktop showcase screenshots
-├── src/            # Modular Win32, Direct2D/DComp, WASAPI, WinRT & widget sources
+├── .github/workflows/ci.yml  # Windows Rust check & unit tests CI
+├── assets/                   # 9 ambient Focus MP3 loops embedded into the binary
+├── docs/media/               # Desktop showcase screenshots
+├── src/                      # Modular Win32, Direct2D/DComp, WASAPI, WinRT & widget sources
 ├── Cargo.toml
 └── Cargo.lock
 ```

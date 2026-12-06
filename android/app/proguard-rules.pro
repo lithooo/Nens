@@ -1,3 +1,0 @@
--keep class com.mynotch.companion.** { *; }
--dontwarn java.awt.**
--dontwarn javax.imageio.**

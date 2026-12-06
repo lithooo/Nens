@@ -1,0 +1,1103 @@
+#![allow(unused_imports, dead_code)]
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::widgets::media::MediaSessionItem;
+
+use serde::{Deserialize, Serialize};
+use windows::ApplicationModel::DataTransfer::{
+    DataRequestedEventArgs, DataTransferManager,
+};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::{IStorageItem, StorageFile};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HWND, LPARAM, NO_ERROR, WPARAM};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::WinRT::{
+    RoInitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{IDataTransferManagerInterop, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, PostMessageW, SetCursorPos, SetForegroundWindow, HWND_BROADCAST,
+    SC_MONITORPOWER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOWNORMAL, WM_SYSCOMMAND,
+};
+use windows_collections::IIterable;
+use windows_core::{Interface, HSTRING, PCWSTR};
+
+use crate::config::{PairedPhoneDevice, PhoneDropConfig};
+use crate::logger;
+
+use super::*;
+
+pub fn connect_phone_hybrid(device: &PairedPhoneDevice) -> Result<(TcpStream, &'static str, String), String> {
+    let mut attempts: Vec<(String, Duration, &'static str)> = Vec::new();
+    let port = device.phone_port.max(1024);
+    if !device.phone_lan_ip.trim().is_empty() {
+        attempts.push((
+            format!("{}:{}", device.phone_lan_ip.trim(), port),
+            Duration::from_millis(400),
+            "Local Wi-Fi",
+        ));
+    }
+    if !device.phone_tailscale_ip.trim().is_empty() {
+        attempts.push((
+            format!("{}:{}", device.phone_tailscale_ip.trim(), port),
+            Duration::from_millis(7000),
+            "Tailscale",
+        ));
+    }
+    if attempts.is_empty() {
+        return Err("No phone LAN or Tailscale IP saved yet. Open Settings -> Phone Drop to pair.".into());
+    }
+
+    let mut last_err = String::new();
+    for (addr_str, timeout, route_label) in attempts {
+        if let Ok(sock_addr) = addr_str.parse::<SocketAddr>() {
+            match TcpStream::connect_timeout(&sock_addr, timeout) {
+                Ok(stream) => return Ok((stream, route_label, addr_str)),
+                Err(e) => {
+                    last_err = format!("{route_label} ({addr_str}): {e}");
+                }
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        "Paired phone unreachable over Wi-Fi and Tailscale".into()
+    } else {
+        last_err
+    })
+}
+
+/// Streams a single local file cleanly in 64KB chunks directly to the paired phone.
+pub fn send_file_to_phone_hybrid(
+    device: &PairedPhoneDevice,
+    token: &str,
+    path: &Path,
+    mut on_chunk: impl FnMut(u64, u64, &str),
+) -> Result<(u64, &'static str), String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Cannot read file {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let total_size = meta.len();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.bin");
+
+    let (mut stream, route_label, host_hdr) = connect_phone_hybrid(device)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
+
+    let encoded_name = percent_encode_component(file_name);
+    let hdr = format!(
+        "POST /upload?name={encoded_name} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         Authorization: Bearer {token}\r\n\
+         X-File-Name: {encoded_name}\r\n\
+         X-File-Size: {total_size}\r\n\
+         X-Pc-Name: {}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Length: {total_size}\r\n\
+         Connection: close\r\n\r\n",
+        percent_encode_component(&detect_pc_name())
+    );
+    stream
+        .write_all(hdr.as_bytes())
+        .map_err(|e| format!("Failed sending HTTP header ({route_label}): {e}"))?;
+
+    let f = File::open(path).map_err(|e| format!("Failed opening file: {e}"))?;
+    let mut reader = BufReader::with_capacity(65_536, f);
+    let mut buf = [0u8; 65_536];
+    let mut sent = 0u64;
+    let mut last_cb = Instant::now();
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Disk read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        stream
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Upload write failed ({route_label}): {e}"))?;
+        sent += n as u64;
+        if last_cb.elapsed() >= Duration::from_millis(65) || sent == total_size {
+            last_cb = Instant::now();
+            on_chunk(sent, total_size, route_label);
+        }
+    }
+    let _ = stream.flush();
+
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let status_ok = resp
+        .lines()
+        .next()
+        .is_some_and(|l| l.contains(" 200 ") || l.contains(" 201 "));
+    if !status_ok {
+        return Err(format!(
+            "Phone rejected upload ({route_label}): {}",
+            resp.lines().next().unwrap_or("no response")
+        ));
+    }
+    Ok((sent, route_label))
+}
+
+pub fn spawn_send_files_to_phone(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    paths: Vec<PathBuf>,
+    progress: PhoneProgressState,
+) {
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("MyNotchPhoneSend".into())
+        .spawn(move || {
+            let valid_paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+            if valid_paths.is_empty() {
+                update_progress(
+                    &progress,
+                    hwnd_raw,
+                    PhoneTransferProgress {
+                        active: false,
+                        finished: true,
+                        success: false,
+                        sending: true,
+                        error: Some("No readable files selected".into()),
+                        updated_tick_ms: now_tick_u64(),
+                        ..Default::default()
+                    },
+                );
+                return;
+            }
+            let total_all: u64 = valid_paths
+                .iter()
+                .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
+            let total_files = valid_paths.len();
+            let mut sent_before: u64 = 0;
+            let mut last_route = String::from("Local Wi-Fi");
+            let mut last_name = String::new();
+
+            for (idx, path) in valid_paths.iter().enumerate() {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                last_name = fname.clone();
+                update_progress(
+                    &progress,
+                    hwnd_raw,
+                    PhoneTransferProgress {
+                        active: true,
+                        finished: false,
+                        success: false,
+                        sending: true,
+                        file_name: fname.clone(),
+                        phone_name: device.phone_name.clone(),
+                        file_idx: idx,
+                        total_files,
+                        bytes_done: sent_before,
+                        total_bytes: total_all,
+                        via_route: last_route.clone(),
+                        error: None,
+                        updated_tick_ms: now_tick_u64(),
+                    },
+                );
+
+                match send_file_to_phone_hybrid(&device, &token, path, |done, _ftot, route| {
+                    last_route = route.to_string();
+                    if let Ok(mut pg) = progress.lock() {
+                        pg.bytes_done = sent_before + done;
+                        pg.via_route = route.to_string();
+                        pg.updated_tick_ms = now_tick_u64();
+                    }
+                    post_window_msg(hwnd_raw, WM_APP_PHONE_PROGRESS);
+                }) {
+                    Ok((written, route)) => {
+                        sent_before += written;
+                        last_route = route.to_string();
+                        logger::event(&format!(
+                            "[phone-drop] sent '{}' ({written} bytes via {route}) -> '{}'",
+                            fname, device.phone_name
+                        ));
+                    }
+                    Err(e) => {
+                        logger::error(&format!("[phone-drop] failed sending '{}': {e}", fname));
+                        update_progress(
+                            &progress,
+                            hwnd_raw,
+                            PhoneTransferProgress {
+                                active: false,
+                                finished: true,
+                                success: false,
+                                sending: true,
+                                file_name: fname,
+                                phone_name: device.phone_name.clone(),
+                                file_idx: idx,
+                                total_files,
+                                bytes_done: sent_before,
+                                total_bytes: total_all,
+                                via_route: last_route,
+                                error: Some(e),
+                                updated_tick_ms: now_tick_u64(),
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
+
+            update_progress(
+                &progress,
+                hwnd_raw,
+                PhoneTransferProgress {
+                    active: false,
+                    finished: true,
+                    success: true,
+                    sending: true,
+                    file_name: last_name,
+                    phone_name: device.phone_name,
+                    file_idx: total_files.saturating_sub(1),
+                    total_files,
+                    bytes_done: total_all,
+                    total_bytes: total_all,
+                    via_route: last_route,
+                    error: None,
+                    updated_tick_ms: now_tick_u64(),
+                },
+            );
+        })
+        .ok();
+}
+
+/// Asynchronous lightweight reachability + battery probe (`GET /ping`) to paired Android phone.
+pub fn spawn_probe_phone_status(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    pair_mailbox: PhonePairMailbox,
+) {
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("MyNotchPhoneProbe".into())
+        .spawn(move || {
+            let (mut stream, route_label, host_hdr) = match connect_phone_hybrid(&device) {
+                Ok(v) => v,
+                Err(_) => {
+                    if let Ok(mut g) = pair_mailbox.lock() {
+                        *g = Some(PhonePairUpdate {
+                            device,
+                            battery_pct: None,
+                            charging: None,
+                            plugged_usb: None,
+                            via_route: PhoneConnectionRoute::Offline,
+                            is_new_pair: false,
+                        });
+                    }
+                    post_window_msg(hwnd_raw, WM_APP_PHONE_PAIR_UPDATE);
+                    return;
+                }
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let req = format!(
+                "GET /ping HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            );
+            let mut raw = String::new();
+            let ok = stream.write_all(req.as_bytes()).is_ok()
+                && stream.read_to_string(&mut raw).is_ok()
+                && raw.lines().next().is_some_and(|l| l.contains(" 200 "));
+            let mut updated_dev = device.clone();
+            let mut bat = None;
+            let mut chg = None;
+            let mut usb_plugged = None;
+            let route = if ok {
+                if let Some((_, body)) = raw.split_once("\r\n\r\n") {
+                    if let Ok(v) = serde_json::from_str::<PhoneHelloBody>(body) {
+                        if !v.phone_name.trim().is_empty() {
+                            updated_dev.phone_name = v.phone_name.trim().to_string();
+                        }
+                        if !v.lan_ip.trim().is_empty() {
+                            updated_dev.phone_lan_ip = v.lan_ip.trim().to_string();
+                        }
+                        if !v.tailscale_ip.trim().is_empty() {
+                            updated_dev.phone_tailscale_ip = v.tailscale_ip.trim().to_string();
+                        }
+                        bat = v.battery_pct;
+                        chg = v.charging;
+                        usb_plugged = v.plugged_usb;
+                    }
+                }
+                if route_label == "Tailscale" {
+                    PhoneConnectionRoute::Tailscale
+                } else {
+                    PhoneConnectionRoute::LocalWifi
+                }
+            } else {
+                PhoneConnectionRoute::Offline
+            };
+            if let Ok(mut g) = pair_mailbox.lock() {
+                *g = Some(PhonePairUpdate {
+                    device: updated_dev,
+                    battery_pct: bat,
+                    charging: chg,
+                    plugged_usb: usb_plugged,
+                    via_route: route,
+                    is_new_pair: false,
+                });
+            }
+            post_window_msg(hwnd_raw, WM_APP_PHONE_PAIR_UPDATE);
+        })
+        .ok();
+}
+
+
+pub fn friendly_phone_display_name(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "Phone".to_string();
+    }
+    t.to_string()
+}
+
+pub fn send_http_binary_to_phone_hybrid(
+    device: &PairedPhoneDevice,
+    token: &str,
+    method: &str,
+    path_and_query: &str,
+) -> Result<(u16, Vec<u8>, &'static str), String> {
+    let (mut stream, route_label, host_hdr) = connect_phone_hybrid(device)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
+    let enc_hdr = if peer_aes_gcm_supported() {
+        "X-Nens-Enc: aes256gcm\r\n"
+    } else {
+        ""
+    };
+    let hdr = format!(
+        "{method} {path_and_query} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         Authorization: Bearer {token}\r\n\
+         {enc_hdr}Connection: close\r\n\r\n"
+    );
+    stream
+        .write_all(hdr.as_bytes())
+        .map_err(|e| format!("Send header failed ({route_label}): {e}"))?;
+    let _ = stream.flush();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("Malformed HTTP response from phone via {route_label}"))?;
+    let hdr_txt = String::from_utf8_lossy(&raw[..split]);
+    let status_line = hdr_txt.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut body = raw[split + 4..].to_vec();
+    if let Some(resp_nonce) = parse_enc_headers_from_block(&hdr_txt) {
+        let key = derive_aes256_key_from_token(token);
+        body = aes256_gcm_decrypt(&key, &resp_nonce, &body)
+            .map_err(|e| format!("Decrypt binary response failed ({route_label}): {e}"))?;
+        set_peer_aes_gcm_supported(true);
+    }
+    if !(200..300).contains(&code) {
+        return Err(format!("Phone HTTP {code} via {route_label}"));
+    }
+    Ok((code, body, route_label))
+}
+
+pub fn phone_gallery_cache_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("MyNotch").join("phone_gallery_cache");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn spawn_fetch_phone_gallery(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    mailbox: PhoneGalleryMailbox,
+) {
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("MyNotchPhoneGallery".into())
+        .spawn(move || {
+            let res = fetch_phone_gallery_blocking(&device, &token);
+            if let Ok(mut g) = mailbox.lock() {
+                *g = Some(res);
+            }
+            post_window_msg(hwnd_raw, WM_APP_PHONE_GALLERY_READY);
+        })
+        .ok();
+}
+
+pub(super) fn fetch_phone_gallery_blocking(device: &PairedPhoneDevice, token: &str) -> PhoneGalleryFetchResult {
+    let (_, resp_body, _) = match send_http_to_phone_hybrid(
+        device,
+        token,
+        "GET",
+        "/recent-photos?limit=12",
+        "application/json",
+        "",
+        &[],
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return PhoneGalleryFetchResult {
+                items: Err(e),
+                permission_granted: true,
+            };
+        }
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&resp_body) {
+        Ok(v) => v,
+        Err(e) => {
+            return PhoneGalleryFetchResult {
+                items: Err(format!("Invalid gallery JSON: {e}")),
+                permission_granted: true,
+            };
+        }
+    };
+    let perm = parsed
+        .get("permission_granted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let arr = parsed
+        .get("photos")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut items = Vec::with_capacity(arr.len());
+    for entry in arr.into_iter().take(12) {
+        let id = entry.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        if id == 0 {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("photo.jpg")
+            .to_string();
+        let mime = entry
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("image/jpeg")
+            .to_string();
+        let size_bytes = entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let date_sec = entry.get("date").and_then(|v| v.as_u64()).unwrap_or(0);
+        let thumb_bytes = send_http_binary_to_phone_hybrid(
+            device,
+            token,
+            "GET",
+            &format!("/photo-thumb?id={id}&size=240"),
+        )
+        .map(|(_, b, _)| b)
+        .unwrap_or_default();
+        items.push(PhoneGalleryItem {
+            id,
+            name,
+            mime,
+            size_bytes,
+            date_sec,
+            thumb_bytes,
+        });
+    }
+    PhoneGalleryFetchResult {
+        items: Ok(items),
+        permission_granted: perm,
+    }
+}
+
+pub fn download_phone_photo_cached(
+    device: &PairedPhoneDevice,
+    token: &str,
+    photo_id: u64,
+    file_name: &str,
+) -> Result<PathBuf, String> {
+    let clean = sanitize_upload_name(file_name);
+    let path = phone_gallery_cache_dir().join(format!("{photo_id}_{clean}"));
+    if path.exists() && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(path);
+    }
+    let (_, bytes, _) = send_http_binary_to_phone_hybrid(
+        device,
+        token,
+        "GET",
+        &format!("/photo-full?id={photo_id}"),
+    )?;
+    if bytes.is_empty() {
+        return Err("Phone returned empty photo".into());
+    }
+    fs::write(&path, bytes).map_err(|e| format!("Cache write failed: {e}"))?;
+    Ok(path)
+}
+
+pub fn spawn_download_phone_photo(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    photo_id: u64,
+    file_name: String,
+    action: PhonePhotoAction,
+    mailbox: PhonePhotoMailbox,
+) {
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("MyNotchPhonePhotoDl".into())
+        .spawn(move || {
+            let result = download_phone_photo_cached(&device, &token, photo_id, &file_name);
+            if let Ok(mut g) = mailbox.lock() {
+                *g = Some(PhonePhotoDownloadResult { action, result });
+            }
+            post_window_msg(hwnd_raw, WM_APP_PHONE_PHOTO_READY);
+        })
+        .ok();
+}
+
+pub fn spawn_reply_phone_notification(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    reply_key: String,
+    reply_text: String,
+    mailbox: PhoneReplyMailbox,
+) {
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("MyNotchPhoneReply".into())
+        .spawn(move || {
+            let body = serde_json::json!({
+                "reply_key": reply_key,
+                "text": reply_text,
+            })
+            .to_string();
+            let result = match send_http_to_phone_hybrid(
+                &device,
+                &token,
+                "POST",
+                "/reply-notification",
+                "application/json",
+                "",
+                body.as_bytes(),
+            ) {
+                Ok((_, _, route)) => Ok(route.to_string()),
+                Err(e) => Err(e),
+            };
+            if let Ok(mut g) = mailbox.lock() {
+                *g = Some(PhoneReplyResult { result });
+            }
+            post_window_msg(hwnd_raw, WM_APP_PHONE_REPLY_DONE);
+        })
+        .ok();
+}
+
+pub fn send_http_to_phone_hybrid(
+    device: &PairedPhoneDevice,
+    token: &str,
+    method: &str,
+    path_and_query: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> Result<(u16, String, &'static str), String> {
+    let (mut stream, route_label, host_hdr) = connect_phone_hybrid(device)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
+    let key = derive_aes256_key_from_token(token);
+    let (wire_ct_owned, enc_hdrs, send_ct): (Option<Vec<u8>>, String, &str) =
+        if peer_aes_gcm_supported() && !body.is_empty() {
+            match aes256_gcm_encrypt(&key, body) {
+                Ok((nonce, ct)) => (
+                    Some(ct),
+                    format!("X-Nens-Enc: aes256gcm\r\nX-Nens-Nonce: {}\r\n", encode_nonce_b64(&nonce)),
+                    "application/octet-stream",
+                ),
+                Err(_) => (None, String::new(), content_type),
+            }
+        } else {
+            (None, String::new(), content_type)
+        };
+    let wire_body = wire_ct_owned.as_deref().unwrap_or(body);
+    let hdr = format!(
+        "{method} {path_and_query} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         Authorization: Bearer {token}\r\n\
+         X-Pc-Name: {}\r\n\
+         Content-Type: {send_ct}\r\n\
+         Content-Length: {}\r\n\
+         {enc_hdrs}{extra_headers}Connection: close\r\n\r\n",
+        percent_encode_component(&detect_pc_name()),
+        wire_body.len()
+    );
+    stream
+        .write_all(hdr.as_bytes())
+        .map_err(|e| format!("Send header failed ({route_label}): {e}"))?;
+    if !wire_body.is_empty() {
+        stream
+            .write_all(wire_body)
+            .map_err(|e| format!("Send body failed ({route_label}): {e}"))?;
+    }
+    let _ = stream.flush();
+    let mut raw_bytes = Vec::new();
+    let _ = stream.read_to_end(&mut raw_bytes);
+    let (hdr_txt, body_slice) = if let Some(split) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+        (String::from_utf8_lossy(&raw_bytes[..split]).into_owned(), &raw_bytes[split + 4..])
+    } else {
+        (String::from_utf8_lossy(&raw_bytes).into_owned(), &[][..])
+    };
+    let status_line = hdr_txt.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let resp_body = if let Some(resp_nonce) = parse_enc_headers_from_block(&hdr_txt) {
+        let plain = aes256_gcm_decrypt(&key, &resp_nonce, body_slice)
+            .map_err(|e| format!("Decrypt response failed ({route_label}): {e}"))?;
+        set_peer_aes_gcm_supported(true);
+        String::from_utf8_lossy(&plain).into_owned()
+    } else {
+        let txt = String::from_utf8_lossy(body_slice).into_owned();
+        if txt.contains("\"enc_supported\":true") {
+            set_peer_aes_gcm_supported(true);
+        }
+        txt
+    };
+    if !(200..300).contains(&code) {
+        return Err(format!("Phone HTTP {code} via {route_label}"));
+    }
+    Ok((code, resp_body, route_label))
+}
+
+pub(super) fn spawn_phone_continuity_action(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    continuity_mailbox: PhoneContinuityMailbox,
+    thread_name: &str,
+    method: &'static str,
+    path_and_query: String,
+    content_type: &'static str,
+    extra_headers: String,
+    body: Vec<u8>,
+    ok_title: String,
+    err_prefix: &'static str,
+) {
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let ev = match send_http_to_phone_hybrid(
+                &device,
+                &token,
+                method,
+                &path_and_query,
+                content_type,
+                &extra_headers,
+                &body,
+            ) {
+                Ok((_, _, route)) => {
+                    logger::event(&format!("[continuity] {ok_title} via {route}"));
+                    ContinuityEvent::StatusToast {
+                        title: ok_title,
+                        subtitle: format!("via {route}"),
+                        is_error: false,
+                    }
+                }
+                Err(e) => {
+                    logger::warn(&format!("[continuity] {err_prefix}: {e}"));
+                    ContinuityEvent::StatusToast {
+                        title: err_prefix.to_string(),
+                        subtitle: e,
+                        is_error: true,
+                    }
+                }
+            };
+            push_continuity_event(&continuity_mailbox, hwnd_raw, ev);
+        })
+        .ok();
+}
+
+pub fn spawn_send_clipboard_text_to_phone(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    text: String,
+    continuity_mailbox: PhoneContinuityMailbox,
+    quiet_toast: bool,
+) {
+    let payload = serde_json::json!({
+        "text": text,
+        "pc_name": detect_pc_name(),
+    })
+    .to_string()
+    .into_bytes();
+    if quiet_toast {
+        std::thread::Builder::new()
+            .name("MyNotchClipAutoSync".into())
+            .spawn(move || {
+                let _ = send_http_to_phone_hybrid(
+                    &device,
+                    &token,
+                    "POST",
+                    "/clipboard",
+                    "application/json",
+                    "",
+                    &payload,
+                );
+            })
+            .ok();
+        return;
+    }
+    let phone = device.phone_name.clone();
+    spawn_phone_continuity_action(
+        hwnd,
+        device,
+        token,
+        continuity_mailbox,
+        "MyNotchClipSend",
+        "POST",
+        "/clipboard".into(),
+        "application/json",
+        String::new(),
+        payload,
+        format!("Sent clipboard to {phone}"),
+        "Clipboard sync failed",
+    );
+}
+
+
+pub fn spawn_send_clipboard_image_to_phone(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    file_name: String,
+    bytes: Vec<u8>,
+    continuity_mailbox: PhoneContinuityMailbox,
+    quiet_toast: bool,
+) {
+    let enc_name = percent_encode_component(&file_name);
+    let path = format!("/clipboard?type=image&name={enc_name}");
+    let mime = detect_clipboard_image_mime(&bytes);
+    let extra = "X-Clipboard-Type: image\r\n".to_string();
+    if quiet_toast {
+        std::thread::Builder::new()
+            .name("MyNotchClipImgAutoSync".into())
+            .spawn(move || {
+                let _ = send_http_to_phone_hybrid(
+                    &device,
+                    &token,
+                    "POST",
+                    &path,
+                    mime,
+                    &extra,
+                    &bytes,
+                );
+            })
+            .ok();
+        return;
+    }
+    let phone = device.phone_name.clone();
+    spawn_phone_continuity_action(
+        hwnd,
+        device,
+        token,
+        continuity_mailbox,
+        "MyNotchClipImgSend",
+        "POST",
+        path,
+        mime,
+        extra,
+        bytes,
+        format!("Sent image to {phone}"),
+        "Image sync failed",
+    );
+}
+
+pub fn spawn_open_url_on_phone(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    url: String,
+    continuity_mailbox: PhoneContinuityMailbox,
+) {
+    let payload = serde_json::json!({
+        "url": url,
+        "pc_name": detect_pc_name(),
+    })
+    .to_string()
+    .into_bytes();
+    let phone = device.phone_name.clone();
+    spawn_phone_continuity_action(
+        hwnd,
+        device,
+        token,
+        continuity_mailbox,
+        "MyNotchUrlHandoff",
+        "POST",
+        "/open-url".into(),
+        "application/json",
+        String::new(),
+        payload,
+        format!("Opened link on {phone}"),
+        "Link handoff failed",
+    );
+}
+
+pub fn spawn_request_continuity_camera(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    target_ai: bool,
+    continuity_mailbox: PhoneContinuityMailbox,
+) {
+    let target = if target_ai { "ai" } else { "shelf" };
+    let payload = serde_json::json!({
+        "target": target,
+        "pc_name": detect_pc_name(),
+    })
+    .to_string()
+    .into_bytes();
+    let phone = device.phone_name.clone();
+    spawn_phone_continuity_action(
+        hwnd,
+        device,
+        token,
+        continuity_mailbox,
+        "MyNotchContCamera",
+        "POST",
+        "/continuity-camera".into(),
+        "application/json",
+        String::new(),
+        payload,
+        format!("Camera opened on {phone}"),
+        "Continuity Camera failed",
+    );
+}
+
+pub fn spawn_ring_phone(
+    hwnd: HWND,
+    device: PairedPhoneDevice,
+    token: String,
+    continuity_mailbox: PhoneContinuityMailbox,
+) {
+    let payload = serde_json::json!({
+        "pc_name": detect_pc_name(),
+    })
+    .to_string()
+    .into_bytes();
+    let phone = device.phone_name.clone();
+    spawn_phone_continuity_action(
+        hwnd,
+        device,
+        token,
+        continuity_mailbox,
+        "MyNotchRingPhone",
+        "POST",
+        "/ring".into(),
+        "application/json",
+        String::new(),
+        payload,
+        format!("Ringing {phone} (Find My Phone)"),
+        "Find My Phone failed",
+    );
+}
+
+pub fn spawn_sync_focus_dnd(
+    device: PairedPhoneDevice,
+    token: String,
+    active: bool,
+) {
+    let payload = serde_json::json!({
+        "active": active,
+        "pc_name": detect_pc_name(),
+    })
+    .to_string()
+    .into_bytes();
+    std::thread::Builder::new()
+        .name("MyNotchFocusDndSync".into())
+        .spawn(move || {
+            let _ = send_http_to_phone_hybrid(
+                &device,
+                &token,
+                "POST",
+                "/dnd",
+                "application/json",
+                "",
+                &payload,
+            );
+        })
+        .ok();
+}
+
+
+pub fn launch_bluetooth_send(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("Selected file no longer exists on disk".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("fsquirt.exe")
+            .arg("-send")
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Could not open Windows Bluetooth transfer: {e}"))?;
+        logger::event(&format!(
+            "[phone-drop] launched fsquirt.exe Bluetooth transfer for '{}'",
+            path.display()
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        return Err("Bluetooth send is only supported on Windows".into());
+    }
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+pub(super) static LAST_SHARE_TOKEN: OnceLock<Mutex<Option<(isize, i64)>>> = OnceLock::new();
+
+/// Invokes the native Windows Share dialog (`IDataTransferManagerInterop`) for the selected Shelf file.
+pub fn launch_windows_share(hwnd: HWND, path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("Selected file no longer exists on disk".into());
+    }
+    if hwnd.0.is_null() {
+        return Err("Window handle is invalid for Windows Share".into());
+    }
+
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw_str = canonical.to_string_lossy();
+    let clean_path = raw_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw_str)
+        .to_string();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Shared File")
+        .to_string();
+
+    unsafe {
+        let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+    }
+
+    if !DataTransferManager::IsSupported().unwrap_or(false) {
+        return Err("Windows Share Sheet is not supported in this session".into());
+    }
+
+    let interop: IDataTransferManagerInterop =
+        windows_core::factory::<DataTransferManager, IDataTransferManagerInterop>()
+            .map_err(|e| format!("DataTransferManager interop unavailable: {e}"))?;
+    let dtm: DataTransferManager = unsafe { interop.GetForWindow(hwnd) }
+        .map_err(|e| format!("GetForWindow failed for Share UI: {e}"))?;
+
+    let token_slot = LAST_SHARE_TOKEN.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = token_slot.lock() {
+        if let Some((prev_hwnd, prev_tok)) = guard.take() {
+            if prev_hwnd == hwnd.0 as isize {
+                let _ = dtm.RemoveDataRequested(prev_tok);
+            }
+        }
+    }
+
+    let path_for_handler = clean_path.clone();
+    let name_for_handler = file_name.clone();
+    let handler = TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(
+        move |_sender, args| {
+            let Some(args) = args.as_ref() else {
+                return Ok(());
+            };
+            let request = args.Request()?;
+            let deferral = request.GetDeferral()?;
+            let p_str = path_for_handler.clone();
+            let f_name = name_for_handler.clone();
+            std::thread::Builder::new()
+                .name("MyNotchWinShare".to_string())
+                .spawn(move || {
+                    unsafe {
+                        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+                    }
+                    let res = (|| -> windows_core::Result<()> {
+                        let storage_file =
+                            StorageFile::GetFileFromPathAsync(&HSTRING::from(p_str.as_str()))?
+                                .join()?;
+                        let item: IStorageItem = storage_file.cast()?;
+                        let iterable = IIterable::<IStorageItem>::from(vec![Some(item)]);
+
+                        let data = request.Data()?;
+                        let props = data.Properties()?;
+                        props.SetTitle(&HSTRING::from(f_name.as_str()))?;
+                        props.SetDescription(&HSTRING::from("Shared from Nens Shelf"))?;
+                        data.SetStorageItems(&iterable, true)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        logger::error(&format!(
+                            "[windows-share] failed preparing storage item: {e}"
+                        ));
+                    }
+                    let _ = deferral.Complete();
+                })
+                .ok();
+            Ok(())
+        },
+    );
+
+    let tok = dtm
+        .DataRequested(&handler)
+        .map_err(|e| format!("Registering DataRequested failed: {e}"))?;
+    if let Ok(mut guard) = token_slot.lock() {
+        *guard = Some((hwnd.0 as isize, tok));
+    }
+
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        interop
+            .ShowShareUIForWindow(hwnd)
+            .map_err(|e| format!("ShowShareUIForWindow failed: {e}"))?;
+    }
+    logger::event(&format!(
+        "[windows-share] opened Windows Share Sheet for '{}'",
+        file_name
+    ));
+    Ok(())
+}
+

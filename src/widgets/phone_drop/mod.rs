@@ -1,0 +1,911 @@
+//! Bidirectional PC <-> Android Phone File Drop (LAN Wi-Fi + Tailscale Hybrid Routing):
+//! 1) Standard ISO/IEC 18004 QR Code generator (`qrcode` crate) for One-Time Pairing & legacy fallback.
+//! 2) Persistent background authenticated HTTP/1.1 + UDP receiver (`0.0.0.0:<port>`) streaming multi-GB files
+//!    into `%USERPROFILE%\Downloads\MyNotch\Received\` with zero full-file RAM buffering.
+//! 3) Smart Hybrid Sender: probes Phone LAN IP (400ms timeout) first, automatically falling back to
+//!    Tailscale (`100.x.y.z`) when away from home or on 4G/5G.
+//! 4) Native Windows Share Sheet (`IDataTransferManagerInterop`) & Bluetooth (`fsquirt.exe`).
+
+#![allow(unused_imports, dead_code)]
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::widgets::media::MediaSessionItem;
+
+use serde::{Deserialize, Serialize};
+use windows::ApplicationModel::DataTransfer::{
+    DataRequestedEventArgs, DataTransferManager,
+};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::{IStorageItem, StorageFile};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HWND, LPARAM, NO_ERROR, WPARAM};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::WinRT::{
+    RoInitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{IDataTransferManagerInterop, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, PostMessageW, SetCursorPos, SetForegroundWindow, HWND_BROADCAST,
+    SC_MONITORPOWER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOWNORMAL, WM_SYSCOMMAND,
+};
+use windows_collections::IIterable;
+use windows_core::{Interface, HSTRING, PCWSTR};
+
+use crate::config::{PairedPhoneDevice, PhoneDropConfig};
+use crate::logger;
+
+mod client;
+mod crypto;
+mod discovery;
+mod routes_files;
+mod routes_remote;
+mod server;
+
+pub use client::{
+    connect_phone_hybrid, download_phone_photo_cached, friendly_phone_display_name,
+    launch_bluetooth_send, launch_windows_share, phone_gallery_cache_dir, send_file_to_phone_hybrid,
+    send_http_binary_to_phone_hybrid, send_http_to_phone_hybrid, spawn_download_phone_photo,
+    spawn_fetch_phone_gallery, spawn_open_url_on_phone, spawn_probe_phone_status,
+    spawn_reply_phone_notification, spawn_request_continuity_camera, spawn_ring_phone,
+    spawn_send_clipboard_image_to_phone, spawn_send_clipboard_text_to_phone,
+    spawn_send_files_to_phone, spawn_sync_focus_dnd,
+};
+pub use crypto::{
+    build_pairing_qr_payload, clipboard_fingerprint_sha256, detect_clipboard_image_mime, encode_qr,
+    looks_like_binary_clipboard_garbage, PairingQrPayload,
+};
+pub use discovery::{
+    current_cloudflare_tunnel_url, detect_lan_ip, detect_pc_name, detect_tailscale_ip,
+    launch_add_firewall_rule,
+};
+pub(crate) use discovery::{is_tailscale_ipv4, is_virtual_or_vpn_adapter_name};
+pub use routes_files::format_human_bytes;
+pub use routes_remote::{
+    extract_first_http_url, is_safe_http_url, lock_workstation, open_url_in_default_browser,
+    sleep_workstation, turn_off_monitor,
+};
+pub use server::{PhoneDropDaemon, PhoneDropServer};
+
+use client::*;
+use crypto::*;
+use discovery::*;
+use routes_files::*;
+use routes_remote::*;
+use server::*;
+
+pub const WM_APP_PHONE_DROP_FILE: u32 = 0x8000 + 52;
+pub const WM_APP_PHONE_PAIR_UPDATE: u32 = 0x8000 + 56;
+pub const WM_APP_PHONE_PROGRESS: u32 = 0x8000 + 57;
+pub const WM_APP_PHONE_CONTINUITY: u32 = 0x8000 + 61;
+pub const WM_APP_PHONE_GALLERY_READY: u32 = 0x8000 + 62;
+pub const WM_APP_PHONE_PHOTO_READY: u32 = 0x8000 + 63;
+pub const WM_APP_PHONE_REPLY_DONE: u32 = 0x8000 + 64;
+
+#[derive(Debug, Clone)]
+pub struct ReceivedPhoneFile {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub phone_name: String,
+    pub size_bytes: u64,
+    pub via_route: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteClipboardItem {
+    pub id: u64,
+    pub kind: String,
+    pub preview: String,
+    pub text: String,
+    pub pinned: bool,
+    pub timestamp_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteFocusSoundChannel {
+    pub id: String,
+    pub label: String,
+    pub active: bool,
+    pub volume_pct: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteFocusMixPreset {
+    pub name: String,
+    pub active: [bool; 9],
+    pub volumes: [f32; 9],
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteFocusSnapshot {
+    pub playing: bool,
+    pub master_volume_pct: u32,
+    pub deep_focus: bool,
+    pub timer_running: bool,
+    pub is_break: bool,
+    pub remaining_secs: u32,
+    pub total_secs: u32,
+    pub channels: Vec<RemoteFocusSoundChannel>,
+    pub mixes: Vec<RemoteFocusMixPreset>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemotePcStatusSnapshot {
+    pub pc_name: String,
+    pub track_title: String,
+    pub track_artist: String,
+    pub is_playing: bool,
+    pub has_media: bool,
+    pub volume_pct: u32,
+    pub muted: bool,
+    pub ambient_rgb: [u8; 3],
+    pub sessions: Vec<MediaSessionItem>,
+    pub tunnel_url: String,
+    pub battery_pct: u8,
+    pub battery_charging: bool,
+    pub has_battery: bool,
+    pub focus_dnd: bool,
+    #[serde(default)]
+    pub clipboard_items: Vec<RemoteClipboardItem>,
+    #[serde(default)]
+    pub focus: RemoteFocusSnapshot,
+    #[serde(default)]
+    pub album_art_bytes: Vec<u8>,
+    #[serde(default)]
+    pub album_art_mime: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ContinuityEvent {
+    ClipboardText {
+        text: String,
+        phone_name: String,
+        via_route: String,
+    },
+    ClipboardImage {
+        file_name: String,
+        bytes: Vec<u8>,
+        phone_name: String,
+        via_route: String,
+    },
+    OpenUrl {
+        url: String,
+        phone_name: String,
+        via_route: String,
+    },
+    ContinuityPhoto {
+        path: PathBuf,
+        file_name: String,
+        phone_name: String,
+        via_route: String,
+        target_ai: bool,
+    },
+    PhoneNotification {
+        phone_name: String,
+        app_name: String,
+        title: String,
+        body: String,
+        is_call: bool,
+        can_reply: bool,
+        reply_key: String,
+        via_route: String,
+    },
+    RemoteMedia {
+        action: String,
+        session_id: String,
+        seek_ms: i64,
+    },
+    RemoteVolume {
+        volume_pct: Option<u32>,
+        toggle_mute: bool,
+    },
+    RemoteLockPc,
+    RemoteSleepPc,
+    RemoteMonitorOff,
+    RemoteFocusAction(serde_json::Value),
+    RemoteWebcamFrame {
+        jpeg: Vec<u8>,
+    },
+    StatusToast {
+        title: String,
+        subtitle: String,
+        is_error: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct PhoneGalleryItem {
+    pub id: u64,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub date_sec: u64,
+    pub thumb_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PhoneGalleryFetchResult {
+    pub items: Result<Vec<PhoneGalleryItem>, String>,
+    pub permission_granted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhonePhotoAction {
+    QuickLook,
+    DownloadCopy,
+    SendToAi,
+}
+
+#[derive(Debug, Clone)]
+pub struct PhonePhotoDownloadResult {
+    pub action: PhonePhotoAction,
+    pub result: Result<PathBuf, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PhoneReplyResult {
+    pub result: Result<String, String>,
+}
+
+pub type PhoneGalleryMailbox = Arc<Mutex<Option<PhoneGalleryFetchResult>>>;
+pub type PhonePhotoMailbox = Arc<Mutex<Option<PhonePhotoDownloadResult>>>;
+pub type PhoneReplyMailbox = Arc<Mutex<Option<PhoneReplyResult>>>;
+
+pub type PhoneDropMailbox = Arc<Mutex<Vec<ReceivedPhoneFile>>>;
+pub type PhonePairMailbox = Arc<Mutex<Option<PhonePairUpdate>>>;
+pub type PhoneContinuityMailbox = Arc<Mutex<Vec<ContinuityEvent>>>;
+pub type SharedRemotePcStatus = Arc<Mutex<RemotePcStatusSnapshot>>;
+
+#[derive(Debug, Clone)]
+pub struct PhonePairUpdate {
+    pub device: PairedPhoneDevice,
+    pub battery_pct: Option<u8>,
+    pub charging: Option<bool>,
+    pub plugged_usb: Option<bool>,
+    pub via_route: PhoneConnectionRoute,
+    pub is_new_pair: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneConnectionRoute {
+    Unpaired,
+    Offline,
+    LocalWifi,
+    Tailscale,
+}
+
+impl PhoneConnectionRoute {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unpaired => "Not Paired",
+            Self::Offline => "Offline",
+            Self::LocalWifi => "Connected · Local Wi-Fi",
+            Self::Tailscale => "Connected · Remote (Tailscale)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PhoneTransferProgress {
+    pub active: bool,
+    pub finished: bool,
+    pub success: bool,
+    pub sending: bool,
+    pub file_name: String,
+    pub phone_name: String,
+    pub file_idx: usize,
+    pub total_files: usize,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub via_route: String,
+    pub error: Option<String>,
+    pub updated_tick_ms: u64,
+}
+
+impl PhoneTransferProgress {
+    pub fn pct(&self) -> u32 {
+        if self.total_bytes == 0 {
+            if self.finished && self.success {
+                100
+            } else {
+                0
+            }
+        } else {
+            ((self.bytes_done as f64 / self.total_bytes as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32
+        }
+    }
+
+    pub fn pill_text(&self) -> String {
+        if self.active {
+            let verb = if self.sending { "Sending to Phone" } else { "Receiving from Phone" };
+            if self.total_files > 1 {
+                format!("{verb} ({}/{}) · {}%", self.file_idx + 1, self.total_files, self.pct())
+            } else {
+                format!("{verb} · {}%", self.pct())
+            }
+        } else if self.finished && self.success {
+            let target = if self.phone_name.trim().is_empty() {
+                "Phone"
+            } else {
+                self.phone_name.trim()
+            };
+            if self.sending {
+                if self.total_files > 1 {
+                    format!("Sent {} files to {target} ✓", self.total_files)
+                } else {
+                    format!("Sent to {target} ✓")
+                }
+            } else {
+                format!("Received from {target}: {}", self.file_name)
+            }
+        } else if let Some(ref e) = self.error {
+            format!("Phone Drop failed: {e}")
+        } else {
+            "Phone Drop".into()
+        }
+    }
+}
+
+pub type PhoneProgressState = Arc<Mutex<PhoneTransferProgress>>;
+
+
+#[derive(Debug, Clone)]
+pub struct PhoneDaemonRuntime {
+    pub pair_token: String,
+    pub receive_dir: PathBuf,
+    pub paired_device: Option<PairedPhoneDevice>,
+    pub listen_port: u16,
+}
+
+
+// =================================================================================================
+// Utilities
+// =================================================================================================
+
+fn post_window_msg(hwnd_raw: usize, msg: u32) {
+    if hwnd_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd_raw as _)), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn update_progress(progress: &PhoneProgressState, hwnd_raw: usize, val: PhoneTransferProgress) {
+    if let Ok(mut g) = progress.lock() {
+        *g = val;
+    }
+    post_window_msg(hwnd_raw, WM_APP_PHONE_PROGRESS);
+}
+
+fn now_tick_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_qr_matrix_with_valid_finders_for_lan_url() {
+        let m = encode_qr("http://192.168.1.42:54321/d/A7K9M2P4").expect("QR encoding failed");
+        let n = m.len();
+        assert_eq!(n, 29);
+        assert_eq!(m[0].len(), n);
+        assert!(m[0][0] && m[3][3] && m[6][6] && !m[1][1]);
+        assert!(m[0][n - 1] && m[3][n - 4] && !m[1][n - 2]);
+        assert!(m[n - 1][0] && m[n - 4][3] && !m[n - 2][1]);
+
+        let cfg = PhoneDropConfig {
+            pair_token: crate::config::generate_pairing_token_256(),
+            listen_port: 47821,
+            receive_dir: String::new(),
+            paired_device: None,
+            ..Default::default()
+        };
+        let (pair_json, pair_qr) = build_pairing_qr_payload(&cfg);
+        assert!(pair_json.contains("\"token\""));
+        assert!(pair_json.contains("47821"));
+        assert!(pair_qr.is_some());
+    }
+
+    #[test]
+    fn filters_virtual_vpn_and_prefers_real_wifi_lan_ip() {
+        assert!(is_virtual_or_vpn_adapter_name("vEthernet (WSL (Hyper-V firewall))"));
+        assert!(is_virtual_or_vpn_adapter_name("VMware Virtual Ethernet Adapter for VMnet8"));
+        assert!(is_virtual_or_vpn_adapter_name("Tailscale Tunnel"));
+        assert!(is_virtual_or_vpn_adapter_name("WireGuard Tunnel"));
+        assert!(!is_virtual_or_vpn_adapter_name("Wi-Fi"));
+        assert!(!is_virtual_or_vpn_adapter_name("Ethernet"));
+
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(169, 254, 10, 4)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(100, 100, 12, 3)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 94, 172, 96)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 100, 97, 4)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 1, 25)));
+
+        let wifi_score = score_lan_candidate(Ipv4Addr::new(192, 168, 1, 25), 71, "Wi-Fi", true);
+        let eth_score = score_lan_candidate(Ipv4Addr::new(172, 24, 0, 1), 6, "Ethernet", false);
+        assert!(wifi_score > eth_score);
+    }
+
+    #[test]
+    fn bidirectional_authenticated_transfer_and_lan_to_tailscale_fallback() {
+        let token = crate::config::generate_pairing_token_256();
+        let recv_dir = std::env::temp_dir().join(format!("mynotch_pd_recv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&recv_dir);
+        fs::create_dir_all(&recv_dir).unwrap();
+
+        // Bind daemon on an ephemeral OS port (passing port >= 1024)
+        let probe_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let cfg = PhoneDropConfig {
+            pair_token: token.clone(),
+            listen_port: port,
+            receive_dir: recv_dir.to_string_lossy().into_owned(),
+            paired_device: None,
+            ..Default::default()
+        };
+        let mb: PhoneDropMailbox = Arc::new(Mutex::new(Vec::new()));
+        let pm: PhonePairMailbox = Arc::new(Mutex::new(None));
+        let pg: PhoneProgressState = Arc::new(Mutex::new(PhoneTransferProgress::default()));
+        let cm: PhoneContinuityMailbox = Arc::new(Mutex::new(Vec::new()));
+        let rs: SharedRemotePcStatus = Arc::new(Mutex::new(RemotePcStatusSnapshot::default()));
+
+        let mut daemon = PhoneDropDaemon::start(
+            HWND(std::ptr::null_mut()),
+            &cfg,
+            mb.clone(),
+            pm.clone(),
+            pg.clone(),
+            cm.clone(),
+            rs.clone(),
+        )
+        .expect("start daemon");
+
+        // 1. Reject unauthenticated request
+        let mut bad = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        write!(bad, "POST /upload?name=evil.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrongtoken\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let mut bad_resp = String::new();
+        let _ = bad.read_to_string(&mut bad_resp);
+        assert!(bad_resp.contains("401"), "expected 401, got: {bad_resp:?}");
+
+        // 2. Phone -> PC pairing + streaming 16MB upload test (low RAM streaming!)
+        let mut pair_req = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let pair_body = format!(
+            r#"{{"token":"{token}","phone_name":"Demo Phone","lan_ip":"127.0.0.1","tailscale_ip":"100.64.0.2","port":{port},"battery_pct":84}}"#
+        );
+        write!(
+            pair_req,
+            "POST /pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pair_body}",
+            pair_body.len()
+        )
+        .unwrap();
+        let mut pair_resp = String::new();
+        pair_req.read_to_string(&mut pair_resp).unwrap();
+        assert!(pair_resp.contains("200 OK"));
+        let upd = pm.lock().unwrap().take().expect("pair update queued");
+        assert_eq!(upd.device.phone_name, "Demo Phone");
+        assert_eq!(upd.battery_pct, Some(84));
+
+        // Simulate PC -> Phone with dead/unreachable LAN IP so it MUST fall back to tailscale_ip (`127.0.0.1` stand-in)
+        let big_src = recv_dir.join("big_video_test.bin");
+        let payload_len = 8 * 1024 * 1024usize;
+        {
+            let mut f = File::create(&big_src).unwrap();
+            let block = vec![0xA5u8; 65_536];
+            for _ in 0..(payload_len / block.len()) {
+                f.write_all(&block).unwrap();
+            }
+        }
+        let simulated_phone = PairedPhoneDevice {
+            phone_name: "Demo Phone".into(),
+            // TEST-NET-2 non-routable blackhole port on localhost-unreachable address? Use unused localhost port for instant ECONNREFUSED fallback!
+            phone_lan_ip: "127.0.0.1".into(),
+            phone_tailscale_ip: "127.0.0.1".into(),
+            phone_port: port,
+            paired_at_epoch: 1,
+        };
+        // First test direct hybrid upload into our daemon receiver
+        let mut seen_progress = 0u64;
+        let (sent_bytes, route_used) = send_file_to_phone_hybrid(
+            &simulated_phone,
+            &token,
+            &big_src,
+            |done, _tot, _r| seen_progress = done,
+        )
+        .expect("hybrid send succeeded");
+        assert_eq!(sent_bytes as usize, payload_len);
+        assert_eq!(seen_progress as usize, payload_len);
+        assert_eq!(route_used, "Local Wi-Fi");
+
+        // Now test LAN -> Tailscale automatic fallback: bind a Tailscale-route receiver on loopback port2 while LAN points to an unbound port
+        let free_probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = free_probe.local_addr().unwrap().port();
+        drop(free_probe);
+        // Set phone_port = closed_port? Wait: both share phone_port in prod; simulate dead LAN IP ("192.0.2.99") -> Tailscale ("127.0.0.1")!
+        let fallback_phone = PairedPhoneDevice {
+            phone_name: "Demo Phone".into(),
+            phone_lan_ip: format!("192.0.2.{}", (closed_port % 250).max(1)),
+            phone_tailscale_ip: "127.0.0.1".into(),
+            phone_port: port,
+            paired_at_epoch: 1,
+        };
+        let (fb_bytes, fb_route) = send_file_to_phone_hybrid(
+            &fallback_phone,
+            &token,
+            &big_src,
+            |_, _, _| {},
+        )
+        .expect("Tailscale fallback send succeeded");
+        assert_eq!(fb_bytes as usize, payload_len);
+        assert_eq!(fb_route, "Tailscale");
+
+        let received = mb.lock().unwrap();
+        assert_eq!(received.len(), 2);
+        assert!(received[0].path.exists());
+        assert_eq!(fs::metadata(&received[0].path).unwrap().len() as usize, payload_len);
+        assert!(received[1].path.exists());
+        assert_ne!(received[0].path, received[1].path); // auto-suffixed without clobbering!
+        drop(received);
+
+        daemon.stop_now();
+        let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn phone_drop_http_serves_page_and_file_download() {
+        let tmp = std::env::temp_dir().join("mynotch_phone_drop_test.txt");
+        fs::write(&tmp, b"Hello Phone Drop!").unwrap();
+        let mb: PhoneDropMailbox = Arc::new(Mutex::new(Vec::new()));
+        let mut srv = PhoneDropServer::start(HWND(std::ptr::null_mut()), tmp.clone(), mb.clone())
+            .expect("PhoneDropServer failed");
+        assert_eq!(srv.file_path, tmp);
+
+        let without_scheme = srv.url.trim_start_matches("http://");
+        let (addr, path) = without_scheme.split_once('/').unwrap();
+        let path_part = path.to_string();
+        let req_addr = if addr.starts_with("127.") {
+            addr.to_string()
+        } else {
+            let port = addr.split(':').nth(1).unwrap();
+            format!("127.0.0.1:{port}")
+        };
+
+        let mut stream = TcpStream::connect(&req_addr).expect("TCP connect failed");
+        write!(stream, "GET /{path_part} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("200 OK"));
+        assert!(resp.contains("mynotch_phone_drop_test.txt"));
+
+        let tok = path_part.trim_start_matches("d/");
+        let mut dl = TcpStream::connect(&req_addr).expect("TCP dl connect failed");
+        write!(dl, "GET /file/{tok} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut dl_resp = String::new();
+        dl.read_to_string(&mut dl_resp).unwrap();
+        assert!(dl_resp.contains("Hello Phone Drop!"));
+
+        let payload = b"UploadedFromPhone123";
+        let mut up = TcpStream::connect(&req_addr).expect("TCP up connect failed");
+        write!(
+            up,
+            "POST /raw/{tok}?name=test_phone_upload.txt HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        up.write_all(payload).unwrap();
+        let mut up_resp = String::new();
+        up.read_to_string(&mut up_resp).unwrap();
+        assert!(up_resp.contains("200 OK"));
+        let uploaded = mb.lock().unwrap().pop().expect("Uploaded path in mailbox");
+        assert_eq!(fs::read(&uploaded.path).unwrap(), payload);
+        let _ = fs::remove_file(&uploaded.path);
+
+        srv.stop_now();
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn continuity_endpoints_clipboard_url_camera_notif_and_remote_work_over_hybrid() {
+        let token = crate::config::generate_pairing_token_256();
+        let recv_dir = std::env::temp_dir().join(format!("mynotch_cont_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&recv_dir);
+        fs::create_dir_all(&recv_dir).unwrap();
+
+        let probe_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let cfg = PhoneDropConfig {
+            pair_token: token.clone(),
+            listen_port: port,
+            receive_dir: recv_dir.to_string_lossy().into_owned(),
+            paired_device: None,
+            ..Default::default()
+        };
+        let mb: PhoneDropMailbox = Arc::new(Mutex::new(Vec::new()));
+        let pm: PhonePairMailbox = Arc::new(Mutex::new(None));
+        let pg: PhoneProgressState = Arc::new(Mutex::new(PhoneTransferProgress::default()));
+        let cm: PhoneContinuityMailbox = Arc::new(Mutex::new(Vec::new()));
+        let rs: SharedRemotePcStatus = Arc::new(Mutex::new(RemotePcStatusSnapshot {
+            pc_name: "DESKTOP-TEST".into(),
+            track_title: "Midnight City".into(),
+            track_artist: "M83".into(),
+            is_playing: true,
+            has_media: true,
+            volume_pct: 64,
+            muted: false,
+            ambient_rgb: [99, 102, 241],
+            ..Default::default()
+        }));
+
+        let mut daemon = PhoneDropDaemon::start(
+            HWND(std::ptr::null_mut()),
+            &cfg,
+            mb,
+            pm.clone(),
+            pg,
+            cm.clone(),
+            rs,
+        )
+        .expect("start continuity daemon");
+
+        let dev = PairedPhoneDevice {
+            phone_name: "Demo Phone".into(),
+            phone_lan_ip: "127.0.0.1".into(),
+            phone_tailscale_ip: "127.0.0.1".into(),
+            phone_port: port,
+            paired_at_epoch: 1,
+        };
+
+        // 1. Clipboard text + image
+        let (st, _, _) = send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "POST",
+            "/clipboard",
+            "application/json",
+            "",
+            br#"{"text":"Hello Continuity","phone_name":"Demo Phone"}"#,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        let (st_img, _, _) = send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "POST",
+            "/clipboard?type=image&name=clip.png",
+            "image/png",
+            "",
+            b"\x89PNGFAKECLIP",
+        )
+        .unwrap();
+        assert_eq!(st_img, 200);
+
+        // 2. Open URL
+        let (st_url, _, _) = send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "POST",
+            "/open-url",
+            "application/json",
+            "",
+            br#"{"url":"https://github.com","phone_name":"Demo Phone"}"#,
+        )
+        .unwrap();
+        assert_eq!(st_url, 200);
+        assert!(send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "POST",
+            "/open-url",
+            "application/json",
+            "",
+            br#"{"url":"file:///C:/evil.exe"}"#,
+        )
+        .is_err());
+
+        // 3. Phone Notification & Call
+        let (st_notif, _, _) = send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "POST",
+            "/phone-notification",
+            "application/json",
+            "",
+            br#"{"phone_name":"Demo Phone","app_name":"WhatsApp","title":"Contact","body":"On my way","is_call":false}"#,
+        )
+        .unwrap();
+        assert_eq!(st_notif, 200);
+
+        // 4. Continuity Camera callback -> AI target
+        let (st_cam, _, _) = send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "POST",
+            "/upload?name=photo.jpg&continuity_target=ai",
+            "application/octet-stream",
+            "",
+            b"\xFF\xD8\xFFFAKEJPEG",
+        )
+        .unwrap();
+        assert_eq!(st_cam, 200);
+
+        // 5. Remote PC Status & Actions + Keep-Alive Trackpad
+        let (st_rem, rem_json, _) = send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "GET",
+            "/remote/status",
+            "application/json",
+            "",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(st_rem, 200);
+        assert!(rem_json.contains("Midnight City"));
+        assert!(rem_json.contains("64"));
+
+        let (st_act, _, _) = send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "POST",
+            "/remote/action",
+            "application/json",
+            "",
+            br#"{"action":"volume","volume":82}"#,
+        )
+        .unwrap();
+        assert_eq!(st_act, 200);
+
+        let (st_lock, _, _) = send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "POST",
+            "/remote/action",
+            "application/json",
+            "",
+            br#"{"action":"lock"}"#,
+        )
+        .unwrap();
+        assert_eq!(st_lock, 200);
+
+        let (st_inp, _, _) = send_http_to_phone_hybrid(
+            &dev,
+            &token,
+            "POST",
+            "/remote/input",
+            "application/json",
+            "",
+            br#"{"type":"move","dx":0,"dy":0}"#,
+        )
+        .unwrap();
+        assert_eq!(st_inp, 200);
+
+        let events = cm.lock().unwrap();
+        assert_eq!(events.len(), 7);
+        assert!(matches!(&events[0], ContinuityEvent::ClipboardText { text, .. } if text == "Hello Continuity"));
+        assert!(matches!(&events[1], ContinuityEvent::ClipboardImage { bytes, .. } if bytes == b"\x89PNGFAKECLIP"));
+        assert!(matches!(&events[2], ContinuityEvent::OpenUrl { url, .. } if url == "https://github.com"));
+        assert!(matches!(&events[3], ContinuityEvent::PhoneNotification { app_name, .. } if app_name == "WhatsApp"));
+        assert!(matches!(&events[4], ContinuityEvent::ContinuityPhoto { target_ai: true, .. }));
+        assert!(matches!(&events[5], ContinuityEvent::RemoteVolume { .. }));
+        assert!(matches!(&events[6], ContinuityEvent::RemoteLockPc));
+        drop(events);
+
+        daemon.stop_now();
+        let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn binary_clipboard_guard_and_sha256_fingerprint_work() {
+        assert!(looks_like_binary_clipboard_garbage("\u{FFFD}PNG\r\n\x1a\n"));
+        assert!(looks_like_binary_clipboard_garbage("PNG\u{0000}IHDR"));
+        assert!(!looks_like_binary_clipboard_garbage("Hello World — مرحبا https://example.com"));
+        let abc = clipboard_fingerprint_sha256(b"abc");
+        assert_eq!(abc[0], 0xba);
+        assert_eq!(abc[1], 0x78);
+        assert_eq!(abc[31], 0xad);
+    }
+
+    #[test]
+    fn direct_touch_monitor_normalization_varies_across_coordinates_and_monitors() {
+        let mons = crate::widgets::screen_stream::enumerate_monitors();
+        assert!(!mons.is_empty());
+        let (px0_a, py0_a, ax0_a, ay0_a) = map_monitor_norm_to_virtual(0, 0.20, 0.25).unwrap();
+        let (px0_b, py0_b, ax0_b, ay0_b) = map_monitor_norm_to_virtual(0, 0.80, 0.75).unwrap();
+        assert_ne!(px0_a, px0_b);
+        assert_ne!(py0_a, py0_b);
+        assert_ne!(ax0_a, ax0_b);
+        assert_ne!(ay0_a, ay0_b);
+        let m0 = &mons[0];
+        assert!((px0_a - (m0.x + ((0.20 * (m0.width - 1) as f64).round() as i32))).abs() <= 1);
+        assert!((py0_b - (m0.y + ((0.75 * (m0.height - 1) as f64).round() as i32))).abs() <= 1);
+        if mons.len() > 1 {
+            let (px1, py1, ax1, ay1) = map_monitor_norm_to_virtual(1, 0.25, 0.50).unwrap();
+            assert_ne!((px1, py1), (px0_a, py0_a));
+            assert_ne!((ax1, ay1), (ax0_a, ay0_a));
+        }
+    }
+
+    #[test]
+    fn sandboxed_pc_file_browser_rejects_traversal_and_invalid_roots() {
+        assert!(resolve_sandboxed_pc_path("system32", "").is_err());
+        assert!(resolve_sandboxed_pc_path("downloads", "../AppData").is_err());
+        assert!(resolve_sandboxed_pc_path("desktop", "..\\Windows\\System32").is_err());
+        assert!(resolve_sandboxed_pc_path("downloads", "C:\\Windows").is_err());
+        assert!(resolve_sandboxed_pc_path("downloads", "/etc/passwd").is_err());
+        assert!(resolve_sandboxed_pc_path("downloads", "foo\0bar").is_err());
+
+        let base = std::env::temp_dir().join("mynotch_sandbox_browser_test");
+        let sub = base.join("docs");
+        let _ = fs::create_dir_all(&sub);
+        let sample = sub.join("hello.txt");
+        let _ = fs::write(&sample, b"nens");
+        assert!(resolve_sandboxed_in_dir(&base, "").is_ok());
+        assert!(resolve_sandboxed_in_dir(&base, "docs/hello.txt").is_ok());
+        assert!(resolve_sandboxed_in_dir(&base, "../other").is_err());
+        assert!(resolve_sandboxed_in_dir(&base, "docs/../../Windows").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_keyboard_unicode_and_shortcut_combos_parse_cleanly() {
+        assert_eq!(parse_virtual_key("esc"), Some(VK_ESCAPE));
+        assert_eq!(parse_virtual_key("escape"), Some(VK_ESCAPE));
+        assert_eq!(parse_virtual_key("Tab"), Some(VK_TAB));
+        assert_eq!(parse_virtual_key("enter"), Some(VK_RETURN));
+        assert_eq!(parse_virtual_key("backspace"), Some(VK_BACK));
+        assert_eq!(parse_virtual_key("win"), Some(VK_LWIN));
+        assert_eq!(parse_virtual_key("up"), Some(VK_UP));
+        assert_eq!(parse_virtual_key("c"), Some(VIRTUAL_KEY(b'C' as u16)));
+
+        let (mods, key) = parse_key_combo("alt+tab").expect("alt+tab");
+        assert_eq!(mods, vec![VK_MENU]);
+        assert_eq!(key, VK_TAB);
+
+        let (mods2, key2) = parse_key_combo("Ctrl+Shift+Z").expect("ctrl+shift+z");
+        assert_eq!(mods2, vec![VK_CONTROL, VK_SHIFT]);
+        assert_eq!(key2, VIRTUAL_KEY(b'Z' as u16));
+
+        // Mixed English + Arabic + surrogate emoji UTF-16 encoding
+        let units = encode_unicode_units("Hi مرحبا 😊\n");
+        let decoded = String::from_utf16(&units).expect("valid utf16");
+        assert_eq!(decoded, "Hi مرحبا 😊\r");
+    }
+}

@@ -1,0 +1,923 @@
+#![allow(unused_imports, dead_code)]
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::widgets::media::MediaSessionItem;
+
+use serde::{Deserialize, Serialize};
+use windows::ApplicationModel::DataTransfer::{
+    DataRequestedEventArgs, DataTransferManager,
+};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::{IStorageItem, StorageFile};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HWND, LPARAM, NO_ERROR, WPARAM};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::WinRT::{
+    RoInitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{IDataTransferManagerInterop, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, PostMessageW, SetCursorPos, SetForegroundWindow, HWND_BROADCAST,
+    SC_MONITORPOWER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOWNORMAL, WM_SYSCOMMAND,
+};
+use windows_collections::IIterable;
+use windows_core::{Interface, HSTRING, PCWSTR};
+
+use crate::config::{PairedPhoneDevice, PhoneDropConfig};
+use crate::logger;
+
+use super::*;
+
+pub(super) fn dispatch_remote_trackpad_input(v: &serde_json::Value) {
+    let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    match kind {
+        "move" => {
+            let dx = v.get("dx").and_then(|x| x.as_i64()).unwrap_or(0).clamp(-400, 400) as i32;
+            let dy = v.get("dy").and_then(|x| x.as_i64()).unwrap_or(0).clamp(-400, 400) as i32;
+            if dx != 0 || dy != 0 {
+                send_mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE);
+            }
+        }
+        "click" => {
+            let btn = v.get("button").and_then(|x| x.as_str()).unwrap_or("left");
+            match btn {
+                "right" => {
+                    send_mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTDOWN);
+                    send_mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP);
+                }
+                "double" => {
+                    send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
+                    send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP);
+                    send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
+                    send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP);
+                }
+                _ => {
+                    send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
+                    send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP);
+                }
+            }
+        }
+        "mouse_down" => {
+            let btn = v.get("button").and_then(|x| x.as_str()).unwrap_or("left");
+            let flag = if btn == "right" {
+                MOUSEEVENTF_RIGHTDOWN
+            } else {
+                MOUSEEVENTF_LEFTDOWN
+            };
+            send_mouse_input(0, 0, 0, flag);
+        }
+        "mouse_up" => {
+            let btn = v.get("button").and_then(|x| x.as_str()).unwrap_or("left");
+            let flag = if btn == "right" {
+                MOUSEEVENTF_RIGHTUP
+            } else {
+                MOUSEEVENTF_LEFTUP
+            };
+            send_mouse_input(0, 0, 0, flag);
+        }
+        "abs_move" | "abs_down" | "abs_up" | "abs_click" => {
+            let mon_idx = v.get("monitor").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            let nx = v
+                .get("nx")
+                .or_else(|| v.get("x"))
+                .or_else(|| v.get("u"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.5)
+                .clamp(0.0, 1.0);
+            let ny = v
+                .get("ny")
+                .or_else(|| v.get("y"))
+                .or_else(|| v.get("v"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.5)
+                .clamp(0.0, 1.0);
+            if let Some((px, py, ax, ay)) = map_monitor_norm_to_virtual(mon_idx, nx, ny) {
+                unsafe {
+                    let _ = SetCursorPos(px, py);
+                }
+                send_mouse_input(
+                    ax,
+                    ay,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                );
+                let btn = v.get("button").and_then(|x| x.as_str()).unwrap_or("left");
+                match kind {
+                    "abs_down" => {
+                        let f = if btn == "right" { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_LEFTDOWN };
+                        send_mouse_input(0, 0, 0, f);
+                    }
+                    "abs_up" => {
+                        let f = if btn == "right" { MOUSEEVENTF_RIGHTUP } else { MOUSEEVENTF_LEFTUP };
+                        send_mouse_input(0, 0, 0, f);
+                    }
+                    "abs_click" => {
+                        let (df, uf) = if btn == "right" {
+                            (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+                        } else {
+                            (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+                        };
+                        send_mouse_input(0, 0, 0, df);
+                        send_mouse_input(0, 0, 0, uf);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "scroll" => {
+            let dy = v.get("dy").and_then(|x| x.as_i64()).unwrap_or(0).clamp(-1200, 1200) as i32;
+            if dy != 0 {
+                send_mouse_input(0, 0, dy as u32, MOUSEEVENTF_WHEEL);
+            }
+        }
+        "text" => {
+            if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+                send_unicode_text(txt);
+            }
+        }
+        "combo" => {
+            let c = v.get("combo").and_then(|x| x.as_str()).unwrap_or("");
+            if let Some((mods, key)) = parse_key_combo(c) {
+                send_vk_combo(&mods, key);
+            }
+        }
+        "key" => {
+            let k = v.get("key").and_then(|x| x.as_str()).unwrap_or("");
+            if k.contains('+') {
+                if let Some((mods, key)) = parse_key_combo(k) {
+                    send_vk_combo(&mods, key);
+                }
+            } else if let Some(code) = parse_virtual_key(k) {
+                send_vk_tap(code);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn parse_virtual_key(name: &str) -> Option<VIRTUAL_KEY> {
+    let low = name.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "left" => Some(VK_LEFT),
+        "right" => Some(VK_RIGHT),
+        "up" => Some(VK_UP),
+        "down" => Some(VK_DOWN),
+        "space" => Some(VK_SPACE),
+        "esc" | "escape" => Some(VK_ESCAPE),
+        "tab" => Some(VK_TAB),
+        "enter" | "return" => Some(VK_RETURN),
+        "backspace" | "back" => Some(VK_BACK),
+        "delete" | "del" => Some(VK_DELETE),
+        "home" => Some(VK_HOME),
+        "end" => Some(VK_END),
+        "pageup" | "pgup" | "prior" => Some(VK_PRIOR),
+        "pagedown" | "pgdn" | "next" => Some(VK_NEXT),
+        "win" | "meta" | "super" | "lwin" => Some(VK_LWIN),
+        "ctrl" | "control" => Some(VK_CONTROL),
+        "alt" | "menu" => Some(VK_MENU),
+        "shift" => Some(VK_SHIFT),
+        "f1" => Some(VIRTUAL_KEY(0x70)),
+        "f2" => Some(VIRTUAL_KEY(0x71)),
+        "f3" => Some(VIRTUAL_KEY(0x72)),
+        "f4" => Some(VIRTUAL_KEY(0x73)),
+        "f5" => Some(VK_F5),
+        "f6" => Some(VIRTUAL_KEY(0x75)),
+        "f7" => Some(VIRTUAL_KEY(0x76)),
+        "f8" => Some(VIRTUAL_KEY(0x77)),
+        "f9" => Some(VIRTUAL_KEY(0x78)),
+        "f10" => Some(VIRTUAL_KEY(0x79)),
+        "f11" => Some(VIRTUAL_KEY(0x7A)),
+        "f12" => Some(VIRTUAL_KEY(0x7B)),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_alphanumeric() {
+                Some(VIRTUAL_KEY(b.to_ascii_uppercase() as u16))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn parse_key_combo(combo: &str) -> Option<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
+    let parts: Vec<&str> = combo
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let key = parse_virtual_key(parts.last()?)?;
+    let mut mods = Vec::with_capacity(parts.len().saturating_sub(1));
+    for &m in &parts[..parts.len() - 1] {
+        let mv = parse_virtual_key(m)?;
+        mods.push(mv);
+    }
+    Some((mods, key))
+}
+
+pub(super) fn encode_unicode_units(text: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+    for ch in text.chars().take(4096) {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            out.push('\r' as u16);
+        } else {
+            let mut buf = [0u16; 2];
+            out.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    out
+}
+
+pub(super) fn send_unicode_text(text: &str) {
+    let units = encode_unicode_units(text);
+    if units.is_empty() {
+        return;
+    }
+    let mut inputs = Vec::with_capacity(units.len() * 2);
+    for u in units {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: u,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: u,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+pub(super) fn send_vk_combo(mods: &[VIRTUAL_KEY], key: VIRTUAL_KEY) {
+    let mut inputs = Vec::with_capacity((mods.len() + 1) * 2);
+    for &vk in mods {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: 0,
+                dwFlags: KEYBD_EVENT_FLAGS(0),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: 0,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+    for &vk in mods.iter().rev() {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+pub(super) fn map_monitor_norm_to_virtual(monitor_idx: usize, nx: f64, ny: f64) -> Option<(i32, i32, i32, i32)> {
+    let mons = crate::widgets::screen_stream::enumerate_monitors();
+    let mon = mons.get(monitor_idx).or_else(|| mons.first())?;
+    let px = mon.x as f64 + nx.clamp(0.0, 1.0) * (mon.width.max(1) - 1) as f64;
+    let py = mon.y as f64 + ny.clamp(0.0, 1.0) * (mon.height.max(1) - 1) as f64;
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f64;
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f64;
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as f64;
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as f64;
+        let ax = (((px - vx) * 65535.0) / (vw - 1.0).max(1.0))
+            .round()
+            .clamp(0.0, 65535.0) as i32;
+        let ay = (((py - vy) * 65535.0) / (vh - 1.0).max(1.0))
+            .round()
+            .clamp(0.0, 65535.0) as i32;
+        Some((px.round() as i32, py.round() as i32, ax, ay))
+    }
+}
+
+pub(super) fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) {
+    let inp = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+pub(super) fn send_vk_tap(vk: VIRTUAL_KEY) {
+    let down = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: KEYBD_EVENT_FLAGS(0),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let up = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+
+pub fn is_safe_http_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty() || u.len() > 2048 {
+        return false;
+    }
+    let low = u.to_ascii_lowercase();
+    if !(low.starts_with("http://") || low.starts_with("https://")) {
+        return false;
+    }
+    !u.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '<' || c == '>')
+}
+
+pub fn extract_first_http_url(text: &str) -> Option<String> {
+    for tok in text.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'));
+        if is_safe_http_url(cleaned) {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+pub fn open_url_in_default_browser(url: &str) -> Result<(), String> {
+    if !is_safe_http_url(url) {
+        return Err("Rejected non-HTTP(S) URL".into());
+    }
+    #[cfg(windows)]
+    {
+        let op = HSTRING::from("open");
+        let file = HSTRING::from(url.trim());
+        let rc = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc.0 as isize) <= 32 {
+            return Err("Failed opening URL in default browser".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Ok(())
+    }
+}
+
+pub fn lock_workstation() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        LockWorkStation().is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+pub fn sleep_workstation() -> bool {
+    unsafe { SetSuspendState(false, false, false) }
+}
+
+pub fn turn_off_monitor() {
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND_BROADCAST),
+            WM_SYSCOMMAND,
+            WPARAM(SC_MONITORPOWER as usize),
+            LPARAM(2),
+        );
+    }
+}
+
+// =================================================================================================
+// Sandboxed PC File Thumbnails (WIC Image Downscale + Windows Shell Thumbnail Fallback, LRU Cache)
+// =================================================================================================
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct ThumbCacheKey {
+    path: PathBuf,
+    modified_sec: u64,
+    size: u64,
+    max_dim: u32,
+}
+
+static FILE_THUMB_CACHE: OnceLock<Mutex<Vec<(ThumbCacheKey, Vec<u8>)>>> = OnceLock::new();
+
+pub(super) fn extract_file_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
+    let dim = max_dim.clamp(64, 512);
+    let meta = fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
+    let modified_sec = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = ThumbCacheKey {
+        path: path.to_path_buf(),
+        modified_sec,
+        size: meta.len(),
+        max_dim: dim,
+    };
+
+    let cache = FILE_THUMB_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some((_, bytes)) = g.iter().find(|(k, _)| k == &key) {
+            return Ok(bytes.clone());
+        }
+    }
+
+    let bytes = unsafe {
+        let hr = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+        let did_com = hr.is_ok();
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { windows::Win32::System::Com::CoUninitialize() };
+                }
+            }
+        }
+        let _cg = ComGuard(did_com);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ico" | "tif" | "tiff"
+        ) {
+            extract_wic_thumbnail_jpeg(path, dim)
+                .or_else(|_| extract_shell_thumbnail_jpeg(path, dim))?
+        } else {
+            extract_shell_thumbnail_jpeg(path, dim)?
+        }
+    };
+
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 128 {
+            g.remove(0);
+        }
+        g.push((key, bytes.clone()));
+    }
+    Ok(bytes)
+}
+
+unsafe fn wic_encode_jpeg(
+    wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    w: u32,
+    h: u32,
+    stride: u32,
+    bgr24: &[u8],
+) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::Graphics::Imaging::{
+        GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, WICBitmapEncoderNoCache,
+    };
+    use windows::Win32::System::Com::IStream;
+    use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    let stream: IStream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(|e| e.to_string())?;
+    let encoder = wic
+        .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+        .map_err(|e| e.to_string())?;
+    encoder
+        .Initialize(&stream, WICBitmapEncoderNoCache)
+        .map_err(|e| e.to_string())?;
+    let mut frame = None;
+    let mut bag = None;
+    encoder
+        .CreateNewFrame(&mut frame, &mut bag)
+        .map_err(|e| e.to_string())?;
+    let frame = frame.ok_or_else(|| "WIC CreateNewFrame null".to_string())?;
+    frame.Initialize(bag.as_ref()).map_err(|e| e.to_string())?;
+    frame.SetSize(w, h).map_err(|e| e.to_string())?;
+    let mut pf = GUID_WICPixelFormat24bppBGR;
+    frame.SetPixelFormat(&mut pf).map_err(|e| e.to_string())?;
+    frame
+        .WritePixels(h, stride, bgr24)
+        .map_err(|e| format!("WritePixels failed: {e}"))?;
+    frame.Commit().map_err(|e| e.to_string())?;
+    encoder.Commit().map_err(|e| e.to_string())?;
+
+    let hglobal = GetHGlobalFromStream(&stream).map_err(|e| e.to_string())?;
+    let sz = GlobalSize(hglobal);
+    let ptr = GlobalLock(hglobal) as *const u8;
+    if ptr.is_null() || sz == 0 {
+        return Err("Empty encoded JPEG".into());
+    }
+    let out = std::slice::from_raw_parts(ptr, sz).to_vec();
+    let _ = GlobalUnlock(hglobal);
+    Ok(out)
+}
+
+unsafe fn extract_wic_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::WindowsAndMessaging::IMAGE_FLAGS;
+
+    let _ = IMAGE_FLAGS(0);
+    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        .map_err(|e| format!("WIC factory: {e}"))?;
+    let hpath = HSTRING::from(path.to_string_lossy().as_ref());
+    let dec = wic
+        .CreateDecoderFromFilename(
+            &hpath,
+            None,
+            windows::Win32::Foundation::GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+        .map_err(|e| format!("WIC decode: {e}"))?;
+    let frame = dec.GetFrame(0).map_err(|e| e.to_string())?;
+    let mut ow = 0u32;
+    let mut oh = 0u32;
+    frame.GetSize(&mut ow, &mut oh).map_err(|e| e.to_string())?;
+    if ow == 0 || oh == 0 {
+        return Err("Zero image size".into());
+    }
+    let scale = (max_dim as f32 / ow.max(oh) as f32).min(1.0);
+    let nw = ((ow as f32 * scale).round() as u32).max(1);
+    let nh = ((oh as f32 * scale).round() as u32).max(1);
+
+    let scaler = wic.CreateBitmapScaler().map_err(|e| e.to_string())?;
+    scaler
+        .Initialize(&frame, nw, nh, WICBitmapInterpolationModeFant)
+        .map_err(|e| e.to_string())?;
+
+    let conv = wic.CreateFormatConverter().map_err(|e| e.to_string())?;
+    conv.Initialize(
+        &scaler,
+        &GUID_WICPixelFormat24bppBGR,
+        WICBitmapDitherTypeNone,
+        None,
+        0.0,
+        WICBitmapPaletteTypeCustom,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let stride = (nw * 3 + 3) & !3;
+    let mut buf = vec![0u8; (stride * nh) as usize];
+    conv.CopyPixels(std::ptr::null(), stride, &mut buf)
+        .map_err(|e| e.to_string())?;
+    wic_encode_jpeg(&wic, nw, nh, stride, &buf)
+}
+
+unsafe fn extract_shell_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    };
+    use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    };
+
+    let hpath = HSTRING::from(path.to_string_lossy().as_ref());
+    let item_fac: IShellItemImageFactory =
+        SHCreateItemFromParsingName(&hpath, None).map_err(|e| format!("ShellItem: {e}"))?;
+    let sz = SIZE {
+        cx: max_dim as i32,
+        cy: max_dim as i32,
+    };
+    let hbmp: HBITMAP = item_fac
+        .GetImage(sz, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY)
+        .or_else(|_| item_fac.GetImage(sz, SIIGBF_RESIZETOFIT))
+        .map_err(|e| format!("GetImage: {e}"))?;
+
+    struct BmpGuard(HBITMAP);
+    impl Drop for BmpGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+    let _bg = BmpGuard(hbmp);
+
+    let mut bm = BITMAP::default();
+    if GetObjectW(hbmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+        return Err("GetObjectW failed".into());
+    }
+    let w = bm.bmWidth.max(1) as u32;
+    let h = bm.bmHeight.abs().max(1) as u32;
+    let stride = (w * 3 + 3) & !3;
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; (stride * h) as usize];
+    let hdc = CreateCompatibleDC(None);
+    let got = GetDIBits(
+        hdc,
+        hbmp,
+        0,
+        h,
+        Some(pixels.as_mut_ptr() as *mut _),
+        &mut bi,
+        DIB_RGB_COLORS,
+    );
+    let _ = DeleteDC(hdc);
+    if got == 0 {
+        return Err("GetDIBits failed".into());
+    }
+
+    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        .map_err(|e| format!("WIC factory: {e}"))?;
+    wic_encode_jpeg(&wic, w, h, stride, &pixels)
+}
+
+// =================================================================================================
+// Active-Only WASAPI Loopback PCM Stream (PC System Audio -> Phone Headphones, 0% Idle CPU)
+// =================================================================================================
+
+pub(super) fn stream_loopback_pcm_24khz(stream: &mut TcpStream, stop: Arc<AtomicBool>) {
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
+    };
+
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm; rate=24000; channels=2; bits=16\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let did_com = hr.is_ok();
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _cg = ComGuard(did_com);
+
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return;
+        };
+        let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+            return;
+        };
+        let Ok(pwfx) = client.GetMixFormat() else {
+            return;
+        };
+        if pwfx.is_null() {
+            return;
+        }
+        let wfx = *pwfx;
+        let channels = wfx.nChannels.max(1) as usize;
+        let sample_rate = wfx.nSamplesPerSec.max(8000) as f64;
+        let bits = wfx.wBitsPerSample;
+        let is_float = wfx.wFormatTag == 3
+            || (wfx.wFormatTag == 0xFFFE
+                && wfx.cbSize >= 22
+                && (*(pwfx as *const WAVEFORMATEXTENSIBLE)).SubFormat.data1 == 0x0000_0003);
+
+        let init_res = client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            300_000,
+            0,
+            pwfx,
+            None,
+        );
+        CoTaskMemFree(Some(pwfx as *const _));
+        if init_res.is_err() {
+            return;
+        }
+        let Ok(cap) = client.GetService::<IAudioCaptureClient>() else {
+            return;
+        };
+        if client.Start().is_err() {
+            return;
+        }
+
+        let ratio = sample_rate / 24_000.0;
+        let mut src_l = Vec::<f32>::with_capacity(4096);
+        let mut src_r = Vec::<f32>::with_capacity(4096);
+        let mut frac_pos = 0.0f64;
+        let mut pcm_out = Vec::<u8>::with_capacity(4096);
+
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+            src_l.clear();
+            src_r.clear();
+            loop {
+                let pkt = match cap.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if pkt == 0 {
+                    break;
+                }
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                let mut frames = 0u32;
+                let mut flags = 0u32;
+                if cap.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None).is_err() {
+                    break;
+                }
+                let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || ptr.is_null();
+                if silent {
+                    for _ in 0..frames {
+                        src_l.push(0.0);
+                        src_r.push(0.0);
+                    }
+                } else {
+                    let frame_bytes = (channels * (bits as usize / 8)).max(1);
+                    let total_bytes = frames as usize * frame_bytes;
+                    let bytes = std::slice::from_raw_parts(ptr, total_bytes);
+                    for f in 0..frames as usize {
+                        let off0 = f * frame_bytes;
+                        let off1 = off0 + if channels > 1 { bits as usize / 8 } else { 0 };
+                        let read_samp = |o: usize| -> f32 {
+                            if is_float && bits == 32 && o + 4 <= bytes.len() {
+                                f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+                            } else if bits == 16 && o + 2 <= bytes.len() {
+                                i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32 / 32768.0
+                            } else {
+                                0.0
+                            }
+                        };
+                        src_l.push(read_samp(off0).clamp(-1.0, 1.0));
+                        src_r.push(read_samp(off1).clamp(-1.0, 1.0));
+                    }
+                }
+                let _ = cap.ReleaseBuffer(frames);
+            }
+
+            if src_l.is_empty() {
+                // Keepalive minimal 10ms silence when Windows renders zero audio packets
+                let silent_chunk = [0u8; 960];
+                if stream.write_all(&silent_chunk).is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            pcm_out.clear();
+            let n_in = src_l.len();
+            while (frac_pos + 1.0) < n_in as f64 {
+                let i0 = frac_pos.floor() as usize;
+                let t = (frac_pos - i0 as f64) as f32;
+                let l = src_l[i0] + (src_l[i0 + 1] - src_l[i0]) * t;
+                let r = src_r[i0] + (src_r[i0 + 1] - src_r[i0]) * t;
+                let il = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
+                let ir = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
+                pcm_out.extend_from_slice(&il.to_le_bytes());
+                pcm_out.extend_from_slice(&ir.to_le_bytes());
+                frac_pos += ratio;
+            }
+            frac_pos -= n_in as f64;
+            if frac_pos < 0.0 {
+                frac_pos = 0.0;
+            }
+            if !pcm_out.is_empty() && stream.write_all(&pcm_out).is_err() {
+                break;
+            }
+        }
+        let _ = client.Stop();
+    }
+}
+

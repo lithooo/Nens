@@ -1,0 +1,2065 @@
+#![allow(unused_imports, dead_code)]
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F,
+};
+use windows_core::Interface;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::app::{
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
+    LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
+    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+};
+use crate::config::{
+    AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
+    MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution, RecTarget,
+};
+use crate::widgets::phone_drop::{friendly_phone_display_name, PhoneConnectionRoute};
+use crate::logger;
+use crate::render::geometry::{create_squircle_rect_path, rgba, rgba_f, ElasticNotchDeform};
+use crate::render::gpu::GpuRenderer;
+use crate::render::markdown::{
+    contains_arabic_rtl, parse_inline_styles, parse_markdown_blocks, MdBlock,
+};
+use crate::util::spring::lerp;
+use crate::widgets::clipboard_history::{ClipboardPayload, SmartClipKind};
+use crate::widgets::gemini_live::LiveConnectionState;
+use crate::widgets::hud_monitors::DeviceKind;
+use crate::widgets::lyrics::LyricsState;
+use crate::widgets::media_preview::{classify_preview_path, format_time_secs, PreviewKind};
+use crate::widgets::prayer::{
+    format_gregorian_short, gregorian_to_hijri, localize_city_ar, qibla_bearing, qibla_dir_ar,
+    to_arabic_digits, PrayerEntry, PrayerKind,
+};
+use crate::win32::settings_window::SettingsSection;
+
+use super::*;
+
+pub(super) fn scale_around_top_center(cx: f32, sc: f32) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: sc,
+        M12: 0.0,
+        M21: 0.0,
+        M22: sc,
+        M31: cx * (1.0 - sc),
+        M32: 0.0,
+    }
+}
+
+#[inline]
+pub(super) fn notch_base_tx(app: &AppState, cx: f32, sc: f32) -> Matrix3x2 {
+    scale_around_top_center(cx, sc) * Matrix3x2::translation(0.0, app.notch_top_y_dip)
+}
+
+#[inline]
+pub(super) fn scale_around_point(cx: f32, cy: f32, sc: f32) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: sc,
+        M12: 0.0,
+        M21: 0.0,
+        M22: sc,
+        M31: cx * (1.0 - sc),
+        M32: cy * (1.0 - sc),
+    }
+}
+
+#[inline]
+pub fn button_magnetic_offset(
+    app: &AppState,
+    cx: f32,
+    sc: f32,
+    bx: f32,
+    by: f32,
+    bw: f32,
+    bh: f32,
+    hov: f32,
+) -> (f32, f32) {
+    if !app.config.magnetic_hover_buttons_enabled
+        || app.config.motion_preset == MotionPreset::ReducedMotion
+        || hov <= 0.02
+        || app.cursor_pos.0 < 0.0
+    {
+        return (0.0, 0.0);
+    }
+    let lx = cx + (app.cursor_pos.0 - cx) / sc.max(0.5);
+    let ly = (app.cursor_pos.1 - app.notch_top_y_dip) / sc.max(0.5);
+    let mx = ((lx - (bx + bw * 0.5)) / (bw * 0.5).max(8.0)).clamp(-1.0, 1.0) * 2.6 * hov;
+    let my = ((ly - (by + bh * 0.5)) / (bh * 0.5).max(8.0)).clamp(-1.0, 1.0) * 2.4 * hov;
+    (mx, my)
+}
+
+pub(super) fn button_tactile_scale(hover: f32, press: f32) -> f32 {
+    1.0 + hover * 0.015 - press * 0.032
+}
+
+#[inline]
+pub(super) fn scale_bounds_dip(
+    top_y_dip: f32,
+    cx: f32,
+    sc: f32,
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+) -> (f32, f32, f32, f32) {
+    (
+        cx + (l - cx) * sc,
+        t * sc + top_y_dip,
+        cx + (r - cx) * sc,
+        b * sc + top_y_dip,
+    )
+}
+
+#[inline]
+pub(super) fn push_hit(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    action: UiAction,
+) {
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: None,
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_dblclick(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    action: UiAction,
+    dblclick_action: UiAction,
+) {
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: Some(dblclick_action),
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_special(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    action: UiAction,
+    shelf_drag_index: Option<usize>,
+    volume_drag: bool,
+    seek_drag: bool,
+) {
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: None,
+        control_id,
+        shelf_drag_index,
+        phone_photo_drag_id: None,
+        volume_drag,
+        seek_drag,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_special_dblclick(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    action: UiAction,
+    dblclick_action: UiAction,
+    shelf_drag_index: Option<usize>,
+) {
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: Some(dblclick_action),
+        control_id,
+        shelf_drag_index,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_phone_photo_drag(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    action: UiAction,
+    dblclick_action: UiAction,
+    photo_id: u64,
+) {
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: Some(dblclick_action),
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: Some(photo_id),
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_preview_drag(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    action: UiAction,
+    is_seek: bool,
+) {
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: None,
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: is_seek,
+        preview_vol_drag: !is_seek,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_focus_vol(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    action: UiAction,
+) {
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: None,
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: true,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_focus_mix_vol(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    sound: FocusSoundKind,
+) {
+    let action = UiAction::ToggleFocusSoundMix(sound);
+    let control_id = 2970 + (sound.index() as u32);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: None,
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: Some(sound),
+        app_vol_pid: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_app_vol(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pid: u32,
+) {
+    let action = UiAction::RefreshAppVolumes;
+    let control_id = 3000 + (pid % 200);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: None,
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: Some(pid),
+    });
+}
+
+/// Smooth alpha gradient masks at the top/bottom boundaries of vertical scroll containers.
+pub(super) unsafe fn draw_vertical_edge_fades(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fade_h: f32,
+    bg_rgb: (u8, u8, u8),
+    alpha: f32,
+    fade_top: bool,
+    fade_bottom: bool,
+) {
+    if alpha <= 0.01 || fade_h <= 1.0 || h <= fade_h {
+        return;
+    }
+    let (r, g, b) = bg_rgb;
+    if fade_top {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(r, g, b, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(r, g, b, 0.0) },
+        ];
+        if let Ok(scol) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: x, Y: y },
+                endPoint: Vector2 { X: x, Y: y + fade_h },
+            };
+            if let Ok(br) = dc.CreateLinearGradientBrush(&props, None, &scol) {
+                dc.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + fade_h }, &br);
+            }
+        }
+    }
+    if fade_bottom {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(r, g, b, 0.0) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(r, g, b, alpha) },
+        ];
+        if let Ok(scol) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: x, Y: y + h - fade_h },
+                endPoint: Vector2 { X: x, Y: y + h },
+            };
+            if let Ok(br) = dc.CreateLinearGradientBrush(&props, None, &scol) {
+                dc.FillRectangle(&D2D_RECT_F { left: x, top: y + h - fade_h, right: x + w, bottom: y + h }, &br);
+            }
+        }
+    }
+}
+
+/// Smooth alpha gradient masks at the left/right boundaries of horizontal scroll strips.
+pub(super) unsafe fn draw_horizontal_edge_fades(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fade_w: f32,
+    bg_rgb: (u8, u8, u8),
+    alpha: f32,
+    fade_left: bool,
+    fade_right: bool,
+) {
+    if alpha <= 0.01 || fade_w <= 1.0 || w <= fade_w {
+        return;
+    }
+    let (r, g, b) = bg_rgb;
+    if fade_left {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(r, g, b, alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(r, g, b, 0.0) },
+        ];
+        if let Ok(scol) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: x, Y: y },
+                endPoint: Vector2 { X: x + fade_w, Y: y },
+            };
+            if let Ok(br) = dc.CreateLinearGradientBrush(&props, None, &scol) {
+                dc.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + fade_w, bottom: y + h }, &br);
+            }
+        }
+    }
+    if fade_right {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(r, g, b, 0.0) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(r, g, b, alpha) },
+        ];
+        if let Ok(scol) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: x + w - fade_w, Y: y },
+                endPoint: Vector2 { X: x + w, Y: y },
+            };
+            if let Ok(br) = dc.CreateLinearGradientBrush(&props, None, &scol) {
+                dc.FillRectangle(&D2D_RECT_F { left: x + w - fade_w, top: y, right: x + w, bottom: y + h }, &br);
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn paint_radial_glow_multi(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    peak_alpha: f32,
+) {
+    let a = peak_alpha.clamp(0.0, 1.0);
+    if a <= 0.004 {
+        return;
+    }
+    let stops = [
+        D2D1_GRADIENT_STOP { position: 0.0, color: rgba_f(r, g, b, a) },
+        D2D1_GRADIENT_STOP { position: 0.42, color: rgba_f(r, g, b, a * 0.48) },
+        D2D1_GRADIENT_STOP { position: 0.78, color: rgba_f(r, g, b, a * 0.12) },
+        D2D1_GRADIENT_STOP { position: 1.0, color: rgba_f(r, g, b, 0.0) },
+    ];
+    let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(
+        dc,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    ) else {
+        return;
+    };
+    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+        center: Vector2::new(cx, cy),
+        gradientOriginOffset: Vector2::new(0.0, 0.0),
+        radiusX: rx.max(12.0),
+        radiusY: ry.max(12.0),
+    };
+    if let Ok(brush) = dc.CreateRadialGradientBrush(&props, None, &col) {
+        dc.FillRectangle(&rect(cx - rx, cy - ry, cx + rx, cy + ry), &brush);
+    }
+}
+
+pub fn resolve_media_bg_palette(
+    mode: MediaBgMode,
+    custom_rgb: [u8; 3],
+    album_palette: [[f32; 3]; 4],
+    wallpaper_palette: Option<[(u8, u8, u8); 4]>,
+) -> Option<[[f32; 3]; 4]> {
+    match mode {
+        MediaBgMode::AlbumArtAdaptive => Some(album_palette),
+        MediaBgMode::DesktopWallpaperAdaptive => Some(match wallpaper_palette {
+            Some(wp) => [
+                [wp[0].0 as f32, wp[0].1 as f32, wp[0].2 as f32],
+                [wp[1].0 as f32, wp[1].1 as f32, wp[1].2 as f32],
+                [wp[2].0 as f32, wp[2].1 as f32, wp[2].2 as f32],
+                [wp[3].0 as f32, wp[3].1 as f32, wp[3].2 as f32],
+            ],
+            None => album_palette,
+        }),
+        MediaBgMode::Preset(MediaBgPreset::PureOledBlack) => None,
+        MediaBgMode::Preset(p) => Some(p.palette_rgb()),
+        MediaBgMode::CustomColor => {
+            let r = custom_rgb[0] as f32;
+            let g = custom_rgb[1] as f32;
+            let b = custom_rgb[2] as f32;
+            Some([
+                [r, g, b],
+                [(r * 1.18 + 18.0).min(255.0), (g * 0.92 + 10.0).min(255.0), (b * 1.14 + 20.0).min(255.0)],
+                [(r * 0.72 + 12.0).min(255.0), (g * 1.12 + 16.0).min(255.0), (b * 1.08 + 14.0).min(255.0)],
+                [(r * 0.62).max(8.0), (g * 0.62).max(8.0), (b * 0.70).max(12.0)],
+            ])
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_media_bg_backdrop_custom(
+    dc: &ID2D1DeviceContext,
+    left: f32,
+    top_y: f32,
+    pw: f32,
+    ph: f32,
+    palette: [[f32; 3]; 4],
+    weight: f32,
+    intensity: f32,
+    ph_t: f64,
+    beat: f32,
+    bass: f32,
+) {
+    let int = intensity.clamp(0.0, 1.5);
+    let w = (weight * int).clamp(0.0, 1.6);
+    if w <= 0.01 {
+        return;
+    }
+    let breath = 1.0 + bass * 0.22 * int.min(1.25) + beat * 0.12;
+    let dyn_alpha = 0.28 * w * (0.76 + beat * 0.34 + bass * 0.30);
+
+    // Monotonic f64 phase driven by incommensurate irrational-ratio frequencies -> zero loop cut
+    let blobs = [
+        (0usize, 0.24_f32 + 0.14 * (ph_t * 0.4317).sin() as f32, 0.34 + 0.18 * (ph_t * 0.2669).cos() as f32, 0.56, 0.92, 1.05),
+        (1usize, 0.76 + 0.13 * (ph_t * 0.3519 + 1.4).cos() as f32, 0.38 + 0.16 * (ph_t * 0.4911).sin() as f32, 0.54, 0.90, 0.95),
+        (2usize, 0.36 + 0.18 * (ph_t * 0.2891 + 2.6).sin() as f32, 0.74 + 0.14 * (ph_t * 0.4123).cos() as f32, 0.50, 0.84, 0.88),
+        (3usize, 0.68 + 0.16 * (ph_t * 0.3279 + 4.1).cos() as f32, 0.70 + 0.15 * (ph_t * 0.2731 + 0.9).sin() as f32, 0.48, 0.82, 0.85),
+    ];
+
+    for (idx, nx, ny, rx_f, ry_f, amul) in blobs {
+        let [cr, cg, cb] = palette[idx % 4];
+        paint_radial_glow_multi(
+            dc,
+            left + pw * nx,
+            top_y + ph * ny,
+            pw * rx_f * breath,
+            ph * ry_f * breath,
+            (cr / 255.0).clamp(0.0, 1.0),
+            (cg / 255.0).clamp(0.0, 1.0),
+            (cb / 255.0).clamp(0.0, 1.0),
+            (dyn_alpha * amul).clamp(0.0, 0.52),
+        );
+    }
+
+    if bass > 0.03 || beat > 0.05 {
+        let [c0r, c0g, c0b] = palette[0];
+        let [c1r, c1g, c1b] = palette[1];
+        paint_radial_glow_multi(
+            dc,
+            left + pw * 0.5,
+            top_y + ph * 0.5,
+            pw * (0.44 + bass * 0.16),
+            ph * (0.72 + bass * 0.18),
+            (((c0r + c1r) * 0.5) / 255.0).clamp(0.0, 1.0),
+            (((c0g + c1g) * 0.5) / 255.0).clamp(0.0, 1.0),
+            (((c0b + c1b) * 0.5) / 255.0).clamp(0.0, 1.0),
+            (0.16 * w * (bass * 0.85 + beat * 0.35)).clamp(0.0, 0.30),
+        );
+    }
+}
+
+pub(super) unsafe fn draw_liquid_album_backdrop(
+    dc: &ID2D1DeviceContext,
+    app: &AppState,
+    left: f32,
+    top_y: f32,
+    pw: f32,
+    ph: f32,
+    weight: f32,
+) {
+    let Some(palette) = resolve_media_bg_palette(
+        app.config.media_bg_mode,
+        app.config.media_bg_custom_rgb,
+        app.liquid_palette_rgb,
+        app.wallpaper_palette,
+    ) else {
+        return;
+    };
+    let beat = if app.config.beat_reactive_glow_enabled {
+        (app.beat_energy.max(app.beat_glow_env * 0.92)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bass = if app.config.beat_reactive_glow_enabled {
+        (app.bass_pulse.max(app.beat_glow_env * 0.78)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    draw_media_bg_backdrop_custom(
+        dc,
+        left,
+        top_y,
+        pw,
+        ph,
+        palette,
+        weight,
+        app.config.album_liquid_bg_intensity,
+        app.liquid_mesh_phase,
+        beat,
+        bass,
+    );
+}
+
+pub(super) unsafe fn paint_radial_glow(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    center_color: D2D1_COLOR_F,
+) {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: center_color,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: D2D1_COLOR_F {
+                r: center_color.r,
+                g: center_color.g,
+                b: center_color.b,
+                a: 0.0,
+            },
+        },
+    ];
+    let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(
+        dc,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    ) else {
+        return;
+    };
+    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+        center: Vector2::new(cx, cy),
+        gradientOriginOffset: Vector2::new(0.0, 0.0),
+        radiusX: rx.max(10.0),
+        radiusY: ry.max(10.0),
+    };
+    if let Ok(brush) = dc.CreateRadialGradientBrush(&props, None, &col) {
+        dc.FillRectangle(&rect(cx - rx, cy - ry, cx + rx, cy + ry), &brush);
+    }
+}
+
+pub(super) unsafe fn create_vertical_fade_mask(
+    dc: &ID2D1DeviceContext,
+    y0: f32,
+    y1: f32,
+    edge_frac: f32,
+) -> Option<ID2D1LinearGradientBrush> {
+    let f = edge_frac.clamp(0.05, 0.32);
+    let opaque = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    let clear = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 };
+    let stops = [
+        D2D1_GRADIENT_STOP { position: 0.0, color: clear },
+        D2D1_GRADIENT_STOP { position: f, color: opaque },
+        D2D1_GRADIENT_STOP { position: 1.0 - f, color: opaque },
+        D2D1_GRADIENT_STOP { position: 1.0, color: clear },
+    ];
+    let col = ID2D1RenderTarget::CreateGradientStopCollection(
+        dc,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    )
+    .ok()?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2::new(0.0, y0),
+        endPoint: Vector2::new(0.0, y1),
+    };
+    dc.CreateLinearGradientBrush(&props, None, &col).ok()
+}
+
+
+pub(super) unsafe fn create_horizontal_alpha_mask(
+    dc: &ID2D1DeviceContext,
+    stops_pos_a: &[(f32, f32)],
+    x0: f32,
+    x1: f32,
+) -> Option<ID2D1LinearGradientBrush> {
+    let stops: Vec<D2D1_GRADIENT_STOP> = stops_pos_a
+        .iter()
+        .map(|&(pos, a)| D2D1_GRADIENT_STOP {
+            position: pos,
+            color: rgba(255, 255, 255, a),
+        })
+        .collect();
+    let col = ID2D1RenderTarget::CreateGradientStopCollection(
+        dc,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    )
+    .ok()?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2::new(x0, 0.0),
+        endPoint: Vector2::new(x1, 0.0),
+    };
+    dc.CreateLinearGradientBrush(&props, None, &col).ok()
+}
+
+pub(super) unsafe fn measure_single_line_w(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_h: f32,
+) -> f32 {
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    let w: Vec<u16> = text.encode_utf16().collect();
+    if let Ok(layout) = dwrite.CreateTextLayout(&w, fmt, 2000.0, max_h.max(12.0)) {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            return metrics.widthIncludingTrailingWhitespace;
+        }
+    }
+    text.chars().count() as f32 * 7.5
+}
+
+pub(super) unsafe fn draw_mini_spinner(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    angle: f32,
+    color: D2D1_COLOR_F,
+) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        for i in 0..4 {
+            let a = angle + i as f32 * std::f32::consts::FRAC_PI_2;
+            let (s, c) = a.sin_cos();
+            let alpha = 1.0 - i as f32 * 0.22;
+            let _ = b.SetOpacity(alpha);
+            dc.DrawLine(
+                Vector2::new(cx + c * (r * 0.45), cy + s * (r * 0.45)),
+                Vector2::new(cx + c * r, cy + s * r),
+                &b,
+                1.5,
+                None,
+            );
+        }
+    }
+}
+
+
+pub(super) unsafe fn draw_circular_progress_ring(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    frac: f32,
+    stroke_w: f32,
+    fg: D2D1_COLOR_F,
+    bg: D2D1_COLOR_F,
+) {
+    if let Ok(bg_b) = dc.CreateSolidColorBrush(&bg, None) {
+        dc.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: r,
+                radiusY: r,
+            },
+            &bg_b,
+            stroke_w,
+            None,
+        );
+    }
+    let f = frac.clamp(0.0, 1.0);
+    if f <= 0.01 {
+        return;
+    }
+    if let Ok(fg_b) = dc.CreateSolidColorBrush(&fg, None) {
+        let steps = 28usize;
+        let max_step = ((steps as f32) * f).ceil() as usize;
+        for i in 0..max_step {
+            let a0 = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * (i as f32 / steps as f32);
+            let a1 = -std::f32::consts::FRAC_PI_2
+                + std::f32::consts::TAU * (((i + 1) as f32 / steps as f32).min(f));
+            let p0 = Vector2::new(cx + r * a0.cos(), cy + r * a0.sin());
+            let p1 = Vector2::new(cx + r * a1.cos(), cy + r * a1.sin());
+            dc.DrawLine(p0, p1, &fg_b, stroke_w, None);
+        }
+    }
+}
+
+
+pub(super) fn format_mmss(ms: i64) -> String {
+    let secs = (ms / 1000).max(0);
+    let m = secs / 60;
+    let s = secs % 60;
+    format!("{m:02}:{s:02}")
+}
+
+pub(super) fn format_header_datetime() -> String {
+    let st = unsafe { GetLocalTime() };
+    let dow = match st.wDayOfWeek {
+        0 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        _ => "Sat",
+    };
+    let mon = match st.wMonth {
+        1 => "Jan", 2 => "Feb", 3 => "Mar", 4 => "Apr", 5 => "May", 6 => "Jun",
+        7 => "Jul", 8 => "Aug", 9 => "Sep", 10 => "Oct", 11 => "Nov", _ => "Dec",
+    };
+    let h12 = match st.wHour % 12 { 0 => 12, v => v };
+    let ap = if st.wHour >= 12 { "PM" } else { "AM" };
+    format!("{dow}, {mon} {}  ·  {h12}:{:02} {ap}", st.wDay, st.wMinute)
+}
+
+// =================================================================================================
+// Primitives & Crisp Direct2D Vector Icons
+// =================================================================================================
+
+pub(super) unsafe fn draw_mini_spectrum(
+    dc: &ID2D1DeviceContext,
+    spectrum: &[f32; 5],
+    x: f32,
+    base_y: f32,
+    playing: bool,
+    active_col: D2D1_COLOR_F,
+    fade: f32,
+) {
+    for i in 0..4 {
+        let bh = (4.0 + spectrum[i] * 10.0).min(14.0);
+        let bx = x + i as f32 * 5.0;
+        let col = if playing {
+            active_col
+        } else {
+            rgba(255, 255, 255, 0.42 * fade)
+        };
+        fill_rounded(dc, rect(bx, base_y - bh, bx + 3.0, base_y), 1.5, col);
+    }
+}
+
+pub(super) unsafe fn draw_mic_privacy_dot(
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    px: f32,
+    py: f32,
+    r: f32,
+    muted: bool,
+    fade: f32,
+) {
+    let dot_col = if muted {
+        rgba(255, 159, 10, 0.38 * fade)
+    } else {
+        rgba(255, 159, 10, fade)
+    };
+    if !muted {
+        paint_radial_glow(dc, px, py, r * 2.3, r * 2.3, rgba(255, 159, 10, 0.32 * fade));
+    }
+    fill_rounded(dc, rect(px - r, py - r, px + r, py + r), r, dot_col);
+    if muted {
+        if let Ok(b) = dc.CreateSolidColorBrush(&rgba(254, 202, 202, 0.95 * fade), None) {
+            dc.DrawLine(
+                Vector2::new(px - r - 1.5, py + r + 1.5),
+                Vector2::new(px + r + 1.5, py - r - 1.5),
+                &b,
+                1.35,
+                None,
+            );
+        }
+    }
+    push_hit(app, cx, sc, px - 9.0, py - 9.0, 18.0, 18.0, UiAction::ToggleSystemMicMute);
+}
+
+
+#[inline]
+pub fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: l, top: t, right: r, bottom: b }
+}
+
+pub unsafe fn fill_rounded(dc: &ID2D1DeviceContext, r: D2D_RECT_F, rad: f32, color: D2D1_COLOR_F) {
+    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+        if rad >= 4.0 && (r.right - r.left) >= 12.0 && (r.bottom - r.top) >= 12.0 {
+            if let Ok(factory) = dc.GetFactory() {
+                if let Ok(f1) = factory.cast::<ID2D1Factory1>() {
+                    if let Ok(path) = create_squircle_rect_path(&f1, r.left, r.top, r.right, r.bottom, rad) {
+                        dc.FillGeometry(&path, &brush, None);
+                        return;
+                    }
+                }
+            }
+        }
+        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &brush);
+    }
+}
+
+pub unsafe fn stroke_rounded(
+    dc: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    rad: f32,
+    color: D2D1_COLOR_F,
+    width: f32,
+) {
+    stroke_rounded_style(dc, r, rad, color, width, None);
+}
+
+pub(super) unsafe fn stroke_rounded_style(
+    dc: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    rad: f32,
+    color: D2D1_COLOR_F,
+    width: f32,
+    style: Option<&windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
+) {
+    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &brush, width, style);
+    }
+}
+
+pub(super) unsafe fn create_vertical_gradient(
+    dc: &ID2D1DeviceContext,
+    y0: f32,
+    y1: f32,
+    c0: D2D1_COLOR_F,
+    c1: D2D1_COLOR_F,
+) -> Option<ID2D1LinearGradientBrush> {
+    let stops = [
+        D2D1_GRADIENT_STOP { position: 0.0, color: c0 },
+        D2D1_GRADIENT_STOP { position: 1.0, color: c1 },
+    ];
+    let col = ID2D1RenderTarget::CreateGradientStopCollection(
+        dc,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    )
+    .ok()?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2::new(0.0, y0),
+        endPoint: Vector2::new(0.0, y1),
+    };
+    dc.CreateLinearGradientBrush(&props, None, &col).ok()
+}
+
+pub unsafe fn draw_rounded_bitmap(
+    dc: &ID2D1DeviceContext,
+    bmp: &ID2D1Bitmap,
+    dst: D2D_RECT_F,
+    rad: f32,
+    opacity: f32,
+) {
+    if let Ok(factory) = dc.GetFactory() {
+        let squircle = factory
+            .cast::<ID2D1Factory1>()
+            .ok()
+            .and_then(|f1| create_squircle_rect_path(&f1, dst.left, dst.top, dst.right, dst.bottom, rad).ok());
+        if let Some(geom) = squircle {
+            let mut layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: dst,
+                geometricMask: std::mem::ManuallyDrop::new(Some(geom.into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            dc.PushLayer(&layer, None);
+            std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+            ID2D1RenderTarget::DrawBitmap(dc, bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            dc.PopLayer();
+            return;
+        }
+        if let Ok(geom) = factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+            rect: dst,
+            radiusX: rad,
+            radiusY: rad,
+        }) {
+            let mut layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: dst,
+                geometricMask: std::mem::ManuallyDrop::new(Some(geom.into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            dc.PushLayer(&layer, None);
+            std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+            ID2D1RenderTarget::DrawBitmap(dc, bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            dc.PopLayer();
+            return;
+        }
+    }
+    ID2D1RenderTarget::DrawBitmap(dc, bmp, Some(&dst), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+}
+
+/// Apple Music-style speech-bubble outline with quotation marks glyph for Synced Lyrics
+pub(super) unsafe fn draw_vector_lyrics_quote(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    let Ok(factory) = dc.GetFactory() else { return };
+    if let (Ok(path), Ok(b)) = (factory.CreatePathGeometry(), dc.CreateSolidColorBrush(&color, None)) {
+        if let Ok(sink) = path.Open() {
+            // Rounded speech bubble silhouette + crisp lower-left tail
+            let l = cx - 7.5;
+            let r = cx + 7.5;
+            let t = cy - 6.5;
+            let bot = cy + 4.5;
+            sink.BeginFigure(Vector2::new(l + 3.0, t), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(Vector2::new(r - 3.0, t));
+            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                point1: Vector2::new(r - 1.2, t),
+                point2: Vector2::new(r, t + 1.2),
+                point3: Vector2::new(r, t + 3.0),
+            });
+            sink.AddLine(Vector2::new(r, bot - 3.0));
+            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                point1: Vector2::new(r, bot - 1.2),
+                point2: Vector2::new(r - 1.2, bot),
+                point3: Vector2::new(r - 3.0, bot),
+            });
+            sink.AddLine(Vector2::new(cx - 1.2, bot));
+            sink.AddLine(Vector2::new(cx - 5.2, bot + 3.2));
+            sink.AddLine(Vector2::new(cx - 4.5, bot));
+            sink.AddLine(Vector2::new(l + 3.0, bot));
+            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                point1: Vector2::new(l + 1.2, bot),
+                point2: Vector2::new(l, bot - 1.2),
+                point3: Vector2::new(l, bot - 3.0),
+            });
+            sink.AddLine(Vector2::new(l, t + 3.0));
+            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                point1: Vector2::new(l, t + 1.2),
+                point2: Vector2::new(l + 1.2, t),
+                point3: Vector2::new(l + 3.0, t),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            dc.DrawGeometry(&path, &b, 1.35, None);
+        }
+
+        // Crisp double quotation marks (" ") centered inside the bubble
+        for qx in [cx - 2.4, cx + 2.4] {
+            dc.FillEllipse(
+                &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                    point: Vector2::new(qx, cy - 2.0),
+                    radiusX: 1.35,
+                    radiusY: 1.35,
+                },
+                &b,
+            );
+            dc.DrawLine(
+                Vector2::new(qx + 0.8, cy - 1.8),
+                Vector2::new(qx - 0.8, cy + 1.4),
+                &b,
+                1.35,
+                None,
+            );
+        }
+    }
+}
+
+pub(super) unsafe fn draw_vector_note(dc: &ID2D1DeviceContext, box_r: D2D_RECT_F, color: D2D1_COLOR_F) {
+    let cx = (box_r.left + box_r.right) * 0.5;
+    let cy = (box_r.top + box_r.bottom) * 0.5;
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.FillEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx - 3.0, cy + 5.0),
+                radiusX: 4.5,
+                radiusY: 3.4,
+            },
+            &b,
+        );
+        dc.DrawLine(Vector2::new(cx + 1.0, cy + 5.0), Vector2::new(cx + 1.0, cy - 8.0), &b, 2.0, None);
+        dc.DrawLine(Vector2::new(cx + 1.0, cy - 8.0), Vector2::new(cx + 8.0, cy - 5.5), &b, 2.4, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_play(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    let Ok(factory) = dc.GetFactory() else { return };
+    let Ok(path) = factory.CreatePathGeometry() else { return };
+    let Ok(sink) = path.Open() else { return };
+    sink.BeginFigure(Vector2::new(cx - 4.0, cy - 6.0), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddLine(Vector2::new(cx + 6.0, cy));
+    sink.AddLine(Vector2::new(cx - 4.0, cy + 6.0));
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    let _ = sink.Close();
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.FillGeometry(&path, &b, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_pause(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    fill_rounded(dc, rect(cx - 5.0, cy - 5.5, cx - 1.5, cy + 5.5), 1.0, color);
+    fill_rounded(dc, rect(cx + 1.5, cy - 5.5, cx + 5.0, cy + 5.5), 1.0, color);
+}
+
+pub(super) unsafe fn draw_vector_prev(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    fill_rounded(dc, rect(cx - 6.0, cy - 5.0, cx - 4.2, cy + 5.0), 0.5, color);
+    let Ok(factory) = dc.GetFactory() else { return };
+    let Ok(path) = factory.CreatePathGeometry() else { return };
+    let Ok(sink) = path.Open() else { return };
+    sink.BeginFigure(Vector2::new(cx + 5.5, cy - 5.0), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddLine(Vector2::new(cx - 2.5, cy));
+    sink.AddLine(Vector2::new(cx + 5.5, cy + 5.0));
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    let _ = sink.Close();
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.FillGeometry(&path, &b, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_next(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    fill_rounded(dc, rect(cx + 4.2, cy - 5.0, cx + 6.0, cy + 5.0), 0.5, color);
+    let Ok(factory) = dc.GetFactory() else { return };
+    let Ok(path) = factory.CreatePathGeometry() else { return };
+    let Ok(sink) = path.Open() else { return };
+    sink.BeginFigure(Vector2::new(cx - 5.5, cy - 5.0), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddLine(Vector2::new(cx + 2.5, cy));
+    sink.AddLine(Vector2::new(cx - 5.5, cy + 5.0));
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    let _ = sink.Close();
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.FillGeometry(&path, &b, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_mic(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    fill_rounded(dc, rect(cx - 2.4, cy - 5.5, cx + 2.4, cy + 1.5), 2.4, color);
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawLine(Vector2::new(cx - 4.2, cy), Vector2::new(cx - 4.2, cy + 2.5), &b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx + 4.2, cy), Vector2::new(cx + 4.2, cy + 2.5), &b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx - 4.2, cy + 2.5), Vector2::new(cx + 4.2, cy + 2.5), &b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx, cy + 2.5), Vector2::new(cx, cy + 5.8), &b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx - 2.8, cy + 5.8), Vector2::new(cx + 2.8, cy + 5.8), &b, 1.3, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_snip(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawLine(Vector2::new(cx - 3.8, cy - 4.5), Vector2::new(cx - 3.8, cy + 2.8), &b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx - 5.5, cy - 2.8), Vector2::new(cx + 2.8, cy - 2.8), &b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx - 3.8, cy + 2.8), Vector2::new(cx + 4.5, cy + 2.8), &b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx + 2.8, cy - 2.8), Vector2::new(cx + 2.8, cy + 4.5), &b, 1.4, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_pin(dc: &ID2D1DeviceContext, cx: f32, cy: f32, pinned: bool, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawLine(Vector2::new(cx - 3.2, cy - 3.8), Vector2::new(cx + 3.2, cy - 3.8), &b, if pinned { 1.8 } else { 1.3 }, None);
+        dc.DrawLine(Vector2::new(cx - 1.8, cy - 3.8), Vector2::new(cx - 3.2, cy + 1.3), &b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx + 1.8, cy - 3.8), Vector2::new(cx + 3.2, cy + 1.3), &b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx - 4.0, cy + 1.3), Vector2::new(cx + 4.0, cy + 1.3), &b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx, cy + 1.3), Vector2::new(cx, cy + 5.0), &b, 1.5, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_gear(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: 3.1,
+                radiusY: 3.1,
+            },
+            &b,
+            1.35,
+            None,
+        );
+        for i in 0..6 {
+            let ang = (i as f32) * std::f32::consts::FRAC_PI_3;
+            let (s, c) = ang.sin_cos();
+            dc.DrawLine(Vector2::new(cx + c * 3.5, cy + s * 3.5), Vector2::new(cx + c * 5.2, cy + s * 5.2), &b, 1.45, None);
+        }
+    }
+}
+
+pub(super) unsafe fn draw_vector_speaker(dc: &ID2D1DeviceContext, cx: f32, cy: f32, muted: bool, color: D2D1_COLOR_F) {
+    let Ok(factory) = dc.GetFactory() else { return };
+    if let Ok(path) = factory.CreatePathGeometry() {
+        if let Ok(sink) = path.Open() {
+            sink.BeginFigure(Vector2::new(cx - 4.5, cy - 2.3), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2::new(cx - 1.8, cy - 2.3));
+            sink.AddLine(Vector2::new(cx + 1.8, cy - 5.0));
+            sink.AddLine(Vector2::new(cx + 1.8, cy + 5.0));
+            sink.AddLine(Vector2::new(cx - 1.8, cy + 2.3));
+            sink.AddLine(Vector2::new(cx - 4.5, cy + 2.3));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+                dc.FillGeometry(&path, &b, None);
+                if muted {
+                    dc.DrawLine(Vector2::new(cx + 3.8, cy - 2.8), Vector2::new(cx + 7.4, cy + 2.8), &b, 1.35, None);
+                    dc.DrawLine(Vector2::new(cx + 7.4, cy - 2.8), Vector2::new(cx + 3.8, cy + 2.8), &b, 1.35, None);
+                } else {
+                    dc.DrawLine(Vector2::new(cx + 4.2, cy - 2.2), Vector2::new(cx + 4.2, cy + 2.2), &b, 1.35, None);
+                    dc.DrawLine(Vector2::new(cx + 6.5, cy - 4.0), Vector2::new(cx + 6.5, cy + 4.0), &b, 1.35, None);
+                }
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn draw_vector_sun(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.FillEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: 3.0,
+                radiusY: 3.0,
+            },
+            &b,
+        );
+        for i in 0..8 {
+            let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let (s, c) = ang.sin_cos();
+            dc.DrawLine(Vector2::new(cx + c * 4.3, cy + s * 4.3), Vector2::new(cx + c * 6.1, cy + s * 6.1), &b, 1.25, None);
+        }
+    }
+}
+
+pub(super) unsafe fn draw_vector_zoom(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx - 1.2, cy - 1.2),
+                radiusX: 3.8,
+                radiusY: 3.8,
+            },
+            &b,
+            1.25,
+            None,
+        );
+        dc.DrawLine(
+            Vector2::new(cx + 1.6, cy + 1.6),
+            Vector2::new(cx + 4.8, cy + 4.8),
+            &b,
+            1.4,
+            None,
+        );
+    }
+}
+
+pub(super) unsafe fn draw_vector_globe(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &b,
+            1.15,
+            None,
+        );
+        dc.DrawEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: 2.3,
+                radiusY: 5.0,
+            },
+            &b,
+            1.0,
+            None,
+        );
+        dc.DrawLine(Vector2::new(cx - 4.8, cy), Vector2::new(cx + 4.8, cy), &b, 1.0, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_chevron(dc: &ID2D1DeviceContext, cx: f32, cy: f32, left: bool, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        let dir = if left { -1.0 } else { 1.0 };
+        dc.DrawLine(Vector2::new(cx - dir * 2.8, cy - 4.5), Vector2::new(cx + dir * 2.2, cy), &b, 1.5, None);
+        dc.DrawLine(Vector2::new(cx + dir * 2.2, cy), Vector2::new(cx - dir * 2.8, cy + 4.5), &b, 1.5, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_device(dc: &ID2D1DeviceContext, cx: f32, cy: f32, kind: DeviceKind, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        match kind {
+            DeviceKind::Usb => {
+                dc.DrawLine(Vector2::new(cx - 5.0, cy), Vector2::new(cx + 5.0, cy), &b, 1.35, None);
+                dc.DrawLine(Vector2::new(cx - 1.5, cy), Vector2::new(cx + 1.5, cy - 3.5), &b, 1.2, None);
+                dc.DrawLine(Vector2::new(cx + 1.5, cy - 3.5), Vector2::new(cx + 3.5, cy - 3.5), &b, 1.2, None);
+                dc.DrawLine(Vector2::new(cx - 0.5, cy), Vector2::new(cx + 2.0, cy + 3.5), &b, 1.2, None);
+                dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: Vector2::new(cx - 5.2, cy), radiusX: 1.6, radiusY: 1.6 }, &b);
+                dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: Vector2::new(cx + 5.2, cy), radiusX: 1.4, radiusY: 1.4 }, &b);
+            }
+            DeviceKind::Bluetooth => {
+                dc.DrawLine(Vector2::new(cx, cy - 5.5), Vector2::new(cx, cy + 5.5), &b, 1.35, None);
+                dc.DrawLine(Vector2::new(cx, cy - 5.5), Vector2::new(cx + 3.5, cy - 2.5), &b, 1.25, None);
+                dc.DrawLine(Vector2::new(cx + 3.5, cy - 2.5), Vector2::new(cx - 3.0, cy + 2.5), &b, 1.25, None);
+                dc.DrawLine(Vector2::new(cx, cy + 5.5), Vector2::new(cx + 3.5, cy + 2.5), &b, 1.25, None);
+                dc.DrawLine(Vector2::new(cx + 3.5, cy + 2.5), Vector2::new(cx - 3.0, cy - 2.5), &b, 1.25, None);
+            }
+            DeviceKind::Charger => {
+                dc.DrawLine(Vector2::new(cx + 1.5, cy - 5.5), Vector2::new(cx - 2.5, cy + 0.3), &b, 1.5, None);
+                dc.DrawLine(Vector2::new(cx - 2.5, cy + 0.3), Vector2::new(cx + 1.2, cy + 0.3), &b, 1.4, None);
+                dc.DrawLine(Vector2::new(cx + 1.2, cy + 0.3), Vector2::new(cx - 1.5, cy + 5.5), &b, 1.5, None);
+            }
+            DeviceKind::WiredPhone => {
+                stroke_rounded(dc, rect(cx - 4.0, cy - 6.5, cx + 4.0, cy + 6.5), 1.8, color, 1.35);
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(cx, cy - 4.2),
+                        radiusX: 0.75,
+                        radiusY: 0.75,
+                    },
+                    &b,
+                );
+                dc.DrawLine(Vector2::new(cx - 1.8, cy + 4.4), Vector2::new(cx + 1.8, cy + 4.4), &b, 1.2, None);
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn draw_vector_refresh(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &b,
+            1.35,
+            None,
+        );
+        dc.DrawLine(Vector2::new(cx + 2.8, cy - 4.4), Vector2::new(cx + 5.2, cy - 2.2), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 5.2, cy - 2.2), Vector2::new(cx + 2.4, cy - 1.4), &b, 1.35, None);
+    }
+}
+
+pub(super) unsafe fn draw_page_dock_icon(
+    dc: &ID2D1DeviceContext,
+    page: CarouselPage,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+    anim: f32,
+    phase: f32,
+    spectrum: &[f32; 5],
+    playing: bool,
+) {
+    let a = anim.clamp(0.0, 1.0);
+    match page {
+        CarouselPage::Music => {
+            if a > 0.05 {
+                // Animated micro EQ bars bouncing cleanly
+                for (i, xoff) in [-3.8_f32, 0.0, 3.8].iter().enumerate() {
+                    let level = if playing {
+                        spectrum[(i + 1) % 5].clamp(0.25, 1.0)
+                    } else {
+                        0.45 + 0.35 * (phase * 3.0 + i as f32 * 1.4).sin().abs()
+                    };
+                    let bh = lerp(4.0, 10.5, level * a);
+                    fill_rounded(
+                        dc,
+                        rect(cx + xoff - 1.2, cy + 5.0 - bh, cx + xoff + 1.2, cy + 5.0),
+                        1.0,
+                        color,
+                    );
+                }
+            } else {
+                draw_vector_note(dc, rect(cx - 7.0, cy - 7.0, cx + 7.0, cy + 7.0), color);
+            }
+        }
+        CarouselPage::Shelf => {
+            // Lid lifts gently on hover/selection revealing a white inner document edge
+            let lift = a * 1.9;
+            fill_rounded(dc, rect(cx - 5.4, cy - 4.4 - lift, cx - 0.6, cy - 2.0 - lift), 1.0, color);
+            if a > 0.15 {
+                fill_rounded(dc, rect(cx - 3.6, cy - 3.0 - lift * 0.4, cx + 3.6, cy - 1.6), 0.7, rgba(255, 255, 255, 0.55 * a * color.a));
+            }
+            stroke_rounded(dc, rect(cx - 5.4, cy - 2.6, cx + 5.4, cy + 4.4), 1.4, color, 1.3);
+        }
+        CarouselPage::Ai => {
+            let rot = a * 0.35 * (phase * 1.8).sin();
+            if rot.abs() > 0.005 {
+                let c = rot.cos();
+                let s = rot.sin();
+                if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+                    let len = 6.0 * (1.0 + a * 0.12);
+                    dc.DrawLine(Vector2::new(cx - s * len, cy - c * len), Vector2::new(cx + s * len, cy + c * len), &b, 1.4, None);
+                    dc.DrawLine(Vector2::new(cx - c * len, cy + s * len), Vector2::new(cx + c * len, cy - s * len), &b, 1.4, None);
+                    let diag = 3.2;
+                    dc.DrawLine(Vector2::new(cx - diag, cy - diag), Vector2::new(cx + diag, cy + diag), &b, 1.1, None);
+                    dc.DrawLine(Vector2::new(cx + diag, cy - diag), Vector2::new(cx - diag, cy + diag), &b, 1.1, None);
+                }
+            } else {
+                draw_vector_sparkle(dc, cx, cy, color);
+            }
+            if a > 0.10 {
+                let tw = 0.5 + 0.5 * (phase * 4.2).sin();
+                fill_rounded(dc, rect(cx + 3.6, cy - 5.4, cx + 5.6, cy - 3.4), 1.0, rgba(255, 255, 255, tw * a * color.a));
+            }
+        }
+        CarouselPage::Prayer => {
+            draw_vector_crescent(dc, cx, cy, color);
+            if a > 0.10 {
+                let tw = (0.45 + 0.55 * (phase * 3.4).cos()).clamp(0.0, 1.0);
+                fill_rounded(dc, rect(cx + 3.5, cy - 4.8, cx + 5.5, cy - 2.8), 1.0, rgba(255, 255, 255, tw * a * color.a));
+            }
+        }
+        CarouselPage::Focus => {
+            draw_vector_headphones(dc, cx, cy, color);
+            if a > 0.10 {
+                let sweep_a = phase * 1.8;
+                let rx = cx + 7.2 * sweep_a.cos();
+                let ry = cy + 7.2 * sweep_a.sin();
+                fill_rounded(dc, rect(rx - 1.2, ry - 1.2, rx + 1.2, ry + 1.2), 1.2, rgba(255, 255, 255, 0.85 * a * color.a));
+            }
+        }
+        CarouselPage::Record => {
+            stroke_rounded(dc, rect(cx - 5.8, cy - 5.8, cx + 5.8, cy + 5.8), 5.8, color, 1.35);
+            let pulse = 2.4 + a * 0.75 * (0.5 + 0.5 * (phase * 3.6).sin());
+            fill_rounded(dc, rect(cx - pulse, cy - pulse, cx + pulse, cy + pulse), pulse, color);
+        }
+        CarouselPage::Mirror => {
+            draw_vector_camera(dc, cx, cy, color);
+            if a > 0.10 {
+                let gl = (0.5 + 0.5 * (phase * 3.0).sin()) * a * color.a;
+                fill_rounded(dc, rect(cx - 1.0, cy - 0.7, cx + 1.0, cy + 1.3), 1.0, rgba(255, 255, 255, 0.85 * gl));
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn draw_vector_camera(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    stroke_rounded(dc, rect(cx - 6.0, cy - 4.0, cx + 6.0, cy + 4.5), 2.0, color, 1.3);
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy + 0.3),
+                radiusX: 2.2,
+                radiusY: 2.2,
+            },
+            &b,
+            1.25,
+            None,
+        );
+        dc.DrawLine(Vector2::new(cx - 2.2, cy - 4.2), Vector2::new(cx + 2.2, cy - 4.2), &b, 1.4, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_sparkle(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawLine(Vector2::new(cx, cy - 6.0), Vector2::new(cx, cy + 6.0), &b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx - 6.0, cy), Vector2::new(cx + 6.0, cy), &b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx - 3.2, cy - 3.2), Vector2::new(cx + 3.2, cy + 3.2), &b, 1.1, None);
+        dc.DrawLine(Vector2::new(cx + 3.2, cy - 3.2), Vector2::new(cx - 3.2, cy + 3.2), &b, 1.1, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_crescent(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &b,
+            1.35,
+            None,
+        );
+        dc.FillEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx + 2.0, cy - 1.2),
+                radiusX: 2.0,
+                radiusY: 2.0,
+            },
+            &b,
+        );
+    }
+}
+
+pub(super) unsafe fn draw_vector_headphones(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawLine(Vector2::new(cx - 5.2, cy + 2.5), Vector2::new(cx - 5.2, cy - 2.0), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 5.2, cy - 2.0), Vector2::new(cx - 2.2, cy - 5.0), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 2.2, cy - 5.0), Vector2::new(cx + 2.2, cy - 5.0), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 2.2, cy - 5.0), Vector2::new(cx + 5.2, cy - 2.0), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 5.2, cy - 2.0), Vector2::new(cx + 5.2, cy + 2.5), &b, 1.35, None);
+    }
+    fill_rounded(dc, rect(cx - 6.6, cy + 0.5, cx - 3.6, cy + 5.2), 1.4, color);
+    fill_rounded(dc, rect(cx + 3.6, cy + 0.5, cx + 6.6, cy + 5.2), 1.4, color);
+}
+
+pub unsafe fn draw_text_aligned_rtl(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    single_line: bool,
+) {
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+    let _ = fmt.SetTextAlignment(align);
+    let _ = fmt.SetParagraphAlignment(if single_line {
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    } else {
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+    });
+    let _ = fmt.SetWordWrapping(if single_line {
+        DWRITE_WORD_WRAPPING_NO_WRAP
+    } else {
+        DWRITE_WORD_WRAPPING_WRAP
+    });
+    let w: Vec<u16> = text.encode_utf16().collect();
+    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawText(&w, fmt, &dst, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_ios_segmented_control_3(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    track: D2D_RECT_F,
+    slide_t: f32,
+    s0: (&str, UiAction),
+    s1: (&str, UiAction),
+    s2: (&str, UiAction),
+    fade: f32,
+    interactive: bool,
+) {
+    let tw = (track.right - track.left).max(120.0);
+    let th = (track.bottom - track.top).max(20.0);
+    fill_rounded(dc, track, th * 0.5, rgba(255, 255, 255, 0.065 * fade));
+
+    let pad = 2.5;
+    let seg_w = (tw - pad * 2.0) / 3.0;
+    let t = slide_t.clamp(0.0, 2.0);
+    let frac_sub = t - t.floor();
+    let transit_stretch = ((frac_sub * (1.0 - frac_sub)).max(0.0) * 4.0) * 6.0;
+    let pill_w = seg_w + transit_stretch;
+    let pill_l = (track.left + pad + t * seg_w - transit_stretch * 0.5)
+        .clamp(track.left + pad, track.right - pad - pill_w);
+    let pill_r = rect(pill_l, track.top + pad, pill_l + pill_w, track.bottom - pad);
+    fill_rounded(dc, pill_r, (th - pad * 2.0) * 0.5, rgba(255, 255, 255, 0.175 * fade));
+
+    let items = [s0, s1, s2];
+    for (idx, (lbl, act)) in items.into_iter().enumerate() {
+        let sx = track.left + pad + idx as f32 * seg_w;
+        let sr = rect(sx, track.top, sx + seg_w, track.bottom);
+        let strength = (1.0 - (t - idx as f32).abs()).clamp(0.0, 1.0);
+        draw_text_aligned(
+            dc,
+            if strength > 0.5 { &gpu.styles.bold } else { &gpu.styles.small },
+            lbl,
+            sr,
+            rgba(255, 255, 255, lerp(0.54, 0.96, strength) * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if interactive {
+            push_hit(app, cx, sc, sr.left, track.top, seg_w, th, act);
+        }
+    }
+}
+
+pub(super) unsafe fn draw_vector_trash(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        // Lid + handle
+        dc.DrawLine(Vector2::new(cx - 5.0, cy - 3.0), Vector2::new(cx + 5.0, cy - 3.0), &b, 1.25, None);
+        dc.DrawLine(Vector2::new(cx - 2.0, cy - 4.8), Vector2::new(cx + 2.0, cy - 4.8), &b, 1.2, None);
+        // Bucket
+        stroke_rounded(dc, rect(cx - 3.8, cy - 2.6, cx + 3.8, cy + 5.0), 1.3, color, 1.2);
+        dc.DrawLine(Vector2::new(cx - 1.3, cy - 0.5), Vector2::new(cx - 1.3, cy + 3.0), &b, 0.95, None);
+        dc.DrawLine(Vector2::new(cx + 1.3, cy - 0.5), Vector2::new(cx + 1.3, cy + 3.0), &b, 0.95, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_plus(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawLine(Vector2::new(cx - 4.5, cy), Vector2::new(cx + 4.5, cy), &b, 1.45, None);
+        dc.DrawLine(Vector2::new(cx, cy - 4.5), Vector2::new(cx, cy + 4.5), &b, 1.45, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_arrow_up(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawLine(Vector2::new(cx, cy - 4.5), Vector2::new(cx, cy + 4.5), &b, 1.6, None);
+        dc.DrawLine(Vector2::new(cx - 3.6, cy - 0.8), Vector2::new(cx, cy - 4.5), &b, 1.6, None);
+        dc.DrawLine(Vector2::new(cx + 3.6, cy - 0.8), Vector2::new(cx, cy - 4.5), &b, 1.6, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_history(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawEllipse(
+            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &b,
+            1.2,
+            None,
+        );
+        dc.DrawLine(Vector2::new(cx, cy - 2.6), Vector2::new(cx, cy + 0.4), &b, 1.2, None);
+        dc.DrawLine(Vector2::new(cx, cy + 0.4), Vector2::new(cx + 2.2, cy + 1.6), &b, 1.2, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_ocr(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        // Minimal scan viewfinder corners + T stroke
+        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let x0 = cx + sx * 4.8;
+            let y0 = cy + sy * 4.2;
+            dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x0 - sx * 2.2, y0), &b, 1.15, None);
+            dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x0, y0 - sy * 2.0), &b, 1.15, None);
+        }
+        dc.DrawLine(Vector2::new(cx - 2.2, cy - 1.8), Vector2::new(cx + 2.2, cy - 1.8), &b, 1.15, None);
+        dc.DrawLine(Vector2::new(cx, cy - 1.8), Vector2::new(cx, cy + 2.2), &b, 1.15, None);
+    }
+}
+
+pub(super) unsafe fn draw_vector_copy(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT { rect: rect(cx - 4.0, cy - 4.5, cx + 1.5, cy + 2.0), radiusX: 1.2, radiusY: 1.2 },
+            &b,
+            1.1,
+            None,
+        );
+        dc.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT { rect: rect(cx - 1.5, cy - 2.0, cx + 4.0, cy + 4.5), radiusX: 1.2, radiusY: 1.2 },
+            &b,
+            1.1,
+            None,
+        );
+    }
+}
+
+pub(super) unsafe fn draw_vector_wand(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawLine(Vector2::new(cx - 4.0, cy + 4.0), Vector2::new(cx + 3.0, cy - 3.0), &b, 1.5, None);
+        dc.DrawLine(Vector2::new(cx + 2.5, cy - 5.2), Vector2::new(cx + 2.5, cy - 1.2), &b, 1.1, None);
+        dc.DrawLine(Vector2::new(cx + 0.5, cy - 3.2), Vector2::new(cx + 4.5, cy - 3.2), &b, 1.1, None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_per_digit_odometer(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    key: u64,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    r: D2D_RECT_F,
+    col: D2D1_COLOR_F,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+) {
+    let now = get_tick_ms();
+    app.update_odometer(key, text, now);
+
+    let any_anim = app
+        .odometers
+        .get(&key)
+        .is_some_and(|st| st.digits.iter().any(|d| d.progress < 0.999));
+
+    if !any_anim {
+        draw_text_tabular(gpu, dc, fmt, text, r, col, align, true);
+        return;
+    }
+
+    let slots = app.odometers.get(&key).map(|s| s.digits.clone()).unwrap_or_default();
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    let _ = fmt.SetTextAlignment(align);
+    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    let box_w = (r.right - r.left).max(4.0);
+    let box_h = (r.bottom - r.top).max(4.0);
+    let w16: Vec<u16> = text.encode_utf16().collect();
+    let Ok(layout) = gpu.dwrite.CreateTextLayout(&w16, fmt, box_w, box_h) else {
+        draw_text_tabular(gpu, dc, fmt, text, r, col, align, true);
+        return;
+    };
+    if let Some(typo) = &gpu.tnum_typography {
+        let _ = layout.SetTypography(
+            typo,
+            DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: w16.len() as u32,
+            },
+        );
+    }
+
+    dc.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let travel = box_h.clamp(10.0, 16.0);
+    let mut utf16_pos: u32 = 0;
+    for (ci, ch) in text.chars().enumerate() {
+        let ch_u16_len = ch.len_utf16() as u32;
+        let slot = slots.get(ci);
+        let progress = slot.map(|s| s.progress).unwrap_or(1.0).clamp(0.0, 1.0);
+        let mut hx = 0.0_f32;
+        let mut hy = 0.0_f32;
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        let got_cell = layout
+            .HitTestTextPosition(utf16_pos, false, &mut hx, &mut hy, &mut metrics)
+            .is_ok();
+        let cell_l = if got_cell { r.left + metrics.left } else { r.left };
+        let cell_w = if got_cell { metrics.width.max(4.0) } else { box_w };
+        let cell_r = rect(cell_l - 1.5, r.top, cell_l + cell_w + 1.5, r.bottom);
+
+        if progress >= 0.999 {
+            let mut sbuf = [0u8; 4];
+            let ch_str = ch.encode_utf8(&mut sbuf);
+            draw_text_tabular(
+                gpu,
+                dc,
+                fmt,
+                ch_str,
+                cell_r,
+                col,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        } else if let Some(s) = slot {
+            let ease = 1.0 - (1.0 - progress).powi(3);
+            let out_dy = -s.dir * ease * travel;
+            let in_dy = s.dir * (1.0 - ease) * travel;
+            if s.prev_ch != ' ' {
+                let mut obuf = [0u8; 4];
+                let old_str = s.prev_ch.encode_utf8(&mut obuf);
+                draw_text_tabular(
+                    gpu,
+                    dc,
+                    fmt,
+                    old_str,
+                    rect(cell_r.left, cell_r.top + out_dy, cell_r.right, cell_r.bottom + out_dy),
+                    rgba_f(col.r, col.g, col.b, col.a * (1.0 - ease)),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+            }
+            let mut nbuf = [0u8; 4];
+            let new_str = s.next_ch.encode_utf8(&mut nbuf);
+            draw_text_tabular(
+                gpu,
+                dc,
+                fmt,
+                new_str,
+                rect(cell_r.left, cell_r.top + in_dy, cell_r.right, cell_r.bottom + in_dy),
+                rgba_f(col.r, col.g, col.b, col.a * ease),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        }
+        utf16_pos += ch_u16_len;
+    }
+    dc.PopAxisAlignedClip();
+}
+
+
+pub unsafe fn draw_text_aligned(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    single_line: bool,
+) {
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    let _ = fmt.SetTextAlignment(align);
+    let _ = fmt.SetParagraphAlignment(if single_line {
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    } else {
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+    });
+    let _ = fmt.SetWordWrapping(if single_line {
+        DWRITE_WORD_WRAPPING_NO_WRAP
+    } else {
+        DWRITE_WORD_WRAPPING_WRAP
+    });
+    let w: Vec<u16> = text.encode_utf16().collect();
+    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawText(&w, fmt, &dst, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+}
+
+/// Draws single/multi-line text using OpenType Tabular Figures (`tnum`) when available on `GpuRenderer`
+/// so live clocks, seekbars, percentages, and timers never horizontally jitter when digits tick.
+pub unsafe fn draw_text_tabular(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    single_line: bool,
+) {
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    let _ = fmt.SetTextAlignment(align);
+    let _ = fmt.SetParagraphAlignment(if single_line {
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    } else {
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+    });
+    let _ = fmt.SetWordWrapping(if single_line {
+        DWRITE_WORD_WRAPPING_NO_WRAP
+    } else {
+        DWRITE_WORD_WRAPPING_WRAP
+    });
+    let w: Vec<u16> = text.encode_utf16().collect();
+    let max_w = (dst.right - dst.left).max(1.0);
+    let max_h = (dst.bottom - dst.top).max(1.0);
+    if let Ok(layout) = gpu.dwrite.CreateTextLayout(&w, fmt, max_w, max_h) {
+        if let Some(tnum) = &gpu.tnum_typography {
+            let _ = layout.SetTypography(
+                tnum,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: w.len() as u32,
+                },
+            );
+        }
+        if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+            dc.DrawTextLayout(
+                Vector2::new(dst.left, dst.top),
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    } else {
+        draw_text_aligned(dc, fmt, text, dst, color, align, single_line);
+    }
+}
+
+pub(super) unsafe fn draw_wrapped_text_rtl(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    rtl: bool,
+) {
+    let _ = fmt.SetReadingDirection(if rtl {
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+    } else {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    });
+    let _ = fmt.SetTextAlignment(if rtl {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    });
+    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    let w: Vec<u16> = text.encode_utf16().collect();
+    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawText(
+            &w,
+            fmt,
+            &dst,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+}
+
+pub(super) unsafe fn draw_styled_layout_rtl(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    plain_text: &str,
+    bold_spans: &[(u32, u32)],
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    rtl: bool,
+) {
+    let _ = fmt.SetReadingDirection(if rtl {
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+    } else {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    });
+    let _ = fmt.SetTextAlignment(if rtl {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    });
+    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+
+    let w: Vec<u16> = plain_text.encode_utf16().collect();
+    let max_w = (dst.right - dst.left).max(40.0);
+    let max_h = (dst.bottom - dst.top).max(16.0);
+    let Ok(layout) = gpu.dwrite.CreateTextLayout(&w, fmt, max_w, max_h) else {
+        let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+        return;
+    };
+    for &(start, len) in bold_spans {
+        let _ = layout.SetFontWeight(
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_RANGE {
+                startPosition: start,
+                length: len,
+            },
+        );
+    }
+    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawTextLayout(
+            Vector2::new(dst.left, dst.top),
+            &layout,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
+    }
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+}
+
+pub(super) unsafe fn draw_text_scrolled(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+) {
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    let w: Vec<u16> = text.encode_utf16().collect();
+    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawText(&w, fmt, &dst, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    }
+}
+
+pub(super) unsafe fn measure_wrapped_height(
+    gpu: &GpuRenderer,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_w: f32,
+) -> f32 {
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    let w: Vec<u16> = text.encode_utf16().collect();
+    let Ok(layout) = gpu.dwrite.CreateTextLayout(&w, fmt, max_w.max(40.0), 10000.0) else {
+        return 40.0;
+    };
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if layout.GetMetrics(&mut metrics).is_ok() {
+        metrics.height
+    } else {
+        40.0
+    }
+}

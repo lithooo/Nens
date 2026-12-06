@@ -1,0 +1,1062 @@
+#![allow(unused_imports, dead_code)]
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F,
+};
+use windows_core::Interface;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::app::{
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
+    LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
+    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+};
+use crate::config::{
+    AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
+    MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution, RecTarget,
+};
+use crate::widgets::phone_drop::{friendly_phone_display_name, PhoneConnectionRoute};
+use crate::logger;
+use crate::render::geometry::{create_squircle_rect_path, rgba, rgba_f, ElasticNotchDeform};
+use crate::render::gpu::GpuRenderer;
+use crate::render::markdown::{
+    contains_arabic_rtl, parse_inline_styles, parse_markdown_blocks, MdBlock,
+};
+use crate::util::spring::lerp;
+use crate::widgets::clipboard_history::{ClipboardPayload, SmartClipKind};
+use crate::widgets::gemini_live::LiveConnectionState;
+use crate::widgets::hud_monitors::DeviceKind;
+use crate::widgets::lyrics::LyricsState;
+use crate::widgets::media_preview::{classify_preview_path, format_time_secs, PreviewKind};
+use crate::widgets::prayer::{
+    format_gregorian_short, gregorian_to_hijri, localize_city_ar, qibla_bearing, qibla_dir_ar,
+    to_arabic_digits, PrayerEntry, PrayerKind,
+};
+use crate::win32::settings_window::SettingsSection;
+
+use super::*;
+
+// =================================================================================================
+// Page 0: Frameless Music Player + Morphing Split Apple Music Synced Lyrics
+// =================================================================================================
+
+pub(super) unsafe fn draw_page_music(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fade: f32,
+    interactive: bool,
+) {
+    let lm = app.lyrics_morph_t.value.clamp(0.0, 1.0);
+    let left_col_w = lerp(w, w * 0.43, lm);
+    let (acc_r, acc_g, acc_b) = harmonized_accent(app);
+
+    if !app.media.has_session && lm < 0.25 {
+        let art_sz = (h - 32.0).clamp(92.0, 128.0);
+        let art_x = x + 14.0;
+        let art_y = y + (h - art_sz) * 0.5;
+        let art_r = rect(art_x, art_y, art_x + art_sz, art_y + art_sz);
+        fill_rounded(dc, art_r, 14.0, rgba(255, 255, 255, 0.05 * fade));
+        draw_vector_note(dc, art_r, rgba(255, 255, 255, 0.42 * fade));
+
+        let info_x = art_x + art_sz + 18.0;
+        let info_w = (x + w - 10.0 - info_x).max(120.0);
+        draw_text_aligned(dc, &gpu.styles.title, "Nothing Playing", rect(info_x, art_y + 12.0, info_x + info_w, art_y + 36.0), rgba(255, 255, 255, 0.90 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            "Start audio in any app to see album artwork, ambient glow & synced lyrics.",
+            rect(info_x, art_y + 40.0, info_x + info_w, art_y + 78.0),
+            rgba(255, 255, 255, 0.52 * fade),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        draw_transport_buttons(dc, app, cx, sc, info_x + 56.0, art_y + art_sz - 34.0, false, fade * 0.65, interactive);
+        draw_lyrics_icon_button(dc, app, cx, sc, x + w - 26.0, art_y + art_sz - 16.0, acc_r, acc_g, acc_b, fade, interactive);
+        return;
+    }
+
+    // Layout 1 — Classic Minimal (proportionally centered inside unified height)
+    let compact_art = (h * 0.54).clamp(96.0, 146.0);
+    let art_base_sz = lerp(compact_art, 62.0, lm);
+    let art_base_x = lerp(x + 14.0, x + 8.0, lm);
+    let compact_y = y + (h - compact_art) * 0.5;
+    let split_y = y + (h - 156.0).max(12.0) * 0.35;
+    let art_base_y = lerp(compact_y, split_y, lm);
+
+    // Living Album Art: spring-scales smoothly down (~0.92) when paused & pulses soft ambient glow when playing
+    let art_s = app.art_scale.value.clamp(0.85, 1.05);
+    let art_sz = art_base_sz * art_s;
+    let art_x = art_base_x + (art_base_sz - art_sz) * 0.5;
+    let art_y = art_base_y + (art_base_sz - art_sz) * 0.5;
+    let art_r = rect(art_x, art_y, art_x + art_sz, art_y + art_sz);
+
+    let beat_env = if app.config.beat_reactive_glow_enabled && app.media.is_playing {
+        app.beat_glow_env.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rhythm = if app.media.is_playing {
+        0.24 + 0.06 * (app.phase_radians * 0.8).sin() as f32 + beat_env * 0.24
+    } else {
+        0.07
+    };
+    paint_radial_glow(
+        dc,
+        art_x + art_sz * 0.5,
+        art_y + art_sz * 0.5,
+        art_sz * (0.78 + beat_env * 0.22),
+        art_sz * (0.78 + beat_env * 0.22),
+        rgba_f(acc_r, acc_g, acc_b, rhythm * fade),
+    );
+
+    let art_dim = if app.media.is_playing { fade } else { fade * 0.84 };
+    let art_rad = lerp(14.0, 10.0, lm);
+    let xf = app.art_crossfade_t.value.clamp(0.0, 1.0);
+    if xf < 0.99 {
+        if let Some(prev_bmp) = &gpu.prev_media_art_bmp {
+            draw_rounded_bitmap(dc, prev_bmp, art_r, art_rad, art_dim * (1.0 - xf));
+        }
+    }
+    if let Some(bmp) = &gpu.media_art_bmp {
+        draw_rounded_bitmap(dc, bmp, art_r, art_rad, art_dim * if gpu.prev_media_art_bmp.is_some() { xf } else { 1.0 });
+    } else {
+        fill_rounded(dc, art_r, art_rad, rgba(255, 255, 255, 0.08 * art_dim));
+        draw_vector_note(dc, art_r, rgba_f(acc_r, acc_g, acc_b, 0.72 * art_dim));
+    }
+    if interactive && app.lightbox_target.is_none() {
+        push_hit(app, cx, sc, art_r.left, art_r.top, art_sz, art_sz, UiAction::MediaFocusApp);
+    }
+
+    // Source App Badge (e.g., Spotify, Chrome, Edge, VLC) — click switches active source when 2+ sessions run
+    let app_label = pretty_media_source(&app.media.app_id);
+    if !app_label.is_empty() {
+        let multi_src = app.media.sessions.len() > 1;
+        let badge_txt = if multi_src {
+            format!("{app_label} ⇄")
+        } else {
+            app_label.clone()
+        };
+        let badge_w = (badge_txt.chars().count() as f32 * 5.8 + 14.0).clamp(38.0, art_sz + 24.0);
+        let badge_h = 15.0;
+        let bx = (art_r.right - badge_w + 4.0).max(art_r.left - 2.0);
+        let by = art_r.bottom - badge_h + 2.0;
+        let br = rect(bx, by, bx + badge_w, by + badge_h);
+        fill_rounded(dc, br, 7.5, rgba(16, 16, 18, 0.86 * fade));
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            &badge_txt,
+            br,
+            rgba(255, 255, 255, 0.94 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if interactive && app.lightbox_target.is_none() {
+            push_hit(app, cx, sc, br.left, br.top, badge_w, badge_h, UiAction::MediaCycleSource);
+        }
+    }
+
+    let title_x = lerp(art_base_x + art_base_sz + 18.0, art_base_x + art_base_sz + 12.0, lm);
+    let title_y = lerp(art_base_y + 4.0, art_base_y + 8.0, lm);
+    let title_right = x + left_col_w - 8.0;
+    let title = if app.media.has_session && !app.media.title.is_empty() {
+        app.media.title.as_str()
+    } else {
+        "No Active Track"
+    };
+    draw_text_aligned(
+        dc,
+        if lm > 0.5 { &gpu.styles.bold } else { &gpu.styles.title },
+        title,
+        rect(title_x, title_y, title_right.max(title_x + 40.0), title_y + 24.0),
+        rgba(255, 255, 255, 0.96 * fade),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    let sub = if app.media.artist.is_empty() {
+        app_label.clone()
+    } else {
+        app.media.artist.clone()
+    };
+    draw_text_aligned(
+        dc,
+        if lm > 0.5 { &gpu.styles.small } else { &gpu.styles.body },
+        &sub,
+        rect(title_x, title_y + 24.0, title_right.max(title_x + 40.0), title_y + 44.0),
+        rgba(255, 255, 255, 0.58 * fade),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    // Exact Clean Minimalist Seekbar: Full-width slim pill, NO circular thumb knob, elapsed left & remaining right
+    let sb_left_edge = lerp(title_x, x + 8.0, lm);
+    let sb_right_edge = x + left_col_w - 8.0;
+    let seek_y = lerp(art_base_y + art_base_sz * 0.56, split_y + 86.0, lm);
+
+    let dur_ms = app.media.duration_ms.max(0);
+    let ratio = if let Some(prev) = app.seek_preview_ratio {
+        prev
+    } else if dur_ms > 0 {
+        (app.media.live_position_ms() as f32 / dur_ms as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let elapsed_ms = (dur_ms as f32 * ratio) as i64;
+    let rem_ms = (dur_ms - elapsed_ms).max(0);
+
+    let sb_x = sb_left_edge;
+    let sb_w = (sb_right_edge - sb_left_edge).max(80.0);
+
+    let seek_id = action_control_id(&UiAction::MediaSeekRatio(0.0));
+    let (seek_hov, _) = app.control_anim(seek_id);
+    let seek_active = seek_hov.max(if app.dragging_seek { 1.0 } else { 0.0 });
+    let bar_h = lerp(3.8, 6.0, seek_active);
+    let seek_rb = app.seek_rubber_band;
+    let bar_l = sb_x + seek_rb.min(0.0) * 14.0;
+    let bar_r = sb_x + sb_w + seek_rb.max(0.0) * 14.0;
+
+    fill_rounded(
+        dc,
+        rect(bar_l, seek_y - bar_h * 0.5, bar_r, seek_y + bar_h * 0.5),
+        bar_h * 0.5,
+        rgba(255, 255, 255, lerp(0.16, 0.24, seek_active) * fade),
+    );
+    let fill_w = (sb_w * ratio + seek_rb * 10.0).clamp(4.0, (bar_r - bar_l).max(4.0));
+    fill_rounded(
+        dc,
+        rect(bar_l, seek_y - bar_h * 0.5, bar_l + fill_w, seek_y + bar_h * 0.5),
+        bar_h * 0.5,
+        rgba(255, 255, 255, lerp(0.86, 1.0, seek_active) * fade),
+    );
+    if seek_active > 0.05 && dur_ms > 0 {
+        paint_radial_glow(dc, bar_l + fill_w, seek_y, 10.0, 7.0, rgba(255, 255, 255, 0.32 * seek_active * fade));
+    }
+    if dur_ms > 0 {
+        if let Some(hfrac) = app.media_scrub_hover_frac {
+            let hx = sb_x + hfrac.clamp(0.0, 1.0) * sb_w;
+            let tip_x = hx.clamp(sb_x + 22.0, sb_x + sb_w - 22.0);
+            let tip_r = rect(tip_x - 21.0, seek_y - 25.0, tip_x + 21.0, seek_y - 7.0);
+            fill_rounded(dc, tip_r, 8.5, rgba(16, 16, 20, 0.96 * fade));
+            stroke_rounded(dc, tip_r, 8.5, rgba(255, 255, 255, 0.16 * fade), 0.9);
+            let tip_ms = (dur_ms as f64 * hfrac.clamp(0.0, 1.0) as f64).round() as i64;
+            draw_text_tabular(
+                gpu,
+                dc,
+                &gpu.styles.caption,
+                &format_mmss(tip_ms),
+                tip_r,
+                rgba(248, 250, 252, 0.98 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        }
+    }
+
+    draw_text_tabular(
+        gpu,
+        dc,
+        &gpu.styles.caption,
+        &format_mmss(elapsed_ms),
+        rect(sb_x, seek_y + 5.0, sb_x + 54.0, seek_y + 21.0),
+        rgba(255, 255, 255, 0.58 * fade),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    draw_text_tabular(
+        gpu,
+        dc,
+        &gpu.styles.caption,
+        &if dur_ms > 0 { format!("-{}", format_mmss(rem_ms)) } else { "--:--".into() },
+        rect(sb_x + sb_w - 58.0, seek_y + 5.0, sb_x + sb_w, seek_y + 21.0),
+        rgba(255, 255, 255, 0.58 * fade),
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        true,
+    );
+
+    if dur_ms > 0 && interactive {
+        push_hit_special(app, cx, sc, sb_x - 4.0, seek_y - 10.0, sb_w + 8.0, 22.0, UiAction::MediaSeekRatio(ratio), None, false, true);
+    }
+
+    // Subtle Borderless Mini Video Controls (-10s / +10s & 1x / 1.5x / 2x) when active media is browser/YouTube/video
+    if app.media.has_session && app.media.is_video && sb_w >= 195.0 {
+        let vy = seek_y + 5.0;
+        let vh = 16.0;
+        let chips: [(&str, f32, UiAction, bool); 5] = [
+            ("-10s", 30.0, UiAction::MediaSeekDeltaMs(-10_000), false),
+            ("1x", 22.0, UiAction::MediaSetSpeed(100), (app.media.playback_rate - 1.0).abs() < 0.15),
+            ("1.5x", 29.0, UiAction::MediaSetSpeed(150), (app.media.playback_rate - 1.5).abs() < 0.15),
+            ("2x", 22.0, UiAction::MediaSetSpeed(200), (app.media.playback_rate - 2.0).abs() < 0.15),
+            ("+10s", 31.0, UiAction::MediaSeekDeltaMs(10_000), false),
+        ];
+        let total_cw: f32 = chips.iter().map(|c| c.1).sum::<f32>() + 12.0;
+        let mut vx = sb_x + (sb_w - total_cw) * 0.5;
+        for (lbl, cw, act, active_spd) in chips {
+            let (ch, _) = app.control_anim(action_control_id(&act));
+            let cr = rect(vx, vy, vx + cw, vy + vh);
+            if active_spd || ch > 0.04 {
+                fill_rounded(
+                    dc,
+                    cr,
+                    8.0,
+                    if active_spd {
+                        rgba_f(acc_r, acc_g, acc_b, 0.28 * fade)
+                    } else {
+                        rgba(255, 255, 255, 0.11 * ch * fade)
+                    },
+                );
+            }
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                lbl,
+                cr,
+                rgba(255, 255, 255, if active_spd { 0.98 } else { lerp(0.56, 0.94, ch) } * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if interactive {
+                push_hit(app, cx, sc, cr.left, cr.top, cw, vh, act);
+            }
+            vx += cw + 3.0;
+        }
+    }
+
+    // Symmetrical Borderless Control Row:
+    // In narrow Lyrics Split View (lm > 0.15) or narrow columns, inline Volume crossfades out
+    // the transport + Lyrics buttons cleanly and expands across the entire row width (zero overlap).
+    let row_cy = lerp(art_base_y + art_base_sz - 14.0, split_y + 136.0, lm);
+    let row_left = sb_x;
+    let row_right = (sb_x + sb_w).min(x + left_col_w);
+    let vp_c = app.vol_popover_t.value.clamp(0.0, 1.0);
+    let narrow_crossfade = lm > 0.15 || (row_right - row_left) < 285.0;
+    let ctrl_fade = if narrow_crossfade {
+        (1.0 - vp_c * 1.55).clamp(0.0, 1.0) * fade
+    } else {
+        fade
+    };
+    let max_vol_w = if narrow_crossfade {
+        (row_right - row_left).clamp(150.0, 238.0)
+    } else {
+        (row_right - row_left - 156.0).clamp(112.0, 160.0)
+    };
+    let avail_right = row_right - if narrow_crossfade { 0.0 } else { vp_c * (max_vol_w + 8.0) };
+    let lyr_cx = row_left + 12.0;
+    let row_mid = if narrow_crossfade {
+        (row_left + row_right) * 0.5
+    } else {
+        lerp((row_left + row_right) * 0.5, (lyr_cx + avail_right) * 0.5 + 8.0, vp_c)
+    };
+
+    if ctrl_fade > 0.02 {
+        let ctrl_hits = interactive && (!narrow_crossfade || ctrl_fade > 0.30 * fade);
+        draw_lyrics_icon_button(dc, app, cx, sc, lyr_cx, row_cy, acc_r, acc_g, acc_b, ctrl_fade, ctrl_hits);
+        draw_transport_buttons(dc, app, cx, sc, row_mid, row_cy - 17.0, app.media.is_playing, ctrl_fade, ctrl_hits);
+    }
+
+    let spk_cx = row_right - 14.0;
+    if vp_c < 0.28 && (row_right - row_left) >= 245.0 {
+        let app_a = ((1.0 - vp_c * 3.5).clamp(0.0, 1.0)) * ctrl_fade;
+        if app_a > 0.03 {
+            let apps_r = rect(spk_cx - 56.0, row_cy - 10.0, spk_cx - 18.0, row_cy + 10.0);
+            fill_rounded(
+                dc,
+                apps_r,
+                10.0,
+                if app.app_volume_drawer_open {
+                    rgba_f(acc_r, acc_g, acc_b, 0.34 * app_a)
+                } else {
+                    rgba(26, 26, 30, 0.92 * app_a)
+                },
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "Apps",
+                apps_r,
+                rgba(240, 240, 248, 0.92 * app_a),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if interactive {
+                push_hit(app, cx, sc, apps_r.left, apps_r.top, 38.0, 20.0, UiAction::ToggleAppVolumeDrawer);
+            }
+        }
+    }
+    draw_music_volume_trigger_and_popover(
+        gpu,
+        dc,
+        app,
+        cx,
+        sc,
+        spk_cx,
+        row_cy,
+        row_left,
+        row_right,
+        narrow_crossfade,
+        fade,
+        interactive,
+    );
+
+    // 2. Right Column: Apple Music-Style Synced Lyrics expanding smoothly with lm
+    if lm > 0.12 {
+        let lyr_alpha = ((lm - 0.12) / 0.88).clamp(0.0, 1.0) * fade;
+        let rx = lerp(x + w * 0.58, x + left_col_w + 18.0, lm) + (1.0 - lm) * 20.0;
+        let rw = (x + w - rx - 6.0).max(80.0);
+        if let Ok(div) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.06 * lyr_alpha), None) {
+            dc.DrawLine(Vector2::new(rx - 10.0, y + 12.0), Vector2::new(rx - 10.0, y + h - 12.0), &div, 1.0, None);
+        }
+        draw_music_lyrics_pane(gpu, dc, app, cx, sc, rx, y, rw, h, lyr_alpha, acc_r, acc_g, acc_b, interactive && lm > 0.75);
+    }
+
+    // 3. Frameless Per-App Volume Mixer Drawer (WASAPI ISimpleAudioVolume)
+    if app.app_volume_drawer_open {
+        let dr = rect(x + 6.0, y + 6.0, x + w - 6.0, y + h - 6.0);
+        fill_rounded(dc, dr, 16.0, rgba(14, 14, 18, 0.97 * fade));
+        stroke_rounded(dc, dr, 16.0, rgba(255, 255, 255, 0.10 * fade), 1.0);
+
+        draw_text_aligned(
+            dc,
+            &gpu.styles.bold,
+            "Per-App Volume Mixer",
+            rect(dr.left + 14.0, dr.top + 8.0, dr.right - 98.0, dr.top + 30.0),
+            rgba(248, 250, 252, 0.96 * fade),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        let ref_r = rect(dr.right - 88.0, dr.top + 8.0, dr.right - 36.0, dr.top + 28.0);
+        fill_rounded(dc, ref_r, 9.0, rgba(26, 26, 30, fade));
+        draw_text_aligned(dc, &gpu.styles.caption, "Refresh", ref_r, rgba(165, 180, 252, 0.95 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        let cls_r = rect(dr.right - 30.0, dr.top + 8.0, dr.right - 10.0, dr.top + 28.0);
+        fill_rounded(dc, cls_r, 9.0, rgba(30, 30, 34, fade));
+        draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(226, 232, 240, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        if interactive {
+            push_hit(app, cx, sc, dr.left, dr.top, dr.right - dr.left, dr.bottom - dr.top, UiAction::RefreshAppVolumes);
+            push_hit(app, cx, sc, ref_r.left, ref_r.top, 52.0, 20.0, UiAction::RefreshAppVolumes);
+            push_hit(app, cx, sc, cls_r.left, cls_r.top, 20.0, 20.0, UiAction::ToggleAppVolumeDrawer);
+        }
+
+        let sessions = app.app_audio_sessions.clone();
+        if sessions.is_empty() {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                "No active Windows playback apps right now",
+                rect(dr.left + 16.0, dr.top + 48.0, dr.right - 16.0, dr.bottom - 14.0),
+                rgba(148, 163, 184, 0.85 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        } else {
+            let mut ry = dr.top + 38.0;
+            let row_h = 34.0;
+            for ses in sessions.iter().take(4) {
+                let row_r = rect(dr.left + 12.0, ry, dr.right - 12.0, ry + 28.0);
+                fill_rounded(dc, row_r, 11.0, rgba(22, 22, 26, 0.92 * fade));
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.small,
+                    &ses.display_name,
+                    rect(row_r.left + 10.0, row_r.top, row_r.left + 132.0, row_r.bottom),
+                    rgba(244, 244, 248, 0.95 * fade),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                let mute_cx = row_r.left + 148.0;
+                let mute_cy = (row_r.top + row_r.bottom) * 0.5;
+                draw_vector_speaker(
+                    dc,
+                    mute_cx,
+                    mute_cy,
+                    ses.muted,
+                    if ses.muted { rgba(248, 113, 113, fade) } else { rgba(226, 232, 240, 0.92 * fade) },
+                );
+                if interactive {
+                    push_hit(app, cx, sc, mute_cx - 12.0, row_r.top + 2.0, 24.0, 24.0, UiAction::ToggleAppMute(ses.pid));
+                }
+
+                let bar_x = row_r.left + 172.0;
+                let bar_w = (row_r.right - bar_x - 46.0).max(60.0);
+                let frac = if ses.muted { 0.0 } else { (ses.volume_pct as f32 / 100.0).clamp(0.0, 1.0) };
+                fill_rounded(dc, rect(bar_x, mute_cy - 3.0, bar_x + bar_w, mute_cy + 3.0), 3.0, rgba(255, 255, 255, 0.14 * fade));
+                let fw = (bar_w * frac).max(5.0);
+                fill_rounded(
+                    dc,
+                    rect(bar_x, mute_cy - 3.0, bar_x + fw, mute_cy + 3.0),
+                    3.0,
+                    if ses.muted { rgba(248, 113, 113, fade) } else { rgba_f(acc_r, acc_g, acc_b, 0.95 * fade) },
+                );
+                draw_text_tabular(
+                    gpu,
+                    dc,
+                    &gpu.styles.caption,
+                    &format!("{}%", if ses.muted { 0 } else { ses.volume_pct }),
+                    rect(bar_x + bar_w + 4.0, row_r.top, row_r.right - 8.0, row_r.bottom),
+                    rgba(203, 213, 225, 0.9 * fade),
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    true,
+                );
+                if interactive {
+                    push_hit_app_vol(app, cx, sc, bar_x - 2.0, row_r.top, bar_w + 4.0, 28.0, ses.pid);
+                }
+                ry += row_h;
+                if ry + 28.0 > dr.bottom - 6.0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn draw_music_volume_trigger_and_popover(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    spk_cx: f32,
+    row_cy: f32,
+    pop_left_edge: f32,
+    pop_right_edge: f32,
+    full_row_morph: bool,
+    fade: f32,
+    interactive: bool,
+) {
+    let vp_t = app.vol_popover_t.value.clamp(0.0, 1.15);
+    let vp_c = vp_t.clamp(0.0, 1.0);
+    let spk_id = action_control_id(&UiAction::ToggleVolumePopover);
+    let (s_hov, s_prs) = app.control_anim(spk_id);
+
+    // Speaker icon at rest smoothly shrinks/morphs into the inline Volume bar
+    let spk_rest_a = (1.0 - vp_c * 1.6).clamp(0.0, 1.0) * fade;
+    if spk_rest_a > 0.02 {
+        if s_hov > 0.02 {
+            paint_radial_glow(dc, spk_cx, row_cy, 15.0, 15.0, rgba(255, 255, 255, 0.14 * s_hov * spk_rest_a));
+        }
+        dc.SetTransform(&(scale_around_point(spk_cx, row_cy, button_tactile_scale(s_hov, s_prs)) * notch_base_tx(app, cx, sc)));
+        draw_vector_speaker(
+            dc,
+            spk_cx,
+            row_cy,
+            app.volume.muted,
+            rgba(255, 255, 255, lerp(0.72, 0.98, s_hov) * spk_rest_a),
+        );
+        dc.SetTransform(&notch_base_tx(app, cx, sc));
+        if interactive {
+            push_hit(app, cx, sc, spk_cx - 14.0, row_cy - 14.0, 28.0, 28.0, UiAction::ToggleVolumePopover);
+        }
+    }
+
+    // Inline Apple-Style Morphing Capsule: in narrow Lyrics Split View fills full row width cleanly!
+    if vp_t > 0.02 {
+        let rb = app.vol_rubber_band;
+        let avail_w = (pop_right_edge - pop_left_edge).max(112.0);
+        let max_w = if full_row_morph {
+            avail_w.clamp(140.0, 250.0)
+        } else {
+            (avail_w - 150.0).clamp(112.0, 162.0)
+        };
+        let cur_w = lerp(28.0, max_w, vp_t) + rb.abs() * 12.0;
+        let cap_r_x = pop_right_edge + rb.max(0.0) * 10.0;
+        let cap_l_x = (cap_r_x - cur_w + rb.min(0.0) * 10.0).max(pop_left_edge - 4.0);
+        let actual_w = (cap_r_x - cap_l_x).max(28.0);
+        let cap_h = 28.0;
+        let cap_rect = rect(cap_l_x, row_cy - cap_h * 0.5, cap_r_x, row_cy + cap_h * 0.5);
+
+        app.vol_popover_bounds_dip = Some(scale_bounds_dip(
+            app.notch_top_y_dip,
+            cx,
+            sc,
+            cap_l_x - 8.0,
+            row_cy - 18.0,
+            cap_r_x + 8.0,
+            row_cy + 18.0,
+        ));
+
+        // Soft borderless floating shadow beneath plump Apple volume capsule
+        let sh_r = rect(cap_rect.left - 1.5, cap_rect.top + 2.0, cap_rect.right + 1.5, cap_rect.bottom + 5.0);
+        fill_rounded(dc, sh_r, 16.0, rgba(0, 0, 0, 0.34 * vp_c * fade));
+        let cap_col = rgba(30, 30, 35, 0.96 * vp_c * fade);
+        fill_rounded(dc, cap_rect, 14.0, cap_col);
+
+        let pmute_x = cap_l_x + 16.0;
+        draw_vector_speaker(
+            dc,
+            pmute_x,
+            row_cy,
+            app.volume.muted,
+            if app.volume.muted { rgba(248, 113, 113, vp_c * fade) } else { rgba(255, 255, 255, 0.90 * vp_c * fade) },
+        );
+        if interactive && vp_c > 0.4 {
+            push_hit(app, cx, sc, cap_l_x + 2.0, row_cy - 13.0, 26.0, 26.0, UiAction::ToggleMute);
+        }
+
+        let vx = cap_l_x + 32.0;
+        let vw = (actual_w - 68.0).max(20.0);
+        if vw > 24.0 {
+            let track_h = if app.dragging_volume { 6.5 } else { 5.0 };
+            let vol = if app.volume.muted { 0.0 } else { app.volume_bar_t.value.clamp(0.0, 1.0) };
+            fill_rounded(
+                dc,
+                rect(vx, row_cy - track_h * 0.5, vx + vw, row_cy + track_h * 0.5),
+                track_h * 0.5,
+                rgba(255, 255, 255, 0.16 * vp_c * fade),
+            );
+            let stretch_w = (vw * vol + rb * 10.0).clamp(track_h, vw + 4.0);
+            fill_rounded(
+                dc,
+                rect(vx, row_cy - track_h * 0.5, vx + stretch_w, row_cy + track_h * 0.5),
+                track_h * 0.5,
+                if app.volume.muted {
+                    rgba(248, 113, 113, vp_c * fade)
+                } else {
+                    rgba(255, 255, 255, 0.95 * vp_c * fade)
+                },
+            );
+            let pct_txt: String = if app.volume.muted {
+                "0%".into()
+            } else {
+                format!("{}%", (app.volume.level * 100.0).round() as u32)
+            };
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                104,
+                &gpu.styles.caption,
+                &pct_txt,
+                rect(vx + vw + 4.0, row_cy - 11.0, cap_r_x - 8.0, row_cy + 11.0),
+                rgba(255, 255, 255, 0.78 * vp_c * fade),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            );
+            if interactive && vp_c > 0.45 {
+                push_hit_special(
+                    app,
+                    cx,
+                    sc,
+                    vx - 3.0,
+                    row_cy - 14.0,
+                    vw + 6.0,
+                    28.0,
+                    UiAction::SetVolumeRatio(app.volume.level),
+                    None,
+                    true,
+                    false,
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn pretty_media_source(app_id: &str) -> String {
+    let low = app_id.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return String::new();
+    }
+    if low.contains("spotify") {
+        return "Spotify".into();
+    }
+    if low.contains("chrome") {
+        return "Chrome".into();
+    }
+    if low.contains("msedge") || low.contains("edge") {
+        return "Edge".into();
+    }
+    if low.contains("firefox") {
+        return "Firefox".into();
+    }
+    if low.contains("vlc") {
+        return "VLC".into();
+    }
+    if low.contains("applemusic") || low.contains("itunes") {
+        return "Apple Music".into();
+    }
+    if low.contains("foobar") {
+        return "foobar2000".into();
+    }
+    if low.contains("zune") || low.contains("mediaplayer") {
+        return "Media Player".into();
+    }
+    let clean = app_id
+        .rsplit('\\')
+        .next()
+        .unwrap_or(app_id)
+        .split('!')
+        .next()
+        .unwrap_or(app_id)
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE");
+    let short: String = clean.chars().take(12).collect();
+    let mut cs = short.chars();
+    match cs.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), cs.as_str()),
+        None => String::new(),
+    }
+}
+
+pub(super) unsafe fn draw_lyrics_icon_button(
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    bx: f32,
+    by: f32,
+    acc_r: f32,
+    acc_g: f32,
+    acc_b: f32,
+    fade: f32,
+    interactive: bool,
+) {
+    let lid = action_control_id(&UiAction::ToggleLyricsMode);
+    let (hov, prs) = app.control_anim(lid);
+    let active = app.config.lyrics_mode;
+
+    if active {
+        paint_radial_glow(dc, bx, by, 15.0, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.28 * fade));
+    } else if hov > 0.02 {
+        paint_radial_glow(dc, bx, by, 14.0, 14.0, rgba(255, 255, 255, 0.14 * hov * fade));
+    }
+
+    let glyph_col = if active {
+        rgba_f(acc_r, acc_g, acc_b, 0.98 * fade)
+    } else {
+        rgba(255, 255, 255, lerp(0.72, 0.98, hov) * fade)
+    };
+    dc.SetTransform(&(scale_around_point(bx, by, button_tactile_scale(hov, prs)) * notch_base_tx(app, cx, sc)));
+    draw_vector_lyrics_quote(dc, bx, by, glyph_col);
+    dc.SetTransform(&notch_base_tx(app, cx, sc));
+
+    if interactive {
+        push_hit(app, cx, sc, bx - 14.0, by - 14.0, 28.0, 28.0, UiAction::ToggleLyricsMode);
+    }
+}
+
+pub(super) unsafe fn draw_music_lyrics_pane(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fade: f32,
+    acc_r: f32,
+    acc_g: f32,
+    acc_b: f32,
+    interactive: bool,
+) {
+    let vp = rect(x, y + 4.0, x + w, y + h - 4.0);
+    if !app.media.has_session {
+        draw_text_aligned(dc, &gpu.styles.body, "Play audio to sync live lyrics", vp, rgba(255, 255, 255, 0.45 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        app.lyrics_max_scroll = 0.0;
+        return;
+    }
+
+    match app.current_lyrics.state {
+        LyricsState::Idle | LyricsState::Loading => {
+            draw_text_aligned(dc, &gpu.styles.body, "Finding synced lyrics...", vp, rgba(255, 255, 255, 0.48 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            app.lyrics_max_scroll = 0.0;
+        }
+        LyricsState::NotFound => {
+            draw_text_aligned(dc, &gpu.styles.body, "No synced lyrics available for this track.", vp, rgba(255, 255, 255, 0.42 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, false);
+            app.lyrics_max_scroll = 0.0;
+        }
+        LyricsState::Synced => {
+            let max_text_w_ltr = ((vp.right - vp.left - 20.0) / 1.08).max(80.0);
+            let max_text_w_rtl = ((vp.right - vp.left - 36.0) / 1.08).max(80.0);
+            let vp_h = (vp.bottom - vp.top).max(40.0);
+            let lines_snap = app.current_lyrics.lines.clone();
+            let mut row_heights = Vec::with_capacity(lines_snap.len());
+            let mut y_starts = Vec::with_capacity(lines_snap.len());
+            let mut acc_y = 0.0_f32;
+            for line in &lines_snap {
+                y_starts.push(acc_y);
+                let measure_w = if contains_arabic_rtl(&line.text) {
+                    max_text_w_rtl
+                } else {
+                    max_text_w_ltr
+                };
+                let mh = measure_wrapped_height(gpu, &gpu.styles.lyric_active, &line.text, measure_w);
+                let rh = (mh * 1.08 + 8.0).clamp(26.0, 72.0);
+                row_heights.push(rh);
+                acc_y += rh;
+            }
+            app.lyrics_max_scroll = acc_y.max(0.0);
+
+            // Dead-center active wrapped lyric row vertically (1-line or 2-line) across entire song
+            if get_tick_ms() >= app.lyrics_manual_until {
+                if let Some(aidx) = app.lyric_active_idx {
+                    if let (Some(&sy), Some(&sh)) = (y_starts.get(aidx), row_heights.get(aidx)) {
+                        let target_scroll = sy + sh * 0.5;
+                        app.lyrics_scroll.set_target(target_scroll);
+                    }
+                }
+            }
+
+            let scroll = app.lyrics_scroll.value;
+            let center_origin_y = vp.top + vp_h * 0.5;
+            let cur_idx = app.lyric_active_idx;
+            let prev_idx = app.lyric_prev_idx;
+            let t = app.lyric_line_t.value.clamp(0.0, 1.0);
+            let cursor_log_x = cx + (app.cursor_pos.0 - cx) / sc;
+            let cursor_log_y = (app.cursor_pos.1 - app.notch_top_y_dip) / sc;
+
+            let mask_brush = create_vertical_fade_mask(dc, vp.top, vp.bottom, 0.16);
+            let mut layer_params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: vp,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(mask_brush.map(|b| b.into())),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            dc.PushLayer(&layer_params, None);
+            std::mem::ManuallyDrop::drop(&mut layer_params.opacityBrush);
+
+            let base_tx = notch_base_tx(app, cx, sc);
+            for (i, line) in lines_snap.iter().enumerate() {
+                let rh = row_heights[i];
+                let ly = center_origin_y + y_starts[i] - scroll;
+                if ly + rh < vp.top - 14.0 || ly > vp.bottom + 14.0 {
+                    continue;
+                }
+
+                let row_hovered = interactive
+                    && cursor_log_x >= vp.left
+                    && cursor_log_x <= vp.right
+                    && cursor_log_y >= ly.max(vp.top)
+                    && cursor_log_y <= (ly + rh).min(vp.bottom);
+
+                if row_hovered {
+                    fill_rounded(
+                        dc,
+                        rect(vp.left - 2.0, ly + 1.0, vp.right - 2.0, ly + rh - 2.0),
+                        8.0,
+                        rgba(255, 255, 255, 0.08 * fade),
+                    );
+                }
+
+                let active_amt = if cur_idx == Some(i) {
+                    t
+                } else if prev_idx == Some(i) {
+                    1.0 - t
+                } else {
+                    0.0
+                };
+
+                let is_past = cur_idx.is_some_and(|c| i < c);
+                let base_alpha = if row_hovered {
+                    0.82
+                } else if is_past {
+                    0.30
+                } else {
+                    0.50
+                };
+                let alpha = lerp(base_alpha, 0.99, active_amt) * fade;
+                let col = rgba_f(
+                    lerp(0.86, lerp(1.0, acc_r, 0.22), active_amt),
+                    lerp(0.87, lerp(1.0, acc_g, 0.22), active_amt),
+                    lerp(0.90, lerp(1.0, acc_b, 0.22), active_amt),
+                    alpha,
+                );
+
+                let line_scale = 1.0 + 0.075 * active_amt;
+                let is_rtl = contains_arabic_rtl(&line.text);
+                let anchor_y = ly + rh * 0.5;
+                if is_rtl {
+                    let (rtl_left, anchor_x) = padded_rtl_lyric_span(vp.left, vp.right, line_scale);
+                    dc.SetTransform(&(scale_around_point(anchor_x, anchor_y, line_scale) * base_tx));
+                    draw_wrapped_text_rtl(
+                        dc,
+                        &gpu.styles.lyric_active,
+                        &line.text,
+                        rect(rtl_left, ly + 2.0, anchor_x, ly + rh),
+                        col,
+                        true,
+                    );
+                } else {
+                    let anchor_x = vp.left + 2.0;
+                    dc.SetTransform(&(scale_around_point(anchor_x, anchor_y, line_scale) * base_tx));
+                    let scaled_right = vp.left + 2.0 + ((vp.right - vp.left - 18.0) / line_scale);
+                    draw_wrapped_text_rtl(
+                        dc,
+                        &gpu.styles.lyric_active,
+                        &line.text,
+                        rect(vp.left + 2.0, ly + 2.0, scaled_right, ly + rh),
+                        col,
+                        false,
+                    );
+                }
+
+                if interactive && ly + rh > vp.top + 4.0 && ly < vp.bottom - 4.0 {
+                    let hit_t = ly.max(vp.top);
+                    let hit_b = (ly + rh).min(vp.bottom);
+                    if hit_b - hit_t >= 8.0 {
+                        push_hit(
+                            app,
+                            cx,
+                            sc,
+                            vp.left,
+                            hit_t,
+                            vp.right - vp.left - 4.0,
+                            hit_b - hit_t,
+                            UiAction::MediaSeekMs(line.time_ms),
+                        );
+                    }
+                }
+            }
+            dc.SetTransform(&base_tx);
+            dc.PopLayer();
+        }
+        LyricsState::Plain => {
+            let max_text_w_ltr = (vp.right - vp.left - 12.0).max(80.0);
+            let max_text_w_rtl = (vp.right - vp.left - 36.0).max(80.0);
+            let lines_snap = app.current_lyrics.plain_lines.clone();
+            let mut acc_y = 8.0_f32;
+            let mut y_starts = Vec::with_capacity(lines_snap.len());
+            let mut row_heights = Vec::with_capacity(lines_snap.len());
+            for line in &lines_snap {
+                y_starts.push(acc_y);
+                let measure_w = if contains_arabic_rtl(line) {
+                    max_text_w_rtl
+                } else {
+                    max_text_w_ltr
+                };
+                let mh = measure_wrapped_height(gpu, &gpu.styles.body, line, measure_w);
+                let rh = (mh + 4.0).clamp(22.0, 44.0);
+                row_heights.push(rh);
+                acc_y += rh;
+            }
+            app.lyrics_max_scroll = (acc_y - (vp.bottom - vp.top)).max(0.0);
+            let scroll = app.lyrics_scroll.value;
+
+            let mask_brush = create_vertical_fade_mask(dc, vp.top, vp.bottom, 0.14);
+            let mut layer_params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: vp,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(mask_brush.map(|b| b.into())),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            dc.PushLayer(&layer_params, None);
+            std::mem::ManuallyDrop::drop(&mut layer_params.opacityBrush);
+            for (i, line) in lines_snap.iter().enumerate() {
+                let rh = row_heights[i];
+                let ly = vp.top + y_starts[i] - scroll;
+                if ly + rh < vp.top - 10.0 || ly > vp.bottom + 10.0 {
+                    continue;
+                }
+                let is_rtl = contains_arabic_rtl(line);
+                let line_rect = if is_rtl {
+                    rect(vp.left + 18.0, ly, vp.right - 18.0, ly + rh)
+                } else {
+                    rect(vp.left, ly, vp.right - 6.0, ly + rh)
+                };
+                draw_wrapped_text_rtl(
+                    dc,
+                    &gpu.styles.body,
+                    line,
+                    line_rect,
+                    rgba(255, 255, 255, 0.78 * fade),
+                    is_rtl,
+                );
+            }
+            dc.PopLayer();
+        }
+    }
+}
+
+pub(super) unsafe fn draw_transport_buttons(
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx_scale: f32,
+    sc: f32,
+    center_x: f32,
+    y: f32,
+    playing: bool,
+    fade: f32,
+    interactive: bool,
+) {
+    let base_tx = notch_base_tx(app, cx_scale, sc);
+    let btns = [
+        (center_x - 52.0, 0u8, UiAction::MediaPrev),
+        (center_x - 17.0, 1u8, UiAction::MediaPlayPause),
+        (center_x + 22.0, 2u8, UiAction::MediaNext),
+    ];
+    for (bx, kind, act) in btns {
+        let primary = kind == 1;
+        let bw = if primary { 34.0 } else { 30.0 };
+        let bh = if primary { 34.0 } else { 30.0 };
+        let by = if primary { y } else { y + 2.0 };
+        let ic_x = bx + bw * 0.5;
+        let ic_y = by + bh * 0.5;
+
+        let id = action_control_id(&act);
+        let (hov, prs) = app.control_anim(id);
+        let (mx, my) = button_magnetic_offset(app, cx_scale, sc, bx, by, bw, bh, hov);
+        let t_scale = button_tactile_scale(hov, prs) * if primary { 1.18 } else { 1.0 };
+
+        if hov > 0.02 {
+            paint_radial_glow(dc, ic_x + mx, ic_y + my, 16.0, 16.0, rgba(255, 255, 255, 0.16 * hov * fade));
+        }
+
+        dc.SetTransform(&(scale_around_point(ic_x, ic_y, t_scale) * Matrix3x2::translation(mx, my) * base_tx));
+
+        let fg = rgba(255, 255, 255, lerp(if primary { 0.94 } else { 0.84 }, 1.0, hov) * fade);
+
+        match kind {
+            0 => draw_vector_prev(dc, ic_x, ic_y, fg),
+            1 => {
+                if playing {
+                    draw_vector_pause(dc, ic_x, ic_y, fg);
+                } else {
+                    draw_vector_play(dc, ic_x, ic_y, fg);
+                }
+            }
+            _ => draw_vector_next(dc, ic_x, ic_y, fg),
+        }
+        if interactive {
+            push_hit(app, cx_scale, sc, bx - 2.0, by - 2.0, bw + 4.0, bh + 4.0, act);
+        }
+    }
+    dc.SetTransform(&base_tx);
+}
+
+
+#[inline]
+pub(super) fn padded_rtl_lyric_span(vp_left: f32, vp_right: f32, line_scale: f32) -> (f32, f32) {
+    let pad_x = 18.0_f32;
+    let anchor_x = vp_right - pad_x;
+    let safe_w = (vp_right - vp_left - pad_x * 2.0).max(80.0);
+    let rtl_left = anchor_x - (safe_w / line_scale.max(1.0));
+    (rtl_left, anchor_x)
+}

@@ -1,3 +1,12 @@
+# Local AI Handoff Map & Scratch/Verify Files (never commit)
+AI_HANDOFF_MAP.md
+verify*
+test_*
+**/verify*
+**/test_*
+*.log
+*.log.*
+
 # Rust / Windows Desktop Build Outputs
 /target/
 **/target/
@@ -6,21 +15,6 @@
 *.dll
 *.lib
 Cargo.lock.bak
-
-# Android / Gradle Caches & Local Secrets
-**/.gradle/
-**/.kotlin/
-**/.idea/
-**/build/
-**/captures/
-**/local.properties
-*.apk
-*.aab
-*.ap_
-*.dex
-*.jks
-*.keystore
-*.p12
 
 # User Configs, Secrets & Runtime Logs
 config.json

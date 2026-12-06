@@ -1,0 +1,369 @@
+#![allow(unused_imports, dead_code)]
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F,
+};
+use windows_core::Interface;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::app::{
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
+    LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
+    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+};
+use crate::config::{
+    AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
+    MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution, RecTarget,
+};
+use crate::widgets::phone_drop::{friendly_phone_display_name, PhoneConnectionRoute};
+use crate::logger;
+use crate::render::geometry::{create_squircle_rect_path, rgba, rgba_f, ElasticNotchDeform};
+use crate::render::gpu::GpuRenderer;
+use crate::render::markdown::{
+    contains_arabic_rtl, parse_inline_styles, parse_markdown_blocks, MdBlock,
+};
+use crate::util::spring::lerp;
+use crate::widgets::clipboard_history::{ClipboardPayload, SmartClipKind};
+use crate::widgets::gemini_live::LiveConnectionState;
+use crate::widgets::hud_monitors::DeviceKind;
+use crate::widgets::lyrics::LyricsState;
+use crate::widgets::media_preview::{classify_preview_path, format_time_secs, PreviewKind};
+use crate::widgets::prayer::{
+    format_gregorian_short, gregorian_to_hijri, localize_city_ar, qibla_bearing, qibla_dir_ar,
+    to_arabic_digits, PrayerEntry, PrayerKind,
+};
+use crate::win32::settings_window::SettingsSection;
+
+use super::*;
+
+pub(super) fn push_side_hit(app: &mut AppState, x: f32, y: f32, w: f32, h: f32, action: UiAction) {
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x,
+        y,
+        w,
+        h,
+        action,
+        dblclick_action: None,
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_side_dynamic_islands(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    _center_x: f32,
+    sc: f32,
+    main_left_dip: f32,
+    main_right_dip: f32,
+    notch_top_y_dip: f32,
+    closed_notch_h: f32,
+    main_vis: f32,
+    rim_int: f32,
+) {
+    let now_tick = crate::app::get_tick_ms();
+    let h = 34.0 * sc;
+    let aligned_top = notch_top_y_dip + ((closed_notch_h - h) * 0.5).max(0.0);
+
+    // 1. Recording Side Dynamic Island -> strictly horizontally RIGHT of main Notch, level on Y
+    let rec_vis = (app.side_rec.vis_t.value.clamp(0.0, 1.0)) * main_vis.clamp(0.0, 1.0);
+    if rec_vis > 0.015 {
+        let exp = app.side_rec.expand_t.value.clamp(0.0, 1.0);
+        let w = lerp(104.0 * sc, 168.0 * sc, exp);
+        let top = aligned_top - (1.0 - rec_vis) * 10.0 * sc;
+        let left = (main_right_dip + 14.0 * sc).min(CANVAS_LOGICAL_W - 10.0 * sc - w);
+        app.side_rec.base_bounds_dip = Some((left, top, left + w, top + h));
+        let deform = crate::render::geometry::ElasticNotchDeform {
+            anchor_x: app.side_rec.edge_anchor.0,
+            anchor_y: app.side_rec.edge_anchor.1,
+            vec_x: app.side_rec.edge_bulge_x.value,
+            vec_y: app.side_rec.edge_bulge_y.value,
+            sigma: 26.0 * sc,
+            ripple_anchor_x: left + w * 0.5,
+            ripple_anchor_y: top + h * 0.5,
+            ripple_amp: 0.0,
+            ripple_phase: 0.0,
+        };
+        let icx = left + w * 0.5;
+        let rad = h * 0.49;
+        paint_radial_glow(
+            dc,
+            icx,
+            top + h * 0.55,
+            w * 0.54,
+            h * 0.56,
+            rgba(0, 0, 0, 0.46 * rec_vis),
+        );
+        if let Some(geom) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, true) {
+            if let Ok(bg) = dc.CreateSolidColorBrush(&rgba(0, 0, 0, 0.98 * rec_vis), None) {
+                dc.FillGeometry(&geom, &bg, None);
+            }
+        }
+        if rim_int > 0.02 {
+            if let Some(out) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, false) {
+                if let Ok(rbr) = dc.CreateSolidColorBrush(
+                    &rgba(255, 255, 255, (0.14 + 0.08 * exp) * rim_int * rec_vis),
+                    None,
+                ) {
+                    dc.DrawGeometry(&out, &rbr, 1.05, None);
+                }
+            }
+        }
+
+        // Body click opens Record tab (pushed first so Pause/Stop buttons override)
+        push_side_hit(app, left, top, w, h, UiAction::ExpandTo(CarouselPage::Record));
+
+        let is_cd = app.rec_countdown_until_ms.is_some();
+        let dot_cy = top + h * 0.5;
+        let dot_cx = left + 15.0 * sc;
+        let dot_col = if is_cd {
+            rgba(251, 191, 36, rec_vis)
+        } else if app.rec_state.paused {
+            rgba(251, 191, 36, rec_vis)
+        } else {
+            let pulse = 0.58 + 0.42 * (app.spinner_radians * 1.4).sin();
+            rgba(244, 63, 94, rec_vis * pulse)
+        };
+        fill_rounded(
+            dc,
+            rect(dot_cx - 4.0 * sc, dot_cy - 4.0 * sc, dot_cx + 4.0 * sc, dot_cy + 4.0 * sc),
+            4.0 * sc,
+            dot_col,
+        );
+
+        let timer_str = if let Some(until) = app.rec_countdown_until_ms {
+            let rem_s = until.saturating_sub(now_tick).div_ceil(1000).clamp(1, 9);
+            format!("0:0{rem_s}")
+        } else {
+            let secs = app.rec_state.elapsed_secs as u64;
+            format!("{:02}:{:02}", secs / 60, secs % 60)
+        };
+        let timer_col = if is_cd || app.rec_state.paused {
+            rgba(253, 230, 138, 0.96 * rec_vis)
+        } else {
+            rgba(254, 205, 211, 0.96 * rec_vis)
+        };
+        draw_per_digit_odometer(
+            gpu,
+            dc,
+            app,
+            116,
+            &gpu.styles.bold,
+            &timer_str,
+            rect(left + 25.0 * sc, top, left + 92.0 * sc, top + h),
+            timer_col,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
+        if exp > 0.14 {
+            let a = rec_vis * ((exp - 0.14) / 0.86).clamp(0.0, 1.0);
+            let btn_sz = 22.0 * sc;
+            let btn_y = top + (h - btn_sz) * 0.5;
+            if is_cd {
+                let cx_b = left + w - 20.0 * sc;
+                let r_b = rect(cx_b - btn_sz * 0.5, btn_y, cx_b + btn_sz * 0.5, btn_y + btn_sz);
+                fill_rounded(dc, r_b, btn_sz * 0.5, rgba(255, 255, 255, 0.10 * a));
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    "✕",
+                    r_b,
+                    rgba(255, 255, 255, 0.92 * a),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                push_side_hit(app, r_b.left, r_b.top, btn_sz, btn_sz, UiAction::RecorderCancelCountdown);
+            } else {
+                let stop_x = left + w - 10.0 * sc - btn_sz;
+                let pause_x = stop_x - 6.0 * sc - btn_sz;
+                let r_pause = rect(pause_x, btn_y, pause_x + btn_sz, btn_y + btn_sz);
+                fill_rounded(dc, r_pause, btn_sz * 0.5, rgba(255, 255, 255, 0.11 * a));
+                let p_sym = if app.rec_state.paused { "▶" } else { "⏸" };
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    p_sym,
+                    r_pause,
+                    rgba(248, 250, 252, 0.94 * a),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                push_side_hit(app, r_pause.left, r_pause.top, btn_sz, btn_sz, UiAction::RecorderTogglePause);
+
+                let r_stop = rect(stop_x, btn_y, stop_x + btn_sz, btn_y + btn_sz);
+                fill_rounded(dc, r_stop, btn_sz * 0.5, rgba(244, 63, 94, 0.22 * a));
+                fill_rounded(
+                    dc,
+                    rect(
+                        stop_x + btn_sz * 0.34,
+                        btn_y + btn_sz * 0.34,
+                        stop_x + btn_sz * 0.66,
+                        btn_y + btn_sz * 0.66,
+                    ),
+                    2.0,
+                    rgba(251, 113, 133, 0.98 * a),
+                );
+                push_side_hit(app, r_stop.left, r_stop.top, btn_sz, btn_sz, UiAction::RecorderStop);
+            }
+        }
+    }
+
+    // 2. Focus Timer Side Dynamic Island -> strictly horizontally LEFT of main Notch, level on Y
+    let foc_vis = (app.side_focus.vis_t.value.clamp(0.0, 1.0)) * main_vis.clamp(0.0, 1.0);
+    if foc_vis > 0.015 {
+        let exp = app.side_focus.expand_t.value.clamp(0.0, 1.0);
+        let w = lerp(104.0 * sc, 168.0 * sc, exp);
+        let top = aligned_top - (1.0 - foc_vis) * 10.0 * sc;
+        let left = (main_left_dip - 14.0 * sc - w).max(10.0 * sc);
+        app.side_focus.base_bounds_dip = Some((left, top, left + w, top + h));
+        let deform = crate::render::geometry::ElasticNotchDeform {
+            anchor_x: app.side_focus.edge_anchor.0,
+            anchor_y: app.side_focus.edge_anchor.1,
+            vec_x: app.side_focus.edge_bulge_x.value,
+            vec_y: app.side_focus.edge_bulge_y.value,
+            sigma: 26.0 * sc,
+            ripple_anchor_x: left + w * 0.5,
+            ripple_anchor_y: top + h * 0.5,
+            ripple_amp: 0.0,
+            ripple_phase: 0.0,
+        };
+        let icx = left + w * 0.5;
+        let rad = h * 0.49;
+        paint_radial_glow(
+            dc,
+            icx,
+            top + h * 0.55,
+            w * 0.54,
+            h * 0.56,
+            rgba(0, 0, 0, 0.46 * foc_vis),
+        );
+        if let Some(geom) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, true) {
+            if let Ok(bg) = dc.CreateSolidColorBrush(&rgba(0, 0, 0, 0.98 * foc_vis), None) {
+                dc.FillGeometry(&geom, &bg, None);
+            }
+        }
+        if rim_int > 0.02 {
+            if let Some(out) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, false) {
+                if let Ok(rbr) = dc.CreateSolidColorBrush(
+                    &rgba(255, 255, 255, (0.14 + 0.08 * exp) * rim_int * foc_vis),
+                    None,
+                ) {
+                    dc.DrawGeometry(&out, &rbr, 1.05, None);
+                }
+            }
+        }
+
+        // Body click opens Focus tab (pushed first so Pause/Stop buttons override)
+        push_side_hit(app, left, top, w, h, UiAction::ExpandTo(CarouselPage::Focus));
+
+        let dot_cy = top + h * 0.5;
+        let dot_cx = left + 15.0 * sc;
+        let accent = if !app.focus_timer_running {
+            rgba(148, 163, 184, 0.85 * foc_vis)
+        } else if app.focus_is_break {
+            rgba(251, 191, 36, 0.95 * foc_vis)
+        } else {
+            rgba(52, 211, 153, 0.96 * foc_vis)
+        };
+        stroke_rounded(
+            dc,
+            rect(dot_cx - 4.5 * sc, dot_cy - 4.5 * sc, dot_cx + 4.5 * sc, dot_cy + 4.5 * sc),
+            4.5 * sc,
+            accent,
+            1.6,
+        );
+        if app.focus_timer_running {
+            fill_rounded(
+                dc,
+                rect(dot_cx - 2.0 * sc, dot_cy - 2.0 * sc, dot_cx + 2.0 * sc, dot_cy + 2.0 * sc),
+                2.0 * sc,
+                accent,
+            );
+        }
+
+        let rem_s = app.focus_timer_rem_secs.ceil().max(0.0) as u32;
+        let rem_str = format!("{:02}:{:02}", rem_s / 60, rem_s % 60);
+        let text_col = if !app.focus_timer_running {
+            rgba(203, 213, 225, 0.90 * foc_vis)
+        } else if app.focus_is_break {
+            rgba(253, 230, 138, 0.96 * foc_vis)
+        } else {
+            rgba(209, 250, 229, 0.96 * foc_vis)
+        };
+        draw_per_digit_odometer(
+            gpu,
+            dc,
+            app,
+            117,
+            &gpu.styles.bold,
+            &rem_str,
+            rect(left + 25.0 * sc, top, left + 92.0 * sc, top + h),
+            text_col,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
+        if exp > 0.14 {
+            let a = foc_vis * ((exp - 0.14) / 0.86).clamp(0.0, 1.0);
+            let btn_sz = 22.0 * sc;
+            let btn_y = top + (h - btn_sz) * 0.5;
+            let stop_x = left + w - 10.0 * sc - btn_sz;
+            let pause_x = stop_x - 6.0 * sc - btn_sz;
+
+            let r_pause = rect(pause_x, btn_y, pause_x + btn_sz, btn_y + btn_sz);
+            fill_rounded(dc, r_pause, btn_sz * 0.5, rgba(255, 255, 255, 0.11 * a));
+            let p_sym = if app.focus_timer_running { "⏸" } else { "▶" };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                p_sym,
+                r_pause,
+                rgba(248, 250, 252, 0.94 * a),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            push_side_hit(app, r_pause.left, r_pause.top, btn_sz, btn_sz, UiAction::FocusIslandTogglePause);
+
+            let r_stop = rect(stop_x, btn_y, stop_x + btn_sz, btn_y + btn_sz);
+            fill_rounded(dc, r_stop, btn_sz * 0.5, rgba(52, 211, 153, 0.18 * a));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "■",
+                r_stop,
+                rgba(110, 231, 183, 0.96 * a),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            push_side_hit(app, r_stop.left, r_stop.top, btn_sz, btn_sz, UiAction::FocusIslandStop);
+        }
+    }
+}
+

@@ -1,0 +1,411 @@
+#![allow(unused_imports, dead_code)]
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F,
+};
+use windows_core::Interface;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::app::{
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
+    LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
+    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+};
+use crate::config::{
+    AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
+    MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution, RecTarget,
+};
+use crate::widgets::phone_drop::{friendly_phone_display_name, PhoneConnectionRoute};
+use crate::logger;
+use crate::render::geometry::{create_squircle_rect_path, rgba, rgba_f, ElasticNotchDeform};
+use crate::render::gpu::GpuRenderer;
+use crate::render::markdown::{
+    contains_arabic_rtl, parse_inline_styles, parse_markdown_blocks, MdBlock,
+};
+use crate::util::spring::lerp;
+use crate::widgets::clipboard_history::{ClipboardPayload, SmartClipKind};
+use crate::widgets::gemini_live::LiveConnectionState;
+use crate::widgets::hud_monitors::DeviceKind;
+use crate::widgets::lyrics::LyricsState;
+use crate::widgets::media_preview::{classify_preview_path, format_time_secs, PreviewKind};
+use crate::widgets::prayer::{
+    format_gregorian_short, gregorian_to_hijri, localize_city_ar, qibla_bearing, qibla_dir_ar,
+    to_arabic_digits, PrayerEntry, PrayerKind,
+};
+use crate::win32::settings_window::SettingsSection;
+
+use super::*;
+
+// =================================================================================================
+// Page 4: Studio (Ambient Focus Sounds + Quick Screen/GIF Recorder)
+// =================================================================================================
+
+pub(super) unsafe fn draw_inline_chip_row<T: Copy + PartialEq>(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    items: &[(T, &str, UiAction)],
+    selected: T,
+    fade: f32,
+    interactive: bool,
+) {
+    let n = items.len().max(1) as f32;
+    fill_rounded(dc, rect(x, y, x + w, y + h), h * 0.5, rgba(255, 255, 255, 0.055 * fade));
+    let item_w = (w - 4.0) / n;
+    let base_tx = notch_base_tx(app, cx, sc);
+    for (idx, (val, lbl, act)) in items.iter().enumerate() {
+        let ix = x + 2.0 + idx as f32 * item_w;
+        let ir = rect(ix, y + 2.0, ix + item_w, y + h - 2.0);
+        let sel = *val == selected;
+        let (hov, prs) = app.control_anim(action_control_id(act));
+        dc.SetTransform(&(scale_around_point(ix + item_w * 0.5, y + h * 0.5, button_tactile_scale(hov, prs)) * base_tx));
+        if sel {
+            fill_rounded(dc, ir, (h - 4.0) * 0.5, rgba(255, 255, 255, 0.16 * fade));
+        } else if hov > 0.03 {
+            fill_rounded(dc, ir, (h - 4.0) * 0.5, rgba(255, 255, 255, 0.06 * hov * fade));
+        }
+        draw_text_aligned(
+            dc,
+            if sel { &gpu.styles.bold } else { &gpu.styles.caption },
+            lbl,
+            ir,
+            rgba(255, 255, 255, if sel { 0.96 } else { lerp(0.54, 0.88, hov) } * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        dc.SetTransform(&base_tx);
+        if interactive {
+            push_hit(app, cx, sc, ix, y, item_w, h, act.clone());
+        }
+    }
+}
+
+pub(super) unsafe fn draw_page_record(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y_in: f32,
+    w: f32,
+    h: f32,
+    fade: f32,
+    interactive: bool,
+) {
+    let acc = harmonized_accent(app);
+    let (acc_r, acc_g, acc_b) = acc;
+    let base_tx = notch_base_tx(app, cx, sc);
+    let bar_h = 26.0;
+    let rec = app.config.recorder.clone();
+
+    draw_text_aligned(
+        dc,
+        &gpu.styles.bold,
+        "Screen & GIF Recorder",
+        rect(x, y_in + 2.0, x + w - 140.0, y_in + 2.0 + bar_h),
+        rgba(255, 255, 255, 0.94 * fade),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    let rbadge_lbl = if app.rec_state.active {
+        format!("● REC  {} · {}fps", rec.format.short_label(), rec.fps.value())
+    } else {
+        format!("{} · {} · {}fps", rec.format.short_label(), rec.resolution.short_label(), rec.fps.value())
+    };
+    let rbadge_r = rect(x + w - 134.0, y_in + 3.0, x + w, y_in + bar_h + 1.0);
+    fill_rounded(
+        dc,
+        rbadge_r,
+        12.0,
+        if app.rec_state.active {
+            rgba(244, 63, 94, 0.24 * fade)
+        } else {
+            rgba(255, 255, 255, 0.06 * fade)
+        },
+    );
+    draw_text_aligned(
+        dc,
+        &gpu.styles.caption,
+        &rbadge_lbl,
+        rbadge_r,
+        if app.rec_state.active {
+            rgba(254, 205, 211, 0.98 * fade)
+        } else {
+            rgba(255, 255, 255, 0.68 * fade)
+        },
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+
+    let body_y = y_in + bar_h + 12.0;
+    let body_h = (h - bar_h - 14.0).max(130.0);
+    let left_w = 150.0_f32;
+    let right_x = x + left_w + 18.0;
+    let right_w = (x + w - right_x).max(220.0);
+
+    // 1. Prominent Apple Record Ring Anchor (morphs cleanly circle -> rounded square on record)
+    let btn_cx = x + left_w * 0.5;
+    let btn_cy = body_y + body_h * 0.44;
+    let is_counting = app.rec_countdown_until_ms.is_some();
+    let is_rec = app.rec_state.active;
+    let (rec_act, ring_col, inner_r, inner_rad) = if is_counting {
+        (UiAction::RecorderCancelCountdown, rgba(251, 113, 133, 0.85 * fade), 11.0, 4.0)
+    } else if is_rec {
+        (UiAction::RecorderStop, rgba(244, 63, 94, 0.92 * fade), 11.5, 4.5)
+    } else {
+        (UiAction::RecorderStart, rgba(255, 255, 255, 0.34 * fade), 21.0, 21.0)
+    };
+    let (rhov, rprs) = app.control_anim(action_control_id(&rec_act));
+    paint_radial_glow(
+        dc,
+        btn_cx,
+        btn_cy,
+        42.0,
+        42.0,
+        rgba(244, 63, 94, if is_rec || is_counting { 0.28 } else { lerp(0.10, 0.24, rhov) } * fade),
+    );
+    dc.SetTransform(&(scale_around_point(btn_cx, btn_cy, button_tactile_scale(rhov, rprs)) * base_tx));
+    stroke_rounded(
+        dc,
+        rect(btn_cx - 28.0, btn_cy - 28.0, btn_cx + 28.0, btn_cy + 28.0),
+        28.0,
+        ring_col,
+        2.4,
+    );
+    fill_rounded(
+        dc,
+        rect(btn_cx - inner_r, btn_cy - inner_r, btn_cx + inner_r, btn_cy + inner_r),
+        inner_rad,
+        rgba(244, 63, 94, lerp(0.88, 1.0, rhov) * fade),
+    );
+    if is_counting {
+        if let Some(until) = app.rec_countdown_until_ms {
+            let d = ((until.saturating_sub(get_tick_ms()) + 999) / 1000).clamp(1, 3);
+            draw_per_digit_odometer(gpu, dc, app, 107, &gpu.styles.title, &format!("{d}"), rect(btn_cx - 18.0, btn_cy - 18.0, btn_cx + 18.0, btn_cy + 18.0), rgba(255, 255, 255, fade), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+    }
+    dc.SetTransform(&base_tx);
+    if interactive {
+        push_hit(app, cx, sc, btn_cx - 30.0, btn_cy - 30.0, 60.0, 60.0, rec_act);
+    }
+
+    // Caption / Pause button below Apple Record ring
+    let sub_y = btn_cy + 36.0;
+    if is_rec {
+        let secs = app.rec_state.elapsed_secs as u64;
+        let p_act = UiAction::RecorderTogglePause;
+        let (ph, _) = app.control_anim(action_control_id(&p_act));
+        let pr = rect(btn_cx - 46.0, sub_y, btn_cx + 46.0, sub_y + 22.0);
+        fill_rounded(dc, pr, 11.0, rgba(255, 255, 255, lerp(0.10, 0.18, ph) * fade));
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            if app.rec_state.paused { "▶" } else { "⏸" },
+            rect(pr.left + 8.0, pr.top, pr.left + 32.0, pr.bottom),
+            rgba(255, 255, 255, 0.94 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        draw_per_digit_odometer(
+            gpu,
+            dc,
+            app,
+            107,
+            &gpu.styles.caption,
+            &format!("{:02}:{:02}", secs / 60, secs % 60),
+            rect(pr.left + 30.0, pr.top, pr.right - 8.0, pr.bottom),
+            rgba(255, 255, 255, 0.94 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        if interactive {
+            push_hit(app, cx, sc, pr.left, pr.top, 92.0, 22.0, p_act);
+        }
+    } else {
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            if is_counting {
+                "Cancel"
+            } else {
+                match rec.target {
+                    RecTarget::FullScreen => "Record Screen",
+                    RecTarget::Region => "Select Region",
+                    RecTarget::ActiveWindow => "Record Window",
+                }
+            },
+            rect(x + 4.0, sub_y, x + left_w - 4.0, sub_y + 20.0),
+            rgba(255, 255, 255, 0.62 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+    }
+
+    // Whisper hairline divider
+    if let Ok(div) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.06 * fade), None) {
+        dc.DrawLine(Vector2::new(right_x - 10.0, body_y + 6.0), Vector2::new(right_x - 10.0, body_y + body_h - 6.0), &div, 0.9, None);
+    }
+
+    // 2. Right Control Center Strip: Clean Target Segmented Bar + Format Pill
+    let row1_y = body_y + 8.0;
+    let fmt_w = 88.0;
+    let tgt_w = (right_w - fmt_w - 10.0).max(150.0);
+    draw_inline_chip_row(
+        gpu,
+        dc,
+        app,
+        cx,
+        sc,
+        right_x,
+        row1_y,
+        tgt_w,
+        28.0,
+        &[
+            (RecTarget::FullScreen, "Screen", UiAction::RecorderSetTarget(RecTarget::FullScreen)),
+            (RecTarget::Region, "Region", UiAction::RecorderSetTarget(RecTarget::Region)),
+            (RecTarget::ActiveWindow, "Window", UiAction::RecorderSetTarget(RecTarget::ActiveWindow)),
+        ],
+        rec.target,
+        fade,
+        interactive,
+    );
+    draw_inline_chip_row(
+        gpu,
+        dc,
+        app,
+        cx,
+        sc,
+        right_x + tgt_w + 10.0,
+        row1_y,
+        fmt_w,
+        28.0,
+        &[
+            (RecFormat::Mp4, "MP4", UiAction::RecorderSetFormat(RecFormat::Mp4)),
+            (RecFormat::Gif, "GIF", UiAction::RecorderSetFormat(RecFormat::Gif)),
+        ],
+        rec.format,
+        fade,
+        interactive,
+    );
+
+    // 3. Minimal Borderless Option Chips (Cursor, Sys Audio, Mic, Hide Notch, 3s Timer, Auto Shelf)
+    let row2_y = row1_y + 42.0;
+    let toggles = [
+        ("Cursor", rec.show_cursor, UiAction::RecorderToggleCursor),
+        ("Sys Audio", rec.record_system_audio, UiAction::RecorderToggleSysAudio),
+        ("Mic", rec.record_mic_audio, UiAction::RecorderToggleMicAudio),
+        ("Hide Notch", rec.exclude_notch, UiAction::RecorderToggleExcludeNotch),
+        ("3s Timer", rec.countdown_enabled, UiAction::RecorderToggleCountdown),
+        ("Auto Shelf", rec.auto_add_shelf, UiAction::RecorderToggleAutoShelf),
+    ];
+    let chip_cols = 3;
+    let chip_w = (right_w - 12.0) / 3.0;
+    for (idx, (lbl, on, act)) in toggles.into_iter().enumerate() {
+        let col = idx % chip_cols;
+        let row = idx / chip_cols;
+        let tx = right_x + col as f32 * (chip_w + 6.0);
+        let ty = row2_y + row as f32 * 30.0;
+        let tr = rect(tx, ty, tx + chip_w, ty + 24.0);
+        let (thov, tprs) = app.control_anim(action_control_id(&act));
+        dc.SetTransform(&(scale_around_point(tx + chip_w * 0.5, ty + 12.0, button_tactile_scale(thov, tprs)) * base_tx));
+        if on || thov > 0.03 {
+            fill_rounded(
+                dc,
+                tr,
+                12.0,
+                if on {
+                    rgba_f(acc_r, acc_g, acc_b, lerp(0.18, 0.28, thov) * fade)
+                } else {
+                    rgba(255, 255, 255, 0.06 * thov * fade)
+                },
+            );
+        }
+        fill_rounded(
+            dc,
+            rect(tx + 9.0, ty + 9.5, tx + 14.0, ty + 14.5),
+            2.5,
+            if on { rgba_f(acc_r, acc_g, acc_b, fade) } else { rgba(255, 255, 255, 0.24 * fade) },
+        );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            lbl,
+            rect(tx + 18.0, ty, tx + chip_w - 4.0, ty + 24.0),
+            rgba(255, 255, 255, if on { 0.96 } else { lerp(0.46, 0.84, thov) } * fade),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        dc.SetTransform(&base_tx);
+        if interactive {
+            push_hit(app, cx, sc, tx, ty, chip_w, 24.0, act);
+        }
+    }
+
+    // 4. Clean Compact Inline Resolution & FPS Bar at Bottom
+    let row3_y = row2_y + 68.0;
+    let fps_w = 114.0;
+    let res_w = (right_w - fps_w - 10.0).max(140.0);
+    draw_inline_chip_row(
+        gpu,
+        dc,
+        app,
+        cx,
+        sc,
+        right_x,
+        row3_y,
+        res_w,
+        24.0,
+        &[
+            (RecResolution::R480p, "480p", UiAction::RecorderSetResolution(RecResolution::R480p)),
+            (RecResolution::R720p, "720p", UiAction::RecorderSetResolution(RecResolution::R720p)),
+            (RecResolution::R1080p, "1080p", UiAction::RecorderSetResolution(RecResolution::R1080p)),
+            (RecResolution::Native, "Native", UiAction::RecorderSetResolution(RecResolution::Native)),
+        ],
+        rec.resolution,
+        fade,
+        interactive,
+    );
+    draw_inline_chip_row(
+        gpu,
+        dc,
+        app,
+        cx,
+        sc,
+        right_x + res_w + 10.0,
+        row3_y,
+        fps_w,
+        24.0,
+        &[
+            (RecFps::Fps24, "24", UiAction::RecorderSetFps(RecFps::Fps24)),
+            (RecFps::Fps30, "30", UiAction::RecorderSetFps(RecFps::Fps30)),
+            (RecFps::Fps60, "60fps", UiAction::RecorderSetFps(RecFps::Fps60)),
+        ],
+        rec.fps,
+        fade,
+        interactive,
+    );
+}
+

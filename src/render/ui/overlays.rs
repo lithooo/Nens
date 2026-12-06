@@ -1,0 +1,1083 @@
+#![allow(unused_imports, dead_code)]
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F,
+};
+use windows_core::Interface;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::app::{
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
+    LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
+    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+};
+use crate::config::{
+    AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
+    MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution, RecTarget,
+};
+use crate::widgets::phone_drop::{friendly_phone_display_name, PhoneConnectionRoute};
+use crate::logger;
+use crate::render::geometry::{create_squircle_rect_path, rgba, rgba_f, ElasticNotchDeform};
+use crate::render::gpu::GpuRenderer;
+use crate::render::markdown::{
+    contains_arabic_rtl, parse_inline_styles, parse_markdown_blocks, MdBlock,
+};
+use crate::util::spring::lerp;
+use crate::widgets::clipboard_history::{ClipboardPayload, SmartClipKind};
+use crate::widgets::gemini_live::LiveConnectionState;
+use crate::widgets::hud_monitors::DeviceKind;
+use crate::widgets::lyrics::LyricsState;
+use crate::widgets::media_preview::{classify_preview_path, format_time_secs, PreviewKind};
+use crate::widgets::prayer::{
+    format_gregorian_short, gregorian_to_hijri, localize_city_ar, qibla_bearing, qibla_dir_ar,
+    to_arabic_digits, PrayerEntry, PrayerKind,
+};
+use crate::win32::settings_window::SettingsSection;
+
+use super::*;
+
+pub(super) unsafe fn draw_fitted_bitmap(
+    dc: &ID2D1DeviceContext,
+    bmp: &ID2D1Bitmap,
+    box_r: D2D_RECT_F,
+    radius: f32,
+    vis_a: f32,
+    paper_bg: bool,
+) {
+    let sz = bmp.GetSize();
+    let bw = sz.width.max(1.0);
+    let bh = sz.height.max(1.0);
+    let av_w = (box_r.right - box_r.left - 8.0).max(40.0);
+    let av_h = (box_r.bottom - box_r.top - 8.0).max(40.0);
+    let ratio = (av_w / bw).min(av_h / bh);
+    let draw_w = bw * ratio;
+    let draw_h = bh * ratio;
+    let ix = box_r.left + 4.0 + (av_w - draw_w) * 0.5;
+    let iy = box_r.top + 4.0 + (av_h - draw_h) * 0.5;
+    let fit_r = rect(ix, iy, ix + draw_w, iy + draw_h);
+    if paper_bg {
+        fill_rounded(dc, fit_r, radius, rgba(248, 250, 252, 0.98 * vis_a));
+    }
+    draw_rounded_bitmap(dc, bmp, fit_r, radius, vis_a);
+}
+
+pub(super) unsafe fn draw_media_transport_bar(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    active: bool,
+    bar_r: D2D_RECT_F,
+    acc_r: f32,
+    acc_g: f32,
+    acc_b: f32,
+    vis_a: f32,
+) {
+    let playing = app.media_preview.playing;
+    let pos = app.media_preview.position_secs;
+    let dur = app.media_preview.duration_secs;
+    let vol = app.media_preview.volume as f32;
+    let muted = app.media_preview.muted;
+
+    fill_rounded(dc, bar_r, 10.0, rgba(255, 255, 255, 0.055 * vis_a));
+    let cy = (bar_r.top + bar_r.bottom) * 0.5;
+
+    // Play/Pause
+    let pp_r = rect(bar_r.left + 6.0, cy - 12.0, bar_r.left + 32.0, cy + 12.0);
+    let (pph, _) = app.control_anim(action_control_id(&UiAction::LightboxPreviewPlayPause));
+    fill_rounded(dc, pp_r, 8.0, rgba_f(acc_r, acc_g, acc_b, lerp(0.24, 0.42, pph) * vis_a));
+    if playing {
+        draw_vector_pause(dc, (pp_r.left + pp_r.right) * 0.5, cy, rgba(255, 255, 255, 0.96 * vis_a));
+    } else {
+        draw_vector_play(dc, (pp_r.left + pp_r.right) * 0.5, cy, rgba(255, 255, 255, 0.96 * vis_a));
+    }
+    if active {
+        push_hit(app, cx, sc, pp_r.left, pp_r.top, 26.0, 24.0, UiAction::LightboxPreviewPlayPause);
+    }
+
+    // Stop button
+    let st_r = rect(pp_r.right + 5.0, cy - 12.0, pp_r.right + 29.0, cy + 12.0);
+    let (sth, _) = app.control_anim(action_control_id(&UiAction::LightboxPreviewStop));
+    fill_rounded(dc, st_r, 8.0, rgba(255, 255, 255, lerp(0.08, 0.20, sth) * vis_a));
+    let scx = (st_r.left + st_r.right) * 0.5;
+    fill_rounded(dc, rect(scx - 4.0, cy - 4.0, scx + 4.0, cy + 4.0), 1.5, rgba(255, 255, 255, 0.90 * vis_a));
+    if active {
+        push_hit(app, cx, sc, st_r.left, st_r.top, 24.0, 24.0, UiAction::LightboxPreviewStop);
+    }
+
+    // Time Elapsed
+    let t_cur = format_time_secs(pos);
+    let t_tot = format_time_secs(dur);
+    draw_text_aligned(
+        dc,
+        &gpu.styles.caption,
+        &t_cur,
+        rect(st_r.right + 6.0, bar_r.top, st_r.right + 42.0, bar_r.bottom),
+        rgba(255, 255, 255, 0.80 * vis_a),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+
+    // Seekbar + Volume cluster
+    let vol_bar_w = 46.0;
+    let vol_end = bar_r.right - 10.0;
+    let vol_start = vol_end - vol_bar_w;
+    let mute_r = rect(vol_start - 26.0, cy - 11.0, vol_start - 4.0, cy + 11.0);
+    let tot_l = mute_r.left - 40.0;
+    draw_text_aligned(
+        dc,
+        &gpu.styles.caption,
+        &t_tot,
+        rect(tot_l, bar_r.top, mute_r.left - 4.0, bar_r.bottom),
+        rgba(255, 255, 255, 0.58 * vis_a),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+
+    let seek_l = st_r.right + 46.0;
+    let seek_r = (tot_l - 6.0).max(seek_l + 40.0);
+    let seek_w = seek_r - seek_l;
+    let ratio = if dur > 0.05 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    fill_rounded(dc, rect(seek_l, cy - 2.5, seek_r, cy + 2.5), 2.5, rgba(255, 255, 255, 0.16 * vis_a));
+    if ratio > 0.005 {
+        fill_rounded(dc, rect(seek_l, cy - 2.5, seek_l + seek_w * ratio, cy + 2.5), 2.5, rgba_f(acc_r, acc_g, acc_b, 0.95 * vis_a));
+    }
+    let knob_x = seek_l + seek_w * ratio;
+    fill_rounded(dc, rect(knob_x - 4.5, cy - 4.5, knob_x + 4.5, cy + 4.5), 4.5, rgba(255, 255, 255, 0.96 * vis_a));
+    if active {
+        push_hit_preview_drag(app, cx, sc, seek_l - 3.0, bar_r.top + 2.0, seek_w + 6.0, bar_r.bottom - bar_r.top - 4.0, UiAction::LightboxPreviewSeekRatio(ratio), true);
+    }
+
+    // Mute toggle
+    let (mh, _) = app.control_anim(action_control_id(&UiAction::LightboxPreviewToggleMute));
+    if mh > 0.02 {
+        fill_rounded(dc, mute_r, 7.0, rgba(255, 255, 255, 0.12 * mh * vis_a));
+    }
+    draw_vector_speaker(dc, (mute_r.left + mute_r.right) * 0.5 - 1.5, cy, muted, rgba(255, 255, 255, 0.88 * vis_a));
+    if active {
+        push_hit(app, cx, sc, mute_r.left, mute_r.top, 22.0, 22.0, UiAction::LightboxPreviewToggleMute);
+    }
+
+    // Volume slider
+    let eff_v = if muted { 0.0 } else { vol.clamp(0.0, 1.0) };
+    fill_rounded(dc, rect(vol_start, cy - 2.0, vol_end, cy + 2.0), 2.0, rgba(255, 255, 255, 0.16 * vis_a));
+    if eff_v > 0.01 {
+        fill_rounded(dc, rect(vol_start, cy - 2.0, vol_start + vol_bar_w * eff_v, cy + 2.0), 2.0, rgba(255, 255, 255, 0.90 * vis_a));
+    }
+    if active {
+        push_hit_preview_drag(app, cx, sc, vol_start - 3.0, bar_r.top + 2.0, vol_bar_w + 6.0, bar_r.bottom - bar_r.top - 4.0, UiAction::LightboxPreviewVolRatio(eff_v), false);
+    }
+}
+
+pub(super) unsafe fn draw_scrolled_text_preview(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    text: &str,
+    box_r: D2D_RECT_F,
+    vis_a: f32,
+) {
+    let pad = 10.0;
+    let text_w = (box_r.right - box_r.left - pad * 2.0 - 8.0).max(80.0);
+    let vis_h = (box_r.bottom - box_r.top - pad * 2.0).max(40.0);
+    let ar_count = text.chars().filter(|c| ('\u{0600}'..='\u{06FF}').contains(c)).count();
+    let en_count = text.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let rtl = ar_count > 0 && ar_count >= en_count;
+    let fmt = if rtl { &gpu.styles.body } else { &gpu.styles.mono };
+    let total_h = measure_wrapped_height(gpu, fmt, text, text_w);
+    app.lightbox_max_scroll = (total_h - vis_h).max(0.0);
+    app.lightbox_scroll = app.lightbox_scroll.clamp(0.0, app.lightbox_max_scroll);
+
+    let clip = rect(box_r.left + 4.0, box_r.top + 4.0, box_r.right - 4.0, box_r.bottom - 4.0);
+    dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let draw_r = rect(
+        box_r.left + pad,
+        box_r.top + pad - app.lightbox_scroll,
+        box_r.left + pad + text_w,
+        box_r.top + pad - app.lightbox_scroll + total_h + 24.0,
+    );
+    if rtl {
+        draw_styled_layout_rtl(gpu, dc, fmt, text, &[], draw_r, rgba(240, 244, 250, 0.94 * vis_a), true);
+    } else {
+        draw_text_scrolled(dc, fmt, text, draw_r, rgba(232, 238, 248, 0.94 * vis_a));
+    }
+    dc.PopAxisAlignedClip();
+
+    if app.lightbox_max_scroll > 1.0 && vis_h > 24.0 {
+        let track_h = vis_h;
+        let thumb_h = (track_h * (vis_h / total_h.max(vis_h))).clamp(18.0, track_h);
+        let ty = box_r.top + pad + (app.lightbox_scroll / app.lightbox_max_scroll) * (track_h - thumb_h);
+        fill_rounded(dc, rect(box_r.right - 6.5, ty, box_r.right - 3.0, ty + thumb_h), 1.5, rgba(255, 255, 255, 0.28 * vis_a));
+    }
+}
+
+pub(super) unsafe fn draw_lightbox_action_bar(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    active: bool,
+    btn_y: f32,
+    buttons: &[(&str, UiAction, bool)],
+    acc_r: f32,
+    acc_g: f32,
+    acc_b: f32,
+    vis_a: f32,
+) {
+    if buttons.is_empty() {
+        return;
+    }
+    let btn_w = 96.0;
+    let btn_gap = 10.0;
+    let total_bw = btn_w * buttons.len() as f32 + btn_gap * (buttons.len().saturating_sub(1)) as f32;
+    let start_bx = cx - total_bw * 0.5;
+    for (bi, (lbl, act, accented)) in buttons.iter().enumerate() {
+        let bx = start_bx + bi as f32 * (btn_w + btn_gap);
+        let br = rect(bx, btn_y, bx + btn_w, btn_y + 26.0);
+        let (bh, _) = app.control_anim(action_control_id(act));
+        let bg = if *accented {
+            rgba_f(acc_r, acc_g, acc_b, lerp(0.32, 0.48, bh) * vis_a)
+        } else {
+            rgba(255, 255, 255, lerp(0.10, 0.22, bh) * vis_a)
+        };
+        fill_rounded(dc, br, 10.0, bg);
+        draw_text_aligned(dc, &gpu.styles.small, lbl, br, rgba(255, 255, 255, 0.96 * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        if active {
+            push_hit(app, cx, sc, bx, btn_y, btn_w, 26.0, act.clone());
+        }
+    }
+}
+
+pub(super) unsafe fn draw_clipboard_lightbox(
+    gpu: &mut GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    left: f32,
+    pw: f32,
+    ph: f32,
+    fade: f32,
+) {
+    let Some(target) = app.lightbox_target.clone().or_else(|| app.last_lightbox_target.clone()) else {
+        return;
+    };
+    let active = app.lightbox_target.is_some();
+    let lb = app.lightbox_t.value.clamp(0.0, 1.0);
+    let vis_a = fade * lb;
+    let (acc_r, acc_g, acc_b) = harmonized_accent(app);
+
+    // Dim entire expanded notch backdrop cleanly
+    fill_rounded(dc, rect(left, 0.0, left + pw, ph), 22.0, rgba(6, 8, 13, 0.84 * vis_a));
+    if active {
+        push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::LightboxClose);
+    }
+
+    let mx = left + 34.0;
+    let my = 14.0;
+    let mw = (pw - 68.0).max(280.0);
+    let mh = (ph - 28.0).max(190.0);
+    let zoom = lerp(0.93, 1.0, lb);
+    dc.SetTransform(&(scale_around_point(cx, my + mh * 0.5, zoom) * notch_base_tx(app, cx, sc)));
+
+    let mr = rect(mx, my, mx + mw, my + mh);
+    fill_rounded(dc, rect(mx - 4.0, my + 4.0, mx + mw + 4.0, my + mh + 10.0), 18.0, rgba(0, 0, 0, 0.38 * vis_a));
+    fill_rounded(dc, mr, 16.0, rgba(22, 22, 26, 0.98 * vis_a));
+    if active {
+        // Clicking modal interior shouldn't dismiss overlay
+        let keep_act = match &target {
+            LightboxTarget::Clipboard(id) => UiAction::ClipSelect(*id),
+            LightboxTarget::Shelf(idx) => UiAction::ShelfSelect(*idx),
+            LightboxTarget::PhonePhoto(_) => UiAction::ShelfScrollDelta(0.0),
+        };
+        push_hit(app, cx, sc, mx, my, mw, mh, keep_act);
+    }
+
+    let header_r = rect(mx + 14.0, my + 6.0, mx + mw - 42.0, my + 28.0);
+    let close_r = rect(mx + mw - 34.0, my + 6.0, mx + mw - 10.0, my + 28.0);
+    let (clh, _) = app.control_anim(action_control_id(&UiAction::LightboxClose));
+    fill_rounded(dc, close_r, 8.0, rgba(255, 255, 255, lerp(0.08, 0.20, clh) * vis_a));
+    draw_text_aligned(dc, &gpu.styles.bold, "×", close_r, rgba(255, 255, 255, 0.95 * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    if active {
+        push_hit(app, cx, sc, close_r.left, close_r.top, 24.0, 22.0, UiAction::LightboxClose);
+    }
+
+    let box_r = rect(mx + 14.0, my + 34.0, mx + mw - 14.0, my + mh - 46.0);
+    fill_rounded(dc, box_r, 10.0, rgba(255, 255, 255, 0.03 * vis_a));
+    let btn_y = my + mh - 38.0;
+
+    match target {
+        LightboxTarget::Clipboard(target_id) => {
+            if let Some(entry) = app.clipboard_history.items.iter().find(|e| e.id == target_id).cloned() {
+                match entry.payload {
+                    ClipboardPayload::Image(img) => {
+                        let info = format!("{}×{}  ·  {}  ·  Esc / Space to close", img.width, img.height, entry.time_label);
+                        draw_text_aligned(dc, &gpu.styles.small, &info, header_r, rgba(255, 255, 255, 0.72 * vis_a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                        if let Some(bmp) = gpu.get_or_load_clipboard_thumb(target_id, &img.bytes) {
+                            draw_fitted_bitmap(dc, &bmp, box_r, 8.0, vis_a, false);
+                        }
+                        draw_lightbox_action_bar(
+                            gpu,
+                            dc,
+                            app,
+                            cx,
+                            sc,
+                            active,
+                            btn_y,
+                            &[
+                                ("Copy Image", UiAction::LightboxCopy, false),
+                                ("Send to AI", UiAction::LightboxSendToAi, true),
+                                ("Save As...", UiAction::LightboxSaveAs, false),
+                            ],
+                            acc_r,
+                            acc_g,
+                            acc_b,
+                            vis_a,
+                        );
+                    }
+                    ClipboardPayload::Text(txt) => {
+                        let info = format!("Clipboard Text  ·  {} chars  ·  {}  ·  Esc / Space", txt.chars().count(), entry.time_label);
+                        draw_text_aligned(dc, &gpu.styles.small, &info, header_r, rgba(255, 255, 255, 0.72 * vis_a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                        draw_scrolled_text_preview(gpu, dc, app, &txt, box_r, vis_a);
+                        draw_lightbox_action_bar(
+                            gpu,
+                            dc,
+                            app,
+                            cx,
+                            sc,
+                            active,
+                            btn_y,
+                            &[
+                                ("Copy Text", UiAction::LightboxCopy, false),
+                                ("Send to AI", UiAction::LightboxSendToAi, true),
+                            ],
+                            acc_r,
+                            acc_g,
+                            acc_b,
+                            vis_a,
+                        );
+                    }
+                }
+            }
+        }
+        LightboxTarget::Shelf(idx) => {
+            if let Some(item) = app.shelf.items.get(idx).cloned() {
+                let kind = classify_preview_path(&item.path);
+                let title_hdr = format!("{}  ·  {}  ·  Esc / Space", item.name, item.formatted_size());
+                draw_text_aligned(dc, &gpu.styles.small, &title_hdr, header_r, rgba(255, 255, 255, 0.74 * vis_a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+
+                match kind {
+                    PreviewKind::Image => {
+                        if let Some(bmp) = gpu.get_or_load_lightbox_file_image(&item.path) {
+                            draw_fitted_bitmap(dc, &bmp, box_r, 8.0, vis_a, false);
+                        }
+                        draw_lightbox_action_bar(
+                            gpu,
+                            dc,
+                            app,
+                            cx,
+                            sc,
+                            active,
+                            btn_y,
+                            &[
+                                ("Reveal", UiAction::LightboxSaveAs, false),
+                                ("Send to AI", UiAction::LightboxSendToAi, true),
+                                ("Open App", UiAction::LightboxOpenExternal, false),
+                            ],
+                            acc_r,
+                            acc_g,
+                            acc_b,
+                            vis_a,
+                        );
+                    }
+                    PreviewKind::Video => {
+                        if active {
+                            let rt = gpu.render_target();
+                            app.media_preview.tick_and_sync_video(&rt);
+                        }
+                        let vid_r = rect(box_r.left, box_r.top, box_r.right, box_r.bottom - 48.0);
+                        fill_rounded(dc, vid_r, 8.0, rgba(7, 9, 15, 0.95 * vis_a));
+                        if let Some(err) = &app.media_preview.error {
+                            draw_text_aligned(dc, &gpu.styles.small, err, vid_r, rgba(252, 165, 165, vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, false);
+                        } else if let Some(frame) = &app.media_preview.d2d_frame {
+                            draw_fitted_bitmap(dc, frame, vid_r, 6.0, vis_a, false);
+                        } else {
+                            draw_text_aligned(dc, &gpu.styles.small, "Preparing video frame...", vid_r, rgba(255, 255, 255, 0.62 * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                        }
+                        let bar_r = rect(box_r.left + 4.0, box_r.bottom - 42.0, box_r.right - 4.0, box_r.bottom - 4.0);
+                        draw_media_transport_bar(gpu, dc, app, cx, sc, active, bar_r, acc_r, acc_g, acc_b, vis_a);
+                        draw_lightbox_action_bar(
+                            gpu,
+                            dc,
+                            app,
+                            cx,
+                            sc,
+                            active,
+                            btn_y,
+                            &[
+                                ("Send to AI", UiAction::LightboxSendToAi, true),
+                                ("Open App", UiAction::LightboxOpenExternal, false),
+                            ],
+                            acc_r,
+                            acc_g,
+                            acc_b,
+                            vis_a,
+                        );
+                    }
+                    PreviewKind::Audio => {
+                        if active {
+                            let rt = gpu.render_target();
+                            app.media_preview.tick_and_sync_video(&rt);
+                        }
+                        let vis_r = rect(box_r.left, box_r.top, box_r.right, box_r.bottom - 48.0);
+                        draw_text_aligned(
+                            dc,
+                            &gpu.styles.bold,
+                            &item.name,
+                            rect(vis_r.left + 16.0, vis_r.top + 14.0, vis_r.right - 16.0, vis_r.top + 38.0),
+                            rgba(255, 255, 255, 0.94 * vis_a),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                        // Animated minimalist audio visualizer bars
+                        let bars = 26usize;
+                        let bw = 5.0;
+                        let bgap = 5.0;
+                        let total_vw = bars as f32 * bw + (bars - 1) as f32 * bgap;
+                        let vx0 = cx - total_vw * 0.5;
+                        let vcy = (vis_r.top + 42.0 + vis_r.bottom) * 0.5;
+                        let playing = app.media_preview.playing;
+                        for bi in 0..bars {
+                            let wave = if playing {
+                                0.30 + 0.70 * ((app.phase_radians * 2.2 + bi as f64 * 0.55).sin() as f32 * 0.5 + 0.5)
+                            } else {
+                                0.16 + 0.10 * ((bi as f32 * 0.8).cos() * 0.5 + 0.5)
+                            };
+                            let bh = (wave * 56.0).clamp(6.0, 62.0);
+                            let bx = vx0 + bi as f32 * (bw + bgap);
+                            fill_rounded(
+                                dc,
+                                rect(bx, vcy - bh * 0.5, bx + bw, vcy + bh * 0.5),
+                                2.5,
+                                rgba_f(acc_r, acc_g, acc_b, if playing { 0.86 } else { 0.42 } * vis_a),
+                            );
+                        }
+                        if let Some(err) = &app.media_preview.error {
+                            draw_text_aligned(dc, &gpu.styles.caption, err, rect(vis_r.left + 12.0, vis_r.bottom - 22.0, vis_r.right - 12.0, vis_r.bottom), rgba(252, 165, 165, vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                        }
+                        let bar_r = rect(box_r.left + 4.0, box_r.bottom - 42.0, box_r.right - 4.0, box_r.bottom - 4.0);
+                        draw_media_transport_bar(gpu, dc, app, cx, sc, active, bar_r, acc_r, acc_g, acc_b, vis_a);
+                        draw_lightbox_action_bar(
+                            gpu,
+                            dc,
+                            app,
+                            cx,
+                            sc,
+                            active,
+                            btn_y,
+                            &[
+                                ("Send to AI", UiAction::LightboxSendToAi, true),
+                                ("Open App", UiAction::LightboxOpenExternal, false),
+                            ],
+                            acc_r,
+                            acc_g,
+                            acc_b,
+                            vis_a,
+                        );
+                    }
+                    PreviewKind::Pdf => {
+                        let (rev, page_index, page_count, loading, err, new_png) =
+                            if let Ok(g) = app.pdf_preview.shared.lock() {
+                                let png = if g.rev != app.pdf_preview.cached_rev {
+                                    g.png_bytes.clone()
+                                } else {
+                                    None
+                                };
+                                (g.rev, g.page_index, g.page_count, g.loading, g.error.clone(), png)
+                            } else {
+                                (0, 0, 0, false, None, None)
+                            };
+                        if rev != app.pdf_preview.cached_rev {
+                            app.pdf_preview.cached_rev = rev;
+                            if let Some(bytes) = new_png {
+                                app.pdf_preview.cached_bmp = gpu.decode_png_bitmap(&bytes);
+                            }
+                        }
+
+                        let pdf_r = rect(box_r.left, box_r.top, box_r.right, box_r.bottom - 34.0);
+                        if let Some(bmp) = &app.pdf_preview.cached_bmp {
+                            draw_fitted_bitmap(dc, bmp, pdf_r, 6.0, vis_a, true);
+                        } else if let Some(e) = &err {
+                            draw_text_aligned(dc, &gpu.styles.small, e, pdf_r, rgba(252, 165, 165, vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, false);
+                        } else if loading {
+                            draw_text_aligned(dc, &gpu.styles.small, "Rendering PDF page...", pdf_r, rgba(255, 255, 255, 0.70 * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                        }
+
+                        // Inline page switcher (< Prev  Page X / Y  Next >)
+                        let pnav_y = box_r.bottom - 30.0;
+                        let prev_r = rect(cx - 110.0, pnav_y, cx - 50.0, pnav_y + 24.0);
+                        let next_r = rect(cx + 50.0, pnav_y, cx + 110.0, pnav_y + 24.0);
+                        fill_rounded(dc, prev_r, 7.0, rgba(255, 255, 255, 0.10 * vis_a));
+                        fill_rounded(dc, next_r, 7.0, rgba(255, 255, 255, 0.10 * vis_a));
+                        draw_text_aligned(dc, &gpu.styles.caption, "< Prev", prev_r, rgba(255, 255, 255, if page_index > 0 { 0.92 } else { 0.35 } * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                        draw_text_aligned(dc, &gpu.styles.caption, "Next >", next_r, rgba(255, 255, 255, if page_index + 1 < page_count { 0.92 } else { 0.35 } * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                        let pg_lbl = format!("{} / {}", page_index + 1, page_count.max(1));
+                        draw_text_aligned(dc, &gpu.styles.caption, &pg_lbl, rect(cx - 46.0, pnav_y, cx + 46.0, pnav_y + 24.0), rgba(255, 255, 255, 0.85 * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                        if active {
+                            push_hit(app, cx, sc, prev_r.left, prev_r.top, 60.0, 24.0, UiAction::LightboxPdfPrevPage);
+                            push_hit(app, cx, sc, next_r.left, next_r.top, 60.0, 24.0, UiAction::LightboxPdfNextPage);
+                        }
+
+                        draw_lightbox_action_bar(
+                            gpu,
+                            dc,
+                            app,
+                            cx,
+                            sc,
+                            active,
+                            btn_y,
+                            &[
+                                ("Send to AI", UiAction::LightboxSendToAi, true),
+                                ("Open App", UiAction::LightboxOpenExternal, false),
+                            ],
+                            acc_r,
+                            acc_g,
+                            acc_b,
+                            vis_a,
+                        );
+                    }
+                    PreviewKind::TextCode | PreviewKind::Unsupported => {
+                        let txt = app.text_preview.clone();
+                        draw_scrolled_text_preview(gpu, dc, app, &txt, box_r, vis_a);
+                        draw_lightbox_action_bar(
+                            gpu,
+                            dc,
+                            app,
+                            cx,
+                            sc,
+                            active,
+                            btn_y,
+                            &[
+                                ("Copy", UiAction::LightboxCopy, false),
+                                ("Send to AI", UiAction::LightboxSendToAi, true),
+                                ("Open App", UiAction::LightboxOpenExternal, false),
+                            ],
+                            acc_r,
+                            acc_g,
+                            acc_b,
+                            vis_a,
+                        );
+                    }
+                }
+            }
+        }
+        LightboxTarget::PhonePhoto(path) => {
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Phone Photo");
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                &format!("{fname} · Phone Gallery · Esc / Space to close"),
+                header_r,
+                rgba(255, 255, 255, 0.78 * vis_a),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            if let Some(bmp) = gpu.get_or_load_lightbox_file_image(&path) {
+                draw_fitted_bitmap(dc, &bmp, box_r, 8.0, vis_a, false);
+            } else {
+                draw_text_aligned(dc, &gpu.styles.small, "Preparing photo...", box_r, rgba(255, 255, 255, 0.62 * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            }
+            draw_lightbox_action_bar(
+                gpu,
+                dc,
+                app,
+                cx,
+                sc,
+                active,
+                btn_y,
+                &[
+                    ("Copy Image", UiAction::LightboxCopy, false),
+                    ("Send to AI", UiAction::LightboxSendToAi, true),
+                    ("Reveal", UiAction::LightboxSaveAs, false),
+                    ("Open App", UiAction::LightboxOpenExternal, false),
+                ],
+                acc_r,
+                acc_g,
+                acc_b,
+                vis_a,
+            );
+        }
+    }
+
+    dc.SetTransform(&notch_base_tx(app, cx, sc));
+}
+
+
+pub(super) unsafe fn draw_detached_translation_pill(
+    dc: &ID2D1DeviceContext,
+    gpu: &GpuRenderer,
+    app: &mut AppState,
+    cx: f32,
+    _sc: f32,
+    pill_cx: f32,
+    y: f32,
+    alpha: f32,
+) {
+    let w = 408.0_f32;
+    let h = 68.0_f32;
+    let l = pill_cx - w * 0.5;
+    let r = rect(l, y, l + w, y + h);
+    paint_radial_glow(dc, pill_cx, y + h * 0.5, w * 0.54, h * 0.72, rgba(0, 0, 0, 0.64 * alpha));
+    fill_rounded(dc, r, 16.0, rgba(4, 4, 6, 0.97 * alpha));
+    stroke_rounded(dc, r, 16.0, rgba(255, 255, 255, 0.14 * alpha), 1.0);
+
+    // Top row: Direction badge + source preview + 1-click Copy Translation + Dismiss X
+    let dir_r = rect(l + 10.0, y + 7.0, l + 78.0, y + 23.0);
+    fill_rounded(dc, dir_r, 8.0, rgba(56, 189, 248, 0.22 * alpha));
+    let dir_lbl = if app.translation_pill.direction.is_empty() {
+        "AR <-> EN"
+    } else {
+        app.translation_pill.direction.as_str()
+    };
+    draw_text_aligned(dc, &gpu.styles.small, dir_lbl, dir_r, rgba(186, 230, 253, 0.96 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+
+    let copy_r = rect(l + w - 134.0, y + 7.0, l + w - 34.0, y + 23.0);
+    let close_r = rect(l + w - 28.0, y + 7.0, l + w - 10.0, y + 23.0);
+    draw_text_aligned(
+        dc,
+        &gpu.styles.small,
+        &app.translation_pill.source_preview,
+        rect(dir_r.right + 6.0, y + 7.0, copy_r.left - 6.0, y + 23.0),
+        rgba(255, 255, 255, 0.48 * alpha),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    if !app.translation_pill.loading && app.translation_pill.error.is_none() {
+        fill_rounded(dc, copy_r, 8.0, rgba(52, 211, 153, 0.24 * alpha));
+        draw_text_aligned(dc, &gpu.styles.small, "Copy Translation", copy_r, rgba(167, 243, 208, 0.98 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        push_hit(
+            app,
+            cx,
+            1.0,
+            copy_r.left,
+            copy_r.top - app.notch_top_y_dip,
+            copy_r.right - copy_r.left,
+            copy_r.bottom - copy_r.top,
+            UiAction::TranslateCopy,
+        );
+    }
+
+    fill_rounded(dc, close_r, 8.0, rgba(255, 255, 255, 0.08 * alpha));
+    draw_text_aligned(dc, &gpu.styles.small, "×", close_r, rgba(255, 255, 255, 0.78 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    push_hit(
+        app,
+        cx,
+        1.0,
+        close_r.left,
+        close_r.top - app.notch_top_y_dip,
+        close_r.right - close_r.left,
+        close_r.bottom - close_r.top,
+        UiAction::TranslateDismiss,
+    );
+
+    let body_col = if app.translation_pill.error.is_some() {
+        rgba(252, 165, 165, 0.94 * alpha)
+    } else if app.translation_pill.loading {
+        rgba(255, 255, 255, 0.65 * alpha)
+    } else {
+        rgba(248, 250, 252, 0.96 * alpha)
+    };
+    let rtl = contains_arabic_rtl(&app.translation_pill.translated);
+    draw_wrapped_text_rtl(
+        dc,
+        &gpu.styles.body,
+        &app.translation_pill.translated,
+        rect(l + 12.0, y + 26.0, l + w - 12.0, y + h - 6.0),
+        body_col,
+        rtl,
+    );
+}
+
+pub fn compute_metaball_neck(pill_w: f32, t: f32) -> (f32, f32) {
+    let tt = t.clamp(0.0, 1.0);
+    let end_hw = (pill_w * 0.14 * (1.0 - tt * 0.45)).clamp(8.0, 34.0);
+    let bridge_tension = (1.0 - tt * 0.85).clamp(0.10, 1.0);
+    let pinch_hw = (end_hw * 0.36 * bridge_tension).clamp(2.5, end_hw);
+    (end_hw, pinch_hw)
+}
+
+pub(super) unsafe fn draw_vertical_metaball_bridge(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    top_y: f32,
+    bot_y: f32,
+    pill_w: f32,
+    t: f32,
+    fill_col: D2D1_COLOR_F,
+    rim_col: D2D1_COLOR_F,
+) {
+    if bot_y <= top_y + 0.8 {
+        return;
+    }
+    let (end_hw, pinch_hw) = compute_metaball_neck(pill_w, t);
+    let mid_y = (top_y + bot_y) * 0.5;
+    let Ok(path) = gpu.d2d_factory.CreatePathGeometry() else { return };
+    let Ok(sink) = path.Open() else { return };
+    sink.BeginFigure(Vector2::new(cx - end_hw * 1.15, top_y), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddLine(Vector2::new(cx + end_hw * 1.15, top_y));
+    sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+        point1: Vector2::new(cx + end_hw * 0.45, lerp(top_y, mid_y, 0.60)),
+        point2: Vector2::new(cx + pinch_hw, mid_y),
+        point3: Vector2::new(cx + end_hw * 0.95, bot_y),
+    });
+    sink.AddLine(Vector2::new(cx - end_hw * 0.95, bot_y));
+    sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+        point1: Vector2::new(cx - pinch_hw, mid_y),
+        point2: Vector2::new(cx - end_hw * 0.45, lerp(top_y, mid_y, 0.60)),
+        point3: Vector2::new(cx - end_hw * 1.15, top_y),
+    });
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    if sink.Close().is_ok() {
+        if let Ok(br) = dc.CreateSolidColorBrush(&fill_col, None) {
+            dc.FillGeometry(&path, &br, None);
+        }
+        if rim_col.a > 0.01 {
+            if let Ok(rbr) = dc.CreateSolidColorBrush(&rim_col, None) {
+                dc.DrawGeometry(&path, &rbr, 0.9, None);
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn draw_detached_toast_pill(
+    dc: &ID2D1DeviceContext,
+    gpu: &GpuRenderer,
+    cx: f32,
+    y: f32,
+    msg: &str,
+    alpha: f32,
+) {
+    let w = (msg.chars().count() as f32 * 6.4 + 28.0).clamp(112.0, 390.0);
+    let r = rect(cx - w * 0.5, y, cx + w * 0.5, y + 24.0);
+    paint_radial_glow(dc, cx, y + 12.0, w * 0.52, 16.0, rgba(0, 0, 0, 0.55 * alpha));
+    fill_rounded(dc, r, 12.0, rgba(4, 4, 6, 0.96 * alpha));
+    stroke_rounded(dc, r, 12.0, rgba(255, 255, 255, 0.16 * alpha), 1.0);
+    draw_text_aligned(
+        dc,
+        &gpu.styles.caption,
+        msg,
+        r,
+        rgba(248, 250, 252, 0.96 * alpha),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+}
+
+/// Sleek detached OLED pill shown below the closed Notch when a newer GitHub Release exists.
+pub(super) unsafe fn draw_detached_update_pill(
+    dc: &ID2D1DeviceContext,
+    gpu: &GpuRenderer,
+    app: &mut AppState,
+    cx: f32,
+    y: f32,
+    sc: f32,
+    alpha: f32,
+) {
+    let Some(upd) = app.available_update.clone() else {
+        app.update_pill_bounds_dip = None;
+        return;
+    };
+    let label = format!("Update v{} Available · Open", upd.version_tag.trim_start_matches('v'));
+    let w = (label.chars().count() as f32 * 6.4 + 46.0).clamp(186.0, 290.0);
+    let h = 25.0;
+    let left = cx - w * 0.5;
+    let r = rect(left, y, left + w, y + h);
+    paint_radial_glow(dc, cx, y + h * 0.5, w * 0.52, 16.0, rgba(52, 211, 153, 0.22 * alpha));
+    fill_rounded(dc, r, 12.5, rgba(4, 4, 6, 0.97 * alpha));
+    stroke_rounded(dc, r, 12.5, rgba(52, 211, 153, 0.45 * alpha), 1.0);
+
+    let open_w = w - 28.0;
+    let open_r = rect(left + 8.0, y, left + open_w, y + h);
+    draw_text_aligned(
+        dc,
+        &gpu.styles.caption,
+        &label,
+        open_r,
+        rgba(167, 243, 208, 0.96 * alpha),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+    push_hit(app, cx, sc, left, y, open_w, h, UiAction::OpenUpdateUrl);
+
+    let cls_r = rect(left + w - 24.0, y + 3.0, left + w - 4.0, y + h - 3.0);
+    draw_text_aligned(
+        dc,
+        &gpu.styles.small,
+        "×",
+        cls_r,
+        rgba(148, 163, 184, 0.85 * alpha),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+    push_hit(app, cx, sc, cls_r.left, y, 22.0, h, UiAction::DismissUpdatePill);
+
+    app.update_pill_bounds_dip = Some((
+        cx + (left - cx) * sc - 4.0,
+        y * sc + app.notch_top_y_dip - 4.0,
+        w * sc + 8.0,
+        h * sc + 8.0,
+    ));
+}
+
+/// Clean 3-step first-run OLED onboarding flow inside the expanded Notch:
+/// 1) Notch vs Dynamic Island shape, 2) Optional Gemini API Key, 3) Optional Phone QR Pairing.
+pub(super) unsafe fn draw_onboarding_wizard(
+    dc: &ID2D1DeviceContext,
+    gpu: &GpuRenderer,
+    app: &mut AppState,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cx: f32,
+    sc: f32,
+    alpha: f32,
+    accent: D2D1_COLOR_F,
+) {
+    let pad = 20.0;
+    let inner_x = x + pad;
+    let inner_w = w - pad * 2.0;
+
+    // Header + 3 Step Dots + Skip Button
+    let titles = [
+        "1 · Choose Your Notch Shape",
+        "2 · Optional Gemini AI Key",
+        "3 · Pair Android Companion",
+    ];
+    let step = app.onboarding_step.min(2) as usize;
+    draw_text_aligned(
+        dc,
+        &gpu.styles.title,
+        titles[step],
+        rect(inner_x, y + 10.0, inner_x + inner_w - 86.0, y + 36.0),
+        rgba(255, 255, 255, 0.96 * alpha),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    for i in 0..3 {
+        let dot_x = cx - 18.0 + i as f32 * 14.0;
+        let active = i == step;
+        let dot_r = rect(dot_x - if active { 7.0 } else { 3.0 }, y + 40.0, dot_x + if active { 7.0 } else { 3.0 }, y + 45.0);
+        fill_rounded(
+            dc,
+            dot_r,
+            2.5,
+            if active {
+                D2D1_COLOR_F { a: alpha, ..accent }
+            } else {
+                rgba(63, 63, 70, 0.85 * alpha)
+            },
+        );
+    }
+
+    let skip_r = rect(inner_x + inner_w - 72.0, y + 12.0, inner_x + inner_w, y + 34.0);
+    fill_rounded(dc, skip_r, 11.0, rgba(24, 24, 28, alpha));
+    draw_text_aligned(
+        dc,
+        &gpu.styles.small,
+        "Skip",
+        skip_r,
+        rgba(161, 161, 175, 0.92 * alpha),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+    push_hit(app, cx, sc, skip_r.left, skip_r.top, 72.0, 22.0, UiAction::OnboardingSkip);
+
+    let body_y = y + 54.0;
+    let body_h = (h - 108.0).max(110.0);
+
+    match step {
+        0 => {
+            let gap = 14.0;
+            let card_w = (inner_w - gap) * 0.5;
+            let cards = [
+                (NotchShapeMode::MacBookNotch, "Hardware Notch", "Top-edge seamless cutout"),
+                (NotchShapeMode::DynamicIsland, "Dynamic Island", "Floating rounded capsule"),
+            ];
+            for (idx, (st, label, sub)) in cards.iter().enumerate() {
+                let cr_x = inner_x + idx as f32 * (card_w + gap);
+                let cr = rect(cr_x, body_y + 4.0, cr_x + card_w, body_y + body_h - 4.0);
+                let sel = app.config.shape_mode == *st;
+                fill_rounded(
+                    dc,
+                    cr,
+                    16.0,
+                    if sel {
+                        rgba(32, 34, 52, alpha)
+                    } else {
+                        rgba(18, 18, 20, alpha)
+                    },
+                );
+                if sel {
+                    stroke_rounded(dc, cr, 16.0, D2D1_COLOR_F { a: 0.9 * alpha, ..accent }, 1.5);
+                }
+                // Mini silhouette preview
+                let prev_cx = cr_x + card_w * 0.5;
+                let prev_y = body_y + 26.0;
+                if *st == NotchShapeMode::MacBookNotch {
+                    fill_rounded(dc, rect(prev_cx - 46.0, prev_y, prev_cx + 46.0, prev_y + 20.0), 10.0, rgba(0, 0, 0, alpha));
+                } else {
+                    fill_rounded(dc, rect(prev_cx - 42.0, prev_y + 10.0, prev_cx + 42.0, prev_y + 28.0), 9.0, rgba(0, 0, 0, alpha));
+                }
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.bold,
+                    label,
+                    rect(cr_x + 8.0, body_y + body_h - 52.0, cr_x + card_w - 8.0, body_y + body_h - 30.0),
+                    rgba(248, 250, 252, 0.96 * alpha),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    sub,
+                    rect(cr_x + 8.0, body_y + body_h - 28.0, cr_x + card_w - 8.0, body_y + body_h - 10.0),
+                    rgba(148, 163, 184, 0.85 * alpha),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                push_hit(app, cx, sc, cr.left, cr.top, card_w, body_h - 8.0, UiAction::OnboardingSelectStyle(*st));
+            }
+        }
+        1 => {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.body,
+                "Paste your Google Gemini API key to enable Ask AI & Live Voice (stored encrypted via Windows DPAPI, or skip anytime).",
+                rect(inner_x, body_y + 4.0, inner_x + inner_w, body_y + 44.0),
+                rgba(186, 192, 206, 0.92 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            let box_r = rect(inner_x, body_y + 52.0, inner_x + inner_w, body_y + 92.0);
+            let focused = app.focused_field == FocusedField::OnboardingApiKey;
+            fill_rounded(dc, box_r, 14.0, rgba(18, 18, 20, alpha));
+            if focused {
+                stroke_rounded(dc, box_r, 14.0, D2D1_COLOR_F { a: 0.9 * alpha, ..accent }, 1.25);
+            }
+            let raw = app.onboarding_api_input.trim();
+            let display = if raw.is_empty() {
+                "Click & paste AIza... key (Ctrl+V)".to_string()
+            } else {
+                let tail: String = raw.chars().rev().take(4).collect::<String>().chars().rev().collect();
+                format!("{}••••{tail}", "•".repeat(raw.len().saturating_sub(4).min(18)))
+            };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.mono,
+                &display,
+                rect(box_r.left + 14.0, box_r.top, box_r.right - 14.0, box_r.bottom),
+                if raw.is_empty() { rgba(113, 113, 128, alpha) } else { rgba(244, 244, 248, 0.96 * alpha) },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            push_hit(app, cx, sc, box_r.left, box_r.top, inner_w, 40.0, UiAction::OnboardingSelectStyle(app.config.shape_mode));
+        }
+        _ => {
+            let qr = &app.onboarding_qr_matrix;
+            let qr_sz = 98.0f32;
+            let qr_r = rect(inner_x, body_y + 6.0, inner_x + qr_sz, body_y + 6.0 + qr_sz);
+            fill_rounded(dc, qr_r, 12.0, rgba(255, 255, 255, 0.98 * alpha));
+            if !qr.is_empty() {
+                let n = qr.len();
+                let cell = (qr_sz - 12.0) / n as f32;
+                if let Ok(br) = dc.CreateSolidColorBrush(&rgba(10, 10, 14, alpha), None) {
+                    for (ry, row) in qr.iter().enumerate() {
+                        for (cx_i, &on) in row.iter().enumerate() {
+                            if on {
+                                let mx = qr_r.left + 6.0 + cx_i as f32 * cell;
+                                let my = qr_r.top + 6.0 + ry as f32 * cell;
+                                dc.FillRectangle(&rect(mx, my, mx + cell, my + cell), &br);
+                            }
+                        }
+                    }
+                }
+            }
+            let tx = inner_x + qr_sz + 16.0;
+            let paired = app.config.phone_drop.paired_device.as_ref().map(|d| d.phone_name.as_str());
+            let status = if let Some(pn) = paired {
+                format!("Paired with {pn} ✓")
+            } else {
+                "Open Nens Companion on Android -> Scan QR to pair over encrypted LAN.".to_string()
+            };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.body,
+                &status,
+                rect(tx, body_y + 12.0, inner_x + inner_w, body_y + 68.0),
+                if paired.is_some() { rgba(110, 231, 183, alpha) } else { rgba(212, 212, 224, 0.92 * alpha) },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "You can also pair anytime later in Settings -> Phone Drop.",
+                rect(tx, body_y + 72.0, inner_x + inner_w, body_y + 98.0),
+                rgba(130, 136, 152, 0.85 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+        }
+    }
+
+    // Footer Back / Next / Finish buttons
+    let foot_y = y + h - 42.0;
+    if step > 0 {
+        let back_r = rect(inner_x, foot_y, inner_x + 92.0, foot_y + 30.0);
+        fill_rounded(dc, back_r, 11.0, rgba(24, 24, 28, alpha));
+        draw_text_aligned(dc, &gpu.styles.bold, "← Back", back_r, rgba(226, 232, 240, 0.94 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        push_hit(app, cx, sc, back_r.left, back_r.top, 92.0, 30.0, UiAction::OnboardingPrevStep);
+    }
+
+    let next_r = rect(inner_x + inner_w - 118.0, foot_y, inner_x + inner_w, foot_y + 30.0);
+    fill_rounded(dc, next_r, 11.0, D2D1_COLOR_F { a: 0.95 * alpha, ..accent });
+    let next_lbl = if step < 2 { "Next →" } else { "Finish ✓" };
+    draw_text_aligned(dc, &gpu.styles.bold, next_lbl, next_r, rgba(255, 255, 255, alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    push_hit(
+        app,
+        cx,
+        sc,
+        next_r.left,
+        next_r.top,
+        118.0,
+        30.0,
+        if step < 2 { UiAction::OnboardingNextStep } else { UiAction::OnboardingFinish },
+    );
+}

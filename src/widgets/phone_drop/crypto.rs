@@ -1,0 +1,503 @@
+#![allow(unused_imports, dead_code)]
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::widgets::media::MediaSessionItem;
+
+use serde::{Deserialize, Serialize};
+use windows::ApplicationModel::DataTransfer::{
+    DataRequestedEventArgs, DataTransferManager,
+};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::{IStorageItem, StorageFile};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HWND, LPARAM, NO_ERROR, WPARAM};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::WinRT::{
+    RoInitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{IDataTransferManagerInterop, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, PostMessageW, SetCursorPos, SetForegroundWindow, HWND_BROADCAST,
+    SC_MONITORPOWER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOWNORMAL, WM_SYSCOMMAND,
+};
+use windows_collections::IIterable;
+use windows_core::{Interface, HSTRING, PCWSTR};
+
+use crate::config::{PairedPhoneDevice, PhoneDropConfig};
+use crate::logger;
+
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingQrPayload {
+    pub pc_name: String,
+    pub lan_ip: String,
+    pub tailscale_ip: String,
+    pub port: u16,
+    pub token: String,
+    #[serde(default)]
+    pub tunnel_url: String,
+}
+
+pub fn build_pairing_qr_payload(cfg: &PhoneDropConfig) -> (String, Option<Vec<Vec<bool>>>) {
+    let payload = PairingQrPayload {
+        pc_name: detect_pc_name(),
+        lan_ip: detect_lan_ip().unwrap_or_default(),
+        tailscale_ip: detect_tailscale_ip().unwrap_or_default(),
+        port: cfg.listen_port,
+        token: cfg.pair_token.clone(),
+        tunnel_url: current_cloudflare_tunnel_url(),
+    };
+    let json = serde_json::to_string(&payload).unwrap_or_default();
+    let qr = encode_qr(&json);
+    (json, qr)
+}
+
+pub(super) fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.is_empty() || ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn looks_like_binary_clipboard_garbage(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.contains('\0') {
+        return true;
+    }
+    let trimmed = s.trim_start();
+    if trimmed.starts_with("\u{FFFD}PNG")
+        || trimmed.starts_with("\u{FFFD}\u{FFFD}\u{FFFD}")
+        || trimmed.starts_with("GIF87a")
+        || trimmed.starts_with("GIF89a")
+        || s.as_bytes().starts_with(b"\x89PNG")
+        || s.as_bytes().starts_with(b"\xFF\xD8\xFF")
+    {
+        return true;
+    }
+    let mut total = 0usize;
+    let mut bad = 0usize;
+    for ch in s.chars().take(128) {
+        total += 1;
+        if ch == '\u{FFFD}' || ((ch as u32) < 0x20 && ch != '\r' && ch != '\n' && ch != '\t') {
+            bad += 1;
+        }
+    }
+    total >= 4 && bad * 8 > total
+}
+
+pub fn clipboard_fingerprint_sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn detect_clipboard_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\xFF\xD8\xFF") {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
+
+pub(super) fn generate_short_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(987654321);
+    let pid = std::process::id() as u64;
+    let mut v = nanos ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    const ALPHA: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut s = String::with_capacity(8);
+    for _ in 0..8 {
+        v = v.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s.push(ALPHA[((v >> 32) as usize) % ALPHA.len()] as char);
+    }
+    s
+}
+
+// =================================================================================================
+// Standard ISO/IEC 18004 QR Code Encoder (`qrcode` crate)
+// =================================================================================================
+
+pub fn encode_qr(text: &str) -> Option<Vec<Vec<bool>>> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::L).ok()?;
+    let n = code.width();
+    let colors = code.into_colors();
+    let mut grid = Vec::with_capacity(n);
+    for r in 0..n {
+        let mut row = Vec::with_capacity(n);
+        for c in 0..n {
+            row.push(colors[r * n + c] == qrcode::Color::Dark);
+        }
+        grid.push(row);
+    }
+    Some(grid)
+}
+
+// =================================================================================================
+// Authenticated LAN AES-256-GCM Payload Encryption (Windows CNG BCrypt + SHA-256 key derivation)
+// =================================================================================================
+
+static PEER_AES_GCM_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_peer_aes_gcm_supported(v: bool) {
+    PEER_AES_GCM_SUPPORTED.store(v, Ordering::Relaxed);
+}
+
+pub fn peer_aes_gcm_supported() -> bool {
+    PEER_AES_GCM_SUPPORTED.load(Ordering::Relaxed)
+}
+
+pub fn derive_aes256_key_from_token(token: &str) -> [u8; 32] {
+    clipboard_fingerprint_sha256(token.as_bytes())
+}
+
+pub fn encode_nonce_b64(nonce: &[u8; 12]) -> String {
+    crate::util::base64::encode(nonce)
+}
+
+pub fn decode_nonce_12(b64: &str) -> Option<[u8; 12]> {
+    let bytes = crate::util::base64::decode(b64.trim())?;
+    if bytes.len() != 12 {
+        return None;
+    }
+    let mut out = [0u8; 12];
+    out.copy_from_slice(&bytes);
+    Some(out)
+}
+
+pub fn parse_enc_headers_from_block(header_block: &str) -> Option<[u8; 12]> {
+    let mut is_gcm = false;
+    let mut nonce = None;
+    for line in header_block.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if kl == "x-nens-enc" && val.eq_ignore_ascii_case("aes256gcm") {
+                is_gcm = true;
+            } else if kl == "x-nens-nonce" {
+                nonce = decode_nonce_12(val);
+            }
+        }
+    }
+    if is_gcm { nonce } else { None }
+}
+
+unsafe fn open_aes_gcm_alg(
+) -> Result<(windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE, windows::Win32::Security::Cryptography::BCRYPT_KEY_HANDLE, Vec<u8>), ()> {
+    unreachable!()
+}
+
+pub fn aes256_gcm_encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<([u8; 12], Vec<u8>), String> {
+    use windows::Win32::Security::Cryptography::{
+        BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptEncrypt, BCryptGenRandom,
+        BCryptGenerateSymmetricKey, BCryptOpenAlgorithmProvider, BCryptSetProperty,
+        BCRYPT_ALG_HANDLE, BCRYPT_AES_ALGORITHM, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE,
+        BCRYPT_CHAIN_MODE_GCM, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+
+    unsafe {
+        let mut nonce = [0u8; 12];
+        let st_rng = BCryptGenRandom(None, &mut nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        if st_rng.is_err() {
+            return Err(format!("BCryptGenRandom failed: {:?}", st_rng));
+        }
+
+        let mut alg = BCRYPT_ALG_HANDLE::default();
+        let st_alg = BCryptOpenAlgorithmProvider(
+            &mut alg,
+            BCRYPT_AES_ALGORITHM,
+            None,
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        );
+        if st_alg.is_err() {
+            return Err(format!("BCryptOpenAlgorithmProvider failed: {:?}", st_alg));
+        }
+
+        struct AlgGuard(windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE);
+        impl Drop for AlgGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = BCryptCloseAlgorithmProvider(self.0, 0);
+                }
+            }
+        }
+        let _ag = AlgGuard(alg);
+
+        let mode_bytes: Vec<u8> = BCRYPT_CHAIN_MODE_GCM
+            .as_wide()
+            .iter()
+            .chain(std::iter::once(&0))
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let st_mode = BCryptSetProperty(alg.into(), BCRYPT_CHAINING_MODE, &mode_bytes, 0);
+        if st_mode.is_err() {
+            return Err(format!("BCryptSetProperty(GCM) failed: {:?}", st_mode));
+        }
+
+        let mut hkey = BCRYPT_KEY_HANDLE::default();
+        let st_key = BCryptGenerateSymmetricKey(alg, &mut hkey, None, key, 0);
+        if st_key.is_err() {
+            return Err(format!("BCryptGenerateSymmetricKey failed: {:?}", st_key));
+        }
+        struct KeyGuard(windows::Win32::Security::Cryptography::BCRYPT_KEY_HANDLE);
+        impl Drop for KeyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = BCryptDestroyKey(self.0);
+                }
+            }
+        }
+        let _kg = KeyGuard(hkey);
+
+        let mut tag = [0u8; 16];
+        let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+            cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
+            dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+            pbNonce: nonce.as_mut_ptr(),
+            cbNonce: nonce.len() as u32,
+            pbTag: tag.as_mut_ptr(),
+            cbTag: tag.len() as u32,
+            ..Default::default()
+        };
+        let mut cipher = vec![0u8; plaintext.len()];
+        let mut written = 0u32;
+        let pt_arg = if plaintext.is_empty() { None } else { Some(plaintext) };
+        let ct_arg = if cipher.is_empty() { None } else { Some(cipher.as_mut_slice()) };
+        let st_enc = BCryptEncrypt(
+            hkey,
+            pt_arg,
+            Some(&mut auth_info as *mut _ as *mut _),
+            None,
+            ct_arg,
+            &mut written,
+            BCRYPT_FLAGS(0),
+        );
+        if st_enc.is_err() {
+            return Err(format!("BCryptEncrypt AES-GCM failed: {:?}", st_enc));
+        }
+        cipher.truncate(written as usize);
+        cipher.extend_from_slice(&tag);
+        Ok((nonce, cipher))
+    }
+}
+
+pub fn aes256_gcm_decrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext_and_tag: &[u8],
+) -> Result<Vec<u8>, String> {
+    use windows::Win32::Security::Cryptography::{
+        BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey,
+        BCryptGenerateSymmetricKey, BCryptOpenAlgorithmProvider, BCryptSetProperty,
+        BCRYPT_ALG_HANDLE, BCRYPT_AES_ALGORITHM, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE,
+        BCRYPT_CHAIN_MODE_GCM, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
+    };
+
+    if ciphertext_and_tag.len() < 16 {
+        return Err("Ciphertext too short for AES-GCM tag".into());
+    }
+    let split = ciphertext_and_tag.len() - 16;
+    let ct = &ciphertext_and_tag[..split];
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&ciphertext_and_tag[split..]);
+    let mut nonce_mut = *nonce;
+
+    unsafe {
+        let mut alg = BCRYPT_ALG_HANDLE::default();
+        let st_alg = BCryptOpenAlgorithmProvider(
+            &mut alg,
+            BCRYPT_AES_ALGORITHM,
+            None,
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        );
+        if st_alg.is_err() {
+            return Err(format!("BCryptOpenAlgorithmProvider failed: {:?}", st_alg));
+        }
+        struct AlgGuard(windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE);
+        impl Drop for AlgGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = BCryptCloseAlgorithmProvider(self.0, 0);
+                }
+            }
+        }
+        let _ag = AlgGuard(alg);
+
+        let mode_bytes: Vec<u8> = BCRYPT_CHAIN_MODE_GCM
+            .as_wide()
+            .iter()
+            .chain(std::iter::once(&0))
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let st_mode = BCryptSetProperty(alg.into(), BCRYPT_CHAINING_MODE, &mode_bytes, 0);
+        if st_mode.is_err() {
+            return Err(format!("BCryptSetProperty(GCM) failed: {:?}", st_mode));
+        }
+
+        let mut hkey = BCRYPT_KEY_HANDLE::default();
+        let st_key = BCryptGenerateSymmetricKey(alg, &mut hkey, None, key, 0);
+        if st_key.is_err() {
+            return Err(format!("BCryptGenerateSymmetricKey failed: {:?}", st_key));
+        }
+        struct KeyGuard(windows::Win32::Security::Cryptography::BCRYPT_KEY_HANDLE);
+        impl Drop for KeyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = BCryptDestroyKey(self.0);
+                }
+            }
+        }
+        let _kg = KeyGuard(hkey);
+
+        let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+            cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
+            dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+            pbNonce: nonce_mut.as_mut_ptr(),
+            cbNonce: nonce_mut.len() as u32,
+            pbTag: tag.as_mut_ptr(),
+            cbTag: tag.len() as u32,
+            ..Default::default()
+        };
+        let mut plain = vec![0u8; ct.len()];
+        let mut written = 0u32;
+        let ct_arg = if ct.is_empty() { None } else { Some(ct) };
+        let pt_arg = if plain.is_empty() { None } else { Some(plain.as_mut_slice()) };
+        let st_dec = BCryptDecrypt(
+            hkey,
+            ct_arg,
+            Some(&mut auth_info as *mut _ as *mut _),
+            None,
+            pt_arg,
+            &mut written,
+            BCRYPT_FLAGS(0),
+        );
+        if st_dec.is_err() {
+            return Err(format!("AES-GCM authentication failed: {:?}", st_dec));
+        }
+        plain.truncate(written as usize);
+        Ok(plain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aes256_gcm_roundtrip_and_tamper_detection() {
+        let key = derive_aes256_key_from_token("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        let msg = b"{\"ok\":true,\"hello\":\"nens_aes_gcm\"}";
+        let (nonce, mut ct) = aes256_gcm_encrypt(&key, msg).expect("encrypt");
+        let b64 = encode_nonce_b64(&nonce);
+        let decoded_nonce = decode_nonce_12(&b64).expect("nonce decode");
+        assert_eq!(nonce, decoded_nonce);
+
+        let dec = aes256_gcm_decrypt(&key, &decoded_nonce, &ct).expect("decrypt");
+        assert_eq!(dec, msg);
+
+        ct[0] ^= 0xFF;
+        assert!(aes256_gcm_decrypt(&key, &decoded_nonce, &ct).is_err());
+
+        let (e_nonce, e_ct) = aes256_gcm_encrypt(&key, b"").expect("empty encrypt");
+        let e_dec = aes256_gcm_decrypt(&key, &e_nonce, &e_ct).expect("empty decrypt");
+        assert!(e_dec.is_empty());
+    }
+}

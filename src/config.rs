@@ -1858,7 +1858,7 @@ impl AppConfig {
     }
 }
 
-pub fn app_data_dir() -> PathBuf {
+fn real_app_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .map(PathBuf::from)
@@ -1868,12 +1868,25 @@ pub fn app_data_dir() -> PathBuf {
     dir
 }
 
+pub fn app_data_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        let dir = std::env::temp_dir().join("MyNotch_UnitTests");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+    #[cfg(not(test))]
+    {
+        real_app_data_dir()
+    }
+}
+
 pub fn config_file_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
 pub fn api_key_file_path() -> PathBuf {
-    app_data_dir().join("gemini.key")
+    real_app_data_dir().join("gemini.key")
 }
 
 pub fn shelf_file_path() -> PathBuf {

@@ -502,6 +502,113 @@ pub fn turn_off_monitor() {
     }
 }
 
+pub(super) fn resolve_remote_action_name(path_only: &str, v: &serde_json::Value) -> String {
+    let explicit_action = v
+        .get("action")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !explicit_action.is_empty() {
+        explicit_action
+    } else if path_only == "/remote/volume" {
+        "volume".into()
+    } else if path_only == "/remote/mute" {
+        "mute".into()
+    } else if path_only == "/remote/brightness" {
+        "brightness".into()
+    } else {
+        "".into()
+    }
+}
+
+pub(super) fn parse_brightness_value(v: &serde_json::Value) -> Option<u8> {
+    v.get("brightness")
+        .or_else(|| v.get("brightness_pct"))
+        .or_else(|| v.get("level"))
+        .and_then(|x| x.as_u64())
+        .map(|n| n.min(100) as u8)
+}
+
+#[cfg(not(test))]
+fn enable_shutdown_privilege() -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+
+        let mut luid = LUID::default();
+        let lookup_res = LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut luid);
+        if let Err(e) = lookup_res {
+            let _ = CloseHandle(token);
+            return Err(format!("LookupPrivilegeValueW(SE_SHUTDOWN_NAME) failed: {e}"));
+        }
+
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let adj_res = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+        let _ = CloseHandle(token);
+        adj_res.map_err(|e| format!("AdjustTokenPrivileges failed: {e}"))
+    }
+}
+
+pub fn schedule_delayed_power_action(reboot: bool) {
+    let label = if reboot { "restart" } else { "shutdown" };
+    #[cfg(test)]
+    {
+        logger::info(&format!("[phone-drop] test mode: skipped delayed OS {label}"));
+    }
+    #[cfg(not(test))]
+    {
+        std::thread::Builder::new()
+            .name("MyNotchPowerAction".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                if let Err(e) = enable_shutdown_privilege() {
+                    logger::error(&format!("[phone-drop] {label} privilege failed: {e}"));
+                    return;
+                }
+                unsafe {
+                    use windows::Win32::System::Shutdown::{
+                        InitiateSystemShutdownExW, SHTDN_REASON_MAJOR_APPLICATION,
+                        SHTDN_REASON_MINOR_OTHER,
+                    };
+                    if let Err(e) = InitiateSystemShutdownExW(
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        0,
+                        false,
+                        reboot,
+                        SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_OTHER,
+                    ) {
+                        logger::error(&format!(
+                            "[phone-drop] InitiateSystemShutdownExW({label}) failed: {e}"
+                        ));
+                    } else {
+                        logger::event(&format!("[phone-drop] OS {label} initiated from Phone"));
+                    }
+                }
+            })
+            .ok();
+    }
+}
+
 // =================================================================================================
 // Sandboxed PC File Thumbnails (WIC Image Downscale + Windows Shell Thumbnail Fallback, LRU Cache)
 // =================================================================================================

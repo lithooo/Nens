@@ -523,6 +523,7 @@ pub(super) fn handle_daemon_tcp_client(
         let resp = serde_json::json!({
             "ok": true,
             "pc_name": detect_pc_name(),
+            "pc_mac": detect_lan_mac().unwrap_or_default(),
             "lan_ip": detect_lan_ip().unwrap_or_default(),
             "tailscale_ip": detect_tailscale_ip().unwrap_or_default(),
             "port": rt_snap.listen_port,
@@ -544,6 +545,7 @@ pub(super) fn handle_daemon_tcp_client(
         let resp = serde_json::json!({
             "ok": true,
             "pc_name": detect_pc_name(),
+            "pc_mac": detect_lan_mac().unwrap_or_default(),
             "lan_ip": detect_lan_ip().unwrap_or_default(),
             "tailscale_ip": detect_tailscale_ip().unwrap_or_default(),
             "port": rt_snap.listen_port,
@@ -908,15 +910,20 @@ pub(super) fn handle_daemon_tcp_client(
         } else {
             (snap.battery_pct, snap.battery_charging, snap.has_battery)
         };
+        let brightness_pct =
+            crate::widgets::hud_monitors::query_display_brightness().or(snap.brightness_pct);
         let resp = serde_json::json!({
             "ok": true,
             "pc_name": if snap.pc_name.is_empty() { detect_pc_name() } else { snap.pc_name },
+            "pc_mac": detect_lan_mac().unwrap_or_default(),
             "track_title": snap.track_title,
             "track_artist": snap.track_artist,
             "is_playing": snap.is_playing,
             "has_media": snap.has_media,
             "volume_pct": snap.volume_pct,
             "muted": snap.muted,
+            "brightness_pct": brightness_pct,
+            "brightness_supported": brightness_pct.is_some(),
             "ambient_rgb": snap.ambient_rgb,
             "sessions": snap.sessions,
             "lan_ip": detect_lan_ip().unwrap_or_default(),
@@ -1063,28 +1070,15 @@ pub(super) fn handle_daemon_tcp_client(
         && (path_only == "/remote/action"
             || path_only == "/remote/volume"
             || path_only == "/remote/mute"
-            || path_only == "/remote/media")
+            || path_only == "/remote/media"
+            || path_only == "/remote/brightness")
     {
         let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_nonce.as_ref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid remote action"}"#, resp_enc);
             return;
         };
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-        let explicit_action = v
-            .get("action")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let action = if !explicit_action.is_empty() {
-            explicit_action
-        } else if path_only == "/remote/volume" {
-            "volume".into()
-        } else if path_only == "/remote/mute" {
-            "mute".into()
-        } else {
-            "".into()
-        };
+        let action = resolve_remote_action_name(path_only, &v);
         let session_id = v
             .get("session_id")
             .and_then(|x| x.as_str())
@@ -1166,6 +1160,39 @@ pub(super) fn handle_daemon_tcp_client(
                 .to_string();
                 let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
             }
+            "brightness" => {
+                let target_pct = parse_brightness_value(&v).unwrap_or(80);
+                match crate::widgets::hud_monitors::set_display_brightness(target_pct) {
+                    Ok(actual_pct) => {
+                        if let Ok(mut g) = remote_status.lock() {
+                            g.brightness_pct = Some(actual_pct);
+                        }
+                        push_continuity_event(
+                            &continuity_mailbox,
+                            hwnd_raw,
+                            ContinuityEvent::RemoteBrightness {
+                                brightness_pct: actual_pct,
+                            },
+                        );
+                        let resp = serde_json::json!({
+                            "ok": true,
+                            "supported": true,
+                            "brightness_pct": actual_pct,
+                        })
+                        .to_string();
+                        let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+                    }
+                    Err(e) => {
+                        let resp = serde_json::json!({
+                            "ok": false,
+                            "supported": false,
+                            "error": e,
+                        })
+                        .to_string();
+                        let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+                    }
+                }
+            }
             "lock" => {
                 push_continuity_event(&continuity_mailbox, hwnd_raw, ContinuityEvent::RemoteLockPc);
                 let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true}"#, resp_enc);
@@ -1177,6 +1204,24 @@ pub(super) fn handle_daemon_tcp_client(
             "monitor_off" => {
                 push_continuity_event(&continuity_mailbox, hwnd_raw, ContinuityEvent::RemoteMonitorOff);
                 let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true}"#, resp_enc);
+            }
+            "shutdown" => {
+                let _ = write_json_response_enc(
+                    &mut stream,
+                    200,
+                    r#"{"ok":true,"action":"shutdown"}"#,
+                    resp_enc,
+                );
+                schedule_delayed_power_action(false);
+            }
+            "restart" => {
+                let _ = write_json_response_enc(
+                    &mut stream,
+                    200,
+                    r#"{"ok":true,"action":"restart"}"#,
+                    resp_enc,
+                );
+                schedule_delayed_power_action(true);
             }
             _ => {
                 let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"unknown remote action"}"#, resp_enc);

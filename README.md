@@ -4,7 +4,7 @@
 
 **A native Rust + Direct2D OLED Dynamic Notch & productivity hub for Windows 10/11.**
 
-[![Release](https://img.shields.io/badge/Release-Alpha%20v0.75-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases)
+[![Release](https://img.shields.io/badge/Release-Alpha%20v0.76-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases)
 [![CI](https://github.com/lithooo/Nens/actions/workflows/ci.yml/badge.svg)](https://github.com/lithooo/Nens/actions/workflows/ci.yml)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows)](https://github.com/lithooo/Nens/releases)
 [![Rust](https://img.shields.io/badge/Desktop-Rust%20%2B%20Direct2D-F97316?style=for-the-badge&logo=rust)](#build-from-source)
@@ -41,7 +41,10 @@
 
 ---
 
-## Key Features (`v0.75-alpha`)
+## Key Features (`v0.76-alpha`)
+
+- **Modular Windows Architecture (`src/app/`)**: Refactored Notch state, rolling odometer counters, horizontal Side Dynamic Islands, frame layout/telemetry, and UI actions into clean dedicated modules under `src/app/` with isolated `#[cfg(test)]` temporary data directories.
+- **Remote Screen Brightness, Power Controls & Wake-on-LAN MAC Discovery**: Control laptop LCD (`\\.\LCD` IOCTL) and external DDC/CI (`dxva2.dll`) display brightness smoothly from Android (`POST /remote/brightness` and `GET /remote/status` `brightness_pct`), safely trigger delayed PC **Shutdown** and **Restart** (`SE_SHUTDOWN_NAME` + HTTP `200` ACK before delayed `InitiateSystemShutdownExW`), and automatically publish the host's primary physical MAC (`pc_mac`) across QR pairing, UDP beacons, `/ping`, and `/remote/status` for one-tap Wake-on-LAN.
 
 - **Dynamic Notch, Drag-to-Resize & Horizontal Side Islands**: Pure `#000000` OLED + borderless `#121214`/`#1A1A1D` squircles powered by D3D11/Direct2D/DirectComposition spring physics, localized magnetic edge pull, strict `WM_NCHITTEST` click-through outside unstretched borders, **bottom-edge Drag-to-Resize Notch height** (`Compact` / `Standard` / `Wide`), elastic worm pagination dots aligned cleanly to dock dots, tactile button bounce springs, and lockstep fullscreen auto-hide.
 - **Persistent Notification Inbox & Inline Quick Reply**: Header Bell icon with unread badge opens a spring-animated drawer collecting up to 25 recent phone, Windows, and call notifications (5s dedup) with inline Quick Reply, Dismiss, and Clear All actions.

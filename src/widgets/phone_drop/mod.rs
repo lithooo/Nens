@@ -80,8 +80,8 @@ pub use crypto::{
     looks_like_binary_clipboard_garbage, PairingQrPayload,
 };
 pub use discovery::{
-    current_cloudflare_tunnel_url, detect_lan_ip, detect_pc_name, detect_tailscale_ip,
-    launch_add_firewall_rule,
+    current_cloudflare_tunnel_url, detect_lan_ip, detect_lan_mac, detect_pc_name,
+    detect_tailscale_ip, launch_add_firewall_rule,
 };
 pub(crate) use discovery::{is_tailscale_ipv4, is_virtual_or_vpn_adapter_name};
 pub use routes_files::format_human_bytes;
@@ -177,6 +177,8 @@ pub struct RemotePcStatusSnapshot {
     pub album_art_bytes: Vec<u8>,
     #[serde(default)]
     pub album_art_mime: String,
+    #[serde(default)]
+    pub brightness_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +224,9 @@ pub enum ContinuityEvent {
     RemoteVolume {
         volume_pct: Option<u32>,
         toggle_mute: bool,
+    },
+    RemoteBrightness {
+        brightness_pct: u8,
     },
     RemoteLockPc,
     RemoteSleepPc,
@@ -907,5 +912,120 @@ mod tests {
         let units = encode_unicode_units("Hi مرحبا 😊\n");
         let decoded = String::from_utf16(&units).expect("valid utf16");
         assert_eq!(decoded, "Hi مرحبا 😊\r");
+    }
+
+    #[test]
+    fn remote_brightness_shutdown_restart_routing_and_mac_format_work() {
+        assert_eq!(
+            resolve_remote_action_name("/remote/brightness", &serde_json::json!({"brightness": 65})),
+            "brightness"
+        );
+        assert_eq!(
+            resolve_remote_action_name("/remote/action", &serde_json::json!({"action": "SHUTDOWN"})),
+            "shutdown"
+        );
+        assert_eq!(
+            resolve_remote_action_name("/remote/action", &serde_json::json!({"action": "Restart"})),
+            "restart"
+        );
+        assert_eq!(
+            parse_brightness_value(&serde_json::json!({"brightness": 140})),
+            Some(100)
+        );
+        assert_eq!(
+            parse_brightness_value(&serde_json::json!({"level": 42})),
+            Some(42)
+        );
+
+        assert_eq!(
+            format_mac_bytes(&[0xC0, 0xB8, 0x83, 0x81, 0x9D, 0x0E]).as_deref(),
+            Some("C0:B8:83:81:9D:0E")
+        );
+        assert_eq!(format_mac_bytes(&[0, 0, 0, 0, 0, 0]), None);
+        if let Some(mac) = detect_lan_mac() {
+            assert_eq!(mac.len(), 17);
+            assert_eq!(mac.matches(':').count(), 5);
+        }
+
+        // Verify full HTTP route parsing/auth/response for shutdown, restart, and brightness safely under #[cfg(test)]
+        let rt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let recv_dir = std::env::temp_dir().join(format!("mynotch_power_br_{rt}"));
+        let _ = fs::create_dir_all(&recv_dir);
+        let mut cfg = PhoneDropConfig::default();
+        cfg.listen_port = 49321;
+        cfg.pair_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        cfg.receive_dir = recv_dir.to_string_lossy().to_string();
+
+        let dm: PhoneDropMailbox = Arc::new(Mutex::new(Vec::new()));
+        let pm: PhonePairMailbox = Arc::new(Mutex::new(None));
+        let prog = PhoneProgressState::default();
+        let cm: PhoneContinuityMailbox = Arc::new(Mutex::new(Vec::new()));
+        let rs: SharedRemotePcStatus = Arc::new(Mutex::new(RemotePcStatusSnapshot::default()));
+        let mut daemon = PhoneDropDaemon::start(
+            HWND(std::ptr::null_mut()),
+            &cfg,
+            dm,
+            pm,
+            prog,
+            cm,
+            rs,
+        )
+        .expect("daemon start");
+        let port = daemon.listen_port();
+        let dev = PairedPhoneDevice {
+            phone_name: "Verify Phone".into(),
+            phone_lan_ip: "127.0.0.1".into(),
+            phone_tailscale_ip: String::new(),
+            phone_port: port,
+            paired_at_epoch: 1,
+        };
+        let (st_sd, body_sd, _) = send_http_to_phone_hybrid(
+            &dev,
+            &cfg.pair_token,
+            "POST",
+            "/remote/action",
+            "application/json",
+            "",
+            br#"{"action":"shutdown"}"#,
+        )
+        .unwrap();
+        assert_eq!(st_sd, 200);
+        assert!(body_sd.contains("\"action\":\"shutdown\"") || body_sd.contains("\"ok\":true"));
+
+        let (st_rs, body_rs, _) = send_http_to_phone_hybrid(
+            &dev,
+            &cfg.pair_token,
+            "POST",
+            "/remote/action",
+            "application/json",
+            "",
+            br#"{"action":"restart"}"#,
+        )
+        .unwrap();
+        assert_eq!(st_rs, 200);
+        assert!(body_rs.contains("\"action\":\"restart\"") || body_rs.contains("\"ok\":true"));
+
+        let cur_br = crate::widgets::hud_monitors::query_display_brightness();
+        if let Some(level) = cur_br {
+            let payload = format!(r#"{{"action":"brightness","brightness":{level}}}"#);
+            let (st_br, body_br, _) = send_http_to_phone_hybrid(
+                &dev,
+                &cfg.pair_token,
+                "POST",
+                "/remote/brightness",
+                "application/json",
+                "",
+                payload.as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(st_br, 200);
+            assert!(body_br.contains("\"ok\":true"));
+        }
+
+        daemon.stop_now();
+        let _ = fs::remove_dir_all(&recv_dir);
     }
 }

@@ -55,6 +55,8 @@ use super::*;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingQrPayload {
     pub pc_name: String,
+    #[serde(default)]
+    pub pc_mac: String,
     pub lan_ip: String,
     pub tailscale_ip: String,
     pub port: u16,
@@ -66,6 +68,7 @@ pub struct PairingQrPayload {
 pub fn build_pairing_qr_payload(cfg: &PhoneDropConfig) -> (String, Option<Vec<Vec<bool>>>) {
     let payload = PairingQrPayload {
         pc_name: detect_pc_name(),
+        pc_mac: detect_lan_mac().unwrap_or_default(),
         lan_ip: detect_lan_ip().unwrap_or_default(),
         tailscale_ip: detect_tailscale_ip().unwrap_or_default(),
         port: cfg.listen_port,

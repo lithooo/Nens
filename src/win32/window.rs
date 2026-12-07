@@ -4280,6 +4280,16 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }
                         }
+                        ContinuityEvent::RemoteBrightness { brightness_pct } => {
+                            c.app.brightness_level = brightness_pct;
+                            c.app.brightness_bar_t.set_target(brightness_pct as f32 / 100.0);
+                            c.hud_monitors.sync_last_brightness(brightness_pct);
+                            c.app.sync_remote_pc_status();
+                            if !c.app.fullscreen_hidden {
+                                c.app.show_hud(HudKind::Brightness, 2000);
+                                c.sync_window_geometry();
+                            }
+                        }
                         ContinuityEvent::RemoteLockPc => {
                             logger::event("[continuity] Remote Lock PC executed from Phone");
                             crate::widgets::phone_drop::lock_workstation();

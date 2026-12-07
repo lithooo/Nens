@@ -11,8 +11,11 @@ use windows::Win32::Devices::Bluetooth::{
     BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
     BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
 };
-use windows::Win32::Devices::Display::{DISPLAY_BRIGHTNESS, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Devices::Display::{
+    DISPLAY_BRIGHTNESS, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Globalization::GetLocaleInfoW;
 use windows::Win32::Media::Audio::{
     eCapture, eMultimedia, AudioSessionStateActive, IAudioSessionManager2, IMMDeviceEnumerator,
@@ -229,6 +232,10 @@ impl SmartHudMonitors {
         None
     }
 
+    pub fn sync_last_brightness(&mut self, pct: u8) {
+        self.last_brightness = Some(pct.min(100));
+    }
+
     /// Lightweight privacy poll (~0.1ms): checks camera + microphone ConsentStore and CoreAudio eCapture sessions.
     #[allow(dead_code)]
     pub fn poll_privacy_if_enabled(&mut self, enabled: bool, now_ms: u64) -> Option<PrivacyState> {
@@ -433,32 +440,185 @@ impl SmartHudMonitors {
             }
         }
         let h = self.lcd_handle?;
-        let mut db = DISPLAY_BRIGHTNESS::default();
+        read_lcd_handle_brightness(h)
+    }
+}
+
+fn open_lcd_device_handle(writable: bool) -> Option<HANDLE> {
+    let path: Vec<u16> = "\\\\.\\LCD\0".encode_utf16().collect();
+    let access = if writable {
+        0x8000_0000 | 0x4000_0000
+    } else {
+        0x8000_0000
+    };
+    unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()
+    }
+}
+
+fn read_lcd_handle_brightness(h: HANDLE) -> Option<u8> {
+    let mut db = DISPLAY_BRIGHTNESS::default();
+    let mut bytes_ret = 0u32;
+    unsafe {
+        if DeviceIoControl(
+            h,
+            IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+            None,
+            0,
+            Some(&mut db as *mut _ as *mut _),
+            std::mem::size_of::<DISPLAY_BRIGHTNESS>() as u32,
+            Some(&mut bytes_ret),
+            None,
+        )
+        .is_ok()
+        {
+            let level = if (db.ucDisplayPolicy & 2) != 0 {
+                db.ucDCBrightness
+            } else {
+                db.ucACBrightness
+            };
+            Some(level.min(100))
+        } else {
+            None
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DdcPhysicalMonitor {
+    h_physical: HANDLE,
+    sz_desc: [u16; 128],
+}
+
+fn with_primary_ddc_monitor<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce(windows::Win32::Foundation::HINSTANCE, HANDLE) -> Result<T, String>,
+{
+    unsafe {
+        let dll: Vec<u16> = "dxva2.dll\0".encode_utf16().collect();
+        let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).map_err(|_| "dxva2.dll unavailable".to_string())?;
+        let p_num = GetProcAddress(hmod, PCSTR(b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr()))
+            .ok_or_else(|| "DDC/CI API unavailable".to_string())?;
+        let p_get = GetProcAddress(hmod, PCSTR(b"GetPhysicalMonitorsFromHMONITOR\0".as_ptr()))
+            .ok_or_else(|| "DDC/CI API unavailable".to_string())?;
+        let p_destroy = GetProcAddress(hmod, PCSTR(b"DestroyPhysicalMonitors\0".as_ptr()))
+            .ok_or_else(|| "DDC/CI API unavailable".to_string())?;
+
+        type FnGetCount = unsafe extern "system" fn(isize, *mut u32) -> i32;
+        type FnGetMons = unsafe extern "system" fn(isize, u32, *mut DdcPhysicalMonitor) -> i32;
+        type FnDestroy = unsafe extern "system" fn(u32, *const DdcPhysicalMonitor) -> i32;
+
+        let get_count: FnGetCount = std::mem::transmute(p_num);
+        let get_mons: FnGetMons = std::mem::transmute(p_get);
+        let destroy_mons: FnDestroy = std::mem::transmute(p_destroy);
+
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if hmon.0.is_null() {
+            return Err("Primary monitor handle missing".into());
+        }
+        let mut count = 0u32;
+        if get_count(hmon.0 as isize, &mut count) == 0 || count == 0 {
+            return Err("No physical monitors for DDC/CI".into());
+        }
+        let mut mons = vec![
+            DdcPhysicalMonitor {
+                h_physical: HANDLE::default(),
+                sz_desc: [0u16; 128],
+            };
+            count as usize
+        ];
+        if get_mons(hmon.0 as isize, count, mons.as_mut_ptr()) == 0 {
+            return Err("GetPhysicalMonitorsFromHMONITOR failed".into());
+        }
+        let res = f(hmod.into(), mons[0].h_physical);
+        let _ = destroy_mons(count, mons.as_ptr());
+        res
+    }
+}
+
+/// Queries the primary laptop LCD (or DDC/CI external monitor) brightness percentage (`0..=100`).
+pub fn query_display_brightness() -> Option<u8> {
+    if let Some(h) = open_lcd_device_handle(false) {
+        let res = read_lcd_handle_brightness(h);
+        unsafe { let _ = CloseHandle(h); }
+        if res.is_some() {
+            return res;
+        }
+    }
+    with_primary_ddc_monitor(|hmod, phys| unsafe {
+        let p_get = GetProcAddress(hmod.into(), PCSTR(b"GetMonitorBrightness\0".as_ptr()))
+            .ok_or_else(|| "GetMonitorBrightness unavailable".to_string())?;
+        type FnGetBr = unsafe extern "system" fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32;
+        let get_br: FnGetBr = std::mem::transmute(p_get);
+        let (mut min_v, mut cur_v, mut max_v) = (0u32, 0u32, 0u32);
+        if get_br(phys, &mut min_v, &mut cur_v, &mut max_v) == 0 || max_v <= min_v {
+            return Err("DDC/CI GetMonitorBrightness unsupported".into());
+        }
+        let pct = (((cur_v.saturating_sub(min_v)) as f32 / (max_v - min_v) as f32) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        Ok(pct)
+    })
+    .ok()
+}
+
+/// Sets the primary laptop LCD (or DDC/CI external monitor) brightness (`0..=100`).
+pub fn set_display_brightness(pct: u8) -> Result<u8, String> {
+    let clamped = pct.min(100);
+    if let Some(h) = open_lcd_device_handle(true) {
+        let mut db = DISPLAY_BRIGHTNESS {
+            ucDisplayPolicy: 3, // apply to both AC and DC profiles
+            ucACBrightness: clamped,
+            ucDCBrightness: clamped,
+        };
         let mut bytes_ret = 0u32;
-        unsafe {
-            if DeviceIoControl(
+        let ok = unsafe {
+            DeviceIoControl(
                 h,
-                IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+                IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+                Some(&mut db as *mut _ as *const _),
+                std::mem::size_of::<DISPLAY_BRIGHTNESS>() as u32,
                 None,
                 0,
-                Some(&mut db as *mut _ as *mut _),
-                std::mem::size_of::<DISPLAY_BRIGHTNESS>() as u32,
                 Some(&mut bytes_ret),
                 None,
             )
             .is_ok()
-            {
-                let level = if (db.ucDisplayPolicy & 2) != 0 {
-                    db.ucDCBrightness
-                } else {
-                    db.ucACBrightness
-                };
-                Some(level.min(100))
-            } else {
-                None
-            }
+        };
+        unsafe { let _ = CloseHandle(h); }
+        if ok {
+            return Ok(clamped);
         }
     }
+    with_primary_ddc_monitor(|hmod, phys| unsafe {
+        let p_get = GetProcAddress(hmod.into(), PCSTR(b"GetMonitorBrightness\0".as_ptr()))
+            .ok_or_else(|| "Brightness control not supported on this display".to_string())?;
+        let p_set = GetProcAddress(hmod.into(), PCSTR(b"SetMonitorBrightness\0".as_ptr()))
+            .ok_or_else(|| "Brightness control not supported on this display".to_string())?;
+        type FnGetBr = unsafe extern "system" fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32;
+        type FnSetBr = unsafe extern "system" fn(HANDLE, u32) -> i32;
+        let get_br: FnGetBr = std::mem::transmute(p_get);
+        let set_br: FnSetBr = std::mem::transmute(p_set);
+        let (mut min_v, mut _cur_v, mut max_v) = (0u32, 0u32, 0u32);
+        if get_br(phys, &mut min_v, &mut _cur_v, &mut max_v) == 0 || max_v <= min_v {
+            return Err("Monitor does not support DDC/CI brightness control".into());
+        }
+        let target = min_v + (((max_v - min_v) as f32 * (clamped as f32 / 100.0)).round() as u32);
+        if set_br(phys, target.clamp(min_v, max_v)) == 0 {
+            return Err("DDC/CI SetMonitorBrightness rejected".into());
+        }
+        Ok(clamped)
+    })
 }
 
 impl Drop for SmartHudMonitors {

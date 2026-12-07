@@ -1,0 +1,161 @@
+use super::*;
+
+#[derive(Debug, Clone)]
+pub struct SideIslandState {
+    pub vis_t: Spring,
+    pub expand_t: Spring,
+    pub slot_y: Spring,
+    pub hovered: bool,
+    pub edge_bulge_x: Spring,
+    pub edge_bulge_y: Spring,
+    pub edge_anchor: (f32, f32),
+    pub base_bounds_dip: Option<(f32, f32, f32, f32)>,
+}
+
+impl SideIslandState {
+    pub fn new(initial_slot_y: f32) -> Self {
+        Self {
+            vis_t: Spring::from_freq_damping(0.0, 20.0, 0.72),
+            expand_t: Spring::from_freq_damping(0.0, 22.0, 0.78),
+            slot_y: Spring::from_freq_damping(initial_slot_y, 18.0, 0.78),
+            hovered: false,
+            edge_bulge_x: Spring::from_freq_damping(0.0, 22.0, 0.55),
+            edge_bulge_y: Spring::from_freq_damping(0.0, 22.0, 0.55),
+            edge_anchor: (CANVAS_LOGICAL_W * 0.5 + 160.0, initial_slot_y + 16.0),
+            base_bounds_dip: None,
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.vis_t.is_settled()
+            && self.expand_t.is_settled()
+            && self.slot_y.is_settled()
+            && self.edge_bulge_x.is_settled()
+            && self.edge_bulge_y.is_settled()
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        let mut m = self.vis_t.step(dt);
+        m |= self.expand_t.step(dt);
+        m |= self.slot_y.step(dt);
+        m |= self.edge_bulge_x.step(dt);
+        m |= self.edge_bulge_y.step(dt);
+        m
+    }
+}
+
+impl AppState {
+    pub fn side_rec_active(&self) -> bool {
+        (self.rec_state.active || self.rec_countdown_until_ms.is_some())
+            && !self.fullscreen_hidden
+            && !matches!(self.lifecycle, NotchLifecycle::Hidden | NotchLifecycle::EyesPeek)
+            && !matches!(self.monitor_switch_phase, MonitorSwitchPhase::PullingUp { .. })
+            && !(self.lifecycle == NotchLifecycle::Expanded && self.active_page == CarouselPage::Record)
+    }
+
+    pub fn side_focus_active(&self) -> bool {
+        (self.focus_timer_running || self.focus_side_paused)
+            && !self.fullscreen_hidden
+            && !matches!(self.lifecycle, NotchLifecycle::Hidden | NotchLifecycle::EyesPeek)
+            && !matches!(self.monitor_switch_phase, MonitorSwitchPhase::PullingUp { .. })
+            && !(self.lifecycle == NotchLifecycle::Expanded && self.active_page == CarouselPage::Focus)
+    }
+
+    pub fn update_side_island_targets(&mut self) {
+        let base_y = self.notch_top_y_dip;
+        let rec_on = self.side_rec_active();
+        let foc_on = self.side_focus_active();
+        self.side_rec.vis_t.set_target(if rec_on { 1.0 } else { 0.0 });
+        if !rec_on {
+            self.side_rec.hovered = false;
+            self.side_rec.expand_t.set_target(0.0);
+            self.side_rec.edge_bulge_x.set_target(0.0);
+            self.side_rec.edge_bulge_y.set_target(0.0);
+        }
+        self.side_rec.slot_y.set_target(base_y);
+
+        self.side_focus.vis_t.set_target(if foc_on { 1.0 } else { 0.0 });
+        if !foc_on {
+            self.side_focus.hovered = false;
+            self.side_focus.expand_t.set_target(0.0);
+            self.side_focus.edge_bulge_x.set_target(0.0);
+            self.side_focus.edge_bulge_y.set_target(0.0);
+        }
+        self.side_focus.slot_y.set_target(base_y);
+    }
+
+    pub fn update_side_islands_cursor(&mut self, cursor_x: f32, cursor_y: f32) {
+        let strength = self.config.magnetic_edge_pull_strength.clamp(0.0, 2.50);
+        let reduced = self.config.motion_preset == MotionPreset::ReducedMotion;
+        fn update_one(isl: &mut SideIslandState, cx: f32, cy: f32, strength: f32, reduced: bool) {
+            if isl.vis_t.target < 0.5 && isl.vis_t.value < 0.05 {
+                isl.hovered = false;
+                isl.expand_t.set_target(0.0);
+                isl.edge_bulge_x.set_target(0.0);
+                isl.edge_bulge_y.set_target(0.0);
+                return;
+            }
+            let Some((l, t, r, b)) = isl.base_bounds_dip else {
+                isl.hovered = false;
+                isl.expand_t.set_target(0.0);
+                isl.edge_bulge_x.set_target(0.0);
+                isl.edge_bulge_y.set_target(0.0);
+                return;
+            };
+            let inside = cx >= l && cx <= r && cy >= t && cy <= b;
+            isl.hovered = inside;
+            isl.expand_t.set_target(if inside { 1.0 } else { 0.0 });
+            if reduced || strength <= 0.01 {
+                isl.edge_bulge_x.set_target(0.0);
+                isl.edge_bulge_y.set_target(0.0);
+                return;
+            }
+            let approach_r = 28.0;
+            let max_pull = (6.0 * strength).clamp(0.0, 14.0);
+            if inside {
+                let dl = cx - l;
+                let dr = r - cx;
+                let dt = cy - t;
+                let db = b - cy;
+                let min_d = dl.min(dr).min(dt).min(db);
+                if min_d < 11.0 {
+                    let tension = ((1.0 - min_d / 11.0) * 3.8 * strength).clamp(0.0, max_pull);
+                    let (ux, uy, anchor) = if dl <= dr && dl <= dt && dl <= db {
+                        (-1.0, 0.0, (l, cy.clamp(t + 4.0, b - 4.0)))
+                    } else if dr <= dl && dr <= dt && dr <= db {
+                        (1.0, 0.0, (r, cy.clamp(t + 4.0, b - 4.0)))
+                    } else if dt <= db {
+                        (0.0, -1.0, (cx.clamp(l + 6.0, r - 6.0), t))
+                    } else {
+                        (0.0, 1.0, (cx.clamp(l + 6.0, r - 6.0), b))
+                    };
+                    isl.edge_anchor = anchor;
+                    isl.edge_bulge_x.set_target(ux * tension);
+                    isl.edge_bulge_y.set_target(uy * tension);
+                } else {
+                    isl.edge_bulge_x.set_target(0.0);
+                    isl.edge_bulge_y.set_target(0.0);
+                }
+            } else {
+                let ax = cx.clamp(l, r);
+                let ay = cy.clamp(t, b);
+                let dx = cx - ax;
+                let dy = cy - ay;
+                let dist = dx.hypot(dy);
+                if dist > 0.5 && dist < approach_r {
+                    let prox = (1.0 - dist / approach_r).powi(2);
+                    let mag = ((dist * 0.4).min(max_pull) * prox).clamp(0.0, max_pull);
+                    isl.edge_anchor = (ax, ay);
+                    isl.edge_bulge_x.set_target((dx / dist) * mag);
+                    isl.edge_bulge_y.set_target((dy / dist) * mag);
+                } else {
+                    isl.edge_bulge_x.set_target(0.0);
+                    isl.edge_bulge_y.set_target(0.0);
+                }
+            }
+        }
+        update_one(&mut self.side_rec, cursor_x, cursor_y, strength, reduced);
+        update_one(&mut self.side_focus, cursor_x, cursor_y, strength, reduced);
+    }
+
+}

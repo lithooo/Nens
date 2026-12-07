@@ -125,6 +125,7 @@ pub(super) fn push_pc_network_update(runtime: &Arc<Mutex<PhoneDaemonRuntime>>) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let payload = serde_json::json!({
                 "pc_name": detect_pc_name(),
+                "pc_mac": detect_lan_mac().unwrap_or_default(),
                 "lan_ip": lan_ip,
                 "tailscale_ip": tailscale_ip,
                 "port": port,
@@ -251,6 +252,7 @@ pub(super) fn run_udp_discovery_beacon(port: u16, stop: Arc<AtomicBool>, runtime
                     let actual_port = runtime.lock().map(|g| g.listen_port).unwrap_or(port);
                     let reply = serde_json::json!({
                         "pc_name": detect_pc_name(),
+                        "pc_mac": detect_lan_mac().unwrap_or_default(),
                         "lan_ip": detect_lan_ip().unwrap_or_default(),
                         "tailscale_ip": detect_tailscale_ip().unwrap_or_default(),
                         "port": actual_port,
@@ -424,8 +426,22 @@ pub(super) unsafe fn pwstr_to_string(p: windows_core::PWSTR) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
 }
 
-pub(super) fn scan_ipv4_adapters() -> (Option<String>, Option<String>) {
-    let mut best_lan: Option<(i32, String)> = None;
+pub(super) fn format_mac_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 6 {
+        return None;
+    }
+    let six = &bytes[..6];
+    if six.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        six[0], six[1], six[2], six[3], six[4], six[5]
+    ))
+}
+
+pub(super) fn scan_ipv4_adapters() -> (Option<String>, Option<String>, Option<String>) {
+    let mut best_lan: Option<(i32, String, Option<String>)> = None;
     let mut best_ts: Option<(i32, String)> = None;
     let mut seen_ips: HashSet<Ipv4Addr> = HashSet::new();
 
@@ -454,6 +470,8 @@ pub(super) fn scan_ipv4_adapters() -> (Option<String>, Option<String>) {
                         let vpn_other = is_virtual_or_vpn_adapter_name(&friendly)
                             || is_virtual_or_vpn_adapter_name(&desc);
                         let has_gw = !ad.FirstGatewayAddress.is_null();
+                        let mac_len = (ad.PhysicalAddressLength as usize).min(ad.PhysicalAddress.len());
+                        let mac_opt = format_mac_bytes(&ad.PhysicalAddress[..mac_len]);
 
                         let mut ua = ad.FirstUnicastAddress;
                         while !ua.is_null() {
@@ -479,8 +497,8 @@ pub(super) fn scan_ipv4_adapters() -> (Option<String>, Option<String>) {
                                             &friendly,
                                             has_gw,
                                         );
-                                        if best_lan.as_ref().map_or(true, |(b, _)| sc > *b) {
-                                            best_lan = Some((sc, ipv4.to_string()));
+                                        if best_lan.as_ref().map_or(true, |(b, _, _)| sc > *b) {
+                                            best_lan = Some((sc, ipv4.to_string(), mac_opt.clone()));
                                         }
                                     }
                                 }
@@ -499,7 +517,8 @@ pub(super) fn scan_ipv4_adapters() -> (Option<String>, Option<String>) {
         }
     }
 
-    let lan = best_lan.map(|(_, ip)| ip).or_else(|| {
+    let lan_mac = best_lan.as_ref().and_then(|(_, _, m)| m.clone());
+    let lan = best_lan.map(|(_, ip, _)| ip).or_else(|| {
         let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
         sock.connect("8.8.8.8:80").ok()?;
         match sock.local_addr().ok()?.ip() {
@@ -508,7 +527,7 @@ pub(super) fn scan_ipv4_adapters() -> (Option<String>, Option<String>) {
         }
     });
     let ts = best_ts.map(|(_, ip)| ip);
-    (lan, ts)
+    (lan, ts, lan_mac)
 }
 
 pub fn detect_lan_ip() -> Option<String> {
@@ -517,5 +536,9 @@ pub fn detect_lan_ip() -> Option<String> {
 
 pub fn detect_tailscale_ip() -> Option<String> {
     scan_ipv4_adapters().1
+}
+
+pub fn detect_lan_mac() -> Option<String> {
+    scan_ipv4_adapters().2
 }
 

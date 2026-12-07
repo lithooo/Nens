@@ -108,22 +108,66 @@ pub fn send_file_to_phone_hybrid(
         .and_then(|n| n.to_str())
         .unwrap_or("file.bin");
 
+    let key = derive_aes256_key_from_token(token);
+    let try_chunked = peer_stream_enc_supported();
+    match send_file_to_phone_once(device, token, &key, path, file_name, total_size, try_chunked, &mut on_chunk) {
+        Ok(ok) => Ok(ok),
+        Err(e) if !try_chunked && e.contains("HTTP/1.1 426") => {
+            set_peer_stream_enc_supported(true);
+            send_file_to_phone_once(device, token, &key, path, file_name, total_size, true, &mut on_chunk)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn send_file_to_phone_once<F>(
+    device: &PairedPhoneDevice,
+    token: &str,
+    key: &[u8; 32],
+    path: &Path,
+    file_name: &str,
+    total_size: u64,
+    use_chunked_enc: bool,
+    on_chunk: &mut F,
+) -> Result<(u64, &'static str), String>
+where
+    F: FnMut(u64, u64, &'static str),
+{
     let (mut stream, route_label, host_hdr) = connect_phone_hybrid(device)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
 
     let encoded_name = percent_encode_component(file_name);
+    let pc_name_enc = percent_encode_component(&detect_pc_name());
+    let mut enc_hdrs = String::new();
+    let len_hdr = if use_chunked_enc {
+        let ts = current_unix_secs();
+        let aad = build_aes_gcm_v2_aad("POST", "/upload", ts);
+        if let Ok((nonce, _)) = aes256_gcm_encrypt_with_aad(key, b"", Some(&aad)) {
+            enc_hdrs = format!(
+                "X-Nens-Stream-Enc: {STREAM_ENC_HEADER_VALUE}\r\n\
+                 X-Nens-Enc: aes256gcm-v2\r\n\
+                 X-Nens-Nonce: {}\r\n\
+                 X-Nens-Ts: {ts}\r\n",
+                encode_nonce_b64(&nonce)
+            );
+        } else {
+            enc_hdrs = format!("X-Nens-Stream-Enc: {STREAM_ENC_HEADER_VALUE}\r\n");
+        }
+        String::new()
+    } else {
+        format!("Content-Length: {total_size}\r\n")
+    };
+
     let hdr = format!(
         "POST /upload?name={encoded_name} HTTP/1.1\r\n\
          Host: {host_hdr}\r\n\
          Authorization: Bearer {token}\r\n\
          X-File-Name: {encoded_name}\r\n\
          X-File-Size: {total_size}\r\n\
-         X-Pc-Name: {}\r\n\
+         X-Pc-Name: {pc_name_enc}\r\n\
          Content-Type: application/octet-stream\r\n\
-         Content-Length: {total_size}\r\n\
-         Connection: close\r\n\r\n",
-        percent_encode_component(&detect_pc_name())
+         {len_hdr}{enc_hdrs}Connection: close\r\n\r\n"
     );
     stream
         .write_all(hdr.as_bytes())
@@ -141,28 +185,37 @@ pub fn send_file_to_phone_hybrid(
         if n == 0 {
             break;
         }
-        stream
-            .write_all(&buf[..n])
-            .map_err(|e| format!("Upload write failed ({route_label}): {e}"))?;
+        if use_chunked_enc {
+            write_chunked_aes_gcm_frame(&mut stream, key, &buf[..n])
+                .map_err(|e| format!("Encrypted upload chunk failed ({route_label}): {e}"))?;
+        } else {
+            stream
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Upload write failed ({route_label}): {e}"))?;
+        }
         sent += n as u64;
         if last_cb.elapsed() >= Duration::from_millis(65) || sent == total_size {
             last_cb = Instant::now();
             on_chunk(sent, total_size, route_label);
         }
     }
+    if use_chunked_enc {
+        write_chunked_aes_gcm_eof(&mut stream)
+            .map_err(|e| format!("Encrypted upload EOF failed ({route_label}): {e}"))?;
+    }
     let _ = stream.flush();
 
-    let mut resp = String::new();
-    let _ = stream.read_to_string(&mut resp);
-    let status_ok = resp
-        .lines()
-        .next()
-        .is_some_and(|l| l.contains(" 200 ") || l.contains(" 201 "));
+    let mut raw_resp = Vec::new();
+    let _ = stream.read_to_end(&mut raw_resp);
+    let hdr_end = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw_resp.len());
+    let hdr_txt = String::from_utf8_lossy(&raw_resp[..hdr_end]);
+    let status_line = hdr_txt.lines().next().unwrap_or("no response").to_string();
+    let status_ok = status_line.contains(" 200 ") || status_line.contains(" 201 ");
     if !status_ok {
-        return Err(format!(
-            "Phone rejected upload ({route_label}): {}",
-            resp.lines().next().unwrap_or("no response")
-        ));
+        return Err(format!("Phone rejected upload ({route_label}): {status_line}"));
     }
     Ok((sent, route_label))
 }
@@ -308,39 +361,21 @@ pub fn spawn_probe_phone_status(
     std::thread::Builder::new()
         .name("MyNotchPhoneProbe".into())
         .spawn(move || {
-            let (mut stream, route_label, host_hdr) = match connect_phone_hybrid(&device) {
-                Ok(v) => v,
-                Err(_) => {
-                    if let Ok(mut g) = pair_mailbox.lock() {
-                        *g = Some(PhonePairUpdate {
-                            device,
-                            battery_pct: None,
-                            charging: None,
-                            plugged_usb: None,
-                            via_route: PhoneConnectionRoute::Offline,
-                            is_new_pair: false,
-                        });
-                    }
-                    post_window_msg(hwnd_raw, WM_APP_PHONE_PAIR_UPDATE);
-                    return;
-                }
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let req = format!(
-                "GET /ping HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-            );
-            let mut raw = String::new();
-            let ok = stream.write_all(req.as_bytes()).is_ok()
-                && stream.read_to_string(&mut raw).is_ok()
-                && raw.lines().next().is_some_and(|l| l.contains(" 200 "));
             let mut updated_dev = device.clone();
             let mut bat = None;
             let mut chg = None;
             let mut usb_plugged = None;
-            let route = if ok {
-                if let Some((_, body)) = raw.split_once("\r\n\r\n") {
-                    if let Ok(v) = serde_json::from_str::<PhoneHelloBody>(body) {
+            let route = match send_http_to_phone_hybrid(
+                &device,
+                &token,
+                "GET",
+                "/ping",
+                "application/json",
+                "",
+                &[],
+            ) {
+                Ok((_, body, route_label)) => {
+                    if let Ok(v) = serde_json::from_str::<PhoneHelloBody>(&body) {
                         if !v.phone_name.trim().is_empty() {
                             updated_dev.phone_name = v.phone_name.trim().to_string();
                         }
@@ -354,14 +389,13 @@ pub fn spawn_probe_phone_status(
                         chg = v.charging;
                         usb_plugged = v.plugged_usb;
                     }
+                    if route_label == "Tailscale" {
+                        PhoneConnectionRoute::Tailscale
+                    } else {
+                        PhoneConnectionRoute::LocalWifi
+                    }
                 }
-                if route_label == "Tailscale" {
-                    PhoneConnectionRoute::Tailscale
-                } else {
-                    PhoneConnectionRoute::LocalWifi
-                }
-            } else {
-                PhoneConnectionRoute::Offline
+                Err(_) => PhoneConnectionRoute::Offline,
             };
             if let Ok(mut g) = pair_mailbox.lock() {
                 *g = Some(PhonePairUpdate {
@@ -393,13 +427,58 @@ pub fn send_http_binary_to_phone_hybrid(
     method: &str,
     path_and_query: &str,
 ) -> Result<(u16, Vec<u8>, &'static str), String> {
+    let initial_mode = if peer_aes_gcm_v2_supported() {
+        Some(EncProtocolVersion::V2)
+    } else if peer_aes_gcm_supported() {
+        Some(EncProtocolVersion::V1)
+    } else {
+        None
+    };
+    match send_http_binary_with_mode(device, token, method, path_and_query, initial_mode) {
+        Ok(res) => Ok(res),
+        Err(ref err) if initial_mode == Some(EncProtocolVersion::V2) && err.contains("HTTP 400") => {
+            set_peer_aes_gcm_v2_supported(false);
+            let fallback = if peer_aes_gcm_supported() {
+                Some(EncProtocolVersion::V1)
+            } else {
+                None
+            };
+            send_http_binary_with_mode(device, token, method, path_and_query, fallback)
+        }
+        Err(ref err) if initial_mode != Some(EncProtocolVersion::V2) && err.contains("HTTP 426") => {
+            set_peer_aes_gcm_v2_supported(true);
+            send_http_binary_with_mode(device, token, method, path_and_query, Some(EncProtocolVersion::V2))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn send_http_binary_with_mode(
+    device: &PairedPhoneDevice,
+    token: &str,
+    method: &str,
+    path_and_query: &str,
+    mode: Option<EncProtocolVersion>,
+) -> Result<(u16, Vec<u8>, &'static str), String> {
     let (mut stream, route_label, host_hdr) = connect_phone_hybrid(device)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
-    let enc_hdr = if peer_aes_gcm_supported() {
-        "X-Nens-Enc: aes256gcm\r\n"
-    } else {
-        ""
+    let key = derive_aes256_key_from_token(token);
+    let path_only = path_and_query.split_once('?').map(|(p, _)| p).unwrap_or(path_and_query);
+    let enc_hdr = match mode {
+        Some(EncProtocolVersion::V2) => {
+            let ts = current_unix_secs();
+            let aad = build_aes_gcm_v2_aad(method, path_only, ts);
+            match aes256_gcm_encrypt_with_aad(&key, b"", Some(&aad)) {
+                Ok((nonce, _)) => format!(
+                    "X-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {}\r\nX-Nens-Ts: {ts}\r\n",
+                    encode_nonce_b64(&nonce)
+                ),
+                Err(_) => String::new(),
+            }
+        }
+        Some(EncProtocolVersion::V1) => "X-Nens-Enc: aes256gcm\r\n".to_string(),
+        None => String::new(),
     };
     let hdr = format!(
         "{method} {path_and_query} HTTP/1.1\r\n\
@@ -426,13 +505,14 @@ pub fn send_http_binary_to_phone_hybrid(
         .unwrap_or(0);
     let mut body = raw[split + 4..].to_vec();
     if let Some(parsed) = parse_enc_headers_v2_from_block(&hdr_txt) {
-        let key = derive_aes256_key_from_token(token);
-        let path_only = path_and_query.split_once('?').map(|(p, _)| p).unwrap_or(path_and_query);
         let aad = (parsed.version == EncProtocolVersion::V2)
-            .then(|| build_aes_gcm_v2_aad("GET", path_only, parsed.ts_secs.unwrap_or(0)));
+            .then(|| build_aes_gcm_v2_aad(method, path_only, parsed.ts_secs.unwrap_or(0)));
         body = aes256_gcm_decrypt_with_aad(&key, &parsed.nonce, &body, aad.as_deref())
             .map_err(|e| format!("Decrypt binary response failed ({route_label}): {e}"))?;
         set_peer_aes_gcm_supported(true);
+        if parsed.version == EncProtocolVersion::V2 {
+            set_peer_aes_gcm_v2_supported(true);
+        }
     }
     if !(200..300).contains(&code) {
         return Err(format!("Phone HTTP {code} via {route_label}"));
@@ -637,23 +717,103 @@ pub fn send_http_to_phone_hybrid(
     extra_headers: &str,
     body: &[u8],
 ) -> Result<(u16, String, &'static str), String> {
+    let initial_mode = if peer_aes_gcm_v2_supported() {
+        Some(EncProtocolVersion::V2)
+    } else if peer_aes_gcm_supported() {
+        Some(EncProtocolVersion::V1)
+    } else {
+        None
+    };
+    match send_http_to_phone_with_mode(
+        device,
+        token,
+        method,
+        path_and_query,
+        content_type,
+        extra_headers,
+        body,
+        initial_mode,
+    ) {
+        Ok(ok) => Ok(ok),
+        Err(ref err)
+            if initial_mode == Some(EncProtocolVersion::V2)
+                && (err.contains("HTTP 400") || err.contains("invalid_enc_v2_headers")) =>
+        {
+            set_peer_aes_gcm_v2_supported(false);
+            let fallback = if peer_aes_gcm_supported() {
+                Some(EncProtocolVersion::V1)
+            } else {
+                None
+            };
+            send_http_to_phone_with_mode(
+                device,
+                token,
+                method,
+                path_and_query,
+                content_type,
+                extra_headers,
+                body,
+                fallback,
+            )
+        }
+        Err(ref err) if initial_mode != Some(EncProtocolVersion::V2) && err.contains("HTTP 426") => {
+            set_peer_aes_gcm_v2_supported(true);
+            send_http_to_phone_with_mode(
+                device,
+                token,
+                method,
+                path_and_query,
+                content_type,
+                extra_headers,
+                body,
+                Some(EncProtocolVersion::V2),
+            )
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn send_http_to_phone_with_mode(
+    device: &PairedPhoneDevice,
+    token: &str,
+    method: &str,
+    path_and_query: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+    mode: Option<EncProtocolVersion>,
+) -> Result<(u16, String, &'static str), String> {
     let (mut stream, route_label, host_hdr) = connect_phone_hybrid(device)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
     let key = derive_aes256_key_from_token(token);
-    let (wire_ct_owned, enc_hdrs, send_ct): (Option<Vec<u8>>, String, &str) =
-        if peer_aes_gcm_supported() && !body.is_empty() {
-            match aes256_gcm_encrypt(&key, body) {
+    let path_only = path_and_query.split_once('?').map(|(p, _)| p).unwrap_or(path_and_query);
+    let (wire_ct_owned, enc_hdrs, send_ct): (Option<Vec<u8>>, String, &str) = match mode {
+        Some(EncProtocolVersion::V2) => {
+            let ts = current_unix_secs();
+            let aad = build_aes_gcm_v2_aad(method, path_only, ts);
+            match aes256_gcm_encrypt_with_aad(&key, body, Some(&aad)) {
                 Ok((nonce, ct)) => (
-                    Some(ct),
-                    format!("X-Nens-Enc: aes256gcm\r\nX-Nens-Nonce: {}\r\n", encode_nonce_b64(&nonce)),
-                    "application/octet-stream",
+                    if body.is_empty() { None } else { Some(ct) },
+                    format!(
+                        "X-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {}\r\nX-Nens-Ts: {ts}\r\n",
+                        encode_nonce_b64(&nonce)
+                    ),
+                    if body.is_empty() { content_type } else { "application/octet-stream" },
                 ),
                 Err(_) => (None, String::new(), content_type),
             }
-        } else {
-            (None, String::new(), content_type)
-        };
+        }
+        Some(EncProtocolVersion::V1) if !body.is_empty() => match aes256_gcm_encrypt(&key, body) {
+            Ok((nonce, ct)) => (
+                Some(ct),
+                format!("X-Nens-Enc: aes256gcm\r\nX-Nens-Nonce: {}\r\n", encode_nonce_b64(&nonce)),
+                "application/octet-stream",
+            ),
+            Err(_) => (None, String::new(), content_type),
+        },
+        _ => (None, String::new(), content_type),
+    };
     let wire_body = wire_ct_owned.as_deref().unwrap_or(body);
     let hdr = format!(
         "{method} {path_and_query} HTTP/1.1\r\n\
@@ -689,20 +849,27 @@ pub fn send_http_to_phone_hybrid(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     let resp_body = if let Some(parsed) = parse_enc_headers_v2_from_block(&hdr_txt) {
-        let path_only = path_and_query.split_once('?').map(|(p, _)| p).unwrap_or(path_and_query);
         let aad = (parsed.version == EncProtocolVersion::V2)
             .then(|| build_aes_gcm_v2_aad(method, path_only, parsed.ts_secs.unwrap_or(0)));
         let plain = aes256_gcm_decrypt_with_aad(&key, &parsed.nonce, body_slice, aad.as_deref())
             .map_err(|e| format!("Decrypt response failed ({route_label}): {e}"))?;
         set_peer_aes_gcm_supported(true);
+        if parsed.version == EncProtocolVersion::V2 {
+            set_peer_aes_gcm_v2_supported(true);
+        }
         String::from_utf8_lossy(&plain).into_owned()
     } else {
-        let txt = String::from_utf8_lossy(body_slice).into_owned();
-        if txt.contains("\"enc_supported\":true") {
-            set_peer_aes_gcm_supported(true);
-        }
-        txt
+        String::from_utf8_lossy(body_slice).into_owned()
     };
+    if resp_body.contains("\"enc_supported\":true") {
+        set_peer_aes_gcm_supported(true);
+    }
+    if resp_body.contains("\"enc_v2_supported\":true") {
+        set_peer_aes_gcm_v2_supported(true);
+    }
+    if resp_body.contains("\"stream_enc_supported\":true") {
+        set_peer_stream_enc_supported(true);
+    }
     if !(200..300).contains(&code) {
         return Err(format!("Phone HTTP {code} via {route_label}"));
     }

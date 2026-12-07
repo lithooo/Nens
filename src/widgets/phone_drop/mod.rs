@@ -78,7 +78,9 @@ pub use client::{
 pub use crypto::{
     build_pairing_qr_payload, clear_replay_cache, clipboard_fingerprint_sha256,
     detect_clipboard_image_mime, encode_qr, looks_like_binary_clipboard_garbage,
-    set_peer_aes_gcm_supported, PairingQrPayload,
+    peer_stream_enc_supported, read_chunked_aes_gcm_frame, set_peer_aes_gcm_supported,
+    set_peer_aes_gcm_v2_supported, set_peer_stream_enc_supported, write_chunked_aes_gcm_eof,
+    write_chunked_aes_gcm_frame, PairingQrPayload, STREAM_ENC_HEADER_VALUE,
 };
 pub use discovery::{
     current_cloudflare_tunnel_url, detect_lan_ip, detect_lan_mac, detect_pc_name,
@@ -1164,6 +1166,122 @@ mod tests {
         );
         let (st_v2_ok, _, _) = raw_http(port, &req_v2_ok, b"");
         assert_eq!(st_v2_ok, 200);
+
+        daemon.stop_now();
+        let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn chunked_aes_gcm_upload_and_file_download_work_under_strict_mode() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        clear_replay_cache();
+        let recv_dir = std::env::temp_dir().join(format!("nens_test_chunked_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&recv_dir);
+        fs::create_dir_all(&recv_dir).unwrap();
+
+        let token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string();
+        let mut cfg = crate::config::PhoneDropConfig {
+            listen_port: 0,
+            pair_token: token.clone(),
+            receive_dir: recv_dir.to_string_lossy().into_owned(),
+            strict_lan_encryption: true,
+            ..Default::default()
+        };
+        let mailbox: PhoneDropMailbox = Arc::new(Mutex::new(Vec::new()));
+        let pair_mailbox: PhonePairMailbox = Arc::new(Mutex::new(None));
+        let progress: PhoneProgressState = Arc::new(Mutex::new(PhoneTransferProgress::default()));
+        let cont_mb: PhoneContinuityMailbox = Arc::new(Mutex::new(Vec::new()));
+        let remote_st: SharedRemotePcStatus = Arc::new(Mutex::new(RemotePcStatusSnapshot::default()));
+
+        let mut daemon = PhoneDropDaemon::start(
+            HWND::default(),
+            &cfg,
+            mailbox,
+            pair_mailbox,
+            progress,
+            cont_mb,
+            remote_st,
+        )
+        .expect("start daemon");
+        cfg.listen_port = daemon.listen_port();
+        let port = daemon.listen_port();
+        let key = derive_aes256_key_from_token(&token);
+
+        let raw_http = |req_hdr: &str, body: &[u8]| -> (u16, String, Vec<u8>) {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            stream.write_all(req_hdr.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            let _ = stream.flush();
+            let mut raw = Vec::new();
+            let _ = stream.read_to_end(&mut raw);
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+            let hdr_txt = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let status = hdr_txt
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let resp_body = if split + 4 <= raw.len() { raw[split + 4..].to_vec() } else { Vec::new() };
+            (status, hdr_txt, resp_body)
+        };
+
+        // 1. Plain upload & plain download under strict mode -> 426
+        let req_plain_up = format!(
+            "POST /upload?name=plain.bin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(raw_http(&req_plain_up, b"test").0, 426);
+
+        let req_plain_dl = format!(
+            "GET /remote/file?root=downloads&path=missing.bin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(raw_http(&req_plain_dl, b"").0, 426);
+
+        // 2. Chunked AES-256-GCM upload (>70KB split into two frames) succeeds under strict mode
+        let mut payload = vec![0x3Au8; 70_000];
+        payload.extend_from_slice(b"-end-of-stream-payload");
+        let mut framed = Vec::new();
+        write_chunked_aes_gcm_frame(&mut framed, &key, &payload[..40_000]).unwrap();
+        write_chunked_aes_gcm_frame(&mut framed, &key, &payload[40_000..]).unwrap();
+        write_chunked_aes_gcm_eof(&mut framed).unwrap();
+
+        let req_chunked_up = format!(
+            "POST /upload?name=streamed.bin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Nens-Stream-Enc: {STREAM_ENC_HEADER_VALUE}\r\nConnection: close\r\n\r\n"
+        );
+        let (st_up, _, _) = raw_http(&req_chunked_up, &framed);
+        assert_eq!(st_up, 200);
+        let saved = fs::read(recv_dir.join("streamed.bin")).expect("saved file readable");
+        assert_eq!(saved, payload);
+
+        // 3. Chunked AES-256-GCM file download from sandboxed downloads root decrypts cleanly
+        if let Ok((_, dl_root)) = resolve_sandboxed_pc_root("downloads") {
+            let fname = format!("_nens_test_dl_{}.bin", std::process::id());
+            let test_path = dl_root.join(&fname);
+            struct RemoveGuard(PathBuf);
+            impl Drop for RemoveGuard {
+                fn drop(&mut self) {
+                    let _ = fs::remove_file(&self.0);
+                }
+            }
+            if fs::write(&test_path, &payload).is_ok() {
+                let _rm = RemoveGuard(test_path);
+                let req_dl = format!(
+                    "GET /remote/file?root=downloads&path={fname} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Nens-Stream-Enc: {STREAM_ENC_HEADER_VALUE}\r\nConnection: close\r\n\r\n"
+                );
+                let (st_dl, hdr_dl, body_dl) = raw_http(&req_dl, b"");
+                assert_eq!(st_dl, 200);
+                assert!(header_requests_chunked_stream_enc(&hdr_dl));
+                let mut cur = std::io::Cursor::new(&body_dl);
+                let mut rebuilt = Vec::new();
+                while let Some(chunk) = read_chunked_aes_gcm_frame(&mut cur, &key).expect("decode dl chunk") {
+                    rebuilt.extend_from_slice(&chunk);
+                }
+                assert_eq!(rebuilt, payload);
+            }
+        }
 
         daemon.stop_now();
         let _ = fs::remove_dir_all(&recv_dir);

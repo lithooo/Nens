@@ -686,6 +686,7 @@ pub fn stream_monitor_mjpeg(
     fps: u32,
     quality: u8,
     max_width: u32,
+    chunked_enc_key: Option<[u8; 32]>,
 ) {
     struct StreamGuard;
     impl Drop for StreamGuard {
@@ -732,8 +733,15 @@ pub fn stream_monitor_mjpeg(
             q
         ));
 
-        let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=nensframe\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\n\r\n";
-        if stream.write_all(hdr).is_err() {
+        let hdr = if chunked_enc_key.is_some() {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Nens-Orig-Content-Type: multipart/x-mixed-replace; boundary=nensframe\r\nX-Nens-Stream-Enc: {}\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\n\r\n",
+                crate::widgets::phone_drop::STREAM_ENC_HEADER_VALUE
+            )
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=nensframe\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\n\r\n".to_string()
+        };
+        if stream.write_all(hdr.as_bytes()).is_err() {
             return;
         }
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -791,7 +799,22 @@ pub fn stream_monitor_mjpeg(
                     "--nensframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                     jpg.len()
                 );
-                if stream.write_all(part_hdr.as_bytes()).is_err()
+                if let Some(ref key) = chunked_enc_key {
+                    let mut frame_buf = Vec::with_capacity(part_hdr.len() + jpg.len() + 2);
+                    frame_buf.extend_from_slice(part_hdr.as_bytes());
+                    frame_buf.extend_from_slice(jpg);
+                    frame_buf.extend_from_slice(b"\r\n");
+                    let mut write_ok = true;
+                    for chunk in frame_buf.chunks(65_536) {
+                        if crate::widgets::phone_drop::write_chunked_aes_gcm_frame(stream, key, chunk).is_err() {
+                            write_ok = false;
+                            break;
+                        }
+                    }
+                    if !write_ok || stream.flush().is_err() {
+                        break;
+                    }
+                } else if stream.write_all(part_hdr.as_bytes()).is_err()
                     || stream.write_all(jpg).is_err()
                     || stream.write_all(b"\r\n").is_err()
                     || stream.flush().is_err()

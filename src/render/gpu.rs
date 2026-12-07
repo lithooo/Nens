@@ -3,6 +3,16 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+static GPU_ADAPTER_DESC: OnceLock<String> = OnceLock::new();
+
+pub fn detected_gpu_adapter_name() -> String {
+    GPU_ADAPTER_DESC
+        .get()
+        .cloned()
+        .unwrap_or_else(|| "Direct3D 11 Hardware/WARP Adapter".to_string())
+}
 
 use windows::core::{Interface, PCWSTR};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -164,6 +174,23 @@ impl GpuRenderer {
             .map_err(|e| format!("IDXGIDevice cast failed: {e}"))?;
         let adapter = unsafe { dxgi_device.GetAdapter() }
             .map_err(|e| format!("GetAdapter failed: {e}"))?;
+        if let Ok(desc) = unsafe { adapter.GetDesc() } {
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end])
+                .trim()
+                .to_string();
+            let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
+            let formatted = if name.is_empty() {
+                format!("{driver_kind} ({vram_mb} MB VRAM)")
+            } else {
+                format!("{name} ({vram_mb} MB VRAM, {driver_kind})")
+            };
+            let _ = GPU_ADAPTER_DESC.set(formatted);
+        }
         let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent() }
             .map_err(|e| format!("IDXGIFactory2 GetParent failed: {e}"))?;
 

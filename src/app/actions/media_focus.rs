@@ -1,0 +1,1208 @@
+use super::super::*;
+
+impl AppState {
+    pub fn start_dictation(&mut self, hwnd: windows::Win32::Foundation::HWND) {
+        if self.dictation_active || self.dictation_processing {
+            return;
+        }
+        if self.voice_recorder.is_recording() {
+            let _ = self.voice_recorder.stop();
+        }
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if !fg.0.is_null() && fg != hwnd {
+            self.prev_foreground_hwnd = fg.0 as usize;
+        }
+        match self.dictation_audio.start(hwnd) {
+            Ok(()) => {
+                self.dictation_active = true;
+                self.dictation_processing = false;
+                self.fullscreen_hidden = false;
+                self.hud_kind = Some(HudKind::Dictation);
+                self.hud_until_tick = get_tick_ms() + 180_000;
+                if self.lifecycle == NotchLifecycle::Hidden || self.lifecycle == NotchLifecycle::EyesPeek {
+                    self.lifecycle = NotchLifecycle::Collapsed;
+                    self.eyes_peek_isolated = false;
+                    self.collapsed_since = None;
+                }
+                self.recompute_targets();
+                self.dirty = true;
+                logger::event("[dictation] started global voice dictation");
+            }
+            Err(err) => {
+                self.set_status(err);
+            }
+        }
+    }
+
+    pub fn finish_dictation(&mut self, hwnd: windows::Win32::Foundation::HWND) {
+        if !self.dictation_active {
+            return;
+        }
+        self.dictation_active = false;
+        match self.dictation_audio.stop() {
+            Ok(Some(aud)) => {
+                self.dictation_processing = true;
+                self.hud_kind = Some(HudKind::Dictation);
+                self.hud_until_tick = get_tick_ms() + 30_000;
+                self.recompute_targets();
+                spawn_dictate_audio(
+                    hwnd,
+                    self.dictation_mailbox.clone(),
+                    self.api_key.clone(),
+                    self.config.ai_model.clone(),
+                    aud,
+                );
+                self.dirty = true;
+            }
+            Ok(None) => {
+                if self.hud_kind == Some(HudKind::Dictation) {
+                    self.hud_kind = None;
+                }
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            Err(err) => {
+                if self.hud_kind == Some(HudKind::Dictation) {
+                    self.hud_kind = None;
+                }
+                self.set_status(err);
+                self.recompute_targets();
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn cancel_dictation(&mut self) {
+        if self.dictation_active {
+            let _ = self.dictation_audio.stop();
+        }
+        self.dictation_active = false;
+        self.dictation_processing = false;
+        if self.hud_kind == Some(HudKind::Dictation) {
+            self.hud_kind = None;
+        }
+        self.recompute_targets();
+        self.dirty = true;
+    }
+
+    pub fn apply_tray_action(&mut self, hwnd: windows::Win32::Foundation::HWND, act: TrayAction) -> bool {
+        logger::event(&format!("Tray menu action: {act:?}"));
+        match act {
+            TrayAction::ToggleExpand => {
+                if self.lifecycle == NotchLifecycle::Expanded {
+                    self.collapse_to_pill();
+                } else {
+                    self.expand_page(self.default_open_page());
+                }
+            }
+            TrayAction::OpenAi => {
+                self.fullscreen_hidden = false;
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNA,
+                    );
+                }
+                self.expand_page(CarouselPage::Ai);
+                self.focused_field = FocusedField::AiPrompt;
+                return true;
+            }
+            TrayAction::SnipToAi => {
+                crate::win32::snip::start_screen_snip(hwnd);
+            }
+            TrayAction::ScreenOcr => {
+                crate::win32::snip::start_screen_snip_mode(hwnd, crate::win32::snip::SnipMode::Ocr);
+            }
+            TrayAction::QuickAiSelection => {
+                let mut suppress = self.clipboard_history.suppress_next_update;
+                if let Some(txt) = crate::win32::hooks::capture_selected_text_non_destructive(hwnd, &mut suppress) {
+                    self.clipboard_history.suppress_next_update = suppress;
+                    self.run_instant_quick_ai(hwnd, txt);
+                    return true;
+                } else {
+                    self.clipboard_history.suppress_next_update = suppress;
+                    self.set_status("Select text in any app first, then press Instant AI hotkey");
+                }
+            }
+            TrayAction::OpenPrayer => {
+                self.fullscreen_hidden = false;
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNA,
+                    );
+                }
+                self.expand_page(CarouselPage::Prayer);
+            }
+            TrayAction::FindMyPhone => {
+                self.trigger_find_my_phone(hwnd);
+            }
+            TrayAction::ToggleStartup => {
+                let target = !self.config.launch_at_startup;
+                match crate::config::set_startup_enabled(target) {
+                    Ok(()) => {
+                        self.config.launch_at_startup = target;
+                        let _ = crate::config::save_config(&self.config);
+                        self.set_status(if target { "Startup enabled" } else { "Startup disabled" });
+                    }
+                    Err(e) => self.set_status(e),
+                }
+            }
+            TrayAction::SelectDisplay(idx) => {
+                if idx < self.monitors.len() {
+                    self.config.monitor_index = idx;
+                    let _ = crate::config::save_config(&self.config);
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            TrayAction::OpenSettings => {
+                crate::win32::settings_window::open_or_focus(
+                    hwnd,
+                    &self.config,
+                    &self.api_key,
+                    &self.monitors,
+                    SettingsSection::General,
+                );
+            }
+            TrayAction::ExportDiagnostics => {
+                match crate::widgets::diagnostics::export_diagnostics_zip(&self.config, &self.monitors) {
+                    Ok(p) => {
+                        crate::widgets::diagnostics::reveal_in_explorer(&p);
+                        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("diagnostics.zip");
+                        self.set_status(format!("Exported {fname}"));
+                    }
+                    Err(e) => self.set_status(format!("Diagnostics failed: {e}")),
+                }
+                self.dirty = true;
+            }
+            TrayAction::Exit => {
+                logger::event("Exit requested via tray menu");
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn begin_recording_at_rect(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) {
+        self.notch_hwnd_raw = hwnd.0 as usize;
+        if self.config.recorder.countdown_enabled {
+            self.rec_pending_target_rect = Some((x, y, w, h));
+            self.rec_countdown_until_ms = Some(get_tick_ms() + 3000);
+            logger::event(&format!(
+                "[recorder] 3s countdown started ({}x{} at {},{})",
+                w, h, x, y
+            ));
+            self.collapse_to_pill();
+            self.wake_collapsed();
+        } else {
+            let opts = RecordJobOptions::from_config(x, y, w, h, &self.config.recorder);
+            self.screen_recorder.start_with_options(hwnd, opts);
+            if let Ok(st) = self.screen_recorder.state.lock() {
+                self.rec_state = st.clone();
+            }
+            self.rec_banner_until_ms = Some(get_tick_ms() + 2_600);
+            self.collapse_to_pill();
+            self.wake_collapsed();
+        }
+        self.recompute_targets();
+        self.dirty = true;
+    }
+
+    pub fn refresh_live_state(&mut self) {
+        self.live_state = self.live_session.snapshot();
+        if let Some(err) = &self.live_state.last_error {
+            self.set_status(err.clone());
+        }
+        self.recompute_targets();
+        self.dirty = true;
+    }
+
+
+    pub(super) fn exec_media_focus(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        action: UiAction,
+        wants_focus: &mut bool,
+    ) -> Result<(), UiAction> {
+        match action {
+            UiAction::ExpandTo(page) => {
+                self.begin_origin_expand(page, self.cursor_pos.0, self.cursor_pos.1);
+                if page == CarouselPage::Music {
+                    self.maybe_fetch_lyrics(hwnd.0 as usize);
+                }
+            }
+            UiAction::CollapseToPill => {
+                self.collapse_to_pill();
+            }
+            UiAction::TogglePin => {
+                self.pinned = !self.pinned;
+                self.mouse_left_expanded_at = None;
+                self.dirty = true;
+            }
+            UiAction::SelectPage(page) => {
+                let page_changed = self.active_page != page;
+                self.webcam_overlay_open = false;
+                self.vol_popover_open = false;
+                self.vol_popover_hover = false;
+                self.active_page = page;
+                self.ai_show_history_menu = false;
+                self.ai_show_model_menu = false;
+                if page_changed && self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.content_sharpness_t.snap(0.0);
+                    self.content_sharpness_t.set_target(1.0);
+                }
+                if page_changed {
+                    self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                }
+                if page != CarouselPage::Ai {
+                    self.focused_field = FocusedField::None;
+                }
+                if page == CarouselPage::Music {
+                    self.maybe_fetch_lyrics(hwnd.0 as usize);
+                }
+                self.set_carousel_target_shortest(page);
+                self.sync_webcam_activation(hwnd);
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::PrevPage => {
+                self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                self.webcam_overlay_open = false;
+                self.vol_popover_open = false;
+                self.vol_popover_hover = false;
+                let pages = self.enabled_pages();
+                let cur_idx = pages.iter().position(|&p| p == self.active_page).unwrap_or(0);
+                let prev = if cur_idx == 0 { pages.len() - 1 } else { cur_idx - 1 };
+                let page = pages[prev];
+                self.active_page = page;
+                self.ai_show_history_menu = false;
+                self.ai_show_model_menu = false;
+                if page != CarouselPage::Ai {
+                    self.focused_field = FocusedField::None;
+                }
+                if page == CarouselPage::Music {
+                    self.maybe_fetch_lyrics(hwnd.0 as usize);
+                }
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.content_sharpness_t.snap(0.0);
+                    self.content_sharpness_t.set_target(1.0);
+                }
+                let next_target = self.page_pos.target.round() - 1.0;
+                self.page_pos.set_target(next_target);
+                self.sync_webcam_activation(hwnd);
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::NextPage => {
+                self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                self.webcam_overlay_open = false;
+                self.vol_popover_open = false;
+                self.vol_popover_hover = false;
+                let pages = self.enabled_pages();
+                let cur_idx = pages.iter().position(|&p| p == self.active_page).unwrap_or(0);
+                let next = (cur_idx + 1) % pages.len().max(1);
+                let page = pages[next];
+                self.active_page = page;
+                self.ai_show_history_menu = false;
+                self.ai_show_model_menu = false;
+                if page != CarouselPage::Ai {
+                    self.focused_field = FocusedField::None;
+                }
+                if page == CarouselPage::Music {
+                    self.maybe_fetch_lyrics(hwnd.0 as usize);
+                }
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.content_sharpness_t.snap(0.0);
+                    self.content_sharpness_t.set_target(1.0);
+                }
+                let next_target = self.page_pos.target.round() + 1.0;
+                self.page_pos.set_target(next_target);
+                self.sync_webcam_activation(hwnd);
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::OpenSettingsSection(sec) => {
+                crate::win32::settings_window::open_or_focus(
+                    hwnd,
+                    &self.config,
+                    &self.api_key,
+                    &self.monitors,
+                    sec,
+                );
+            }
+            UiAction::MediaPrev => {
+                if let Some(m) = &self.media_ctrl {
+                    m.send(MediaCommand::Previous);
+                }
+            }
+            UiAction::MediaPlayPause => {
+                if let Some(m) = &self.media_ctrl {
+                    m.send(MediaCommand::TogglePlayPause);
+                }
+            }
+            UiAction::MediaNext => {
+                if let Some(m) = &self.media_ctrl {
+                    m.send(MediaCommand::Next);
+                }
+            }
+            UiAction::MediaFocusApp => {
+                if crate::widgets::media::focus_media_source_app(&self.media.app_id) {
+                    self.set_status("Focused media app");
+                }
+            }
+            UiAction::MediaCycleSource => {
+                if self.media.sessions.len() > 1 {
+                    let cur_idx = self
+                        .media
+                        .sessions
+                        .iter()
+                        .position(|s| s.is_active || s.session_id.eq_ignore_ascii_case(&self.media.app_id))
+                        .unwrap_or(0);
+                    let next = &self.media.sessions[(cur_idx + 1) % self.media.sessions.len()];
+                    let target_sid = next.session_id.clone();
+                    let label = next.app_label.clone();
+                    if let Some(m) = &self.media_ctrl {
+                        m.send(MediaCommand::SelectSession(target_sid));
+                    }
+                    self.set_status(format!("Source -> {label}"));
+                    self.dirty = true;
+                } else if crate::widgets::media::focus_media_source_app(&self.media.app_id) {
+                    self.set_status("Focused media app");
+                }
+            }
+            UiAction::MediaSeekRatio(ratio) => {
+                if self.media.duration_ms > 1_000 {
+                    let target_ms = (self.media.duration_ms as f64 * ratio.clamp(0.0, 1.0) as f64)
+                        .round() as i64;
+                    if let Some(m) = &self.media_ctrl {
+                        m.send(MediaCommand::SeekMs(target_ms));
+                    }
+                    self.media.position_ms = target_ms;
+                    self.dirty = true;
+                }
+            }
+            UiAction::MediaSeekMs(target_ms) => {
+                let clamped = target_ms.clamp(0, self.media.duration_ms.max(target_ms).max(0));
+                if let Some(m) = &self.media_ctrl {
+                    m.send(MediaCommand::SeekMs(clamped));
+                }
+                self.media.position_ms = clamped;
+                self.lyrics_manual_until = 0;
+                self.dirty = true;
+                self.set_status(format!(
+                    "Seek -> {:02}:{:02}",
+                    (clamped / 1000) / 60,
+                    (clamped / 1000) % 60
+                ));
+            }
+            UiAction::MediaSeekDeltaMs(delta_ms) => {
+                if let Some(m) = &self.media_ctrl {
+                    m.send(MediaCommand::SeekDeltaMs(delta_ms));
+                }
+                let next = (self.media.live_position_ms() + delta_ms)
+                    .clamp(0, self.media.duration_ms.max(0));
+                self.media.position_ms = next;
+                self.dirty = true;
+                let sec = delta_ms / 1000;
+                self.set_status(if sec >= 0 { format!("Seek +{sec}s") } else { format!("Seek {sec}s") });
+            }
+            UiAction::MediaSetSpeed(pct_x100) => {
+                let rate = (pct_x100 as f64 / 100.0).clamp(0.5, 4.0);
+                if let Some(m) = &self.media_ctrl {
+                    m.send(MediaCommand::SetPlaybackRate(rate));
+                }
+                self.media.playback_rate = rate;
+                self.dirty = true;
+                let lbl = if pct_x100 == 100 {
+                    "1x".to_string()
+                } else if pct_x100 == 150 {
+                    "1.5x".to_string()
+                } else if pct_x100 == 200 {
+                    "2x".to_string()
+                } else {
+                    format!("{rate:.1}x")
+                };
+                self.set_status(format!("Speed -> {lbl}"));
+            }
+            UiAction::ToggleLyricsMode => {
+                self.config.lyrics_mode = !self.config.lyrics_mode;
+                let _ = crate::config::save_config(&self.config);
+                if self.config.lyrics_mode {
+                    self.maybe_fetch_lyrics(hwnd.0 as usize);
+                }
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::ToggleMute => {
+                if let Some(ep) = &self.audio_endpoint {
+                    ep.toggle_mute();
+                    self.volume = ep.current();
+                    self.sync_remote_pc_status();
+                    self.mute_shake_t.snap(0.0);
+                    self.mute_shake_t.velocity = 14.0;
+                    self.mute_shake_t.set_target(0.0);
+                    self.show_hud(HudKind::Volume, 2200);
+                }
+            }
+            UiAction::ToggleVolumePopover => {
+                self.vol_popover_open = !self.vol_popover_open;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::SetVolumeRatio(ratio) => {
+                if let Some(ep) = &self.audio_endpoint {
+                    ep.set_volume(ratio);
+                    self.volume = ep.current();
+                    self.sync_remote_pc_status();
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::LyricsScrollDelta(delta) => {
+                self.lyrics_manual_until = get_tick_ms() + 4500;
+                let max_h = (self.current_lyrics.lines.len().max(self.current_lyrics.plain_lines.len())
+                    as f32
+                    * 26.0
+                    * self.effective_scale())
+                .max(0.0);
+                self.lyrics_manual_offset = (self.lyrics_scroll.target + delta).clamp(0.0, max_h);
+                self.lyrics_scroll.set_target(self.lyrics_manual_offset);
+                self.dirty = true;
+            }
+            UiAction::FocusTogglePlayPause => {
+                self.focus_sounds.toggle();
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::FocusSelectPreset(preset) => {
+                self.config.focus_sound_preset = preset;
+                self.config.focus_custom_audio_enabled = false;
+                self.focus_sounds.set_preset(preset);
+                if !self.focus_sounds.is_playing() {
+                    let _ = self.focus_sounds.start();
+                }
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("Focus: {}", preset.label()));
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::FocusSetVolume(vol) => {
+                let v = vol.clamp(0.0, 1.0);
+                self.config.focus_sound_volume = v;
+                self.focus_sounds.set_volume(v);
+                self.dirty = true;
+            }
+            UiAction::FocusToggleCustomAudio => {
+                if !self.config.focus_custom_audio_path.trim().is_empty() {
+                    let next = !self.config.focus_custom_audio_enabled;
+                    self.config.focus_custom_audio_enabled = next;
+                    if next {
+                        self.focus_sounds
+                            .set_custom_audio(&self.config.focus_custom_audio_path, true);
+                        if !self.focus_sounds.is_playing() {
+                            let _ = self.focus_sounds.start();
+                        }
+                        self.set_status("Focus: Custom Track");
+                    } else {
+                        self.focus_sounds.set_preset(self.config.focus_sound_preset);
+                        self.set_status(format!("Focus: {}", self.config.focus_sound_preset.label()));
+                    }
+                    let _ = crate::config::save_config(&self.config);
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusPickCustomAudio => {
+                if let Some(p) = crate::win32::hooks::pick_audio_file(hwnd) {
+                    let ps = p.to_string_lossy().into_owned();
+                    self.config.focus_custom_audio_path = ps.clone();
+                    self.config.focus_custom_audio_enabled = true;
+                    self.focus_sounds.set_custom_audio(&ps, true);
+                    if !self.focus_sounds.is_playing() {
+                        let _ = self.focus_sounds.start();
+                    }
+                    let _ = crate::config::save_config(&self.config);
+                    self.set_status("Loaded Custom Focus Track");
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusTimerPreset(mins) => {
+                let secs = mins.clamp(1, 180) * 60;
+                self.focus_is_break = false;
+                self.focus_timer_total_secs = secs;
+                self.focus_timer_rem_secs = secs as f32;
+                self.focus_timer_running = false;
+                self.focus_side_paused = false;
+                self.set_status(format!("Timer set to {mins} min"));
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::FocusTimerToggle => {
+                if self.focus_timer_rem_secs <= 0.5 {
+                    self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                }
+                self.focus_timer_running = !self.focus_timer_running;
+                self.focus_side_paused = false;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::FocusTimerReset => {
+                self.focus_is_break = false;
+                self.focus_timer_running = false;
+                self.focus_side_paused = false;
+                self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::FocusSetMode(mode) => {
+                if self.focus_timer_mode != mode {
+                    self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                    self.focus_timer_mode = mode;
+                    self.seg_focus_mode_t.set_target(match mode {
+                        FocusTimerMode::Pomodoro => 0.0,
+                        FocusTimerMode::Timer => 1.0,
+                        FocusTimerMode::Stopwatch => 2.0,
+                    });
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::QuickTimerPreset(mins) => {
+                let secs = mins.clamp(1, 180) * 60;
+                self.quick_timer_total_secs = secs;
+                self.quick_timer_rem_secs = secs as f32;
+                self.quick_timer_running = false;
+                self.quick_timer_side_paused = false;
+                self.set_status(format!("Quick Timer set to {mins}m"));
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::QuickTimerNudge(delta_secs) => {
+                let base = self.quick_timer_rem_secs.round() as i32;
+                let next = (base + delta_secs).clamp(60, 180 * 60) as u32;
+                self.quick_timer_rem_secs = next as f32;
+                if !self.quick_timer_running {
+                    self.quick_timer_total_secs = next;
+                }
+                self.dirty = true;
+            }
+            UiAction::QuickTimerToggle => {
+                if self.quick_timer_rem_secs <= 0.5 {
+                    self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                }
+                self.quick_timer_running = !self.quick_timer_running;
+                self.quick_timer_side_paused = false;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::QuickTimerReset => {
+                self.quick_timer_running = false;
+                self.quick_timer_side_paused = false;
+                self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::StopwatchToggle => {
+                self.stopwatch_running = !self.stopwatch_running;
+                self.stopwatch_side_paused = false;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::StopwatchReset => {
+                self.stopwatch_running = false;
+                self.stopwatch_side_paused = false;
+                self.stopwatch_elapsed_secs = 0.0;
+                self.stopwatch_laps.clear();
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::StopwatchLap => {
+                if self.stopwatch_running || self.stopwatch_elapsed_secs > 0.05 {
+                    self.stopwatch_laps.insert(0, self.stopwatch_elapsed_secs);
+                    self.stopwatch_laps.truncate(8);
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusIslandTogglePause => {
+                if let Some((mode, _, running, _)) = self.left_island_timer_snapshot() {
+                    match mode {
+                        FocusTimerMode::Pomodoro => {
+                            if running {
+                                self.focus_timer_running = false;
+                                self.focus_side_paused = true;
+                                self.set_status("Focus timer paused");
+                            } else {
+                                if self.focus_timer_rem_secs <= 0.5 {
+                                    self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                                }
+                                self.focus_timer_running = true;
+                                self.focus_side_paused = false;
+                                self.set_status("Focus timer resumed");
+                            }
+                        }
+                        FocusTimerMode::Timer => {
+                            if running {
+                                self.quick_timer_running = false;
+                                self.quick_timer_side_paused = true;
+                                self.set_status("Quick Timer paused");
+                            } else {
+                                if self.quick_timer_rem_secs <= 0.5 {
+                                    self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                                }
+                                self.quick_timer_running = true;
+                                self.quick_timer_side_paused = false;
+                                self.set_status("Quick Timer resumed");
+                            }
+                        }
+                        FocusTimerMode::Stopwatch => {
+                            if running {
+                                self.stopwatch_running = false;
+                                self.stopwatch_side_paused = true;
+                                self.set_status("Stopwatch paused");
+                            } else {
+                                self.stopwatch_running = true;
+                                self.stopwatch_side_paused = false;
+                                self.set_status("Stopwatch resumed");
+                            }
+                        }
+                    }
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusIslandStop => {
+                if let Some((mode, _, _, _)) = self.left_island_timer_snapshot() {
+                    match mode {
+                        FocusTimerMode::Pomodoro => {
+                            self.focus_is_break = false;
+                            self.focus_timer_running = false;
+                            self.focus_side_paused = false;
+                            self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                            self.set_status("Focus timer stopped");
+                        }
+                        FocusTimerMode::Timer => {
+                            self.quick_timer_running = false;
+                            self.quick_timer_side_paused = false;
+                            self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                            self.set_status("Quick Timer stopped");
+                        }
+                        FocusTimerMode::Stopwatch => {
+                            self.stopwatch_running = false;
+                            self.stopwatch_side_paused = false;
+                            self.stopwatch_elapsed_secs = 0.0;
+                            self.stopwatch_laps.clear();
+                            self.set_status("Stopwatch reset");
+                        }
+                    }
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusToggleDeepMode => {
+                let next = !self.deep_focus_active;
+                self.set_deep_focus(next);
+            }
+            UiAction::FocusToggleAutoCycle => {
+                self.config.focus_auto_cycle = !self.config.focus_auto_cycle;
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(if self.config.focus_auto_cycle {
+                    "Auto Focus/Break Cycle ON"
+                } else {
+                    "Auto Focus/Break Cycle OFF"
+                });
+                self.dirty = true;
+            }
+            UiAction::WebcamToggleOverlay => {
+                if self.lifecycle != NotchLifecycle::Expanded {
+                    self.expand_page(self.default_open_page());
+                }
+                self.webcam_overlay_open = !self.webcam_overlay_open;
+                self.sync_webcam_activation(hwnd);
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::WebcamClose => {
+                self.webcam_overlay_open = false;
+                if self.active_page == CarouselPage::Mirror {
+                    let fallback = self
+                        .enabled_pages()
+                        .into_iter()
+                        .find(|&p| p != CarouselPage::Mirror)
+                        .unwrap_or(CarouselPage::Music);
+                    self.active_page = fallback;
+                    self.set_carousel_target_shortest(fallback);
+                }
+                self.sync_webcam_activation(hwnd);
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::ToggleSystemMicMute => {
+                match crate::widgets::audio_power::toggle_default_mic_mute() {
+                    Ok(muted) => {
+                        self.privacy.mic_muted = muted;
+                        self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                        self.set_status(if muted {
+                            "Microphone Muted"
+                        } else {
+                            "Microphone Unmuted"
+                        });
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Mic mute failed: {e}"));
+                    }
+                }
+                self.dirty = true;
+            }
+            UiAction::RecorderSetTarget(t) => {
+                self.config.recorder.target = t;
+                self.seg_rec_target_t.set_target(match t {
+                    RecTarget::FullScreen => 0.0,
+                    RecTarget::Region => 1.0,
+                    RecTarget::ActiveWindow => 2.0,
+                });
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderSetResolution(r) => {
+                self.config.recorder.resolution = r;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderSetFps(f) => {
+                self.config.recorder.fps = f;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderSetFormat(f) => {
+                self.config.recorder.format = f;
+                self.seg_rec_format_t.set_target(match f {
+                    RecFormat::Mp4 => 0.0,
+                    RecFormat::Gif => 1.0,
+                });
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderSetQuality(q) => {
+                self.config.recorder.quality = q;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleCursor => {
+                self.config.recorder.show_cursor = !self.config.recorder.show_cursor;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleSysAudio => {
+                self.config.recorder.record_system_audio = !self.config.recorder.record_system_audio;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleMicAudio => {
+                self.config.recorder.record_mic_audio = !self.config.recorder.record_mic_audio;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleExcludeNotch => {
+                self.config.recorder.exclude_notch = !self.config.recorder.exclude_notch;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleCountdown => {
+                self.config.recorder.countdown_enabled = !self.config.recorder.countdown_enabled;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleAutoShelf => {
+                self.config.recorder.auto_add_shelf = !self.config.recorder.auto_add_shelf;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderStart => {
+                if self.screen_recorder.is_recording() {
+                    self.screen_recorder.stop();
+                } else {
+                    match self.config.recorder.target {
+                        RecTarget::Region => {
+                            let mode = match self.config.recorder.format {
+                                RecFormat::Gif => crate::win32::snip::SnipMode::RecordRegionGif,
+                                RecFormat::Mp4 => crate::win32::snip::SnipMode::RecordRegionMp4,
+                            };
+                            crate::win32::snip::start_screen_snip_mode(hwnd, mode);
+                        }
+                        RecTarget::FullScreen => {
+                            let m = self.active_monitor().rect;
+                            self.begin_recording_at_rect(hwnd, m.left, m.top, m.right - m.left, m.bottom - m.top);
+                        }
+                        RecTarget::ActiveWindow => {
+                            let mut wr = windows::Win32::Foundation::RECT::default();
+                            let fg = windows::Win32::Foundation::HWND(self.prev_foreground_hwnd as _);
+                            let valid = !fg.0.is_null()
+                                && fg != hwnd
+                                && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(fg)).as_bool() }
+                                && unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(fg, &mut wr).is_ok() }
+                                && (wr.right - wr.left) >= 64
+                                && (wr.bottom - wr.top) >= 64;
+                            if valid {
+                                self.begin_recording_at_rect(hwnd, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top);
+                            } else {
+                                let m = self.active_monitor().rect;
+                                self.begin_recording_at_rect(hwnd, m.left, m.top, m.right - m.left, m.bottom - m.top);
+                            }
+                        }
+                    }
+                }
+            }
+            UiAction::RecorderStartGif => {
+                self.config.recorder.format = RecFormat::Gif;
+                crate::win32::snip::start_screen_snip_mode(
+                    hwnd,
+                    crate::win32::snip::SnipMode::RecordRegionGif,
+                );
+            }
+            UiAction::RecorderStartMp4 => {
+                self.config.recorder.format = RecFormat::Mp4;
+                crate::win32::snip::start_screen_snip_mode(
+                    hwnd,
+                    crate::win32::snip::SnipMode::RecordRegionMp4,
+                );
+            }
+            UiAction::RecorderTogglePause => {
+                let p = self.screen_recorder.toggle_pause();
+                self.rec_state.paused = p;
+                self.set_status(if p { "Recording paused" } else { "Recording resumed" });
+                self.dirty = true;
+            }
+            UiAction::RecorderCancelCountdown => {
+                self.rec_countdown_until_ms = None;
+                self.rec_pending_target_rect = None;
+                self.set_status("Recording cancelled");
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::RecorderStop => {
+                self.rec_countdown_until_ms = None;
+                self.rec_banner_until_ms = None;
+                self.rec_pending_target_rect = None;
+                self.screen_recorder.stop();
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::PrayerToggleReminders => {
+                self.config.prayer.reminders_enabled = !self.config.prayer.reminders_enabled;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::PrayerToggleChime => {
+                self.config.prayer.chime_enabled = !self.config.prayer.chime_enabled;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::PrayerTestAlert => {
+                let next = self
+                    .prayer
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.next_prayer)
+                    .unwrap_or(PrayerKind::Asr);
+                let now = get_tick_ms();
+                if let Some(snap) = &mut self.prayer.snapshot {
+                    snap.active_reminder = Some(next);
+                    snap.reminder_expires_tick = now + 10_000;
+                }
+                if self.config.prayer.chime_enabled {
+                    play_prayer_chime();
+                }
+                self.collapse_to_pill();
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::PrayerDismissAlert => {
+                self.prayer.dismiss_reminder();
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::OpenUpdateUrl => {
+                if let Some(upd) = self.available_update.clone() {
+                    use crate::widgets::update_checker::{
+                        spawn_download_and_apply_update, UpdateInstallPhase,
+                    };
+                    let in_progress = matches!(
+                        self.update_download.phase,
+                        UpdateInstallPhase::Downloading
+                            | UpdateInstallPhase::Verifying
+                            | UpdateInstallPhase::Extracting
+                            | UpdateInstallPhase::Restarting
+                    );
+                    if !in_progress {
+                        let dl_low = upd
+                            .download_url
+                            .split('?')
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if upd.download_url.starts_with("https://")
+                            && (dl_low.ends_with(".zip") || dl_low.ends_with(".exe"))
+                        {
+                            self.update_download.phase = UpdateInstallPhase::Downloading;
+                            self.update_download.progress = 0.02;
+                            self.update_download.status = "Downloading 0%...".into();
+                            spawn_download_and_apply_update(
+                                hwnd,
+                                upd.clone(),
+                                crate::win32::window::shared_update_progress(),
+                            );
+                            self.set_status(format!("Downloading {}...", upd.version_tag));
+                        } else {
+                            let _ = open_url_in_default_browser(&upd.html_url);
+                            self.set_status(format!("Opened {} release", upd.version_tag));
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            UiAction::DismissUpdatePill => {
+                self.update_pill_dismissed = true;
+                self.update_pill_t.set_target(0.0);
+                self.dirty = true;
+            }
+            UiAction::OnboardingSelectStyle(st) => {
+                if self.onboarding_active && self.onboarding_step == 1 {
+                    self.focused_field = FocusedField::OnboardingApiKey;
+                    *wants_focus = true;
+                } else {
+                    self.config.shape_mode = st;
+                    let _ = crate::config::save_config(&self.config);
+                    self.recompute_targets();
+                }
+                self.dirty = true;
+            }
+            UiAction::OnboardingNextStep => {
+                if self.onboarding_step == 1 {
+                    let trimmed = self.onboarding_api_input.trim().to_string();
+                    self.api_key = trimmed.clone();
+                    let _ = crate::config::save_dpapi_key(&trimmed);
+                }
+                if self.onboarding_step < 2 {
+                    self.onboarding_step += 1;
+                    self.onboarding_step_dir = 1.0;
+                    self.onboarding_step_t.snap(0.0);
+                    self.onboarding_step_t.set_target(1.0);
+                    if self.onboarding_step == 2 {
+                        self.refresh_onboarding_qr();
+                    }
+                    self.focused_field = if self.onboarding_step == 1 {
+                        FocusedField::OnboardingApiKey
+                    } else {
+                        FocusedField::None
+                    };
+                } else {
+                    self.onboarding_active = false;
+                    self.focused_field = FocusedField::None;
+                    self.config.onboarding_completed = true;
+                    let _ = crate::config::save_config(&self.config);
+                    self.set_status("Welcome to Nens ✓");
+                }
+                self.dirty = true;
+            }
+            UiAction::OnboardingPrevStep => {
+                if self.onboarding_step > 0 {
+                    self.onboarding_step -= 1;
+                    self.onboarding_step_dir = -1.0;
+                    self.onboarding_step_t.snap(0.0);
+                    self.onboarding_step_t.set_target(1.0);
+                    self.focused_field = if self.onboarding_step == 1 {
+                        FocusedField::OnboardingApiKey
+                    } else {
+                        FocusedField::None
+                    };
+                    self.dirty = true;
+                }
+            }
+            UiAction::OnboardingSkip | UiAction::OnboardingFinish => {
+                if self.onboarding_step == 1 && !self.onboarding_api_input.trim().is_empty() {
+                    let trimmed = self.onboarding_api_input.trim().to_string();
+                    self.api_key = trimmed.clone();
+                    let _ = crate::config::save_dpapi_key(&trimmed);
+                }
+                self.onboarding_active = false;
+                self.focused_field = FocusedField::None;
+                self.config.onboarding_completed = true;
+                let _ = crate::config::save_config(&self.config);
+                self.set_status("Welcome to Nens ✓");
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::ToggleAppVolumeDrawer => {
+                self.app_volume_drawer_open = !self.app_volume_drawer_open;
+                if self.app_volume_drawer_open {
+                    self.audio_output_popover_open = false;
+                    self.notif_inbox_open = false;
+                    self.app_mixer_scroll = 0.0;
+                    self.trigger_app_audio_poll_async();
+                }
+                self.dirty = true;
+            }
+            UiAction::RefreshAppVolumes => {
+                self.trigger_app_audio_poll_async();
+                self.dirty = true;
+            }
+            UiAction::ToggleAppMute(pid) => {
+                if let Some(s) = self.app_audio_sessions.iter_mut().find(|a| a.pid == pid) {
+                    let next_m = !s.muted;
+                    if let Ok((v, m)) = crate::widgets::audio_power::set_app_audio_volume(pid, None, Some(next_m)) {
+                        s.volume_pct = v;
+                        s.muted = m;
+                    }
+                }
+                self.dirty = true;
+            }
+            UiAction::ToggleFocusSoundMix(kind) => {
+                let idx = kind.index();
+                let next = !self.config.focus_mixer_active[idx];
+                self.config.focus_mixer_active[idx] = next;
+                self.config.focus_custom_audio_enabled = false;
+                // Keep at least one layer or allow turning everything off smoothly
+                let any_on = self.config.focus_mixer_active.iter().any(|&b| b);
+                self.sync_focus_sound_mix();
+                if any_on && !self.focus_sounds.is_playing() {
+                    let _ = self.focus_sounds.start();
+                } else if !any_on && self.focus_sounds.is_playing() {
+                    self.focus_sounds.stop();
+                }
+                self.set_status(if next {
+                    format!("+ {} layer ON", kind.label())
+                } else {
+                    format!("− {} layer OFF", kind.label())
+                });
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::SaveFocusCustomMix => {
+                let n = self.config.focus_custom_mixes.len() + 1;
+                let active_names: Vec<&str> = FocusSoundKind::ALL
+                    .iter()
+                    .filter(|k| self.config.focus_mixer_active[k.index()])
+                    .take(2)
+                    .map(|k| k.label())
+                    .collect();
+                let name = if active_names.is_empty() {
+                    format!("Custom Mix #{n}")
+                } else {
+                    format!("{} Mix", active_names.join(" + "))
+                };
+                self.config.focus_custom_mixes.push(FocusCustomMix {
+                    name: name.clone(),
+                    active: self.config.focus_mixer_active,
+                    volumes: self.config.focus_mixer_volumes,
+                });
+                if self.config.focus_custom_mixes.len() > 6 {
+                    self.config.focus_custom_mixes.remove(0);
+                }
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("Saved '{name}'"));
+                self.dirty = true;
+            }
+            UiAction::ApplyFocusCustomMix(name) => {
+                if let Some(m) = self.config.focus_custom_mixes.iter().find(|x| x.name == name).cloned() {
+                    self.config.focus_mixer_active = m.active;
+                    self.config.focus_mixer_volumes = m.volumes;
+                    self.config.focus_custom_audio_enabled = false;
+                    self.sync_focus_sound_mix();
+                    if self.config.focus_mixer_active.iter().any(|&b| b) && !self.focus_sounds.is_playing() {
+                        let _ = self.focus_sounds.start();
+                    }
+                    self.set_status(format!("Mix: {name}"));
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::DeleteFocusCustomMix(name) => {
+                self.config.focus_custom_mixes.retain(|x| x.name != name);
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("Deleted '{name}'"));
+                self.dirty = true;
+            }
+            UiAction::ToggleMirrorSource(phone) => {
+                self.mirror_use_phone_cam = phone;
+                self.seg_mirror_t.set_target(if phone { 1.0 } else { 0.0 });
+                self.sync_webcam_activation(hwnd);
+                self.set_status(if phone { "Mirror: Phone Camera" } else { "Mirror: PC Webcam" });
+                self.dirty = true;
+            }
+            UiAction::FocusMixerScroll(dir) => {
+                let delta = (dir as f32) * 122.0;
+                self.focus_mixer_scroll_x = (self.focus_mixer_scroll_x + delta)
+                    .clamp(0.0, self.focus_mixer_max_scroll_x.max(0.0));
+                self.dirty = true;
+            }
+            UiAction::ToggleAudioOutputPopover => {
+                self.audio_output_popover_open = !self.audio_output_popover_open;
+                if self.audio_output_popover_open {
+                    self.app_volume_drawer_open = false;
+                    self.notif_inbox_open = false;
+                    self.audio_output_devices = enumerate_audio_outputs();
+                    self.last_audio_outputs_poll_ms = get_tick_ms();
+                }
+                self.dirty = true;
+            }
+            UiAction::RefreshAudioOutputs => {
+                self.audio_output_devices = enumerate_audio_outputs();
+                self.last_audio_outputs_poll_ms = get_tick_ms();
+                self.dirty = true;
+            }
+            UiAction::SelectAudioOutput(dev_id) => {
+                match set_default_audio_output(&dev_id) {
+                    Ok(()) => {
+                        for d in &mut self.audio_output_devices {
+                            d.is_default = d.id == dev_id;
+                        }
+                        let dev_name = self
+                            .audio_output_devices
+                            .iter()
+                            .find(|d| d.id == dev_id)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Audio Output".into());
+                        self.audio_output_popover_open = false;
+                        self.set_status(format!("Output: {dev_name}"));
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Switch failed: {e}"));
+                    }
+                }
+                self.dirty = true;
+            }
+            UiAction::ExportDiagnosticsZip => {
+                match crate::widgets::diagnostics::export_diagnostics_zip(&self.config, &self.monitors) {
+                    Ok(p) => {
+                        crate::widgets::diagnostics::reveal_in_explorer(&p);
+                        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("diagnostics.zip");
+                        self.set_status(format!("Exported {fname}"));
+                    }
+                    Err(e) => self.set_status(format!("Diagnostics failed: {e}")),
+                }
+                self.dirty = true;
+            }
+            UiAction::ReportGithubIssue => {
+                if let Ok(p) = crate::widgets::diagnostics::export_diagnostics_zip(&self.config, &self.monitors) {
+                    crate::widgets::diagnostics::reveal_in_explorer(&p);
+                }
+                let url = crate::widgets::diagnostics::build_github_issue_url(&self.config, &self.monitors);
+                let _ = open_url_in_default_browser(&url);
+                self.set_status("Opened GitHub Issue & revealed ZIP");
+                self.dirty = true;
+            }
+            other => return Err(other),
+        }
+        Ok(())
+    }
+}

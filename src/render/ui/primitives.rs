@@ -2100,8 +2100,27 @@ pub unsafe fn draw_text_aligned(
     align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
     single_line: bool,
 ) {
-    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
-    let _ = fmt.SetTextAlignment(align);
+    let lang = crate::i18n::active_language();
+    let rtl_ui = crate::i18n::is_rtl(lang);
+    let localized = crate::i18n::tr(lang, text);
+    let has_ar = crate::render::markdown::contains_arabic_rtl(localized);
+    let eff_align = if rtl_ui {
+        if align == DWRITE_TEXT_ALIGNMENT_LEADING {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else if align == DWRITE_TEXT_ALIGNMENT_TRAILING {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        } else {
+            align
+        }
+    } else {
+        align
+    };
+    let _ = fmt.SetReadingDirection(if has_ar {
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+    } else {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    });
+    let _ = fmt.SetTextAlignment(eff_align);
     let _ = fmt.SetParagraphAlignment(if single_line {
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
     } else {
@@ -2112,10 +2131,11 @@ pub unsafe fn draw_text_aligned(
     } else {
         DWRITE_WORD_WRAPPING_WRAP
     });
-    let w: Vec<u16> = text.encode_utf16().collect();
+    let w: Vec<u16> = localized.encode_utf16().collect();
     if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
         dc.DrawText(&w, fmt, &dst, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
 /// Draws single/multi-line text using OpenType Tabular Figures (`tnum`) when available on `GpuRenderer`
@@ -2288,5 +2308,107 @@ pub(super) unsafe fn measure_wrapped_height(
         metrics.height
     } else {
         40.0
+    }
+}
+
+/// Mirrors a rectangle horizontally inside a container centered at `cx` when `rtl` is true.
+#[inline]
+pub fn mirror_rect_x(r: D2D_RECT_F, cx: f32, rtl: bool) -> D2D_RECT_F {
+    if !rtl {
+        return r;
+    }
+    rect(2.0 * cx - r.right, r.top, 2.0 * cx - r.left, r.bottom)
+}
+
+/// Draws single/multi-line text honoring RTL reading direction and mirroring `LEADING`/`TRAILING`
+/// alignment when `rtl` is true (leaving `CENTER` unchanged). Always resets reading direction to LTR.
+pub unsafe fn draw_text_bi(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    single_line: bool,
+    rtl: bool,
+) {
+    let eff_align = if rtl {
+        if align == DWRITE_TEXT_ALIGNMENT_LEADING {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else if align == DWRITE_TEXT_ALIGNMENT_TRAILING {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        } else {
+            align
+        }
+    } else {
+        align
+    };
+    let _ = fmt.SetReadingDirection(if rtl {
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+    } else {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    });
+    let _ = fmt.SetTextAlignment(eff_align);
+    let _ = fmt.SetParagraphAlignment(if single_line {
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    } else {
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+    });
+    let _ = fmt.SetWordWrapping(if single_line {
+        DWRITE_WORD_WRAPPING_NO_WRAP
+    } else {
+        DWRITE_WORD_WRAPPING_WRAP
+    });
+    let w: Vec<u16> = text.encode_utf16().collect();
+    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawText(&w, fmt, &dst, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+}
+
+/// Ports Android `RemoteScreen.kt` Rec.709 luminance clamping to `[0.0..=1.0]` RGB so dark
+/// album covers stay legible and blinding neon/white covers never wash out white text contrast.
+pub(super) fn clamp_ambient_rgb_luminance(rgb: [f32; 3]) -> (f32, f32, f32) {
+    let r = rgb[0].clamp(0.0, 255.0);
+    let g = rgb[1].clamp(0.0, 255.0);
+    let b = rgb[2].clamp(0.0, 255.0);
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let boost = if luma < 115.0 {
+        (135.0 / luma.max(24.0)).min(2.8)
+    } else {
+        1.0
+    };
+    let mut ar = (r * boost + 24.0).clamp(85.0, 255.0);
+    let mut ag = (g * boost + 24.0).clamp(85.0, 255.0);
+    let mut ab = (b * boost + 24.0).clamp(85.0, 255.0);
+    // Upper luminance cap prevents bright white/neon yellow covers from washing out text contrast
+    let out_luma = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab;
+    if out_luma > 188.0 {
+        let s = 188.0 / out_luma.max(1.0);
+        ar = (ar * s).clamp(0.0, 255.0);
+        ag = (ag * s).clamp(0.0, 255.0);
+        ab = (ab * s).clamp(0.0, 255.0);
+    }
+    (ar / 255.0, ag / 255.0, ab / 255.0)
+}
+
+#[cfg(test)]
+mod luminance_tests {
+    use super::clamp_ambient_rgb_luminance;
+
+    #[test]
+    fn ambient_rgb_luminance_clamp_protects_dark_and_bright_covers() {
+        // Pitch dark cover gets boosted above 85/255 floor
+        let (dr, dg, db) = clamp_ambient_rgb_luminance([8.0, 10.0, 14.0]);
+        assert!(dr >= 85.0 / 255.0 - 0.01 && dg >= 85.0 / 255.0 - 0.01 && db >= 85.0 / 255.0 - 0.01);
+
+        // Pure white/neon cover gets capped so resulting Rec.709 luma <= 188/255
+        let (wr, wg, wb) = clamp_ambient_rgb_luminance([255.0, 255.0, 255.0]);
+        let luma = (0.2126 * wr + 0.7152 * wg + 0.0722 * wb) * 255.0;
+        assert!(luma <= 188.5, "bright cover luma too high: {luma}");
+
+        // Vibrant cyan stays cyan without getting muddy
+        let (cr, cg, cb) = clamp_ambient_rgb_luminance([56.0, 189.0, 248.0]);
+        assert!(cb > cr && cg > cr);
     }
 }

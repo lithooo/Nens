@@ -147,6 +147,7 @@ pub const MENU_OPEN_PRAYER: u32 = 1003;
 pub const MENU_FIND_PHONE: u32 = 1007;
 pub const MENU_STARTUP: u32 = 1020;
 pub const MENU_SETTINGS: u32 = 1030;
+pub const MENU_EXPORT_DIAGNOSTICS: u32 = 1031;
 pub const MENU_EXIT: u32 = 1099;
 pub const MENU_DISPLAY_BASE: u32 = 1200;
 
@@ -265,6 +266,7 @@ pub enum TrayAction {
     ToggleStartup,
     SelectDisplay(usize),
     OpenSettings,
+    ExportDiagnostics,
     Exit,
 }
 
@@ -352,6 +354,7 @@ pub fn show_tray_menu(
             cfg.launch_at_startup,
         );
         add_str(hmenu, MENU_SETTINGS, "Settings...", false);
+        add_str(hmenu, MENU_EXPORT_DIAGNOSTICS, "Export Diagnostics ZIP", false);
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         add_str(hmenu, MENU_EXIT, "Exit Nens", false);
 
@@ -386,6 +389,7 @@ pub fn show_tray_menu(
             MENU_FIND_PHONE => Some(TrayAction::FindMyPhone),
             MENU_STARTUP => Some(TrayAction::ToggleStartup),
             MENU_SETTINGS => Some(TrayAction::OpenSettings),
+            MENU_EXPORT_DIAGNOSTICS => Some(TrayAction::ExportDiagnostics),
             MENU_EXIT => Some(TrayAction::Exit),
             x if x >= MENU_DISPLAY_BASE && x < MENU_DISPLAY_BASE + 32 => {
                 Some(TrayAction::SelectDisplay((x - MENU_DISPLAY_BASE) as usize))

@@ -1,6 +1,6 @@
 [package]
 name = "my_notch"
-version = "0.80.0"
+version = "0.81.0"
 edition = "2021"
 
 [dependencies]
@@ -36,7 +36,9 @@ features = [
     "UI_Notifications_Management",
     "UI_ViewManagement",
     "Win32_Devices_Bluetooth",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
+    "Win32_Devices_Properties",
     "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

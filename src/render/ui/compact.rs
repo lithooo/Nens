@@ -25,8 +25,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::app::{
     action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
-    LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
-    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    LightboxTarget, LiveActivity, MascotContextOverride, NotchLifecycle, PhoneContinuityBanner,
+    PillContentKey, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
     AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
@@ -795,6 +795,39 @@ pub(super) unsafe fn draw_mascot_eyes(
         return;
     }
 
+    let ctx_ov = if ctx_on {
+        app.mascot_context_override
+    } else {
+        MascotContextOverride::None
+    };
+    let (eff_expr, eff_tint, eff_squint) = match ctx_ov {
+        MascotContextOverride::DragTrack => (
+            MascotExpression::SurprisedWide,
+            [110, 220, 255],
+            0.0,
+        ),
+        MascotContextOverride::LowBatteryAlert => (
+            MascotExpression::SoftBlink,
+            [251, 191, 36],
+            0.0,
+        ),
+        MascotContextOverride::PomodoroFocused => (
+            MascotExpression::SoftBlink,
+            app.config.mascot_eye_tint,
+            0.0,
+        ),
+        MascotContextOverride::LateNightSleepy => (
+            MascotExpression::SleepyDoze,
+            app.config.mascot_eye_tint,
+            0.0,
+        ),
+        MascotContextOverride::None => (
+            app.mascot_eyes.active_expr,
+            app.config.mascot_eye_tint,
+            app.mascot_eyes.happy_squint_t.value,
+        ),
+    };
+
     draw_mascot_eyes_expr(
         &gpu.d2d_factory,
         gpu.round_stroke.as_ref(),
@@ -803,18 +836,46 @@ pub(super) unsafe fn draw_mascot_eyes(
         ex_cy,
         fade,
         eye_scale,
-        app.config.mascot_eye_tint,
-        app.mascot_eyes.active_expr,
+        eff_tint,
+        eff_expr,
         app.mascot_eyes.expr_phase,
         app.mascot_eyes.gaze_x.value,
         app.mascot_eyes.gaze_y.value,
         app.mascot_eyes.blink_t,
         app.mascot_eyes.sleep_t.value,
-        app.mascot_eyes.wink_t,
+        if ctx_ov == MascotContextOverride::None { app.mascot_eyes.wink_t } else { 0.0 },
         app.mascot_eyes.wink_right,
-        app.mascot_eyes.happy_squint_t.value,
+        eff_squint,
         app.mascot_eyes.wake_perk_t.value,
     );
+
+    // Subtle brow cues for Focused Pomodoro (determined inward slant) or Low Battery (<15% worried slant)
+    if matches!(ctx_ov, MascotContextOverride::PomodoroFocused | MascotContextOverride::LowBatteryAlert) {
+        let spacing = 14.0 * eye_scale;
+        let eye_w = 7.4 * eye_scale;
+        let is_bat = ctx_ov == MascotContextOverride::LowBatteryAlert;
+        let brow_col = if is_bat {
+            rgba(251, 191, 36, 0.90 * fade)
+        } else {
+            rgba(56, 189, 248, 0.85 * fade)
+        };
+        if let Ok(br) = dc.CreateSolidColorBrush(&brow_col, None) {
+            for side in [-1.0_f32, 1.0_f32] {
+                let ex = ex_cx + side * (spacing * 0.5);
+                let inner_y = ex_cy - (if is_bat { 7.8 } else { 6.1 }) * eye_scale;
+                let outer_y = ex_cy - (if is_bat { 5.8 } else { 8.0 }) * eye_scale;
+                let inner_x = ex - side * (eye_w * 0.45);
+                let outer_x = ex + side * (eye_w * 0.55);
+                dc.DrawLine(
+                    Vector2::new(inner_x, inner_y),
+                    Vector2::new(outer_x, outer_y),
+                    &br,
+                    (1.7 * eye_scale).max(1.2),
+                    gpu.round_stroke.as_ref(),
+                );
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1656,6 +1717,12 @@ pub(super) unsafe fn draw_compact_hud(
                         format!("{friendly_name} · USB Connected")
                     } else {
                         format!("{friendly_name} · Unplugged")
+                    }
+                } else if ev.kind == DeviceKind::Bluetooth && ev.connected {
+                    if let Some(pct) = ev.battery_pct {
+                        format!("{friendly_name} · Connected · {pct}%")
+                    } else {
+                        format!("{friendly_name} · Connected")
                     }
                 } else {
                     let verb = if ev.connected { "Connected" } else { "Disconnected" };

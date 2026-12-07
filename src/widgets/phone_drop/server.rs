@@ -309,12 +309,7 @@ pub(super) struct ResponseEncCtx {
 }
 
 fn is_strict_encryption_exempt(method: &str, path_only: &str) -> bool {
-    (method == "POST" && (path_only == "/pair" || path_only == "/upload"))
-        || (method == "GET"
-            && (path_only == "/remote/file"
-                || path_only == "/remote/screen"
-                || path_only == "/api/screen/stream"
-                || path_only == "/remote/audio/stream"))
+    method == "POST" && path_only == "/pair"
 }
 
 pub(super) fn read_request_body_maybe_enc(
@@ -442,6 +437,10 @@ pub(super) fn handle_daemon_tcp_client(
             Ok(g) => g.clone(),
             Err(_) => return,
         };
+        let req_stream_enc = header_requests_chunked_stream_enc(&hdr_str);
+        if req_stream_enc {
+            set_peer_stream_enc_supported(true);
+        }
         let req_enc = parse_enc_headers_v2_from_block(&hdr_str);
         if req_enc.is_none() && header_declares_enc_v2(&hdr_str) {
             let _ = write_json_response(
@@ -469,8 +468,10 @@ pub(super) fn handle_daemon_tcp_client(
                     return;
                 }
                 req_aad = Some(build_aes_gcm_v2_aad(method, path_only, ts_secs));
+                set_peer_aes_gcm_v2_supported(true);
+            } else {
+                set_peer_aes_gcm_supported(true);
             }
-            set_peer_aes_gcm_supported(true);
         }
         let enc_key = derive_aes256_key_from_token(&rt_snap.pair_token);
         let resp_enc_ctx = req_enc.as_ref().map(|parsed| ResponseEncCtx {
@@ -481,8 +482,15 @@ pub(super) fn handle_daemon_tcp_client(
         });
         let resp_enc: Option<&ResponseEncCtx> = resp_enc_ctx.as_ref();
 
+        let is_streaming_route = (method == "POST" && path_only == "/upload")
+            || (method == "GET"
+                && (path_only == "/remote/file"
+                    || path_only == "/remote/screen"
+                    || path_only == "/api/screen/stream"
+                    || path_only == "/remote/audio/stream"));
+        let has_req_encryption = req_enc.is_some() || (is_streaming_route && req_stream_enc);
         if rt_snap.strict_lan_encryption
-            && req_enc.is_none()
+            && !has_req_encryption
             && !is_strict_encryption_exempt(method, path_only)
         {
             let _ = write_json_response(
@@ -492,6 +500,11 @@ pub(super) fn handle_daemon_tcp_client(
             );
             return;
         }
+        let stream_enc_key = if req_stream_enc || rt_snap.strict_lan_encryption {
+            Some(enc_key)
+        } else {
+            None
+        };
 
         if method == "POST" && path_only == "/remote/input" {
             if !constant_time_eq(&auth_bearer, &rt_snap.pair_token) {
@@ -605,6 +618,7 @@ pub(super) fn handle_daemon_tcp_client(
             "tunnel_url": current_cloudflare_tunnel_url(),
             "enc_supported": true,
             "enc_v2_supported": true,
+            "stream_enc_supported": true,
         })
         .to_string();
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
@@ -628,6 +642,7 @@ pub(super) fn handle_daemon_tcp_client(
             "tunnel_url": current_cloudflare_tunnel_url(),
             "enc_supported": true,
             "enc_v2_supported": true,
+            "stream_enc_supported": true,
         })
         .to_string();
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
@@ -717,7 +732,9 @@ pub(super) fn handle_daemon_tcp_client(
             },
         );
 
-        let stream_res = if !is_chunked && req_enc.is_some() && content_len <= 64 * 1024 * 1024 {
+        let stream_res = if req_stream_enc {
+            stream_chunked_aes_gcm_body_to_file(&mut stream, &dst_path, &enc_key, &progress, hwnd_raw)
+        } else if !is_chunked && req_enc.is_some() && content_len <= 64 * 1024 * 1024 {
             match read_request_body_maybe_enc(
                 &mut stream,
                 content_len,
@@ -1049,7 +1066,7 @@ pub(super) fn handle_daemon_tcp_client(
         }
         match resolve_sandboxed_pc_path(&root_name, &rel_path) {
             Ok(target_path) => {
-                stream_file_download(&mut stream, &target_path);
+                stream_file_download(&mut stream, &target_path, stream_enc_key.as_ref());
             }
             Err(e) => {
                 let err = serde_json::json!({"ok": false, "error": e}).to_string();
@@ -1140,6 +1157,7 @@ pub(super) fn handle_daemon_tcp_client(
             fps,
             quality,
             max_w,
+            stream_enc_key,
         );
         return;
     }
@@ -1481,7 +1499,11 @@ pub(super) fn handle_daemon_tcp_client(
     }
 
     if method == "GET" && path_only == "/remote/audio/stream" {
-        stream_loopback_pcm_24khz(&mut stream, Arc::clone(&stop));
+        let codec = query_param(query, "codec")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let use_adpcm_48k = codec == "adpcm48" || codec == "adpcm" || codec == "opus";
+        stream_loopback_audio(&mut stream, Arc::clone(&stop), stream_enc_key, use_adpcm_48k);
         return;
     }
 

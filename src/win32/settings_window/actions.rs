@@ -1,0 +1,1288 @@
+use super::*;
+
+pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
+    let mut rec_target = RecordTarget::None;
+    if let Ok(g) = get_bridge().lock() {
+        rec_target = g.recording;
+    }
+
+    if rec_target != RecordTarget::None {
+        if vk == 0x1B {
+            if let Ok(mut g) = get_bridge().lock() {
+                g.recording = RecordTarget::None;
+                g.status_msg = "Shortcut recording cancelled".into();
+            }
+            return;
+        }
+        if matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C) {
+            return;
+        }
+        let mut mods = 0u32;
+        unsafe {
+            if (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 { mods |= 0x0002; }
+            if (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 { mods |= 0x0001; }
+            if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 { mods |= 0x0004; }
+            if ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16) | (GetAsyncKeyState(VK_RWIN.0 as i32) as u16)) & 0x8000 != 0 {
+                mods |= 0x0008;
+            }
+        }
+        if mods == 0 {
+            if let Ok(mut g) = get_bridge().lock() {
+                g.status_msg = "Hold at least one modifier (Ctrl / Alt / Shift / Win)".into();
+            }
+            return;
+        }
+        let spec = HotkeySpec { modifiers: mods, vk };
+        if let Ok(mut g) = get_bridge().lock() {
+            match rec_target {
+                RecordTarget::AiHotkey => g.config.ai_hotkey = spec,
+                RecordTarget::SnipHotkey => g.config.snip_hotkey = spec,
+                RecordTarget::OcrHotkey => g.config.ocr_hotkey = spec,
+                RecordTarget::QuickAiHotkey => g.config.ai_quick_action_hotkey = spec,
+                RecordTarget::RecorderHotkey => g.config.recorder_hotkey = spec,
+                RecordTarget::DictationHotkey => g.config.dictation_hotkey = spec,
+                RecordTarget::TranslateHotkey => g.config.translate_hotkey = spec,
+                RecordTarget::None => {}
+            }
+            g.recording = RecordTarget::None;
+            g.status_msg = format!("Captured shortcut: {} (click Save & Apply)", spec.display_string());
+        }
+        return;
+    }
+
+    let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+    if ctrl_down && vk == b'V' as u32 {
+        if let Some(txt) = clipboard::read_text(hwnd) {
+            if let Ok(mut g) = get_bridge().lock() {
+                match g.focused {
+                    EditField::ApiKey => g.api_key = txt.trim().to_string(),
+                    EditField::Lat => g.lat_buf = txt.trim().to_string(),
+                    EditField::Lng => g.lng_buf = txt.trim().to_string(),
+                    EditField::CustomModel => {
+                        g.custom_model_buf = txt.trim().trim_start_matches("models/").to_string();
+                    }
+                    EditField::PersonaInstruction => {
+                        let clean = txt.trim().chars().take(600).collect::<String>();
+                        g.persona_inst_buf.push_str(&clean);
+                    }
+                    EditField::ShelfCleanCustom => {
+                        g.shelf_clean_buf = txt.trim().chars().take(12).collect();
+                    }
+                    EditField::SearchSettings => {
+                        let clean = txt.trim().chars().take(48).collect::<String>();
+                        g.search_query.push_str(&clean);
+                    }
+                    EditField::None => {}
+                }
+            }
+        }
+        return;
+    }
+
+    if vk == 0x08 {
+        if let Ok(mut g) = get_bridge().lock() {
+            match g.focused {
+                EditField::SearchSettings => { g.search_query.pop(); }
+                EditField::ApiKey => { g.api_key.pop(); }
+                EditField::Lat => { g.lat_buf.pop(); }
+                EditField::Lng => { g.lng_buf.pop(); }
+                EditField::CustomModel => { g.custom_model_buf.pop(); }
+                EditField::PersonaInstruction => { g.persona_inst_buf.pop(); }
+                EditField::ShelfCleanCustom => { g.shelf_clean_buf.pop(); }
+                EditField::None => {}
+            }
+        }
+    } else if vk == 0x0D {
+        let jump_sec = get_bridge().lock().ok().and_then(|mut g| {
+            if g.focused == EditField::SearchSettings && !g.search_query.trim().is_empty() {
+                let sec = search_settings_matches(&g.search_query).first().map(|m| m.2);
+                if sec.is_some() {
+                    g.search_query.clear();
+                    g.focused = EditField::None;
+                }
+                sec
+            } else {
+                None
+            }
+        });
+        if let Some(sec) = jump_sec {
+            handle_action(hwnd, SettingsAction::SelectSection(sec));
+        } else {
+            save_and_apply(hwnd);
+        }
+    } else if vk == 0x1B {
+        let cleared_search = get_bridge()
+            .lock()
+            .ok()
+            .map(|mut g| {
+                if g.focused == EditField::SearchSettings || !g.search_query.is_empty() {
+                    g.search_query.clear();
+                    g.focused = EditField::None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !cleared_search {
+            unsafe { let _ = DestroyWindow(hwnd); }
+        }
+    }
+}
+
+pub(super) fn handle_char_input(code: u32) {
+    let Some(ch) = char::from_u32(code) else { return };
+    if ch.is_control() {
+        return;
+    }
+    if let Ok(mut g) = get_bridge().lock() {
+        if g.recording != RecordTarget::None {
+            return;
+        }
+        match g.focused {
+            EditField::ApiKey => {
+                if g.api_key.len() < 256 {
+                    g.api_key.push(ch);
+                }
+            }
+            EditField::Lat => {
+                if g.lat_buf.len() < 16 && (ch.is_ascii_digit() || ch == '.' || ch == '-') {
+                    g.lat_buf.push(ch);
+                }
+            }
+            EditField::Lng => {
+                if g.lng_buf.len() < 16 && (ch.is_ascii_digit() || ch == '.' || ch == '-') {
+                    g.lng_buf.push(ch);
+                }
+            }
+            EditField::CustomModel => {
+                if g.custom_model_buf.len() < 96 && !ch.is_whitespace() {
+                    g.custom_model_buf.push(ch);
+                }
+            }
+            EditField::PersonaInstruction => {
+                if g.persona_inst_buf.chars().count() < 600 {
+                    g.persona_inst_buf.push(ch);
+                }
+            }
+            EditField::ShelfCleanCustom => {
+                if g.shelf_clean_buf.len() < 12 && (ch.is_ascii_digit() || matches!(ch, 'm' | 'M' | 'h' | 'H')) {
+                    g.shelf_clean_buf.push(ch);
+                }
+            }
+            EditField::SearchSettings => {
+                if g.search_query.chars().count() < 48 {
+                    g.search_query.push(ch);
+                }
+            }
+            EditField::None => {}
+        }
+    }
+}
+
+pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
+    let mut should_save_immediate = false;
+    {
+        let Ok(mut g) = get_bridge().lock() else { return };
+        if !matches!(act, SettingsAction::FocusField(_)) {
+            g.focused = EditField::None;
+        }
+        if !matches!(act, SettingsAction::StartRecordHotkey(_)) {
+            g.recording = RecordTarget::None;
+        }
+        match act {
+            SettingsAction::SelectSection(s) => {
+                g.section = s;
+                g.scroll_y = 0.0;
+                if s == SettingsSection::Diagnostics {
+                    g.log_tail_lines = read_log_tail(10);
+                }
+                drop(g);
+                sync_preview_timer(hwnd, s);
+                return;
+            }
+            SettingsAction::SetLanguage(lang) => {
+                g.config.language = lang;
+                g.status_msg = match lang {
+                    AppLanguage::En => "Language set to English".into(),
+                    AppLanguage::Ar => "تم تعيين اللغة إلى العربية".into(),
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleStartup => {
+                let target = !g.config.launch_at_startup;
+                match config::set_startup_enabled(target) {
+                    Ok(()) => {
+                        g.config.launch_at_startup = target;
+                        should_save_immediate = true;
+                    }
+                    Err(e) => g.status_msg = format!("Startup error: {e}"),
+                }
+            }
+            SettingsAction::SelectDisplay(idx) => {
+                g.config.monitor_index = idx;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleFollowMonitor => {
+                g.config.follow_active_monitor = !g.config.follow_active_monitor;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleMonitorDroplet => {
+                g.config.monitor_droplet_transition = !g.config.monitor_droplet_transition;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetExpandedSizePreset(p) => {
+                g.config.expanded_size_preset = p;
+                g.config.expanded_width_override = 0.0;
+                g.config.expanded_height_override = 0.0;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetScalePreset(opt) => {
+                match opt {
+                    None => g.config.scale_auto = true,
+                    Some(val) => {
+                        g.config.scale_auto = false;
+                        g.config.notch_scale = val;
+                    }
+                }
+                should_save_immediate = true;
+            }
+            SettingsAction::AdjustHoverOpenDelay(delta) => {
+                let next = (g.config.hover_open_delay_ms as i32 + delta).clamp(0, 800) as u32;
+                g.config.hover_open_delay_ms = next;
+                should_save_immediate = true;
+            }
+            SettingsAction::AdjustHiddenTriggerWidth(delta) => {
+                g.config.hidden_trigger_width_px = (g.config.hidden_trigger_width_px + delta).clamp(36.0, 180.0);
+                should_save_immediate = true;
+            }
+            SettingsAction::AdjustHiddenTriggerHeight(delta) => {
+                g.config.hidden_trigger_height_px = (g.config.hidden_trigger_height_px + delta).clamp(3.0, 10.0);
+                should_save_immediate = true;
+            }
+            SettingsAction::AdjustCollapseDelay(delta) => {
+                g.config.collapse_delay_secs = (g.config.collapse_delay_secs + delta).clamp(0.5, 20.0);
+                should_save_immediate = true;
+            }
+            SettingsAction::AdjustHideDelay(delta) => {
+                g.config.hide_delay_secs = (g.config.hide_delay_secs + delta).clamp(0.5, 30.0);
+                should_save_immediate = true;
+            }
+            SettingsAction::AdjustOutsideClickHideDelay(delta) => {
+                g.config.outside_click_hide_delay_secs =
+                    (g.config.outside_click_hide_delay_secs + delta).clamp(0.5, 20.0);
+                should_save_immediate = true;
+            }
+            SettingsAction::SetMotionPreset(mp) => {
+                g.config.motion_preset = mp;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleTopEdgeHint => {
+                g.config.top_edge_hint = !g.config.top_edge_hint;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleHideFullscreen => {
+                g.config.hide_in_fullscreen = !g.config.hide_in_fullscreen;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleRememberLastTab => {
+                g.config.remember_last_tab = !g.config.remember_last_tab;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleTrackChangeToast => {
+                g.config.track_change_toast_enabled = !g.config.track_change_toast_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::AdjustTrackChangeSecs(delta) => {
+                g.config.track_change_toast_secs = (g.config.track_change_toast_secs + delta).clamp(1.5, 8.0);
+                should_save_immediate = true;
+            }
+            SettingsAction::SetTtsVoicePref(vp) => {
+                g.config.tts_voice_pref = vp;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleDailyGlance => {
+                g.config.daily_glance_enabled = !g.config.daily_glance_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::PreviewDailyGlance => {
+                let notch = HWND(g.notch_hwnd as _);
+                g.status_msg = "Triggered Daily Glance welcome pill!".into();
+                if !notch.is_invalid() {
+                    unsafe {
+                        let _ = PostMessageW(Some(notch), WM_APP_PREVIEW_DAILY_GLANCE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                return;
+            }
+            SettingsAction::CycleRecTarget => {
+                let i = CfgRecTarget::ALL.iter().position(|x| *x == g.config.recorder.target).unwrap_or(0);
+                g.config.recorder.target = CfgRecTarget::ALL[(i + 1) % CfgRecTarget::ALL.len()];
+                should_save_immediate = true;
+            }
+            SettingsAction::CycleRecResolution => {
+                let i = RecResolution::ALL.iter().position(|x| *x == g.config.recorder.resolution).unwrap_or(0);
+                g.config.recorder.resolution = RecResolution::ALL[(i + 1) % RecResolution::ALL.len()];
+                should_save_immediate = true;
+            }
+            SettingsAction::CycleRecFps => {
+                let i = RecFps::ALL.iter().position(|x| *x == g.config.recorder.fps).unwrap_or(0);
+                g.config.recorder.fps = RecFps::ALL[(i + 1) % RecFps::ALL.len()];
+                should_save_immediate = true;
+            }
+            SettingsAction::CycleRecFormat => {
+                let i = RecFormat::ALL.iter().position(|x| *x == g.config.recorder.format).unwrap_or(0);
+                g.config.recorder.format = RecFormat::ALL[(i + 1) % RecFormat::ALL.len()];
+                should_save_immediate = true;
+            }
+            SettingsAction::CycleRecQuality => {
+                let i = RecQuality::ALL.iter().position(|x| *x == g.config.recorder.quality).unwrap_or(0);
+                g.config.recorder.quality = RecQuality::ALL[(i + 1) % RecQuality::ALL.len()];
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleRecCursor => {
+                g.config.recorder.show_cursor = !g.config.recorder.show_cursor;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleRecSysAudio => {
+                g.config.recorder.record_system_audio = !g.config.recorder.record_system_audio;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleRecMicAudio => {
+                g.config.recorder.record_mic_audio = !g.config.recorder.record_mic_audio;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleRecExcludeNotch => {
+                g.config.recorder.exclude_notch = !g.config.recorder.exclude_notch;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleRecCountdown => {
+                g.config.recorder.countdown_enabled = !g.config.recorder.countdown_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleRecAutoShelf => {
+                g.config.recorder.auto_add_shelf = !g.config.recorder.auto_add_shelf;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetSliderRatio(kind, ratio) => {
+                let r = ratio.clamp(0.0, 1.0);
+                match kind {
+                    SliderKind::SpecularRim => {
+                        g.config.specular_rim_intensity = r * 2.0;
+                    }
+                    SliderKind::AmbientGlow => {
+                        g.config.ambient_glow_strength = r * 1.50;
+                    }
+                    SliderKind::CornerRoundness => {
+                        g.config.corner_roundness = 0.65 + r * (1.35 - 0.65);
+                    }
+                    SliderKind::WidthScale => {
+                        g.config.notch_width_scale = 0.85 + r * (1.25 - 0.85);
+                    }
+                    SliderKind::FontScale => {
+                        g.config.font_scale = 0.85 + r * (1.25 - 0.85);
+                    }
+                    SliderKind::ExpandedWidthOverride => {
+                        g.config.expanded_width_override = if r < 0.03 {
+                            0.0
+                        } else {
+                            (440.0 + r * (880.0 - 440.0)).round()
+                        };
+                    }
+                    SliderKind::ExpandedHeightOverride => {
+                        g.config.expanded_height_override = if r < 0.03 {
+                            0.0
+                        } else {
+                            (220.0 + r * (460.0 - 220.0)).round()
+                        };
+                    }
+                    SliderKind::TopOffsetPx => {
+                        g.config.top_offset_px = (r * 24.0).round();
+                    }
+                    SliderKind::TopEdgeHintOpacity => {
+                        g.config.top_edge_hint_opacity = 0.05 + r * 0.95;
+                    }
+                    SliderKind::MascotEyeSize => {
+                        g.config.mascot_eye_size = 0.60 + r * (1.60 - 0.60);
+                    }
+                    SliderKind::SpringSpeedScale => {
+                        g.config.spring_speed_scale = 0.50 + r * (2.00 - 0.50);
+                    }
+                    SliderKind::MagneticPullStrength => {
+                        g.config.magnetic_edge_pull_strength = r * 2.50;
+                    }
+                    SliderKind::SnapBreakDistance => {
+                        g.config.snap_break_distance_px = (10.0 + r * (100.0 - 10.0)).round();
+                    }
+                    SliderKind::DropletRippleIntensity => {
+                        g.config.droplet_ripple_intensity = r * 2.00;
+                    }
+                    SliderKind::VisualizerSensitivity => {
+                        g.config.visualizer_sensitivity = 0.30 + r * (2.50 - 0.30);
+                    }
+                    SliderKind::LyricsFontScale => {
+                        g.config.lyrics_font_scale = 0.75 + r * (1.50 - 0.75);
+                    }
+                    SliderKind::FloatLyricsMaxW => {
+                        g.config.float_lyrics_max_width = (320.0 + r * (720.0 - 320.0)).round();
+                    }
+                    SliderKind::AlbumLiquidBgIntensity => {
+                        g.config.album_liquid_bg_intensity = r * 1.50;
+                    }
+                    SliderKind::MediaBgCustomR => {
+                        g.config.media_bg_custom_rgb[0] = (r * 255.0).round() as u8;
+                        g.config.media_bg_mode = MediaBgMode::CustomColor;
+                    }
+                    SliderKind::MediaBgCustomG => {
+                        g.config.media_bg_custom_rgb[1] = (r * 255.0).round() as u8;
+                        g.config.media_bg_mode = MediaBgMode::CustomColor;
+                    }
+                    SliderKind::MediaBgCustomB => {
+                        g.config.media_bg_custom_rgb[2] = (r * 255.0).round() as u8;
+                        g.config.media_bg_mode = MediaBgMode::CustomColor;
+                    }
+                    SliderKind::UiMicroSoundsVolume => {
+                        g.config.ui_micro_sounds_volume = r;
+                    }
+                }
+                should_save_immediate = g.active_slider.is_none();
+            }
+            SettingsAction::SetAccentAuto => {
+                g.config.accent_override = AccentColorMode::AutoAlbumArt;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetAccentCustom(rgb) => {
+                g.config.accent_override = AccentColorMode::Custom(rgb);
+                should_save_immediate = true;
+            }
+            SettingsAction::SetMediaBgMode(mode) => {
+                g.config.media_bg_mode = mode;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetMediaBgCustomRgb(rgb) => {
+                g.config.media_bg_custom_rgb = rgb;
+                g.config.media_bg_mode = MediaBgMode::CustomColor;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleMascotPeek => {
+                g.config.mascot_peek_enabled = !g.config.mascot_peek_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleMascotSingleExprPerPeek => {
+                g.config.mascot_single_expr_per_peek = !g.config.mascot_single_expr_per_peek;
+                should_save_immediate = true;
+            }
+            SettingsAction::AdjustPeekInterval(delta) => {
+                g.config.mascot_peek_interval_secs =
+                    (g.config.mascot_peek_interval_secs + delta).clamp(5.0, 300.0);
+                should_save_immediate = true;
+            }
+            SettingsAction::AdjustPeekDuration(delta) => {
+                g.config.mascot_peek_duration_secs =
+                    (g.config.mascot_peek_duration_secs + delta).clamp(1.0, 15.0);
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleMascotExpression(idx) => {
+                if idx < 12 {
+                    let next_val = !g.config.mascot_expr_enabled[idx];
+                    if !next_val && g.config.mascot_expr_enabled.iter().filter(|&&v| v).count() <= 1 {
+                        g.status_msg = "Keep at least 1 mascot expression enabled".into();
+                        return;
+                    }
+                    g.config.mascot_expr_enabled[idx] = next_val;
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::SetFloatingLyricsStyle(st) => {
+                g.config.floating_lyrics_style = st;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleMascotCursorTracking => {
+                g.config.mascot_cursor_tracking = !g.config.mascot_cursor_tracking;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetMascotEyeTint(rgb) => {
+                g.config.mascot_eye_tint = rgb;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleVisualizerEnabled => {
+                g.config.visualizer_enabled = !g.config.visualizer_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetFocusPreset(fp) => {
+                g.config.focus_sound_preset = fp;
+                g.config.focus_custom_audio_enabled = false;
+                should_save_immediate = true;
+            }
+            SettingsAction::PickFocusAudioFile => {
+                drop(g);
+                if let Some(path) = crate::win32::hooks::pick_audio_file(hwnd) {
+                    if let Ok(mut g2) = get_bridge().lock() {
+                        g2.config.focus_custom_audio_path = path.to_string_lossy().into_owned();
+                        g2.config.focus_custom_audio_enabled = true;
+                        g2.status_msg = "Selected custom focus audio file".into();
+                    }
+                    save_and_apply(hwnd);
+                }
+                return;
+            }
+            SettingsAction::ToggleFocusCustomAudio => {
+                if !g.config.focus_custom_audio_path.trim().is_empty() {
+                    g.config.focus_custom_audio_enabled = !g.config.focus_custom_audio_enabled;
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::ClearFocusAudioFile => {
+                g.config.focus_custom_audio_path.clear();
+                g.config.focus_custom_audio_enabled = false;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleLyricsDefault => {
+                g.config.lyrics_mode = !g.config.lyrics_mode;
+                should_save_immediate = true;
+            }
+            SettingsAction::FocusField(f) => {
+                g.focused = f;
+                return;
+            }
+            SettingsAction::ToggleShowKey => {
+                g.show_key = !g.show_key;
+                return;
+            }
+            SettingsAction::PasteApiKey => {
+                if let Some(txt) = clipboard::read_text(hwnd) {
+                    g.api_key = txt.trim().to_string();
+                    g.status_msg = "Pasted key from clipboard — click Save & Apply".into();
+                } else {
+                    g.status_msg = "Clipboard has no text".into();
+                }
+                return;
+            }
+            SettingsAction::ClearApiKey => {
+                g.api_key.clear();
+                should_save_immediate = true;
+            }
+            SettingsAction::SetModelName(name) => {
+                crate::widgets::gemini::invalidate_model_cooldown(&name);
+                g.custom_model_buf = name.clone();
+                g.config.ai_model = name;
+                should_save_immediate = true;
+            }
+            SettingsAction::ApplyCustomModel => {
+                let cleaned = g.custom_model_buf.trim().trim_start_matches("models/").to_string();
+                if !cleaned.is_empty() {
+                    crate::widgets::gemini::invalidate_model_cooldown(&cleaned);
+                    g.custom_model_buf = cleaned.clone();
+                    g.config.ai_model = cleaned;
+                    if !g.config.cached_ai_models.iter().any(|m| m == &g.config.ai_model) {
+                        let m_ins = g.config.ai_model.clone();
+                        g.config.cached_ai_models.insert(0, m_ins);
+                    }
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::SelectPersona(pid) => {
+                // Save current persona instruction edits before switching
+                let cur_id = g.config.ai_active_persona.clone();
+                let cur_inst = g.persona_inst_buf.clone();
+                if let Some(cur) = g.config.ai_personas.iter_mut().find(|p| p.id == cur_id) {
+                    cur.instruction = cur_inst;
+                }
+                g.config.ai_active_persona = pid.clone();
+                g.persona_inst_buf = g
+                    .config
+                    .ai_personas
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.instruction.clone())
+                    .unwrap_or_default();
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleWebSearchSetting => {
+                g.config.ai_web_search = !g.config.ai_web_search;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleAutoFallbackSetting => {
+                g.config.ai_auto_fallback = !g.config.ai_auto_fallback;
+                should_save_immediate = true;
+            }
+            SettingsAction::RefreshModels => {
+                g.models_busy = true;
+                g.status_msg = "Querying live Gemini models...".into();
+                let notch_raw = g.notch_hwnd;
+                drop(g);
+                save_and_apply(hwnd);
+                let notch = HWND(notch_raw as _);
+                if !notch.is_invalid() {
+                    unsafe {
+                        let _ = PostMessageW(Some(notch), WM_APP_REFRESH_MODELS, WPARAM(0), LPARAM(0));
+                    }
+                }
+                return;
+            }
+            SettingsAction::StartRecordHotkey(t) => {
+                g.recording = t;
+                g.status_msg = "Press your desired key combo now (Esc to cancel)".into();
+                return;
+            }
+            SettingsAction::CycleQuickAiMode => {
+                let idx = AiQuickActionMode::ALL
+                    .iter()
+                    .position(|m| *m == g.config.ai_quick_action_mode)
+                    .unwrap_or(0);
+                g.config.ai_quick_action_mode =
+                    AiQuickActionMode::ALL[(idx + 1) % AiQuickActionMode::ALL.len()];
+                should_save_immediate = true;
+            }
+            SettingsAction::ResetHotkeys => {
+                g.config.ai_hotkey = HotkeySpec::default();
+                g.config.snip_hotkey = AppConfig::default().snip_hotkey;
+                g.config.ocr_hotkey = config::default_ocr_hotkey();
+                g.config.ai_quick_action_hotkey = config::default_quick_ai_hotkey();
+                g.config.recorder_hotkey = config::default_recorder_hotkey();
+                g.config.dictation_hotkey = config::default_dictation_hotkey();
+                g.config.translate_hotkey = config::default_translate_hotkey();
+                should_save_immediate = true;
+            }
+            SettingsAction::SelectCityPreset(idx) => {
+                if let Some(p) = EGYPT_CITY_PRESETS.get(idx) {
+                    g.config.prayer.city = p.name.to_string();
+                    g.config.prayer.latitude = p.latitude;
+                    g.config.prayer.longitude = p.longitude;
+                    g.lat_buf = format!("{:.4}", p.latitude);
+                    g.lng_buf = format!("{:.4}", p.longitude);
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::TogglePrayerReminders => {
+                g.config.prayer.reminders_enabled = !g.config.prayer.reminders_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePrayerChime => {
+                g.config.prayer.chime_enabled = !g.config.prayer.chime_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePrayerIdlePill => {
+                g.config.show_prayer_in_idle_pill = !g.config.show_prayer_in_idle_pill;
+                g.config.prayer.show_countdown_in_pill = g.config.show_prayer_in_idle_pill;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleClipboardHistory => {
+                g.config.clipboard_history_enabled = !g.config.clipboard_history_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetShelfAutoCleanMins(mins) => {
+                g.config.shelf_auto_clean_mins = mins.min(10080);
+                if mins > 0 {
+                    g.shelf_clean_buf = format!("{mins}m");
+                }
+                g.status_msg = if mins == 0 {
+                    "Shelf Auto-Clean disabled".into()
+                } else {
+                    format!("Shelf Auto-Clean set to {mins}m (pinned items preserved)")
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::ApplyShelfCleanCustom => {
+                if let Some(mins) = parse_shelf_clean_duration(&g.shelf_clean_buf) {
+                    g.config.shelf_auto_clean_mins = mins;
+                    g.shelf_clean_buf = format!("{mins}m");
+                    g.status_msg = format!("Custom Shelf Auto-Clean set to {mins}m (pinned preserved)");
+                    should_save_immediate = true;
+                } else {
+                    g.status_msg = "Enter minutes or hours (e.g. 45m, 2h, 90)".into();
+                    return;
+                }
+            }
+            SettingsAction::ToggleHudVolume => {
+                g.config.hud.volume = !g.config.hud.volume;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleHudBattery => {
+                g.config.hud.battery = !g.config.hud.battery;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleHudBrightness => {
+                g.config.hud.brightness = !g.config.hud.brightness;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleHudKeyboard => {
+                g.config.hud.keyboard_layout = !g.config.hud.keyboard_layout;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleHudCaps => {
+                g.config.hud.caps_lock = !g.config.hud.caps_lock;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleHudDeviceConnections => {
+                g.config.hud.device_connections = !g.config.hud.device_connections;
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePrivacyIndicators => {
+                g.config.privacy_indicators_enabled = !g.config.privacy_indicators_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleSystemMonitor => {
+                g.config.show_system_monitor = !g.config.show_system_monitor;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleNetworkInMonitor => {
+                g.config.show_network_in_monitor = !g.config.show_network_in_monitor;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleTelemetryPill => {
+                g.config.show_telemetry_pill = !g.config.show_telemetry_pill;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleFocusDeepSyncDnd => {
+                g.config.focus_deep_sync_dnd = !g.config.focus_deep_sync_dnd;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleMascotEyes => {
+                g.config.mascot_eyes_enabled = !g.config.mascot_eyes_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleNotchNotifications => {
+                g.config.notifications_in_notch_enabled = !g.config.notifications_in_notch_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePhoneNotificationsInNotch => {
+                g.config.phone_drop.phone_notifications_in_notch = !g.config.phone_drop.phone_notifications_in_notch;
+                should_save_immediate = true;
+            }
+            SettingsAction::ClearMutedApps => {
+                g.config.muted_notification_apps.clear();
+                g.status_msg = "Cleared muted notification apps".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleDictationHoldMode => {
+                g.config.dictation_hold_mode = !g.config.dictation_hold_mode;
+                should_save_immediate = true;
+            }
+            SettingsAction::CycleOcrLanguage => {
+                let all = crate::config::OcrLanguageMode::ALL;
+                let idx = all.iter().position(|x| *x == g.config.ocr_language).unwrap_or(0);
+                g.config.ocr_language = all[(idx + 1) % all.len()];
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleOcrGeminiVision => {
+                g.config.ocr_use_gemini_vision = !g.config.ocr_use_gemini_vision;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleOcrVisionFallback => {
+                g.config.ocr_vision_fallback = !g.config.ocr_vision_fallback;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleProcessMonitor => {
+                g.config.process_monitor_enabled = !g.config.process_monitor_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleProcessMonitorChime => {
+                g.config.process_monitor_chime = !g.config.process_monitor_chime;
+                should_save_immediate = true;
+            }
+            SettingsAction::PhoneCopyPairJson => {
+                let (json, _) = build_pairing_qr_payload(&g.config.phone_drop);
+                let _ = clipboard::write_text(hwnd, &json);
+                g.status_msg = "Copied pairing JSON to clipboard".into();
+                return;
+            }
+            SettingsAction::PhoneRegenerateToken => {
+                g.config.phone_drop.pair_token = config::generate_pairing_token_256();
+                g.config.phone_drop.paired_device = None;
+                g.config.phone_drop.paired_devices.clear();
+                g.config.phone_drop.active_device_idx = 0;
+                crate::widgets::phone_drop::clear_replay_cache();
+                crate::widgets::phone_drop::set_peer_aes_gcm_supported(false);
+                g.status_msg = "Generated new 256-bit pairing token — scan QR once from phone".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::PhoneProbeNow => {
+                let nh = g.notch_hwnd;
+                if nh != 0 {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(nh as _)), WM_APP_PHONE_PROBE_REQ, WPARAM(0), LPARAM(0));
+                    }
+                    g.status_msg = "Probing phone over Wi-Fi / Tailscale...".into();
+                }
+                return;
+            }
+            SettingsAction::PhoneRingNow => {
+                let nh = g.notch_hwnd;
+                if nh != 0 {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(nh as _)), WM_APP_PHONE_RING_REQ, WPARAM(0), LPARAM(0));
+                    }
+                    g.status_msg = "Sending loud ring to paired phone (Find My Phone)...".into();
+                }
+                return;
+            }
+            SettingsAction::PhoneUnpair => {
+                g.config.phone_drop.pair_token = config::generate_pairing_token_256();
+                g.config.phone_drop.paired_device = None;
+                g.config.phone_drop.paired_devices.clear();
+                g.config.phone_drop.active_device_idx = 0;
+                crate::widgets::phone_drop::clear_replay_cache();
+                crate::widgets::phone_drop::set_peer_aes_gcm_supported(false);
+                set_phone_status_snapshot(PhoneConnectionRoute::Unpaired, None, None);
+                g.status_msg = "Unpaired & rotated 256-bit token — scan new QR to pair".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::PhoneSelectDevice(idx) => {
+                if g.config.phone_drop.select_active_device(idx) {
+                    let name = g
+                        .config
+                        .phone_drop
+                        .paired_device
+                        .as_ref()
+                        .map(|d| d.phone_name.clone())
+                        .unwrap_or_else(|| "Device".into());
+                    g.status_msg = format!("Switched active phone to {name}");
+                    save_and_apply(hwnd);
+                    let nh = g.notch_hwnd;
+                    if nh != 0 {
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(nh as _)), WM_APP_PHONE_PROBE_REQ, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    return;
+                }
+            }
+            SettingsAction::PhoneRemoveDevice(idx) => {
+                if let Some(removed) = g.config.phone_drop.remove_paired_device(idx) {
+                    if g.config.phone_drop.paired_device.is_none() {
+                        set_phone_status_snapshot(PhoneConnectionRoute::Unpaired, None, None);
+                    }
+                    g.status_msg = format!("Removed {}", removed.phone_name);
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::TogglePhoneAutoSyncClipboard => {
+                g.config.phone_drop.auto_sync_clipboard_to_phone = !g.config.phone_drop.auto_sync_clipboard_to_phone;
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePhoneBatteryAlerts => {
+                g.config.phone_drop.phone_battery_alerts = !g.config.phone_drop.phone_battery_alerts;
+                should_save_immediate = true;
+            }
+            SettingsAction::PhonePickReceiveDir => {
+                if let Some(dir) = crate::win32::hooks::pick_folder_dialog(hwnd) {
+                    g.config.phone_drop.receive_dir = dir.to_string_lossy().into_owned();
+                    g.status_msg = format!("Receive folder set: {}", g.config.phone_drop.receive_dir);
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::PhoneOpenReceiveDir => {
+                let dir = g.config.phone_drop.effective_receive_dir();
+                crate::widgets::shelf::shell_open(&dir);
+                return;
+            }
+            SettingsAction::PhoneResetReceiveDir => {
+                g.config.phone_drop.receive_dir.clear();
+                g.status_msg = "Reset receive folder to Downloads\\MyNotch\\Received".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::PhoneAddFirewallRule => {
+                let port = g.config.phone_drop.listen_port;
+                match launch_add_firewall_rule(port) {
+                    Ok(()) => g.status_msg = format!("Requested Firewall rule (Domain/Private/Public) for port {port}"),
+                    Err(e) => g.status_msg = e,
+                }
+                return;
+            }
+            SettingsAction::TogglePhoneCloudflareTunnel => {
+                g.config.phone_drop.cloudflare_tunnel_enabled = !g.config.phone_drop.cloudflare_tunnel_enabled;
+                g.status_msg = if g.config.phone_drop.cloudflare_tunnel_enabled {
+                    "Cloudflare Tunnel enabled (443 remote backup)".into()
+                } else {
+                    "Cloudflare Tunnel disabled".into()
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePhoneStrictLanEncryption => {
+                g.config.phone_drop.strict_lan_encryption = !g.config.phone_drop.strict_lan_encryption;
+                g.status_msg = if g.config.phone_drop.strict_lan_encryption {
+                    "Strict LAN Encryption ON (AES-256-GCM required)".into()
+                } else {
+                    "Strict LAN Encryption OFF (mixed v1/plain compatibility)".into()
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleVirtualCam => {
+                g.config.phone_drop.virtual_cam_enabled = !g.config.phone_drop.virtual_cam_enabled;
+                crate::widgets::virtual_cam::sync_virtual_cam_bridge(
+                    g.config.phone_drop.virtual_cam_enabled,
+                    g.config.phone_drop.virtual_cam_port,
+                );
+                g.status_msg = if g.config.phone_drop.virtual_cam_enabled {
+                    format!(
+                        "Virtual Camera Bridge running (127.0.0.1:{})",
+                        g.config.phone_drop.virtual_cam_port
+                    )
+                } else {
+                    "Virtual Camera Bridge paused".into()
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::CopyVirtualCamUrl => {
+                let st = crate::widgets::virtual_cam::current_virtual_cam_status();
+                let _ = clipboard::write_text(hwnd, &st.mjpeg_url);
+                g.status_msg = format!("Copied {}", st.mjpeg_url);
+                return;
+            }
+            SettingsAction::OpenVirtualCamPreview => {
+                crate::widgets::virtual_cam::open_virtual_cam_preview();
+                g.status_msg = "Opened Nens Virtual Camera live preview in browser".into();
+                return;
+            }
+            SettingsAction::TogglePageEnabled(pid) => {
+                let enabled_cnt = g.config.pages.iter().filter(|p| p.enabled).count();
+                if let Some(entry) = g.config.pages.iter_mut().find(|p| p.id == pid) {
+                    if entry.enabled && enabled_cnt <= 1 {
+                        g.status_msg = "At least one page must remain enabled".into();
+                        return;
+                    }
+                    entry.enabled = !entry.enabled;
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::MovePageOrder(idx, dir) => {
+                let target = idx as i32 + dir;
+                if target >= 0 && (target as usize) < g.config.pages.len() {
+                    g.config.pages.swap(idx, target as usize);
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::ResetPageOrder => {
+                g.config.pages = config::default_pages();
+                should_save_immediate = true;
+            }
+            SettingsAction::OpenDiagnosticLog => {
+                logger::event("Settings Studio -> Open Diagnostic Log clicked");
+                crate::widgets::shelf::shell_open(&logger::log_file_path());
+                return;
+            }
+            SettingsAction::RefreshDiagnostics => {
+                g.log_tail_lines = read_log_tail(10);
+                g.status_msg = "Refreshed diagnostic log tail".into();
+                return;
+            }
+            SettingsAction::ExportDiagnosticsZip => {
+                let cfg_snap = g.config.clone();
+                let mons_snap = g.monitors.clone();
+                drop(g);
+                let msg = match crate::widgets::diagnostics::export_diagnostics_zip(&cfg_snap, &mons_snap) {
+                    Ok(p) => {
+                        crate::widgets::diagnostics::reveal_in_explorer(&p);
+                        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("diagnostics.zip");
+                        format!("Exported {fname} & revealed in Explorer")
+                    }
+                    Err(e) => format!("Diagnostics export failed: {e}"),
+                };
+                if let Ok(mut g) = get_bridge().lock() {
+                    g.status_msg = msg;
+                }
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                return;
+            }
+            SettingsAction::ReportGithubIssue => {
+                let cfg_snap = g.config.clone();
+                let mons_snap = g.monitors.clone();
+                drop(g);
+                if let Ok(p) = crate::widgets::diagnostics::export_diagnostics_zip(&cfg_snap, &mons_snap) {
+                    crate::widgets::diagnostics::reveal_in_explorer(&p);
+                }
+                let issue_url = crate::widgets::diagnostics::build_github_issue_url(&cfg_snap, &mons_snap);
+                let _ = crate::widgets::phone_drop::open_url_in_default_browser(&issue_url);
+                if let Ok(mut g) = get_bridge().lock() {
+                    g.status_msg = "Opened GitHub Issue form & revealed Diagnostics ZIP".into();
+                }
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                return;
+            }
+            SettingsAction::SetShapeMode(mode) => {
+                g.config.shape_mode = mode;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleAlbumLiquidBg => {
+                g.config.album_liquid_bg_enabled = !g.config.album_liquid_bg_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleGooeyLiquidMerge => {
+                g.config.gooey_liquid_merge_enabled = !g.config.gooey_liquid_merge_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleBeatReactiveGlow => {
+                g.config.beat_reactive_glow_enabled = !g.config.beat_reactive_glow_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleAnimatedTabIcons => {
+                g.config.animated_tab_icons_enabled = !g.config.animated_tab_icons_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleMagneticHoverButtons => {
+                g.config.magnetic_hover_buttons_enabled = !g.config.magnetic_hover_buttons_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleSmartGreetingOnWake => {
+                g.config.smart_greeting_on_wake = !g.config.smart_greeting_on_wake;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleMascotContextAware => {
+                g.config.mascot_context_aware_enabled = !g.config.mascot_context_aware_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleUiMicroSounds => {
+                g.config.ui_micro_sounds_enabled = !g.config.ui_micro_sounds_enabled;
+                if g.config.ui_micro_sounds_enabled {
+                    play_ui_sound(UiSoundKind::TabSwitch, true, g.config.ui_micro_sounds_volume);
+                }
+                should_save_immediate = true;
+            }
+            SettingsAction::TestUiMicroSound => {
+                play_ui_sound(UiSoundKind::NotchExpand, true, g.config.ui_micro_sounds_volume);
+                g.status_msg = "Played UI micro-sound preview".into();
+                return;
+            }
+            SettingsAction::ExportBackupJson => {
+                let cfg_snap = g.config.clone();
+                drop(g);
+                if let Some(path) = crate::win32::hooks::save_json_backup_dialog(hwnd, "nens-backup.json") {
+                    let msg = match config::export_config_backup(&cfg_snap, &path) {
+                        Ok(()) => format!("Exported backup to {}", path.file_name().and_then(|s| s.to_str()).unwrap_or("backup.json")),
+                        Err(e) => format!("Export failed: {e}"),
+                    };
+                    if let Ok(mut g) = get_bridge().lock() {
+                        g.status_msg = msg;
+                    }
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+                return;
+            }
+            SettingsAction::ImportBackupJson => {
+                let cur_token = g.config.phone_drop.pair_token.clone();
+                drop(g);
+                if let Some(path) = crate::win32::hooks::open_json_backup_dialog(hwnd) {
+                    match config::import_config_backup(&path, &cur_token) {
+                        Ok(imported) => {
+                            let save_res = config::save_config(&imported);
+                            let mut notch_raw = 0usize;
+                            if let Ok(mut g) = get_bridge().lock() {
+                                g.config = imported.clone();
+                                g.lat_buf = format!("{:.4}", imported.prayer.latitude);
+                                g.lng_buf = format!("{:.4}", imported.prayer.longitude);
+                                g.custom_model_buf = imported.ai_model.clone();
+                                if let Some(p) = imported.ai_personas.iter().find(|p| p.id == imported.ai_active_persona) {
+                                    g.persona_inst_buf = p.instruction.clone();
+                                }
+                                g.pending_update = Some(PendingSettingsUpdate {
+                                    config: imported,
+                                    api_key: g.api_key.clone(),
+                                });
+                                notch_raw = g.notch_hwnd;
+                                g.status_msg = match save_res {
+                                    Ok(()) => "Restored settings from backup JSON!".into(),
+                                    Err(e) => format!("Restored in memory (save error: {e})"),
+                                };
+                            }
+                            let notch = HWND(notch_raw as _);
+                            if !notch.is_invalid() {
+                                unsafe { let _ = PostMessageW(Some(notch), WM_APP_SETTINGS_UPDATED, WPARAM(0), LPARAM(0)); }
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = get_bridge().lock() {
+                                g.status_msg = format!("Import failed: {e}");
+                            }
+                        }
+                    }
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+                return;
+            }
+            SettingsAction::TriggerTestLab(code) => {
+                let notch = HWND(g.notch_hwnd as _);
+                g.status_msg = format!("Triggered Test Lab action #{code}");
+                if !notch.is_invalid() {
+                    unsafe {
+                        let _ = PostMessageW(Some(notch), WM_APP_TEST_LAB_ACTION, WPARAM(code as usize), LPARAM(0));
+                    }
+                }
+                return;
+            }
+            SettingsAction::ToggleCheckUpdatesOnStartup => {
+                g.config.check_updates_on_startup = !g.config.check_updates_on_startup;
+                should_save_immediate = true;
+            }
+            SettingsAction::CheckUpdatesNow => {
+                let notch = HWND(g.notch_hwnd as _);
+                g.status_msg = "Checking GitHub Releases for newer Nens build...".into();
+                if !notch.is_invalid() {
+                    unsafe {
+                        let _ = PostMessageW(Some(notch), crate::win32::window::WM_APP_CHECK_UPDATES_NOW, WPARAM(0), LPARAM(0));
+                    }
+                }
+                return;
+            }
+            SettingsAction::ReplayOnboarding => {
+                g.config.onboarding_completed = false;
+                g.status_msg = "Launching 3-step onboarding wizard inside Nens...".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::JumpSearchResult(s) => {
+                g.search_query.clear();
+                g.focused = EditField::None;
+                g.section = s;
+                g.scroll_y = 0.0;
+                if s == SettingsSection::Diagnostics {
+                    g.log_tail_lines = read_log_tail(10);
+                }
+                drop(g);
+                sync_preview_timer(hwnd, s);
+                return;
+            }
+            SettingsAction::ClearSearch => {
+                g.search_query.clear();
+                g.focused = EditField::None;
+                return;
+            }
+            SettingsAction::SaveAndApply => {
+                drop(g);
+                save_and_apply(hwnd);
+                return;
+            }
+            SettingsAction::CloseWindow => {
+                drop(g);
+                unsafe { let _ = DestroyWindow(hwnd); }
+                return;
+            }
+        }
+    }
+
+    if should_save_immediate {
+        save_and_apply(hwnd);
+    }
+}
+
+pub(super) fn save_and_apply(hwnd: HWND) {
+    let (mut cfg, api_key, lat_s, lng_s, custom_m, persona_inst, _focused, active_sec, notch_raw) = {
+        let Ok(g) = get_bridge().lock() else { return };
+        (
+            g.config.clone(),
+            g.api_key.trim().to_string(),
+            g.lat_buf.clone(),
+            g.lng_buf.clone(),
+            g.custom_model_buf.clone(),
+            g.persona_inst_buf.clone(),
+            g.focused,
+            g.section,
+            g.notch_hwnd,
+        )
+    };
+
+    let cm = custom_m.trim().trim_start_matches("models/").to_string();
+    if !cm.is_empty() && cm != cfg.ai_model {
+        cfg.ai_model = cm.clone();
+        if !cfg.cached_ai_models.iter().any(|m| m == &cm) {
+            cfg.cached_ai_models.insert(0, cm);
+        }
+    }
+    let active_pid = cfg.ai_active_persona.clone();
+    if let Some(p) = cfg.ai_personas.iter_mut().find(|p| p.id == active_pid) {
+        p.instruction = persona_inst.trim().to_string();
+    }
+
+    if let (Ok(lat), Ok(lng)) = (lat_s.trim().parse::<f64>(), lng_s.trim().parse::<f64>()) {
+        cfg.prayer.latitude = lat.clamp(-89.9, 89.9);
+        cfg.prayer.longitude = lng.clamp(-180.0, 180.0);
+        if let Some(p) = EGYPT_CITY_PRESETS.iter().find(|p| {
+            (p.latitude - cfg.prayer.latitude).abs() < 0.01 && (p.longitude - cfg.prayer.longitude).abs() < 0.01
+        }) {
+            cfg.prayer.city = p.name.to_string();
+        } else {
+            cfg.prayer.city = format!("Custom ({:.2}, {:.2})", cfg.prayer.latitude, cfg.prayer.longitude);
+        }
+    } else if active_sec == SettingsSection::Prayer {
+        if let Ok(mut g) = get_bridge().lock() {
+            g.status_msg = "Invalid latitude or longitude format".into();
+        }
+        return;
+    }
+
+    if let Err(e) = config::save_dpapi_key(&api_key) {
+        if let Ok(mut g) = get_bridge().lock() {
+            g.status_msg = format!("API key error: {e}");
+        }
+        return;
+    }
+    if let Err(e) = config::save_config(&cfg) {
+        if let Ok(mut g) = get_bridge().lock() {
+            g.status_msg = format!("Config save error: {e}");
+        }
+        return;
+    }
+
+    if let Ok(mut g) = get_bridge().lock() {
+        g.config = cfg.clone();
+        g.api_key = api_key.clone();
+        g.pending_update = Some(PendingSettingsUpdate {
+            config: cfg.clone(),
+            api_key: api_key.clone(),
+        });
+        g.status_msg = "Saved and applied to Nens!".into();
+    }
+
+    logger::event(&format!(
+        "Dark Settings Studio Save & Apply: theme={}, scale={:.2}(auto={}), collapse={:.1}s, hide={:.1}s, city={}, key={}",
+        cfg.theme.label(),
+        cfg.notch_scale,
+        cfg.scale_auto,
+        cfg.collapse_delay_secs,
+        cfg.hide_delay_secs,
+        cfg.prayer.city,
+        redact_secret(&api_key)
+    ));
+
+    let notch = HWND(notch_raw as _);
+    if !notch.is_invalid() {
+        unsafe { let _ = PostMessageW(Some(notch), WM_APP_SETTINGS_UPDATED, WPARAM(0), LPARAM(0)); }
+    }
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+pub(super) fn search_settings_matches(query: &str) -> Vec<(&'static str, &'static str, SettingsSection)> {
+    const INDEX: &[(&str, &str, SettingsSection)] = &[
+        ("Launch at Startup & Daily Glance", "startup boot login daily glance remember tab", SettingsSection::General),
+        ("GitHub Releases Auto-Update Checker", "update version github release check", SettingsSection::General),
+        ("Replay 3-Step Onboarding Wizard", "onboarding setup wizard welcome intro", SettingsSection::General),
+        ("Backup & Restore Config JSON", "backup export import json micro sounds", SettingsSection::General),
+        ("Notch Shape Mode & Monitors", "notch dynamic island monitor display follow auto hide delay", SettingsSection::DisplayAutoHide),
+        ("Accent Colors, Fonts & Beat Glow", "color theme font scale album liquid beat glow animations", SettingsSection::Appearance),
+        ("Reorder or Hide Notch Pages", "pages tabs order music shelf ai prayer focus record mirror", SettingsSection::Pages),
+        ("Lyrics Mode, Font Scale & Music", "lyrics floating style media music volume mixer app", SettingsSection::MusicLyrics),
+        ("Gemini API Key, Model & Personas", "gemini ai api key model persona web search", SettingsSection::Ai),
+        ("Prayer Times, Qibla, Hijri & Adhan", "prayer adhan chime qibla hijri cairo location coordinates", SettingsSection::Prayer),
+        ("Shelf Auto-Clean & Clipboard History", "shelf clipboard auto clean prune history", SettingsSection::ShelfClipboard),
+        ("Android Phone Drop QR & LAN Crypto", "phone android companion qr pair tailscale port aes", SettingsSection::PhoneDrop),
+        ("HUD Popups, Notifications & Privacy", "hud volume brightness battery notifications privacy mic cam", SettingsSection::HudPopups),
+        ("System Diagnostics & Logs", "diagnostics log health troubleshooting", SettingsSection::Diagnostics),
+        ("Live Animations & Test Lab Demos", "test lab demo preview odometer onboarding mixer", SettingsSection::TestLab),
+    ];
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    INDEX
+        .iter()
+        .copied()
+        .filter(|(title, kw, sec)| {
+            let hay = format!("{} {} {}", title, kw, sec.title()).to_ascii_lowercase();
+            tokens.iter().all(|tok| hay.contains(tok))
+        })
+        .collect()
+}
+

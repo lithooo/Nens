@@ -839,43 +839,95 @@ pub(super) unsafe fn draw_detached_update_pill(
         app.update_pill_bounds_dip = None;
         return;
     };
-    let label = format!("Update v{} Available · Open", upd.version_tag.trim_start_matches('v'));
-    let w = (label.chars().count() as f32 * 6.4 + 46.0).clamp(186.0, 290.0);
+    use crate::widgets::update_checker::UpdateInstallPhase;
+    let phase = app.update_download.phase;
+    let in_progress = matches!(
+        phase,
+        UpdateInstallPhase::Downloading
+            | UpdateInstallPhase::Verifying
+            | UpdateInstallPhase::Extracting
+            | UpdateInstallPhase::Restarting
+    );
+    let label = match phase {
+        UpdateInstallPhase::Idle => {
+            format!("Update v{} Available · Install", upd.version_tag.trim_start_matches('v'))
+        }
+        UpdateInstallPhase::Failed => format!(
+            "{} · Retry",
+            if app.update_download.status.is_empty() {
+                "Update failed"
+            } else {
+                &app.update_download.status
+            }
+        ),
+        _ => app.update_download.status.clone(),
+    };
+    let ring_pad = if in_progress { 22.0 } else { 0.0 };
+    let w = (label.chars().count() as f32 * 6.4 + 46.0 + ring_pad).clamp(192.0, 310.0);
     let h = 25.0;
     let left = cx - w * 0.5;
     let r = rect(left, y, left + w, y + h);
     let base_tx = Matrix3x2::identity();
     let pill_scale = lerp(0.94, 1.0, app.update_pill_t.value.clamp(0.0, 1.0));
     dc.SetTransform(&scale_around_point(cx, y + h * 0.5, pill_scale));
-    paint_radial_glow(dc, cx, y + h * 0.5, w * 0.52, 16.0, rgba(52, 211, 153, 0.22 * alpha));
+    let (glow_c, border_c, text_c) = if phase == UpdateInstallPhase::Failed {
+        (
+            rgba(244, 63, 94, 0.22 * alpha),
+            rgba(244, 63, 94, 0.55 * alpha),
+            rgba(254, 205, 211, 0.96 * alpha),
+        )
+    } else {
+        (
+            rgba(52, 211, 153, 0.22 * alpha),
+            rgba(52, 211, 153, 0.45 * alpha),
+            rgba(167, 243, 208, 0.96 * alpha),
+        )
+    };
+    paint_radial_glow(dc, cx, y + h * 0.5, w * 0.52, 16.0, glow_c);
     fill_rounded(dc, r, 12.5, rgba(4, 4, 6, 0.97 * alpha));
-    stroke_rounded(dc, r, 12.5, rgba(52, 211, 153, 0.45 * alpha), 1.0);
+    stroke_rounded(dc, r, 12.5, border_c, 1.0);
 
-    let open_w = w - 28.0;
-    let open_r = rect(left + 8.0, y, left + open_w, y + h);
+    if in_progress {
+        draw_circular_progress_ring(
+            dc,
+            left + 14.0,
+            y + h * 0.5,
+            6.5,
+            app.update_download.progress.clamp(0.02, 1.0),
+            1.8,
+            rgba(52, 211, 153, 0.95 * alpha),
+            rgba(255, 255, 255, 0.16 * alpha),
+        );
+    }
+
+    let open_left = left + if in_progress { 24.0 } else { 8.0 };
+    let open_w = w - if in_progress { 30.0 } else { 28.0 };
+    let open_r = rect(open_left, y, open_left + open_w, y + h);
     draw_text_aligned(
         dc,
         &gpu.styles.caption,
         &label,
         open_r,
-        rgba(167, 243, 208, 0.96 * alpha),
+        text_c,
         DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
     let hit_top = y - app.notch_top_y_dip;
-    push_hit(app, cx, 1.0, left, hit_top, open_w, h, UiAction::OpenUpdateUrl);
+    push_hit(app, cx, 1.0, left, hit_top, w - if in_progress { 0.0 } else { 24.0 }, h, UiAction::OpenUpdateUrl);
 
-    let cls_r = rect(left + w - 24.0, y + 3.0, left + w - 4.0, y + h - 3.0);
-    draw_text_aligned(
-        dc,
-        &gpu.styles.small,
-        "×",
-        cls_r,
-        rgba(148, 163, 184, 0.85 * alpha),
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        true,
-    );
-    push_hit(app, cx, 1.0, cls_r.left, hit_top, 22.0, h, UiAction::DismissUpdatePill);
+    if !in_progress {
+        let cls_r = rect(left + w - 24.0, y + 3.0, left + w - 4.0, y + h - 3.0);
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            "×",
+            cls_r,
+            rgba(148, 163, 184, 0.85 * alpha),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        push_hit(app, cx, 1.0, cls_r.left, hit_top, 22.0, h, UiAction::DismissUpdatePill);
+    }
     dc.SetTransform(&base_tx);
 
     app.update_pill_bounds_dip = Some((
@@ -969,7 +1021,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
         push_hit(app, cx, sc, cls_r.left, cls_r.top, 20.0, 20.0, UiAction::ToggleNotifInbox);
     }
 
-    let vp = rect(dr.left + 8.0, dr.top + 34.0, dr.right - 8.0, dr.bottom - 8.0);
+    let vp = rect(dr.left + 8.0, dr.top + 34.0, dr.right - 8.0, dr.bottom - 34.0);
     let vp_h = (vp.bottom - vp.top).max(40.0);
     if items.is_empty() {
         app.notif_inbox_max_scroll = 0.0;
@@ -1122,6 +1174,21 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
         );
     }
     dc.PopAxisAlignedClip();
+
+    let foot_y = dr.bottom - 28.0;
+    let diag_w = 136.0;
+    let rep_w = 110.0;
+    let diag_r = rect(dr.left + 10.0, foot_y, dr.left + 10.0 + diag_w, foot_y + 22.0);
+    let rep_r = rect(diag_r.right + 8.0, foot_y, diag_r.right + 8.0 + rep_w, foot_y + 22.0);
+    fill_rounded(dc, diag_r, 8.0, rgba(24, 24, 30, a));
+    draw_text_aligned(dc, &gpu.styles.small, "Export Diagnostics", diag_r, rgba(167, 243, 208, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    fill_rounded(dc, rep_r, 8.0, rgba(24, 24, 30, a));
+    draw_text_aligned(dc, &gpu.styles.small, "Report Issue", rep_r, rgba(186, 230, 253, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    if t > 0.55 {
+        push_hit(app, cx, sc, diag_r.left, diag_r.top, diag_w, 22.0, UiAction::ExportDiagnosticsZip);
+        push_hit(app, cx, sc, rep_r.left, rep_r.top, rep_w, 22.0, UiAction::ReportGithubIssue);
+    }
+
     dc.SetTransform(&base_tx);
 }
 

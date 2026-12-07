@@ -726,6 +726,30 @@ mod tests {
     }
 
     #[test]
+    fn mascot_context_override_prioritizes_drag_battery_pomodoro_and_midnight() {
+        assert_eq!(
+            classify_mascot_context(true, true, true, 2),
+            MascotContextOverride::DragTrack
+        );
+        assert_eq!(
+            classify_mascot_context(false, true, true, 2),
+            MascotContextOverride::LowBatteryAlert
+        );
+        assert_eq!(
+            classify_mascot_context(false, false, true, 2),
+            MascotContextOverride::PomodoroFocused
+        );
+        assert_eq!(
+            classify_mascot_context(false, false, false, 3),
+            MascotContextOverride::LateNightSleepy
+        );
+        assert_eq!(
+            classify_mascot_context(false, false, false, 14),
+            MascotContextOverride::None
+        );
+    }
+
+    #[test]
     fn side_dynamic_islands_horizontal_sync_auto_hide_and_pause_stop() {
         let mut app = AppState::new(AppConfig::default(), String::new(), test_monitors(), 1.0);
         let hwnd = windows::Win32::Foundation::HWND(std::ptr::null_mut());
@@ -837,5 +861,23 @@ mod tests {
         assert!(!app.stopwatch_running);
         assert!(!app.side_focus_active());
         assert!(app.stopwatch_laps.is_empty());
+    }
+
+    #[test]
+    fn notch_drag_resize_updates_live_dims_and_persists_preset() {
+        let mut app = AppState::new(AppConfig::default(), String::new(), test_monitors(), 1.0);
+        app.expand_page(CarouselPage::Music);
+        app.notch_resizing = true;
+        app.notch_resize_live_h = Some(404.0);
+        app.notch_resize_preview_preset = Some(crate::config::ExpandedSizePreset::Spacious);
+        let (w_wide, h_wide) = app.expanded_dims_for_page(CarouselPage::Music);
+        assert!((w_wide - 740.0).abs() < 0.1);
+        assert!((h_wide - 404.0).abs() < 0.1);
+
+        app.notch_resize_live_h = Some(288.0);
+        app.notch_resize_preview_preset = Some(crate::config::ExpandedSizePreset::Compact);
+        let (w_cmp, h_cmp) = app.expanded_dims_for_page(CarouselPage::Music);
+        assert!((w_cmp - 570.0).abs() < 0.1);
+        assert!((h_cmp - 288.0).abs() < 0.1);
     }
 }

@@ -1,0 +1,1143 @@
+use super::super::*;
+
+impl AppState {
+    pub fn send_files_to_paired_phone(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        paths: Vec<PathBuf>,
+    ) {
+        let valid: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+        if valid.is_empty() {
+            self.set_status("Select a file to send to Phone");
+            return;
+        }
+        if let Some(dev) = self.config.phone_drop.paired_device.clone() {
+            if let Some(mut old) = self.phone_drop_server.take() {
+                old.stop_now();
+            }
+            let total_files = valid.len();
+            let target_name = dev.phone_name.clone();
+            self.hud_kind = Some(HudKind::PhoneTransfer);
+            self.hud_until_tick = get_tick_ms() + 60_000;
+            self.phone_recv_banner = None;
+            spawn_send_files_to_phone(
+                hwnd,
+                dev,
+                self.config.phone_drop.pair_token.clone(),
+                valid,
+                self.phone_progress.clone(),
+            );
+            if total_files > 1 {
+                self.set_status(format!("Sending {total_files} files to {target_name}..."));
+            } else {
+                self.set_status(format!("Sending to {target_name}..."));
+            }
+            self.recompute_targets();
+            self.dirty = true;
+        } else {
+            self.open_phone_drop_settings(
+                hwnd,
+                "Pair your Android phone once in Settings -> Phone Drop",
+            );
+        }
+    }
+
+    pub fn open_phone_drop_settings(&mut self, hwnd: windows::Win32::Foundation::HWND, hint: &str) {
+        crate::win32::settings_window::set_phone_status_snapshot(
+            self.phone_live_route,
+            self.phone_battery_pct,
+            Some(self.phone_charging),
+        );
+        crate::win32::settings_window::open_or_focus(
+            hwnd,
+            &self.config,
+            &self.api_key,
+            &self.monitors,
+            SettingsSection::PhoneDrop,
+        );
+        if !hint.is_empty() {
+            self.set_status(hint.to_string());
+        }
+    }
+
+    pub fn require_paired_phone(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+    ) -> Option<(crate::config::PairedPhoneDevice, String)> {
+        if let Some(dev) = self.config.phone_drop.paired_device.clone() {
+            Some((dev, self.config.phone_drop.pair_token.clone()))
+        } else {
+            self.open_phone_drop_settings(
+                hwnd,
+                "Pair your Android phone once in Settings -> Phone Drop",
+            );
+            None
+        }
+    }
+
+    pub fn trigger_find_my_phone(&mut self, hwnd: windows::Win32::Foundation::HWND) {
+        if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+            let name = dev.phone_name.clone();
+            spawn_ring_phone(
+                hwnd,
+                dev,
+                tok,
+                self.phone_continuity_mailbox.clone(),
+            );
+            self.set_status(format!("Ringing {name} (Find My Phone)..."));
+            self.dirty = true;
+        }
+    }
+
+    pub fn share_shelf_file_phone(&mut self, hwnd: windows::Win32::Foundation::HWND, idx: usize) {
+        let item = match self.shelf.items.get(idx).cloned() {
+            Some(it) => it,
+            None => return,
+        };
+        self.send_files_to_paired_phone(hwnd, vec![item.path]);
+    }
+
+    pub fn request_phone_gallery_refresh(&mut self, hwnd: windows::Win32::Foundation::HWND) {
+        let Some(dev) = self.config.phone_drop.paired_device.clone() else {
+            self.phone_gallery_error = Some("Pair your Android phone in Settings -> Phone Drop".into());
+            return;
+        };
+        if self.phone_gallery_loading {
+            return;
+        }
+        self.phone_gallery_loading = true;
+        self.phone_gallery_error = None;
+        self.phone_gallery_last_fetch_ms = get_tick_ms();
+        spawn_fetch_phone_gallery(
+            hwnd,
+            dev,
+            self.config.phone_drop.pair_token.clone(),
+            self.phone_gallery_mailbox.clone(),
+        );
+        self.dirty = true;
+    }
+
+    pub fn open_lightbox(&mut self, hwnd: windows::Win32::Foundation::HWND, target: LightboxTarget) {
+        self.media_preview.close();
+        self.pdf_preview.clear();
+        self.text_preview.clear();
+        self.text_preview_title.clear();
+        self.lightbox_scroll = 0.0;
+        self.lightbox_max_scroll = 0.0;
+
+        match &target {
+            LightboxTarget::Clipboard(id) => {
+                self.selected_clip_id = Some(*id);
+                if let Some(entry) = self.clipboard_history.items.iter().find(|e| e.id == *id).cloned() {
+                    if let ClipboardPayload::Text(t) = entry.payload {
+                        self.text_preview = t;
+                        self.text_preview_title = format!("Clipboard Text  ·  {}", entry.time_label);
+                    }
+                }
+            }
+            LightboxTarget::Shelf(idx) => {
+                self.selected_shelf_idx = Some(*idx);
+                if let Some(item) = self.shelf.items.get(*idx).cloned() {
+                    match classify_preview_path(&item.path) {
+                        PreviewKind::Image => {}
+                        PreviewKind::Video => self.media_preview.open(hwnd, &item.path, true),
+                        PreviewKind::Audio => self.media_preview.open(hwnd, &item.path, false),
+                        PreviewKind::Pdf => self.pdf_preview.request_page(hwnd, item.path.clone(), 0),
+                        PreviewKind::TextCode => {
+                            let bytes = std::fs::read(&item.path).unwrap_or_default();
+                            let cap = bytes.len().min(256 * 1024);
+                            self.text_preview = String::from_utf8_lossy(&bytes[..cap]).into_owned();
+                            self.text_preview_title = format!("{}  ·  {}", item.name, item.formatted_size());
+                        }
+                        PreviewKind::Unsupported => {
+                            self.text_preview_title = format!("{}  ·  {}", item.name, item.formatted_size());
+                            self.text_preview = format!(
+                                "No inline preview available for .{}.\n\nPath: {}\n\nClick \"Open App\" below to launch in default Windows application.",
+                                item.ext,
+                                item.path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            LightboxTarget::PhonePhoto(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Phone Photo");
+                self.text_preview_title = format!("Phone Photo · {name}");
+            }
+        }
+        let lookup_key = match &target {
+            LightboxTarget::Clipboard(id) => Some(0x8000_0000_0000_0000u64 | *id),
+            LightboxTarget::Shelf(idx) => Some(*idx as u64 + 1),
+            LightboxTarget::PhonePhoto(_) => None,
+        };
+        let raw_dip = lookup_key
+            .and_then(|k| self.shelf_card_bounds_dip.iter().find(|b| b.0 == k).copied())
+            .map(|(_, l, t, r, b)| (l, t, r, b))
+            .or_else(|| {
+                if matches!(&target, LightboxTarget::PhonePhoto(_)) {
+                    self.last_phone_thumb_rect.take()
+                } else {
+                    None
+                }
+            });
+        self.lightbox_source_rect = raw_dip.map(|(l, t, r, b)| {
+            let sc = self.effective_scale().max(0.25);
+            let cx = CANVAS_LOGICAL_W * 0.5;
+            let top = self.notch_top_y_dip;
+            (
+                cx + (l - cx) / sc,
+                (t - top) / sc,
+                cx + (r - cx) / sc,
+                (b - top) / sc,
+            )
+        });
+        self.last_lightbox_target = Some(target.clone());
+        self.lightbox_target = Some(target);
+        self.lightbox_t.set_target(1.0);
+        self.recompute_targets();
+        self.dirty = true;
+    }
+
+    pub fn close_lightbox(&mut self) {
+        self.media_preview.close();
+        self.pdf_preview.clear();
+        self.text_preview.clear();
+        self.text_preview_title.clear();
+        self.lightbox_scroll = 0.0;
+        self.lightbox_max_scroll = 0.0;
+        self.dragging_preview_seek = false;
+        self.dragging_preview_vol = false;
+        self.lightbox_target = None;
+        self.lightbox_t.set_target(0.0);
+        self.recompute_targets();
+        self.dirty = true;
+    }
+
+
+    pub(super) fn exec_shelf_phone(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        action: UiAction,
+        wants_focus: &mut bool,
+    ) -> Result<(), UiAction> {
+        match action {
+            UiAction::NotificationDismiss => {
+                self.active_notification = None;
+                self.notif_reply_open = false;
+                self.notif_reply_text.clear();
+                if self.focused_field == FocusedField::NotificationReply {
+                    self.focused_field = FocusedField::None;
+                }
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::NotificationStartReply => {
+                if self.active_notification.is_some() {
+                    self.notif_reply_open = true;
+                    self.focused_field = FocusedField::NotificationReply;
+                    self.notif_expires_ms = get_tick_ms() + 120_000;
+                    *wants_focus = true;
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::NotificationSendReply => {
+                if let Some(notif) = self.active_notification.clone() {
+                    let reply = self.notif_reply_text.trim().to_string();
+                    if reply.is_empty() {
+                        self.set_status("Type a reply first");
+                    } else {
+                        match send_quick_reply(hwnd, &notif.app_name, &notif.title, &reply) {
+                            Ok(auto_sent) => {
+                                self.active_notification = None;
+                                self.notif_reply_open = false;
+                                self.notif_reply_text.clear();
+                                if self.focused_field == FocusedField::NotificationReply {
+                                    self.focused_field = FocusedField::None;
+                                }
+                                self.recompute_targets();
+                                self.set_status(if auto_sent {
+                                    format!("Replied to {}", notif.title)
+                                } else {
+                                    format!("Pasted reply into {}", notif.app_name)
+                                });
+                            }
+                            Err(e) => self.set_status(e),
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            UiAction::NotificationDismissOs(id) => {
+                self.notification_monitor.dismiss_os_notification(id);
+                self.active_notification = None;
+                self.notif_reply_open = false;
+                self.notif_reply_text.clear();
+                if self.focused_field == FocusedField::NotificationReply {
+                    self.focused_field = FocusedField::None;
+                }
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::NotificationMuteApp(app_name) => {
+                let trimmed = app_name.trim().to_string();
+                if !trimmed.is_empty()
+                    && !self
+                        .config
+                        .muted_notification_apps
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&trimmed))
+                {
+                    self.config.muted_notification_apps.push(trimmed.clone());
+                    let _ = crate::config::save_config(&self.config);
+                }
+                self.notification_monitor
+                    .set_muted_apps(&self.config.muted_notification_apps);
+                self.active_notification = None;
+                self.notif_reply_open = false;
+                self.notif_reply_text.clear();
+                if self.focused_field == FocusedField::NotificationReply {
+                    self.focused_field = FocusedField::None;
+                }
+                self.recompute_targets();
+                self.set_status(format!("Muted notifications from {trimmed}"));
+                self.dirty = true;
+            }
+            UiAction::SetShelfMode(mode) => {
+                if self.shelf_mode != mode {
+                    self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                    if self.config.motion_preset != MotionPreset::ReducedMotion {
+                        self.expanded_sub_trans_t.snap(0.0);
+                        self.expanded_sub_trans_t.set_target(1.0);
+                    }
+                }
+                self.shelf_mode = mode;
+                let seg_target = match mode {
+                    ShelfMode::Files => 0.0,
+                    ShelfMode::Clipboard => 1.0,
+                    ShelfMode::Phone => 2.0,
+                };
+                self.seg_shelf_t.set_target(seg_target);
+                self.shelf_scroll = 0.0;
+                self.close_lightbox();
+                if mode == ShelfMode::Phone
+                    && self.config.phone_drop.paired_device.is_some()
+                    && !self.phone_gallery_loading
+                {
+                    let now = get_tick_ms();
+                    if self.phone_gallery_items.is_empty()
+                        || now.saturating_sub(self.phone_gallery_last_fetch_ms) > 25_000
+                    {
+                        self.request_phone_gallery_refresh(hwnd);
+                    }
+                }
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::ShelfSelect(idx) => {
+                self.selected_shelf_idx = Some(idx);
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::ShelfOpen(idx) => {
+                self.selected_shelf_idx = Some(idx);
+                self.shelf.open_item(idx);
+            }
+            UiAction::ShelfCopyPath(idx) => {
+                if let Some(item) = self.shelf.items.get(idx) {
+                    let s = item.path.to_string_lossy().into_owned();
+                    let _ = clipboard::write_text(hwnd, &s);
+                    self.set_status(format!("Copied path: {}", item.name));
+                }
+            }
+            UiAction::ShelfReveal(idx) => {
+                self.shelf.reveal_in_explorer(idx);
+            }
+            UiAction::ShelfSendToAi(idx) => {
+                if let Some(item) = self.shelf.items.get(idx).cloned() {
+                    let nid = self.next_attach_id();
+                    match load_universal_file(nid, &item.path) {
+                        Ok(att) => {
+                            let lbl = att.label.clone();
+                            self.attach_universal(att);
+                            self.expand_page(CarouselPage::Ai);
+                            self.focused_field = FocusedField::AiPrompt;
+                            *wants_focus = true;
+                            self.set_status(format!("Attached {lbl} to Ask AI"));
+                        }
+                        Err(e) => self.set_status(e),
+                    }
+                }
+            }
+            UiAction::ShelfSharePhone(idx) => {
+                self.share_shelf_file_phone(hwnd, idx);
+            }
+            UiAction::ShelfClosePhoneShare => {
+                if let Some(mut srv) = self.phone_drop_server.take() {
+                    srv.stop_now();
+                }
+                self.dirty = true;
+            }
+            UiAction::ShelfPhoneOpenSettings => {
+                self.open_phone_drop_settings(hwnd, "");
+                if let Some(dev) = self.config.phone_drop.paired_device.clone() {
+                    spawn_probe_phone_status(
+                        hwnd,
+                        dev,
+                        self.config.phone_drop.pair_token.clone(),
+                        self.phone_pair_mailbox.clone(),
+                    );
+                }
+            }
+            UiAction::PhoneRecvOpenFolder => {
+                if let Some((ref info, _)) = self.phone_recv_banner {
+                    crate::widgets::shelf::reveal_path_in_explorer(&info.path);
+                } else {
+                    let dir = self.config.phone_drop.effective_receive_dir();
+                    open_shell_target(&dir.to_string_lossy());
+                }
+            }
+            UiAction::PhoneRecvPreview => {
+                self.shelf_mode = ShelfMode::Files;
+                self.seg_shelf_t.snap(0.0);
+                self.expand_page(CarouselPage::Shelf);
+                if !self.shelf.items.is_empty() {
+                    self.open_lightbox(hwnd, LightboxTarget::Shelf(0));
+                }
+            }
+            UiAction::PhoneGalleryRefresh => {
+                self.request_phone_gallery_refresh(hwnd);
+            }
+            UiAction::PhonePhotoQuickLook(id) => {
+                let card_key = 0x4000_0000_0000_0000u64 | id;
+                self.last_phone_thumb_rect = self
+                    .shelf_card_bounds_dip
+                    .iter()
+                    .find(|b| b.0 == card_key)
+                    .map(|(_, l, t, r, b)| (*l, *t, *r, *b));
+                if let Some(item) = self.phone_gallery_items.iter().find(|p| p.id == id).cloned() {
+                    if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+                        self.set_status("Loading full-res photo from phone...");
+                        spawn_download_phone_photo(
+                            hwnd,
+                            dev,
+                            tok,
+                            item.id,
+                            item.name,
+                            PhonePhotoAction::QuickLook,
+                            self.phone_photo_mailbox.clone(),
+                        );
+                    }
+                }
+            }
+            UiAction::PhonePhotoDownloadCopy(id) => {
+                if let Some(item) = self.phone_gallery_items.iter().find(|p| p.id == id).cloned() {
+                    if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+                        self.set_status(format!("Downloading {}...", item.name));
+                        spawn_download_phone_photo(
+                            hwnd,
+                            dev,
+                            tok,
+                            item.id,
+                            item.name,
+                            PhonePhotoAction::DownloadCopy,
+                            self.phone_photo_mailbox.clone(),
+                        );
+                    }
+                }
+            }
+            UiAction::PhonePhotoSendToAi(id) => {
+                if let Some(item) = self.phone_gallery_items.iter().find(|p| p.id == id).cloned() {
+                    if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+                        self.set_status(format!("Attaching {} to Ask AI...", item.name));
+                        spawn_download_phone_photo(
+                            hwnd,
+                            dev,
+                            tok,
+                            item.id,
+                            item.name,
+                            PhonePhotoAction::SendToAi,
+                            self.phone_photo_mailbox.clone(),
+                        );
+                    }
+                }
+            }
+            UiAction::PhoneNotifStartReply => {
+                if self.phone_notif_banner.as_ref().is_some_and(|b| b.can_reply && !b.is_call) {
+                    if !self.phone_notif_reply_open {
+                        self.notif_reply_text.clear();
+                    }
+                    self.phone_notif_reply_open = true;
+                    self.focused_field = FocusedField::NotificationReply;
+                    if let Some(ref mut b) = self.phone_notif_banner {
+                        b.expires_ms = get_tick_ms() + 120_000;
+                    }
+                    self.hud_until_tick = get_tick_ms() + 120_000;
+                    *wants_focus = true;
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::PhoneNotifSendReply => {
+                if let Some(b) = self.phone_notif_banner.clone() {
+                    let reply = self.notif_reply_text.trim().to_string();
+                    if reply.is_empty() {
+                        self.set_status("Type a reply first");
+                    } else if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+                        self.phone_notif_reply_open = false;
+                        self.notif_reply_text.clear();
+                        if self.focused_field == FocusedField::NotificationReply {
+                            self.focused_field = FocusedField::None;
+                        }
+                        self.phone_notif_banner = None;
+                        self.hud_kind = None;
+                        self.recompute_targets();
+                        self.set_status(format!("Sending reply to {}...", b.title));
+                        spawn_reply_phone_notification(
+                            hwnd,
+                            dev,
+                            tok,
+                            b.reply_key,
+                            reply,
+                            self.phone_reply_mailbox.clone(),
+                        );
+                    }
+                    self.dirty = true;
+                }
+            }
+            UiAction::PhoneNotifDismiss => {
+                self.phone_notif_banner = None;
+                self.phone_notif_reply_open = false;
+                self.notif_reply_text.clear();
+                if self.focused_field == FocusedField::NotificationReply {
+                    self.focused_field = FocusedField::None;
+                }
+                if self.hud_kind == Some(HudKind::PhoneContinuity) {
+                    self.hud_kind = None;
+                }
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::ShelfBluetoothSend(idx) => {
+                if let Some(item) = self.shelf.items.get(idx) {
+                    match launch_bluetooth_send(&item.path) {
+                        Ok(()) => self.set_status(format!("Bluetooth wizard opened for {}", item.name)),
+                        Err(e) => self.set_status(e),
+                    }
+                }
+            }
+            UiAction::ShelfWindowsShare(idx) => {
+                if let Some(item) = self.shelf.items.get(idx) {
+                    match crate::widgets::phone_drop::launch_windows_share(hwnd, &item.path) {
+                        Ok(()) => self.set_status(format!("Windows Share opened for {}", item.name)),
+                        Err(e) => self.set_status(e),
+                    }
+                }
+            }
+            UiAction::ShelfRemove(idx) => {
+                if self.lightbox_target == Some(LightboxTarget::Shelf(idx)) {
+                    self.close_lightbox();
+                }
+                if self.selected_shelf_idx == Some(idx) {
+                    self.selected_shelf_idx = None;
+                }
+                self.shelf.remove_at(idx);
+                self.dirty = true;
+            }
+            UiAction::ShelfTogglePin(idx) => {
+                if let Some(pinned) = self.shelf.toggle_pin(idx) {
+                    self.set_status(if pinned {
+                        "Pinned on Shelf (auto-clean protected)"
+                    } else {
+                        "Unpinned from Shelf"
+                    });
+                }
+                self.dirty = true;
+            }
+            UiAction::ShelfClear => {
+                match self.shelf_mode {
+                    ShelfMode::Files => {
+                        self.shelf.clear();
+                        self.selected_shelf_idx = None;
+                        self.close_lightbox();
+                        self.set_status("Files shelf cleared");
+                    }
+                    ShelfMode::Clipboard => {
+                        self.clipboard_history.clear();
+                        self.close_lightbox();
+                        let pinned_cnt = self.clipboard_history.items.len();
+                        if pinned_cnt > 0 {
+                            self.set_status(format!("Cleared unpinned (kept {pinned_cnt} pinned)"));
+                        } else {
+                            self.set_status("Clipboard history cleared");
+                        }
+                    }
+                    ShelfMode::Phone => {
+                        self.request_phone_gallery_refresh(hwnd);
+                    }
+                }
+                self.dirty = true;
+            }
+            UiAction::ShelfScrollDelta(delta) => {
+                if self.shelf_mode == ShelfMode::Clipboard {
+                    self.clip_scroll_x =
+                        (self.clip_scroll_x + delta).clamp(0.0, self.clip_max_scroll_x.max(0.0));
+                } else {
+                    let raw = self.shelf_scroll + delta;
+                    if raw < 0.0 {
+                        self.shelf_scroll = 0.0;
+                        self.shelf_scroll_overscroll = (raw * 0.28).clamp(-18.0, 0.0);
+                    } else if raw > self.shelf_max_scroll {
+                        self.shelf_scroll = self.shelf_max_scroll;
+                        self.shelf_scroll_overscroll =
+                            ((raw - self.shelf_max_scroll) * 0.28).clamp(0.0, 18.0);
+                    } else {
+                        self.shelf_scroll = raw;
+                    }
+                }
+                self.dirty = true;
+            }
+            UiAction::ClipFocusSearch => {
+                self.focused_field = FocusedField::ClipSearch;
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::ClipClearSearch => {
+                self.clip_search_query.clear();
+                self.clip_scroll_x = 0.0;
+                self.dirty = true;
+            }
+            UiAction::ClipScrollDelta(delta) => {
+                self.clip_scroll_x =
+                    (self.clip_scroll_x + delta).clamp(0.0, self.clip_max_scroll_x.max(0.0));
+                self.dirty = true;
+            }
+            UiAction::ClipOcrImage(id) => {
+                if let Some(entry) = self.clipboard_history.items.iter().find(|e| e.id == id).cloned() {
+                    if let ClipboardPayload::Image(img) = entry.payload {
+                        self.set_status("Running EN/AR OCR on image...");
+                        crate::win32::ocr::spawn_offline_ocr_image_bytes(hwnd.0 as usize, img.bytes);
+                    }
+                }
+            }
+            UiAction::ShelfOpenTransform(idx) => {
+                if let Some(item) = self.shelf.items.get(idx) {
+                    crate::win32::transform_window::open_with_files(
+                        hwnd,
+                        vec![item.path.clone()],
+                        self.config.transform_presets.clone(),
+                    );
+                }
+            }
+            UiAction::ClipRestore(id) => {
+                self.selected_clip_id = Some(id);
+                *wants_focus = true;
+                if self.clipboard_history.restore_item(hwnd, id).is_some() {
+                    self.set_status("Restored to clipboard");
+                }
+            }
+            UiAction::ClipSelect(id) => {
+                self.selected_clip_id = Some(id);
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::ClipTogglePin(id) => {
+                if let Some(pinned) = self.clipboard_history.toggle_pin(id) {
+                    self.selected_clip_id = Some(id);
+                    *wants_focus = true;
+                    self.set_status(if pinned { "Pinned to top" } else { "Unpinned" });
+                }
+                self.dirty = true;
+            }
+            UiAction::ClipTranslate(id) => {
+                if let Some(entry) = self.clipboard_history.items.iter().find(|e| e.id == id).cloned() {
+                    if let ClipboardPayload::Text(text) = entry.payload {
+                        self.start_instant_translate(hwnd, text);
+                    }
+                }
+            }
+            UiAction::TranslateCopy => {
+                let txt = self.translation_pill.translated.clone();
+                if !txt.trim().is_empty() && !self.translation_pill.loading {
+                    let _ = clipboard::write_text(hwnd, &txt);
+                    self.translation_pill.visible = false;
+                    self.translation_pill.pill_t.set_target(0.0);
+                    self.set_status("Translation copied to clipboard ✓");
+                }
+                self.dirty = true;
+            }
+            UiAction::TranslateDismiss => {
+                self.translation_pill.visible = false;
+                self.translation_pill.pill_t.set_target(0.0);
+                self.dirty = true;
+            }
+            UiAction::ClipSmartAction(id) => {
+                self.selected_clip_id = Some(id);
+                *wants_focus = true;
+                if let Some(entry) = self.clipboard_history.items.iter().find(|e| e.id == id).cloned() {
+                    match entry.smart_kind() {
+                        SmartClipKind::Color { next_label, next_value, .. } => {
+                            let _ = clipboard::write_text(hwnd, &next_value);
+                            logger::event(&format!("[clipboard-smart] converted color -> {next_label}: {next_value}"));
+                            self.set_status(format!("Copied {next_label}: {next_value}"));
+                        }
+                        SmartClipKind::MathResult { result, .. } => {
+                            let _ = clipboard::write_text(hwnd, &result);
+                            logger::event(&format!("[clipboard-smart] copied result: {result}"));
+                            self.set_status(format!("Copied = {result}"));
+                        }
+                        SmartClipKind::Url { url, badge, .. } => {
+                            logger::event(&format!("[clipboard-smart] opening {badge}: {url}"));
+                            open_shell_target(&url);
+                            self.set_status(format!("Opened {badge}"));
+                        }
+                        SmartClipKind::CodeJson { lang, pretty_json } => {
+                            if let Some(pretty) = pretty_json {
+                                let _ = clipboard::write_text(hwnd, &pretty);
+                                logger::event("[clipboard-smart] formatted JSON & copied");
+                                self.set_status("Formatted JSON -> Copied");
+                            } else if let ClipboardPayload::Text(t) = entry.payload {
+                                self.attach_clipboard_text(t);
+                                self.expand_page(CarouselPage::Ai);
+                                self.ai_prompt = format!("Explain this {lang} snippet concisely.");
+                                self.dispatch_gemini_request(hwnd);
+                            }
+                        }
+                        SmartClipKind::FilePath { path } => {
+                            let arg = format!("/select,\"{path}\"");
+                            let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
+                            logger::event(&format!("[clipboard-smart] revealed path: {path}"));
+                            self.set_status("Revealed in Explorer");
+                        }
+                        SmartClipKind::Plain => {}
+                    }
+                }
+                self.dirty = true;
+            }
+            UiAction::ClipSendToAi(id) => {
+                if let Some(entry) = self
+                    .clipboard_history
+                    .items
+                    .iter()
+                    .find(|e| e.id == id)
+                    .cloned()
+                {
+                    match entry.payload {
+                        ClipboardPayload::Text(t) => self.attach_clipboard_text(t),
+                        ClipboardPayload::Image(img) => self.attach_image(img),
+                    }
+                    self.expand_page(CarouselPage::Ai);
+                    self.focused_field = FocusedField::AiPrompt;
+                    *wants_focus = true;
+                    self.set_status("Attached to Ask AI");
+                }
+            }
+            UiAction::ClipSendToPhone(id) => {
+                if let Some(entry) = self
+                    .clipboard_history
+                    .items
+                    .iter()
+                    .find(|e| e.id == id)
+                    .cloned()
+                {
+                    if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+                        let phone_name = dev.phone_name.clone();
+                        match entry.payload {
+                            ClipboardPayload::Text(t) => {
+                                spawn_send_clipboard_text_to_phone(
+                                    hwnd,
+                                    dev,
+                                    tok,
+                                    t,
+                                    self.phone_continuity_mailbox.clone(),
+                                    false,
+                                );
+                                self.set_status(format!("Sending clipboard to {phone_name}..."));
+                            }
+                            ClipboardPayload::Image(img) => {
+                                spawn_send_clipboard_image_to_phone(
+                                    hwnd,
+                                    dev,
+                                    tok,
+                                    img.label,
+                                    img.bytes,
+                                    self.phone_continuity_mailbox.clone(),
+                                    false,
+                                );
+                                self.set_status(format!("Sending image to {phone_name}..."));
+                            }
+                        }
+                    }
+                }
+            }
+            UiAction::ClipOpenUrlOnPhone(id) => {
+                if let Some(entry) = self
+                    .clipboard_history
+                    .items
+                    .iter()
+                    .find(|e| e.id == id)
+                    .cloned()
+                {
+                    let url_opt = match entry.smart_kind() {
+                        SmartClipKind::Url { url, .. } => Some(url),
+                        _ => match &entry.payload {
+                            ClipboardPayload::Text(t) => extract_first_http_url(t),
+                            _ => None,
+                        },
+                    };
+                    if let Some(url) = url_opt {
+                        if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+                            let phone_name = dev.phone_name.clone();
+                            spawn_open_url_on_phone(
+                                hwnd,
+                                dev,
+                                tok,
+                                url,
+                                self.phone_continuity_mailbox.clone(),
+                            );
+                            self.set_status(format!("Opening link on {phone_name}..."));
+                        }
+                    } else {
+                        self.set_status("No valid HTTP/HTTPS link on card");
+                    }
+                }
+            }
+            UiAction::ClipRemove(id) => {
+                self.clipboard_history.remove_by_id(id);
+                if self.lightbox_target == Some(LightboxTarget::Clipboard(id)) {
+                    self.close_lightbox();
+                }
+                if self.selected_clip_id == Some(id) {
+                    self.selected_clip_id = None;
+                }
+                self.dirty = true;
+            }
+            UiAction::LightboxOpenClip(id) => {
+                self.open_lightbox(hwnd, LightboxTarget::Clipboard(id));
+                *wants_focus = true;
+            }
+            UiAction::LightboxOpenShelf(idx) => {
+                self.open_lightbox(hwnd, LightboxTarget::Shelf(idx));
+                *wants_focus = true;
+            }
+            UiAction::LightboxClose => {
+                self.close_lightbox();
+            }
+            UiAction::LightboxCopy => {
+                match self.lightbox_target.clone() {
+                    Some(LightboxTarget::Clipboard(id)) => {
+                        if self.clipboard_history.restore_item(hwnd, id).is_some() {
+                            self.set_status("Copied to clipboard");
+                        }
+                    }
+                    Some(LightboxTarget::Shelf(idx)) => {
+                        if !self.text_preview.is_empty() {
+                            let _ = clipboard::write_text(hwnd, &self.text_preview);
+                            self.set_status("Copied preview text");
+                        } else if let Some(item) = self.shelf.items.get(idx) {
+                            let s = item.path.to_string_lossy().into_owned();
+                            let _ = clipboard::write_text(hwnd, &s);
+                            self.set_status(format!("Copied path: {}", item.name));
+                        }
+                    }
+                    Some(LightboxTarget::PhonePhoto(path)) => {
+                        if let Some(att) = clipboard::load_image_file(path.as_path()) {
+                            match clipboard::write_image(hwnd, &att) {
+                                Ok(()) => self.set_status("Copied phone photo to clipboard"),
+                                Err(e) => self.set_status(e),
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            UiAction::LightboxSendToAi => {
+                match self.lightbox_target.clone() {
+                    Some(LightboxTarget::Clipboard(id)) => {
+                        if let Some(entry) = self.clipboard_history.items.iter().find(|e| e.id == id).cloned() {
+                            match entry.payload {
+                                ClipboardPayload::Image(img) => self.attach_image(img),
+                                ClipboardPayload::Text(t) => self.attach_clipboard_text(t),
+                            }
+                            self.close_lightbox();
+                            self.expand_page(CarouselPage::Ai);
+                            self.focused_field = FocusedField::AiPrompt;
+                            *wants_focus = true;
+                            self.set_status("Sent to Ask AI");
+                        }
+                    }
+                    Some(LightboxTarget::Shelf(idx)) => {
+                        if let Some(item) = self.shelf.items.get(idx).cloned() {
+                            let nid = self.next_attach_id();
+                            match load_universal_file(nid, &item.path) {
+                                Ok(att) => {
+                                    let lbl = att.label.clone();
+                                    self.attach_universal(att);
+                                    self.close_lightbox();
+                                    self.expand_page(CarouselPage::Ai);
+                                    self.focused_field = FocusedField::AiPrompt;
+                                    *wants_focus = true;
+                                    self.set_status(format!("Sent {lbl} to Ask AI"));
+                                }
+                                Err(e) => self.set_status(e),
+                            }
+                        }
+                    }
+                    Some(LightboxTarget::PhonePhoto(path)) => {
+                        let nid = self.next_attach_id();
+                        match load_universal_file(nid, &path) {
+                            Ok(att) => {
+                                self.attach_universal(att);
+                                self.close_lightbox();
+                                self.expand_page(CarouselPage::Ai);
+                                self.focused_field = FocusedField::AiPrompt;
+                                *wants_focus = true;
+                                self.set_status("Attached phone photo to Ask AI");
+                            }
+                            Err(e) => self.set_status(e),
+                        }
+                    }
+                    None => {}
+                }
+            }
+            UiAction::LightboxSaveAs => {
+                match self.lightbox_target.clone() {
+                    Some(LightboxTarget::Clipboard(id)) => {
+                        if let Some(entry) = self.clipboard_history.items.iter().find(|e| e.id == id).cloned() {
+                            if let ClipboardPayload::Image(img) = entry.payload {
+                                let def_name = format!("Nens_Clipboard_{id}.png");
+                                if let Some(dst) = save_image_file_dialog(hwnd, &def_name) {
+                                    match clipboard::save_image_to_disk(&img, &dst) {
+                                        Ok(()) => self.set_status(format!(
+                                            "Saved {}",
+                                            dst.file_name().and_then(|s| s.to_str()).unwrap_or("image")
+                                        )),
+                                        Err(e) => self.set_status(e),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(LightboxTarget::Shelf(idx)) => {
+                        self.shelf.reveal_in_explorer(idx);
+                    }
+                    Some(LightboxTarget::PhonePhoto(path)) => {
+                        crate::widgets::shelf::reveal_path_in_explorer(&path);
+                    }
+                    None => {}
+                }
+            }
+            UiAction::LightboxOpenExternal => {
+                match self.lightbox_target {
+                    Some(LightboxTarget::Shelf(idx)) => {
+                        self.shelf.open_item(idx);
+                    }
+                    Some(LightboxTarget::PhonePhoto(ref path)) => {
+                        crate::widgets::shelf::shell_open(path);
+                    }
+                    _ => {}
+                }
+            }
+            UiAction::LightboxPreviewPlayPause => {
+                self.media_preview.toggle_play_pause();
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::LightboxPreviewStop => {
+                self.media_preview.stop();
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::LightboxPreviewSeekRatio(r) => {
+                self.media_preview.seek_ratio(r);
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::LightboxPreviewVolRatio(r) => {
+                self.media_preview.set_volume(r);
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::LightboxPreviewToggleMute => {
+                self.media_preview.toggle_mute();
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::LightboxPdfPrevPage => {
+                let target_p = {
+                    let Ok(g) = self.pdf_preview.shared.lock() else { return Ok(()) };
+                    g.path.clone().map(|p| (p, g.page_index.saturating_sub(1)))
+                };
+                if let Some((path, prev_idx)) = target_p {
+                    self.pdf_preview.request_page(hwnd, path, prev_idx);
+                    *wants_focus = true;
+                    self.dirty = true;
+                }
+            }
+            UiAction::LightboxPdfNextPage => {
+                let target_p = {
+                    let Ok(g) = self.pdf_preview.shared.lock() else { return Ok(()) };
+                    g.path.clone().map(|p| {
+                        let max_idx = g.page_count.saturating_sub(1);
+                        (p, (g.page_index + 1).min(max_idx))
+                    })
+                };
+                if let Some((path, next_idx)) = target_p {
+                    self.pdf_preview.request_page(hwnd, path, next_idx);
+                    *wants_focus = true;
+                    self.dirty = true;
+                }
+            }
+            UiAction::LightboxScrollDelta(delta) => {
+                self.lightbox_scroll = (self.lightbox_scroll + delta).clamp(0.0, self.lightbox_max_scroll);
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::ShelfContinuityCamera => {
+                if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+                    let pname = dev.phone_name.clone();
+                    spawn_request_continuity_camera(
+                        hwnd,
+                        dev,
+                        tok,
+                        false,
+                        self.phone_continuity_mailbox.clone(),
+                    );
+                    self.set_status(format!("Take a photo on {pname} -> Shelf..."));
+                }
+            }
+            UiAction::FindMyPhoneRing => {
+                self.trigger_find_my_phone(hwnd);
+            }
+            UiAction::ToggleNotifInbox => {
+                self.notif_inbox_open = !self.notif_inbox_open;
+                if self.notif_inbox_open {
+                    self.app_volume_drawer_open = false;
+                    self.audio_output_popover_open = false;
+                    self.notif_inbox_scroll = 0.0;
+                    for item in &mut self.notif_inbox {
+                        item.is_read = true;
+                    }
+                } else {
+                    self.inbox_reply_id = None;
+                    self.inbox_reply_text.clear();
+                    if self.focused_field == FocusedField::NotificationReply && self.active_notification.is_none() && self.phone_notif_banner.is_none() {
+                        self.focused_field = FocusedField::None;
+                    }
+                }
+                self.dirty = true;
+            }
+            UiAction::NotifInboxMarkAllRead => {
+                for item in &mut self.notif_inbox {
+                    item.is_read = true;
+                }
+                self.dirty = true;
+            }
+            UiAction::NotifInboxClearAll => {
+                self.notif_inbox.clear();
+                self.notif_inbox_scroll = 0.0;
+                self.inbox_reply_id = None;
+                self.inbox_reply_text.clear();
+                self.dirty = true;
+            }
+            UiAction::NotifInboxDismiss(id) => {
+                self.notif_inbox.retain(|n| n.id != id);
+                if self.inbox_reply_id == Some(id) {
+                    self.inbox_reply_id = None;
+                    self.inbox_reply_text.clear();
+                    self.focused_field = FocusedField::None;
+                }
+                self.dirty = true;
+            }
+            UiAction::NotifInboxOpenReply(id) => {
+                if self.inbox_reply_id == Some(id) {
+                    self.inbox_reply_id = None;
+                    self.inbox_reply_text.clear();
+                    self.focused_field = FocusedField::None;
+                } else {
+                    self.inbox_reply_id = Some(id);
+                    self.inbox_reply_text.clear();
+                    self.focused_field = FocusedField::NotificationReply;
+                    *wants_focus = true;
+                }
+                self.dirty = true;
+            }
+            UiAction::NotifInboxSendReply(id) => {
+                let reply = self.inbox_reply_text.trim().to_string();
+                if reply.is_empty() {
+                    self.set_status("Type a reply first");
+                } else if let Some(item) = self.notif_inbox.iter().find(|n| n.id == id).cloned() {
+                    match item.source {
+                        StoredNotificationSource::Phone => {
+                            if !item.reply_key.is_empty() {
+                                if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
+                                    spawn_reply_phone_notification(
+                                        hwnd,
+                                        dev,
+                                        tok,
+                                        item.reply_key,
+                                        reply,
+                                        self.phone_reply_mailbox.clone(),
+                                    );
+                                    if let Some(m) = self.notif_inbox.iter_mut().find(|n| n.id == id) {
+                                        m.replied = true;
+                                        m.is_read = true;
+                                    }
+                                    self.inbox_reply_id = None;
+                                    self.inbox_reply_text.clear();
+                                    self.focused_field = FocusedField::None;
+                                    self.set_status(format!("Replied to {} ✓", item.title));
+                                }
+                            } else {
+                                self.set_status("Direct reply unavailable for this notification");
+                            }
+                        }
+                        StoredNotificationSource::Windows => {
+                            let hwnd_raw = hwnd.0 as usize;
+                            let app_name = item.app_name.clone();
+                            let title = item.title.clone();
+                            std::thread::Builder::new()
+                                .name("NensWinReply".into())
+                                .spawn(move || {
+                                    let _ = send_quick_reply(
+                                        windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                                        &app_name,
+                                        &title,
+                                        &reply,
+                                    );
+                                })
+                                .ok();
+                            if let Some(m) = self.notif_inbox.iter_mut().find(|n| n.id == id) {
+                                m.replied = true;
+                                m.is_read = true;
+                            }
+                            self.inbox_reply_id = None;
+                            self.inbox_reply_text.clear();
+                            self.focused_field = FocusedField::None;
+                            self.set_status(format!("Replied to {}", item.title));
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            UiAction::SetShelfFileFilter(filter) => {
+                if self.shelf_file_filter != filter {
+                    self.shelf_file_filter = filter;
+                    let idx = ShelfFileFilter::ALL
+                        .iter()
+                        .position(|f| *f == filter)
+                        .unwrap_or(0) as f32;
+                    self.seg_shelf_filter_t.set_target(idx);
+                    self.shelf_scroll = 0.0;
+                    self.selected_shelf_idx = None;
+                    self.dirty = true;
+                }
+            }
+            other => return Err(other),
+        }
+        Ok(())
+    }
+}

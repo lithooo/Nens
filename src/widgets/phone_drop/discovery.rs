@@ -118,11 +118,6 @@ pub(super) fn push_pc_network_update(runtime: &Arc<Mutex<PhoneDaemonRuntime>>) {
     std::thread::Builder::new()
         .name("MyNotchNetPush".into())
         .spawn(move || {
-            let Ok((mut stream, _, _)) = connect_phone_hybrid(&dev) else {
-                return;
-            };
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let payload = serde_json::json!({
                 "pc_name": detect_pc_name(),
                 "pc_mac": detect_lan_mac().unwrap_or_default(),
@@ -132,11 +127,15 @@ pub(super) fn push_pc_network_update(runtime: &Arc<Mutex<PhoneDaemonRuntime>>) {
                 "tunnel_url": tunnel_url,
             })
             .to_string();
-            let req = format!(
-                "POST /pc-network-update HTTP/1.1\r\nHost: phone\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                payload.len()
+            let _ = send_http_to_phone_hybrid(
+                &dev,
+                &token,
+                "POST",
+                "/pc-network-update",
+                "application/json",
+                "",
+                payload.as_bytes(),
             );
-            let _ = stream.write_all(req.as_bytes());
         })
         .ok();
 }
@@ -238,13 +237,53 @@ pub(super) fn run_cloudflare_tunnel_supervisor(
     }
 }
 
+fn emit_udp_announce_broadcast(sock: &UdpSocket, port: u16, runtime: &Arc<Mutex<PhoneDaemonRuntime>>) {
+    let actual_port = runtime.lock().map(|g| g.listen_port).unwrap_or(port);
+    let lan_ip = detect_lan_ip().unwrap_or_default();
+    let json = serde_json::json!({
+        "pc_name": detect_pc_name(),
+        "pc_mac": detect_lan_mac().unwrap_or_default(),
+        "lan_ip": lan_ip,
+        "tailscale_ip": detect_tailscale_ip().unwrap_or_default(),
+        "port": actual_port,
+        "tunnel_url": current_cloudflare_tunnel_url(),
+        "enc_v2_supported": true,
+        "stream_enc_supported": true,
+    })
+    .to_string();
+    let msg = format!("MYNOTCH_ANNOUNCE {json}");
+    let _ = sock.send_to(msg.as_bytes(), SocketAddrV4::new(Ipv4Addr::BROADCAST, port));
+    if let Ok(ip) = lan_ip.parse::<Ipv4Addr>() {
+        let oct = ip.octets();
+        let directed = Ipv4Addr::new(oct[0], oct[1], oct[2], 255);
+        if directed != Ipv4Addr::BROADCAST {
+            let _ = sock.send_to(msg.as_bytes(), SocketAddrV4::new(directed, port));
+        }
+    }
+}
+
 pub(super) fn run_udp_discovery_beacon(port: u16, stop: Arc<AtomicBool>, runtime: Arc<Mutex<PhoneDaemonRuntime>>) {
     let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)) else {
         return;
     };
+    let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+
+    let mut last_lan_ip = detect_lan_ip().unwrap_or_default();
+    let mut last_ip_check = Instant::now();
+    emit_udp_announce_broadcast(&sock, port, &runtime);
+
     let mut buf = [0u8; 512];
     while !stop.load(Ordering::Relaxed) {
+        if last_ip_check.elapsed() >= Duration::from_secs(5) {
+            last_ip_check = Instant::now();
+            let cur_ip = detect_lan_ip().unwrap_or_default();
+            if cur_ip != last_lan_ip {
+                last_lan_ip = cur_ip;
+                emit_udp_announce_broadcast(&sock, port, &runtime);
+                push_pc_network_update(&runtime);
+            }
+        }
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
                 let msg = std::str::from_utf8(&buf[..n]).unwrap_or("").trim();
@@ -257,6 +296,8 @@ pub(super) fn run_udp_discovery_beacon(port: u16, stop: Arc<AtomicBool>, runtime
                         "tailscale_ip": detect_tailscale_ip().unwrap_or_default(),
                         "port": actual_port,
                         "tunnel_url": current_cloudflare_tunnel_url(),
+                        "enc_v2_supported": true,
+                        "stream_enc_supported": true,
                     })
                     .to_string();
                     let _ = sock.send_to(reply.as_bytes(), src);

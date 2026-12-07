@@ -1,0 +1,1644 @@
+use super::*;
+
+pub(super) unsafe fn try_handle_input_msg(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    let res = match msg {
+        WM_APP_OUTSIDE_CLICK => {
+            with_ctx(|c| {
+                if c.app.lifecycle == NotchLifecycle::Expanded
+                    && !c.app.pinned
+                    && !c.app.notch_resizing
+                    && !snip::is_snip_active()
+                {
+                    c.app.collapse_from_outside_click();
+                    c.focus_for_typing_opt(false, false);
+                    c.sync_window_geometry();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            with_ctx(|c| {
+                c.app.monitors = enumerate_monitors();
+                c.app.recompute_targets();
+                c.sync_window_geometry();
+                c.sync_fullscreen_visibility();
+                c.app.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            with_ctx(|c| {
+                let now = get_tick_ms();
+                let skip_phone_sync = std::mem::take(&mut c.app.suppress_next_auto_sync_to_phone);
+                if c.app.config.clipboard_history_enabled && c.app.clipboard_history.capture_current(hwnd) {
+                    if !skip_phone_sync && c.app.config.phone_drop.auto_sync_clipboard_to_phone {
+                        if let Some(dev) = c.app.config.phone_drop.paired_device.clone() {
+                            if let Some(newest) = c.app.clipboard_history.items.iter().find(|e| !e.pinned).cloned() {
+                                let tok = c.app.config.phone_drop.pair_token.clone();
+                                match newest.payload {
+                                    crate::widgets::clipboard_history::ClipboardPayload::Text(t) => {
+                                        if c.app.is_suppressed_remote_clip_text(&t, now) {
+                                            logger::info("[continuity] suppressed echo/binary text clipboard sync");
+                                        } else {
+                                            spawn_send_clipboard_text_to_phone(
+                                                c.hwnd,
+                                                dev,
+                                                tok,
+                                                t,
+                                                c.app.phone_continuity_mailbox.clone(),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                    crate::widgets::clipboard_history::ClipboardPayload::Image(img)
+                                        if img.bytes.len() <= 4 * 1024 * 1024 =>
+                                    {
+                                        if c.app.is_suppressed_remote_clip_image(&img.bytes, now) {
+                                            logger::info("[continuity] suppressed echo image clipboard sync");
+                                        } else {
+                                            spawn_send_clipboard_image_to_phone(
+                                                c.hwnd,
+                                                dev,
+                                                tok,
+                                                img.label,
+                                                img.bytes,
+                                                c.app.phone_continuity_mailbox.clone(),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if c.app.lifecycle == NotchLifecycle::Expanded
+                        && c.app.active_page == CarouselPage::Shelf
+                    {
+                        c.app.dirty = true;
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let drag_launch = with_ctx(|c| {
+                if !c.mouse_tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        c.mouse_tracking = true;
+                    }
+                }
+                if c.app.lifecycle == NotchLifecycle::Hidden {
+                    // Never wake immediately inside WM_MOUSEMOVE: enforce thin-line dwell & drag-suppression
+                    let x = x_px / c.app.dpi_scale;
+                    let y = y_px / c.app.dpi_scale;
+                    c.app.cursor_pos = (x, y);
+                    c.app.update_side_islands_cursor(x, y);
+                    let new_hov = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).map(|t| t.control_id);
+                    if new_hov != c.app.hovered_control_id {
+                        c.app.hovered_control_id = new_hov;
+                        c.app.dirty = true;
+                    }
+                    return None;
+                }
+
+                let x = x_px / c.app.dpi_scale;
+                let y = y_px / c.app.dpi_scale;
+                c.app.cursor_pos = (x, y);
+                c.app.mouse_inside_notch = true;
+                c.app.mouse_left_expanded_at = None;
+                c.app.mascot_eyes.last_activity_ms = get_tick_ms();
+                c.app.update_side_islands_cursor(x, y);
+                c.app.update_collapsed_hover_pull(x, y);
+                if c.app.edge_pull_engaged || c.app.edge_approach_active {
+                    c.app.dirty = true;
+                }
+
+                // Hover detection for bottom Morphing Liquid Icon Dock & Inline Music Volume Capsule
+                let dock_hit = c.app.dock_bounds_dip.is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b);
+                if dock_hit != c.app.dock_hover {
+                    c.app.dock_hover = dock_hit;
+                    c.app.recompute_targets();
+                    c.app.dirty = true;
+                } else if dock_hit || c.app.dock_t.value > 0.02 {
+                    // Smooth macOS Dock cursor magnification updates cleanly while gliding over icons
+                    c.app.dirty = true;
+                }
+
+                let spk_id = crate::app::action_control_id(&UiAction::ToggleVolumePopover);
+                let over_vol_btn = c.app.hit_targets.iter().any(|t| t.control_id == spk_id && t.contains(x, y));
+                let over_vol_pop = c.app.vol_popover_bounds_dip.is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b);
+                let want_vol_hov = over_vol_btn || over_vol_pop;
+                if want_vol_hov != c.app.vol_popover_hover {
+                    c.app.vol_popover_hover = want_vol_hov;
+                    c.app.recompute_targets();
+                    c.app.dirty = true;
+                }
+                if !want_vol_hov && c.app.vol_popover_open && !c.app.dragging_volume {
+                    c.app.vol_popover_open = false;
+                    c.app.recompute_targets();
+                    c.app.dirty = true;
+                }
+
+                let new_hov = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).map(|t| t.control_id);
+                if new_hov != c.app.hovered_control_id {
+                    c.app.hovered_control_id = new_hov;
+                    c.app.dirty = true;
+                }
+                let new_shelf_hov = c
+                    .app
+                    .shelf_card_bounds_dip
+                    .iter()
+                    .rev()
+                    .find(|&&(_, l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+                    .map(|&(k, ..)| k);
+                if new_shelf_hov != c.app.hovered_shelf_key {
+                    c.app.hovered_shelf_key = new_shelf_hov;
+                    c.app.dirty = true;
+                }
+
+                if c.app.lifecycle == NotchLifecycle::EyesPeek {
+                    if !is_any_mouse_button_down() || c.app.drag_hover {
+                        c.app.wake_collapsed();
+                    }
+                } else if !c.app.hovered {
+                    c.app.hovered = true;
+                    c.app.recompute_targets();
+                    c.app.dirty = true;
+                }
+
+                if c.app.notch_resizing {
+                    let mut pt = POINT::default();
+                    let cur_y = if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                        pt.y as f32 / c.app.dpi_scale.max(1.0)
+                    } else {
+                        y
+                    };
+                    let dy = cur_y - c.app.notch_resize_start_y;
+                    let eff_h = (c.app.notch_resize_start_h + dy).clamp(260.0, 424.0);
+                    let next_preset = if eff_h < 314.0 {
+                        ExpandedSizePreset::Compact
+                    } else if eff_h < 372.0 {
+                        ExpandedSizePreset::Standard
+                    } else {
+                        ExpandedSizePreset::Spacious
+                    };
+                    c.app.notch_resize_live_h = Some(eff_h);
+                    c.app.notch_resize_preview_preset = Some(next_preset);
+                    c.app.recompute_targets();
+                    c.sync_window_geometry();
+                    c.app.dirty = true;
+                    return None;
+                }
+
+                if let Some((sx0, sy0, xf0, yp0, moved)) = c.island_dragging {
+                    let mut pt = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    let dist = ((pt.x - sx0) as f32).hypot((pt.y - sy0) as f32);
+                    if moved || dist > 5.0 {
+                        let mon = c.app.active_monitor();
+                        let scale = c.app.dpi_scale.max(1.0);
+                        let mon_w = (mon.rect.right - mon.rect.left).max(400) as f32;
+                        let mon_h = (mon.rect.bottom - mon.rect.top).max(300) as f32;
+                        let win_w = (CANVAS_LOGICAL_W * scale).ceil();
+                        let travel_w = (mon_w - win_w).max(1.0);
+                        let next_xf = (xf0 + (pt.x - sx0) as f32 / travel_w).clamp(0.05, 0.95);
+                        let next_yp = (yp0 + (pt.y - sy0) as f32 / scale).clamp(0.0, (mon_h / scale) - 90.0);
+                        // Gentle magnetic snap back to top-center
+                        let center_dx = (next_xf - 0.5) * travel_w;
+                        let center_dy = (next_yp - c.app.config.top_offset_px).abs() * scale;
+                        if center_dx.abs() < 28.0 && center_dy < 28.0 {
+                            c.app.config.island_custom_x_frac = None;
+                            c.app.config.island_custom_y_px = None;
+                        } else {
+                            c.app.config.island_custom_x_frac = Some(next_xf);
+                            c.app.config.island_custom_y_px = Some(next_yp);
+                        }
+                        c.island_dragging = Some((sx0, sy0, xf0, yp0, true));
+                        c.sync_window_geometry();
+                        c.app.dirty = true;
+                        return None;
+                    }
+                }
+
+                if c.app.ai_editor.dragging && c.app.focused_field == FocusedField::AiPrompt {
+                    if let Some(byte_pos) = c.hit_test_ai_editor(x, y) {
+                        c.app.ai_editor.set_caret_from_click(byte_pos, true);
+                        c.app.dirty = true;
+                    }
+                }
+
+                if c.app.ai_selecting {
+                    if let Some((fb, fu)) = c.hit_test_ai_response(x, y) {
+                        if let Some(ref mut sel) = c.app.ai_selection {
+                            sel.focus_block = fb;
+                            sel.focus_utf16 = fu;
+                            c.app.dirty = true;
+                        }
+                    }
+                }
+
+                if c.app.lifecycle == NotchLifecycle::Expanded
+                    && c.app.active_page == CarouselPage::Music
+                    && !c.app.dragging_seek
+                {
+                    let next_hover = c
+                        .app
+                        .hit_targets
+                        .iter()
+                        .find(|h| h.seek_drag && h.contains(x, y))
+                        .map(|h| ((x - h.x) / h.w.max(1.0)).clamp(0.0, 1.0));
+                    if next_hover != c.app.media_scrub_hover_frac {
+                        c.app.media_scrub_hover_frac = next_hover;
+                        c.app.media_scrub_hover_x = x;
+                        c.app.dirty = true;
+                    } else if next_hover.is_some() && (c.app.media_scrub_hover_x - x).abs() > 1.0 {
+                        c.app.media_scrub_hover_x = x;
+                        c.app.dirty = true;
+                    }
+                } else if c.app.media_scrub_hover_frac.take().is_some() {
+                    c.app.dirty = true;
+                }
+
+                if let Some(snd) = c.dragging_focus_mix_sound {
+                    if let Some(t) = c
+                        .app
+                        .hit_targets
+                        .iter()
+                        .find(|h| h.focus_mix_vol_sound == Some(snd))
+                    {
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.app.config.focus_mixer_volumes[snd.index()] = ratio;
+                        c.app.focus_sounds.set_mix(
+                            &c.app.config.focus_mixer_active,
+                            &c.app.config.focus_mixer_volumes,
+                        );
+                        c.app.dirty = true;
+                    }
+                }
+
+                if let Some(pid) = c.dragging_app_vol_pid {
+                    if let Some(t) = c.app.hit_targets.iter().find(|h| h.app_vol_pid == Some(pid)) {
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        let pct = (ratio * 100.0).round() as u32;
+                        if let Ok((actual_v, actual_m)) =
+                            crate::widgets::audio_power::set_app_audio_volume(pid, Some(pct), Some(false))
+                        {
+                            if let Some(ses) = c.app.app_audio_sessions.iter_mut().find(|a| a.pid == pid) {
+                                ses.volume_pct = actual_v;
+                                ses.muted = actual_m;
+                            }
+                        }
+                        c.app.dirty = true;
+                    }
+                }
+
+                if c.app.dragging_volume {
+                    if let Some(t) = c.app.hit_targets.iter().find(|h| h.volume_drag) {
+                        let raw = (x - t.x) / t.w.max(1.0);
+                        c.app.vol_rubber_band = if raw < 0.0 {
+                            (raw * 0.25).max(-0.14)
+                        } else if raw > 1.0 {
+                            ((raw - 1.0) * 0.25).min(0.14)
+                        } else {
+                            0.0
+                        };
+                        c.handle_action(UiAction::SetVolumeRatio(raw.clamp(0.0, 1.0)));
+                    }
+                }
+
+                if c.app.dragging_seek {
+                    if let Some(t) = c.app.hit_targets.iter().find(|h| h.seek_drag) {
+                        let raw = (x - t.x) / t.w.max(1.0);
+                        c.app.seek_rubber_band = if raw < 0.0 {
+                            (raw * 0.25).max(-0.14)
+                        } else if raw > 1.0 {
+                            ((raw - 1.0) * 0.25).min(0.14)
+                        } else {
+                            0.0
+                        };
+                        let ratio = raw.clamp(0.0, 1.0);
+                        c.app.seek_preview_ratio = Some(ratio);
+                        c.app.dirty = true;
+                    }
+                }
+
+                if c.app.dragging_preview_seek {
+                    if let Some(t) = c.app.hit_targets.iter().find(|h| h.preview_seek_drag) {
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.handle_action(UiAction::LightboxPreviewSeekRatio(ratio));
+                    }
+                }
+
+                if c.app.dragging_preview_vol {
+                    if let Some(t) = c.app.hit_targets.iter().find(|h| h.preview_vol_drag) {
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.handle_action(UiAction::LightboxPreviewVolRatio(ratio));
+                    }
+                }
+
+                if c.app.dragging_focus_vol {
+                    if let Some(t) = c.app.hit_targets.iter().find(|h| h.focus_vol_drag) {
+                        let raw = (x - t.x) / t.w.max(1.0);
+                        c.app.focus_vol_rubber_band = if raw < 0.0 {
+                            (raw * 0.25).max(-0.14)
+                        } else if raw > 1.0 {
+                            ((raw - 1.0) * 0.25).min(0.14)
+                        } else {
+                            0.0
+                        };
+                        c.handle_action(UiAction::FocusSetVolume(raw.clamp(0.0, 1.0)));
+                    }
+                }
+
+                if let Some((idx, sx, sy)) = c.app.pressed_shelf_drag {
+                    if (x - sx).hypot(y - sy) >= 6.0 {
+                        c.app.pressed_shelf_drag = None;
+                        return c.app.shelf.items.get(idx).map(|item| item.path.clone());
+                    }
+                }
+                if let Some((pid, pname, sx, sy)) = c.app.pressed_phone_photo_drag.clone() {
+                    if (x - sx).hypot(y - sy) >= 6.0 {
+                        c.app.pressed_phone_photo_drag = None;
+                        if let Some(dev) = c.app.config.phone_drop.paired_device.clone() {
+                            let tok = c.app.config.phone_drop.pair_token.clone();
+                            if let Ok(path) = download_phone_photo_cached(&dev, &tok, pid, &pname) {
+                                return Some(path);
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .flatten();
+
+            if let Some(path) = drag_launch {
+                begin_file_drag_out(vec![path]);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_ctx(|c| {
+                c.mouse_tracking = false;
+                c.app.mouse_inside_notch = false;
+                c.app.hovered = false;
+                c.app.dock_hover = false;
+                c.app.vol_popover_hover = false;
+                c.app.vol_popover_open = false;
+                c.app.hover_edge_pull_x.set_target(0.0);
+                c.app.hover_edge_pull_y.set_target(0.0);
+                if !c.app.edge_pull_engaged {
+                    c.app.release_edge_pull(true);
+                }
+                c.app.hovered_control_id = None;
+                c.app.hovered_shelf_key = None;
+                c.app.pressed_control_id = None;
+                c.app.dragging_volume = false;
+                c.app.dragging_seek = false;
+                c.app.dragging_preview_seek = false;
+                c.app.dragging_preview_vol = false;
+                c.app.dragging_focus_vol = false;
+                c.dragging_focus_mix_sound = None;
+                c.dragging_app_vol_pid = None;
+                c.app.ai_selecting = false;
+                c.app.media_scrub_hover_frac = None;
+                c.app.seek_preview_ratio = None;
+                c.app.pressed_shelf_drag = None;
+                c.app.pressed_phone_photo_drag = None;
+                c.app.cursor_pos = (-1.0, -1.0);
+                c.app.recompute_targets();
+                c.app.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let cursor_kind = with_ctx(|c| {
+                let (x, y) = c.app.cursor_pos;
+                if c.app.notch_resizing
+                    || (c.app.lifecycle == NotchLifecycle::Expanded
+                        && c.app.resize_grip_bounds_dip.is_some_and(|(l, t, r, b)| {
+                            x >= l && x <= r && y >= t && y <= b
+                        }))
+                {
+                    return 3;
+                }
+                for t in c.app.hit_targets.iter().rev() {
+                    if t.contains(x, y) {
+                        return match t.action {
+                            UiAction::AiFocusPrompt | UiAction::ClipFocusSearch => 2,
+                            _ => 1,
+                        };
+                    }
+                }
+                0
+            })
+            .unwrap_or(0);
+            if cursor_kind > 0 {
+                let id = match cursor_kind {
+                    3 => IDC_SIZENS,
+                    2 => IDC_IBEAM,
+                    _ => IDC_HAND,
+                };
+                if let Ok(hcur) = LoadCursorW(None, id) {
+                    SetCursor(Some(hcur));
+                    return Some(LRESULT(1));
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_ctx(|c| {
+                let x = x_px / c.app.dpi_scale;
+                let y = y_px / c.app.dpi_scale;
+                c.app.cursor_pos = (x, y);
+                c.app.mouse_inside_notch = true;
+                c.app.trigger_press_recoil(x, y);
+
+                if c.app.lifecycle == NotchLifecycle::Expanded
+                    && c.app.resize_grip_bounds_dip.is_some_and(|(l, t, r, b)| {
+                        x >= l && x <= r && y >= t && y <= b
+                    })
+                {
+                    let mut pt = POINT::default();
+                    let start_y = if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                        pt.y as f32 / c.app.dpi_scale.max(1.0)
+                    } else {
+                        y
+                    };
+                    let start_h = (c.app.pill_h.value / c.app.effective_scale().max(0.5))
+                        .clamp(260.0, 424.0);
+                    c.app.notch_resizing = true;
+                    c.app.notch_resize_start_y = start_y;
+                    c.app.notch_resize_start_h = start_h;
+                    c.app.notch_resize_live_h = Some(start_h);
+                    c.app.notch_resize_preview_preset = Some(c.app.config.expanded_size_preset);
+                    c.app.hover_edge_pull_x.set_target(0.0);
+                    c.app.hover_edge_pull_y.set_target(0.0);
+                    c.app.edge_bulge_x.set_target(0.0);
+                    c.app.edge_bulge_y.set_target(0.0);
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    c.app.dirty = true;
+                    return;
+                }
+
+                if let Some(t) = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).cloned()
+                {
+                    c.app.pressed_control_id = Some(t.control_id);
+                    c.app.dirty = true;
+                    if matches!(t.action, UiAction::AiFocusPrompt) {
+                        let shift = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                        c.app.focused_field = FocusedField::AiPrompt;
+                        if let Some(bp) = c.hit_test_ai_editor(x, y) {
+                            c.app.ai_editor.set_caret_from_click(bp, shift);
+                        }
+                        c.app.ai_editor.dragging = true;
+                        c.focus_for_typing(true);
+                        return;
+                    }
+                    if t.volume_drag {
+                        c.app.dragging_volume = true;
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.handle_action(UiAction::SetVolumeRatio(ratio));
+                        return;
+                    }
+                    if t.seek_drag {
+                        c.app.dragging_seek = true;
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.app.seek_preview_ratio = Some(ratio);
+                        c.app.dirty = true;
+                        return;
+                    }
+                    if t.preview_seek_drag {
+                        c.app.dragging_preview_seek = true;
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.handle_action(UiAction::LightboxPreviewSeekRatio(ratio));
+                        return;
+                    }
+                    if t.preview_vol_drag {
+                        c.app.dragging_preview_vol = true;
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.handle_action(UiAction::LightboxPreviewVolRatio(ratio));
+                        return;
+                    }
+                    if t.focus_vol_drag {
+                        c.app.dragging_focus_vol = true;
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.handle_action(UiAction::FocusSetVolume(ratio));
+                        return;
+                    }
+                    if let Some(snd) = t.focus_mix_vol_sound {
+                        c.dragging_focus_mix_sound = Some(snd);
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.app.config.focus_mixer_volumes[snd.index()] = ratio;
+                        c.app.sync_focus_sound_mix();
+                        c.app.dirty = true;
+                        return;
+                    }
+                    if let Some(pid) = t.app_vol_pid {
+                        c.dragging_app_vol_pid = Some(pid);
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        let pct = (ratio * 100.0).round() as u32;
+                        if let Ok((v, m)) =
+                            crate::widgets::audio_power::set_app_audio_volume(pid, Some(pct), Some(false))
+                        {
+                            if let Some(ses) = c.app.app_audio_sessions.iter_mut().find(|a| a.pid == pid) {
+                                ses.volume_pct = v;
+                                ses.muted = m;
+                            }
+                        }
+                        c.app.dirty = true;
+                        return;
+                    }
+                    if let Some(idx) = t.shelf_drag_index {
+                        c.app.pressed_shelf_drag = Some((idx, x, y));
+                        return;
+                    }
+                    if let Some(pid) = t.phone_photo_drag_id {
+                        let pname = c
+                            .app
+                            .phone_gallery_items
+                            .iter()
+                            .find(|p| p.id == pid)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("photo_{pid}.jpg"));
+                        c.app.pressed_phone_photo_drag = Some((pid, pname, x, y));
+                        return;
+                    }
+                    c.app.ai_ctx_menu_pt = None;
+                } else {
+                    c.app.ai_ctx_menu_pt = None;
+                    if c.app.lifecycle == NotchLifecycle::Expanded
+                        && c.app.active_page == CarouselPage::Ai
+                        && c.app.ai_scroll_bounds_dip.is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+                    {
+                        if let Some((ab, au)) = c.hit_test_ai_response(x, y) {
+                            c.app.ai_selecting = true;
+                            c.app.ai_selection = Some(AiTextSelection {
+                                anchor_block: ab,
+                                anchor_utf16: au,
+                                focus_block: ab,
+                                focus_utf16: au,
+                            });
+                            c.app.dirty = true;
+                            return;
+                        }
+                    } else if c.app.ai_selection.take().is_some() {
+                        c.app.dirty = true;
+                    }
+                    if c.app.config.shape_mode == NotchShapeMode::DynamicIsland
+                        && c.app.lifecycle != NotchLifecycle::Hidden
+                    {
+                        let (bx, _by, bw, bh) = c.app.last_pill_bounds;
+                        let top_dip = c.app.notch_top_y_dip / c.app.effective_scale().max(0.5);
+                        if x >= bx && x <= bx + bw && y >= top_dip && y <= top_dip + bh {
+                            let mut pt = POINT::default();
+                            unsafe {
+                                let _ = GetCursorPos(&mut pt);
+                            }
+                            let xf = c.app.config.island_custom_x_frac.unwrap_or(0.5);
+                            let yp = c.app.config.island_custom_y_px.unwrap_or(c.app.config.top_offset_px);
+                            c.island_dragging = Some((pt.x, pt.y, xf, yp, false));
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_ctx(|c| {
+                if c.suppress_lbuttonup {
+                    c.suppress_lbuttonup = false;
+                    return;
+                }
+                c.app.ai_editor.dragging = false;
+                if c.app.notch_resizing {
+                    c.app.notch_resizing = false;
+                    c.app.notch_resize_live_h = None;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if let Some(p) = c.app.notch_resize_preview_preset.take() {
+                        c.app.config.expanded_size_preset = p;
+                        c.app.config.expanded_width_override = 0.0;
+                        c.app.config.expanded_height_override = 0.0;
+                        let _ = crate::config::save_config(&c.app.config);
+                        let lbl = match p {
+                            ExpandedSizePreset::Compact => "Compact",
+                            ExpandedSizePreset::Standard => "Standard",
+                            ExpandedSizePreset::Spacious => "Wide",
+                        };
+                        c.app.set_status(format!("Notch Size: {lbl}"));
+                        c.app.recompute_targets();
+                        c.sync_window_geometry();
+                        c.app.dirty = true;
+                    }
+                    return;
+                }
+                if let Some((_, _, _, _, moved)) = c.island_dragging.take() {
+                    if moved {
+                        let _ = crate::config::save_config(&c.app.config);
+                        return;
+                    }
+                }
+                let x = x_px / c.app.dpi_scale;
+                let y = y_px / c.app.dpi_scale;
+                if c.app.pressed_control_id.take().is_some() {
+                    c.app.dirty = true;
+                }
+                c.app.dragging_volume = false;
+                c.app.dragging_preview_vol = false;
+                if c.app.dragging_focus_vol {
+                    c.app.dragging_focus_vol = false;
+                    let _ = crate::config::save_config(&c.app.config);
+                }
+                if c.dragging_focus_mix_sound.take().is_some() {
+                    let _ = crate::config::save_config(&c.app.config);
+                    c.app.sync_remote_pc_status();
+                }
+                c.dragging_app_vol_pid = None;
+                if c.app.ai_selecting {
+                    c.app.ai_selecting = false;
+                    if let Some(sel) = c.app.ai_selection {
+                        if sel.anchor_block == sel.focus_block && sel.anchor_utf16 == sel.focus_utf16 {
+                            c.app.ai_selection = None;
+                        }
+                    }
+                    c.app.dirty = true;
+                    return;
+                }
+                if c.app.dragging_preview_seek {
+                    c.app.dragging_preview_seek = false;
+                    return;
+                }
+                if c.app.dragging_seek {
+                    c.app.dragging_seek = false;
+                    let ratio = c.app.seek_preview_ratio.take().unwrap_or(0.0);
+                    c.handle_action(UiAction::MediaSeekRatio(ratio));
+                    return;
+                }
+                let pressed_idx = c.app.pressed_shelf_drag.take().map(|v| v.0);
+                c.app.pressed_phone_photo_drag = None;
+
+                if let Some(t) = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).cloned()
+                {
+                    logger::event(&format!(
+                        "Mouse click LBUTTONUP at ({x:.1}, {y:.1}) -> {:?}",
+                        t.action
+                    ));
+                    if !t.volume_drag && !t.seek_drag && !t.preview_seek_drag && !t.preview_vol_drag && !t.focus_vol_drag && t.focus_mix_vol_sound.is_none() && t.app_vol_pid.is_none() {
+                        let keep_focus = matches!(
+                            t.action,
+                            UiAction::AiFocusPrompt
+                                | UiAction::ClipFocusSearch
+                                | UiAction::NotificationStartReply
+                                | UiAction::PhoneNotifStartReply
+                                | UiAction::NotifInboxOpenReply(_)
+                        );
+                        if !keep_focus {
+                            c.app.focused_field = FocusedField::None;
+                        }
+                        // Allow normal click on Shelf card (when not dragged) to open
+                        let act = if pressed_idx.is_some() && t.shelf_drag_index == pressed_idx {
+                            t.action
+                        } else {
+                            t.action
+                        };
+                        c.handle_action(act);
+                    }
+                } else {
+                    if c.app.focused_field != FocusedField::None {
+                        c.app.focused_field = FocusedField::None;
+                        c.focus_for_typing(false);
+                        c.app.dirty = true;
+                    }
+                    logger::event(&format!(
+                        "Mouse click LBUTTONUP at ({x:.1}, {y:.1}) -> no hit target (count={})",
+                        c.app.hit_targets.len()
+                    ));
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_ctx(|c| {
+                if c.app.notch_resizing {
+                    c.app.notch_resizing = false;
+                    c.app.notch_resize_live_h = None;
+                    c.app.notch_resize_preview_preset = None;
+                    c.app.recompute_targets();
+                    c.sync_window_geometry();
+                    c.app.dirty = true;
+                }
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_ctx(|c| {
+                let x = x_px / c.app.dpi_scale;
+                let y = y_px / c.app.dpi_scale;
+                if c.app.lifecycle == NotchLifecycle::Expanded
+                    && c.app.active_page == CarouselPage::Ai
+                    && c.app.selected_ai_text().is_some()
+                    && c.app.ai_scroll_bounds_dip.is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+                {
+                    c.app.ai_ctx_menu_pt = Some((x, y));
+                } else {
+                    c.app.ai_ctx_menu_pt = None;
+                }
+                c.app.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_ctx(|c| {
+                let x = x_px / c.app.dpi_scale;
+                let y = y_px / c.app.dpi_scale;
+                c.app.pressed_control_id = None;
+                c.app.pressed_shelf_drag = None;
+                c.app.pressed_phone_photo_drag = None;
+                if let Some(t) = c
+                    .app
+                    .hit_targets
+                    .iter()
+                    .rev()
+                    .find(|t| t.contains(x, y) && t.dblclick_action.is_some())
+                    .cloned()
+                {
+                    if let Some(act) = t.dblclick_action {
+                        logger::event(&format!(
+                            "Mouse LBUTTONDBLCLK at ({x:.1}, {y:.1}) -> {:?}",
+                            act
+                        ));
+                        c.suppress_lbuttonup = true;
+                        c.handle_action(act);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            with_ctx(|c| {
+                let now = get_tick_ms();
+                let lx = (sx - c.last_window_pos.0) as f32 / c.app.dpi_scale.max(1.0);
+                let ly = (sy - c.last_window_pos.1) as f32 / c.app.dpi_scale.max(1.0);
+                if ctrl_down
+                    && c.app.float_lyrics_bounds_dip.is_some_and(|(l, t, r, b)| lx >= l && lx <= r && ly >= t && ly <= b)
+                {
+                    c.app.config.lyrics_font_scale =
+                        (c.app.config.lyrics_font_scale + delta * 0.08).clamp(0.70, 1.80);
+                    c.gpu.set_lyrics_font_scale(c.app.config.lyrics_font_scale);
+                    let _ = crate::config::save_config(&c.app.config);
+                    c.app.set_status(format!(
+                        "Lyrics Size {:.0}%",
+                        c.app.config.lyrics_font_scale * 100.0
+                    ));
+                    c.app.dirty = true;
+                    return;
+                }
+                if c.app.lifecycle == NotchLifecycle::Expanded {
+                    let (el, et, er, eb) = c.app.ai_editor.last_rect;
+                    if c.app.active_page == CarouselPage::Ai
+                        && c.app.ai_editor.max_scroll_y > 1.0
+                        && lx >= el
+                        && lx <= er
+                        && ly >= et
+                        && ly <= eb
+                    {
+                        c.app.ai_editor.scroll_by(-delta * 22.0);
+                        c.app.dirty = true;
+                        return;
+                    }
+                    match c.app.classify_wheel_zone(lx, ly, shift_down) {
+                        WheelZone::Ignore => {}
+                        WheelZone::ScrollLightbox => {
+                            c.handle_action(UiAction::LightboxScrollDelta(-delta * 28.0));
+                        }
+                        WheelZone::ScrollNotifInbox => {
+                            c.app.notif_inbox_scroll = (c.app.notif_inbox_scroll - delta * 26.0)
+                                .clamp(0.0, c.app.notif_inbox_max_scroll);
+                            c.app.dirty = true;
+                        }
+                        WheelZone::ScrollAppMixer => {
+                            c.app.app_mixer_scroll = (c.app.app_mixer_scroll - delta * 26.0)
+                                .clamp(0.0, c.app.app_mixer_max_scroll);
+                            c.app.dirty = true;
+                        }
+                        WheelZone::ScrollFocusMixer => {
+                            c.app.focus_mixer_scroll_x = (c.app.focus_mixer_scroll_x - delta * 44.0)
+                                .clamp(0.0, c.app.focus_mixer_max_scroll_x);
+                            c.app.dirty = true;
+                        }
+                        WheelZone::ScrollModelMenu => {
+                            c.handle_action(UiAction::AiModelScrollDelta(-delta * 26.0));
+                        }
+                        WheelZone::ScrollAiChat => {
+                            c.handle_action(UiAction::AiScrollDelta(-delta * 30.0));
+                        }
+                        WheelZone::ScrollShelfList => {
+                            c.handle_action(UiAction::ShelfScrollDelta(-delta * 30.0));
+                        }
+                        WheelZone::ScrollLyrics => {
+                            c.handle_action(UiAction::LyricsScrollDelta(-delta * 26.0));
+                        }
+                        WheelZone::SwitchTab => {
+                            if now.saturating_sub(c.last_wheel_tab_tick) >= 150 {
+                                c.last_wheel_tab_tick = now;
+                                if delta > 0.0 {
+                                    c.handle_action(UiAction::PrevPage);
+                                } else if delta < 0.0 {
+                                    c.handle_action(UiAction::NextPage);
+                                }
+                            }
+                        }
+                    }
+                } else if c.app.is_hud_active(now) && c.app.hud_kind == Some(HudKind::Volume) {
+                    let new_vol = (c.app.volume.level + delta * 0.04).clamp(0.0, 1.0);
+                    c.handle_action(UiAction::SetVolumeRatio(new_vol));
+                    c.app.show_hud(HudKind::Volume, 2200);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32;
+            with_ctx(|c| {
+                let now = get_tick_ms();
+                if c.app.lifecycle == NotchLifecycle::Expanded && now.saturating_sub(c.last_hwheel_tick) >= 220 {
+                    c.last_hwheel_tick = now;
+                    if delta > 0.0 {
+                        c.handle_action(UiAction::NextPage);
+                    } else if delta < 0.0 {
+                        c.handle_action(UiAction::PrevPage);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            if id == HOTKEY_AI_ID {
+                with_ctx(|c| {
+                    logger::event(&format!(
+                        "Global AI hotkey triggered ({})",
+                        c.app.config.ai_hotkey.display_string()
+                    ));
+                    c.app.fullscreen_hidden = false;
+                    let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                    c.app.expand_page(CarouselPage::Ai);
+                    c.app.focused_field = FocusedField::AiPrompt;
+                    c.sync_window_geometry();
+                    c.focus_for_typing(true);
+                });
+            } else if id == HOTKEY_SNIP_ID {
+                logger::event("Global Snip-to-AI hotkey triggered");
+                snip::start_screen_snip(hwnd);
+            } else if id == HOTKEY_OCR_ID {
+                logger::event("Global Screen OCR hotkey triggered");
+                with_ctx(|c| {
+                    ocr::set_ocr_runtime_config(
+                        c.app.config.ocr_language,
+                        c.app.config.ocr_use_gemini_vision,
+                        c.app.config.ocr_vision_fallback,
+                        c.app.api_key.clone(),
+                    );
+                });
+                snip::start_screen_snip_mode(hwnd, snip::SnipMode::Ocr);
+            } else if id == HOTKEY_QUICK_AI_ID {
+                logger::event("Global Instant AI Translate/Explain hotkey triggered");
+                with_ctx(|c| {
+                    let mut suppress = c.app.clipboard_history.suppress_next_update;
+                    let captured = capture_selected_text_non_destructive(hwnd, &mut suppress);
+                    c.app.clipboard_history.suppress_next_update = suppress;
+                    c.app.fullscreen_hidden = false;
+                    let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                    if let Some(sel_txt) = captured {
+                        c.app.run_instant_quick_ai(c.hwnd, sel_txt);
+                        c.sync_window_geometry();
+                        c.focus_for_typing(true);
+                    } else {
+                        c.app.set_status("Select text in any app first");
+                        c.app.expand_page(CarouselPage::Ai);
+                        c.app.focused_field = FocusedField::AiPrompt;
+                        c.sync_window_geometry();
+                        c.focus_for_typing(true);
+                    }
+                });
+            } else if id == HOTKEY_RECORDER_ID {
+                logger::event("Global Recorder hotkey triggered");
+                with_ctx(|c| {
+                    c.app.fullscreen_hidden = false;
+                    let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                    c.app.expand_page(CarouselPage::Record);
+                    c.sync_window_geometry();
+                });
+            } else if id == HOTKEY_DICTATION_ID {
+                logger::event("Global Voice Dictation hotkey triggered");
+                with_ctx(|c| {
+                    c.app.fullscreen_hidden = false;
+                    let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                    if c.app.config.dictation_hold_mode {
+                        if !c.app.dictation_active && !c.app.dictation_processing {
+                            c.app.start_dictation(c.hwnd);
+                        }
+                    } else if c.app.dictation_active {
+                        c.app.finish_dictation(c.hwnd);
+                    } else if !c.app.dictation_processing {
+                        c.app.start_dictation(c.hwnd);
+                    }
+                    c.sync_window_geometry();
+                });
+            } else if id == HOTKEY_TRANSLATE_ID {
+                logger::event("Global Instant Translator hotkey triggered");
+                with_ctx(|c| {
+                    let mut suppress = c.app.clipboard_history.suppress_next_update;
+                    let captured = capture_selected_text_non_destructive(hwnd, &mut suppress)
+                        .or_else(|| crate::util::clipboard::read_text(hwnd));
+                    c.app.clipboard_history.suppress_next_update = suppress;
+                    c.app.fullscreen_hidden = false;
+                    let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                    if let Some(txt) = captured {
+                        c.app.start_instant_translate(c.hwnd, txt);
+                    } else {
+                        c.app.set_status("Copy or highlight text to translate (AR <-> EN)");
+                    }
+                    c.sync_window_geometry();
+                });
+            }
+            LRESULT(0)
+        }
+        WM_APP_SNIP_DONE => {
+            let captured = snip::take_snip_result();
+            with_ctx(|c| {
+                c.app.fullscreen_hidden = false;
+                let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                match captured {
+                    Some(snip::SnipOutcome::AskAi(img)) => {
+                        let lbl = img.label.clone();
+                        c.app.attach_image(img);
+                        c.app.set_status(format!("Snipped {lbl} — ask Gemini"));
+                        c.app.expand_page(CarouselPage::Ai);
+                        c.app.focused_field = FocusedField::AiPrompt;
+                        c.sync_window_geometry();
+                        c.focus_for_typing(true);
+                    }
+                    Some(snip::SnipOutcome::CopyImage(img)) => {
+                        if let Err(e) = crate::util::clipboard::write_image(c.hwnd, &img) {
+                            c.app.set_status(format!("Copy failed: {e}"));
+                        } else {
+                            c.app.set_status("Copied annotated snip to clipboard ✓");
+                        }
+                        c.app.dirty = true;
+                        c.sync_window_geometry();
+                    }
+                    Some(snip::SnipOutcome::SavePng(img)) => {
+                        let ts = crate::widgets::shelf::current_epoch_secs();
+                        let dir = std::env::var_os("USERPROFILE")
+                            .map(std::path::PathBuf::from)
+                            .map(|u| {
+                                let pics = u.join("Pictures").join("Nens Snips");
+                                if std::fs::create_dir_all(&pics).is_ok() {
+                                    pics
+                                } else {
+                                    u.join("Desktop")
+                                }
+                            })
+                            .unwrap_or_else(std::env::temp_dir);
+                        let file_name = format!("nens_snip_{ts}.png");
+                        let dst = dir.join(&file_name);
+                        match crate::util::clipboard::save_image_to_disk(&img, &dst) {
+                            Ok(()) => {
+                                c.app.shelf.add_paths(vec![dst]);
+                                c.app.set_status(format!("Saved {file_name} + added to Shelf ✓"));
+                            }
+                            Err(e) => c.app.set_status(format!("Save PNG failed: {e}")),
+                        }
+                        c.app.dirty = true;
+                        c.sync_window_geometry();
+                    }
+                    Some(snip::SnipOutcome::SendToPhone(img)) => {
+                        let ts = crate::widgets::shelf::current_epoch_secs();
+                        if let Some((dev, tok)) = c.app.require_paired_phone(c.hwnd) {
+                            let pname = dev.phone_name.clone();
+                            crate::widgets::phone_drop::spawn_send_clipboard_image_to_phone(
+                                c.hwnd,
+                                dev,
+                                tok,
+                                format!("nens_snip_{ts}.png"),
+                                img.bytes,
+                                c.app.phone_continuity_mailbox.clone(),
+                                false,
+                            );
+                            c.app.set_status(format!("Sending snip to {pname}…"));
+                        }
+                        c.app.dirty = true;
+                        c.sync_window_geometry();
+                    }
+                    Some(snip::SnipOutcome::Cancelled) | None => {
+                        c.app.dirty = true;
+                        c.sync_window_geometry();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            with_ctx(|c| {
+                c.app.focused_field = FocusedField::None;
+                c.focus_for_typing_opt(false, false);
+                c.app.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u32;
+            with_ctx(|c| {
+                let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+
+                if c.app.focused_field == FocusedField::AiPrompt {
+                    if ctrl_down {
+                        match vk {
+                            0x41 => {
+                                c.app.ai_editor.select_all();
+                                c.app.dirty = true;
+                                return;
+                            }
+                            0x43 => {
+                                if let Some(sel) = c.app.ai_editor.selected_text() {
+                                    let _ = clipboard::write_text(c.hwnd, sel);
+                                }
+                                return;
+                            }
+                            0x58 => {
+                                if let Some(cut) = c.app.ai_editor.cut_selection() {
+                                    let _ = clipboard::write_text(c.hwnd, &cut);
+                                    c.app.ai_prompt = c.app.ai_editor.text.clone();
+                                    c.app.dirty = true;
+                                }
+                                return;
+                            }
+                            0x5A => {
+                                if c.app.ai_editor.undo() {
+                                    c.app.ai_prompt = c.app.ai_editor.text.clone();
+                                    c.app.dirty = true;
+                                }
+                                return;
+                            }
+                            0x59 => {
+                                if c.app.ai_editor.redo() {
+                                    c.app.ai_prompt = c.app.ai_editor.text.clone();
+                                    c.app.dirty = true;
+                                }
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    match vk {
+                        0x08 => {
+                            if ctrl_down {
+                                c.app.ai_editor.delete_word_backward();
+                            } else {
+                                c.app.ai_editor.backspace();
+                            }
+                            c.app.ai_prompt = c.app.ai_editor.text.clone();
+                            c.app.dirty = true;
+                            return;
+                        }
+                        0x2E => {
+                            if ctrl_down {
+                                c.app.ai_editor.delete_word_forward();
+                            } else {
+                                c.app.ai_editor.delete_forward();
+                            }
+                            c.app.ai_prompt = c.app.ai_editor.text.clone();
+                            c.app.dirty = true;
+                            return;
+                        }
+                        0x25 => {
+                            if ctrl_down {
+                                c.app.ai_editor.move_word_left(shift_down);
+                            } else {
+                                c.app.ai_editor.move_left(shift_down);
+                            }
+                            c.app.dirty = true;
+                            return;
+                        }
+                        0x27 => {
+                            if ctrl_down {
+                                c.app.ai_editor.move_word_right(shift_down);
+                            } else {
+                                c.app.ai_editor.move_right(shift_down);
+                            }
+                            c.app.dirty = true;
+                            return;
+                        }
+                        0x24 => {
+                            c.app.ai_editor.move_home(shift_down, ctrl_down);
+                            c.app.dirty = true;
+                            return;
+                        }
+                        0x23 => {
+                            c.app.ai_editor.move_end(shift_down, ctrl_down);
+                            c.app.dirty = true;
+                            return;
+                        }
+                        0x0D => {
+                            if shift_down {
+                                c.app.ai_editor.insert_newline();
+                                c.app.ai_prompt = c.app.ai_editor.text.clone();
+                                c.app.dirty = true;
+                            } else {
+                                c.app.ai_prompt = c.app.ai_editor.text.clone();
+                                c.app.dispatch_gemini_request(c.hwnd);
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if ctrl_down && vk == b'C' as u32 && c.app.focused_field != FocusedField::AiPrompt {
+                    if let Some(txt) = c.app.selected_ai_text() {
+                        let _ = clipboard::write_text(c.hwnd, &txt);
+                        c.app.set_status(format!("Copied {} chars", txt.chars().count()));
+                        c.app.ai_ctx_menu_pt = None;
+                        c.app.dirty = true;
+                        return;
+                    }
+                }
+
+                if ctrl_down && vk == b'V' as u32 {
+                    if c.app.focused_field == FocusedField::OnboardingApiKey {
+                        if let Some(txt) = clipboard::read_text(c.hwnd) {
+                            let clean = txt.trim();
+                            let space = 160usize.saturating_sub(c.app.onboarding_api_input.len());
+                            c.app.onboarding_api_input.extend(clean.chars().take(space));
+                            c.app.dirty = true;
+                        }
+                        return;
+                    } else if c.app.focused_field == FocusedField::AiPrompt {
+                        if let Some(txt) = clipboard::read_text(c.hwnd) {
+                            c.app.ai_editor.insert_str(&txt);
+                            c.app.ai_prompt = c.app.ai_editor.text.clone();
+                            c.app.dirty = true;
+                        } else if let Some(img) = clipboard::read_image(c.hwnd) {
+                            let lbl = img.label.clone();
+                            c.app.attach_image(img);
+                            c.app.set_status(format!("Attached {lbl}"));
+                        }
+                    } else if c.app.focused_field == FocusedField::ClipSearch {
+                        if let Some(txt) = clipboard::read_text(c.hwnd) {
+                            c.app.clip_search_query.push_str(txt.trim());
+                            c.app.clip_scroll_x = 0.0;
+                            c.app.dirty = true;
+                        }
+                    } else if c.app.focused_field == FocusedField::NotificationReply {
+                        if let Some(txt) = clipboard::read_text(c.hwnd) {
+                            if c.app.inbox_reply_id.is_some() {
+                                c.app.inbox_reply_text.push_str(&txt);
+                            } else {
+                                c.app.notif_reply_text.push_str(&txt);
+                            }
+                            c.app.dirty = true;
+                        }
+                    }
+                    return;
+                }
+
+                if ctrl_down && vk == b'F' as u32
+                    && c.app.lifecycle == NotchLifecycle::Expanded
+                    && c.app.active_page == CarouselPage::Shelf
+                    && c.app.shelf_mode == ShelfMode::Clipboard
+                {
+                    c.app.focused_field = FocusedField::ClipSearch;
+                    c.focus_for_typing(true);
+                    c.app.dirty = true;
+                    return;
+                }
+
+                match vk {
+                    0x1B => {
+                        if c.app.focused_field == FocusedField::ClipSearch {
+                            c.app.clip_search_query.clear();
+                            c.app.clip_scroll_x = 0.0;
+                            c.app.focused_field = FocusedField::None;
+                            c.focus_for_typing(false);
+                            c.app.dirty = true;
+                        } else if c.app.focused_field == FocusedField::NotificationReply {
+                            c.app.notif_reply_open = false;
+                            c.app.phone_notif_reply_open = false;
+                            c.app.inbox_reply_id = None;
+                            c.app.inbox_reply_text.clear();
+                            c.app.notif_reply_text.clear();
+                            c.app.focused_field = FocusedField::None;
+                            c.focus_for_typing(false);
+                            c.app.recompute_targets();
+                            c.sync_window_geometry();
+                            c.app.dirty = true;
+                        } else if c.app.lightbox_target.is_some() {
+                            c.handle_action(UiAction::LightboxClose);
+                        } else if c.app.ai_editing_idx.is_some() {
+                            c.app.cancel_ai_edit();
+                        } else if c.app.ai_show_model_menu || c.app.ai_show_history_menu {
+                            c.app.ai_show_model_menu = false;
+                            c.app.ai_show_history_menu = false;
+                            c.app.dirty = true;
+                        } else {
+                            c.app.focused_field = FocusedField::None;
+                            c.focus_for_typing(false);
+                            c.app.collapse_to_pill();
+                        }
+                    }
+                    0x20 => {
+                        // Spacebar = Quick Look ONLY when on Shelf/Clipboard (or closing Quick Look).
+                        // NEVER triggers Music Play/Pause under any circumstance.
+                        if c.app.focused_field != FocusedField::None {
+                            // Handled normally by WM_CHAR
+                        } else if c.app.lightbox_target.is_some() {
+                            c.handle_action(UiAction::LightboxClose);
+                        } else if c.app.active_page == CarouselPage::Shelf {
+                            match c.app.shelf_mode {
+                                crate::app::ShelfMode::Clipboard => {
+                                    let target_id = c
+                                        .app
+                                        .selected_clip_id
+                                        .filter(|id| {
+                                            c.app.clipboard_history.items.iter().any(|e| e.id == *id)
+                                        })
+                                        .or_else(|| c.app.clipboard_history.items.front().map(|e| e.id));
+                                    if let Some(id) = target_id {
+                                        c.handle_action(UiAction::LightboxOpenClip(id));
+                                    }
+                                }
+                                crate::app::ShelfMode::Files => {
+                                    let target_idx = c
+                                        .app
+                                        .selected_shelf_idx
+                                        .filter(|i| *i < c.app.shelf.items.len())
+                                        .or_else(|| if c.app.shelf.items.is_empty() { None } else { Some(0) });
+                                    if let Some(idx) = target_idx {
+                                        c.handle_action(UiAction::LightboxOpenShelf(idx));
+                                    }
+                                }
+                                crate::app::ShelfMode::Phone => {
+                                    if let Some(first) = c.app.phone_gallery_items.first() {
+                                        c.handle_action(UiAction::PhonePhotoQuickLook(first.id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    0x25..=0x28 => {
+                        // Arrow keys navigate PDF pages inside Lightbox OR Shelf/Clipboard card focus
+                        if c.app.lightbox_target.is_some() {
+                            if vk == 0x25 {
+                                c.handle_action(UiAction::LightboxPdfPrevPage);
+                            } else if vk == 0x27 {
+                                c.handle_action(UiAction::LightboxPdfNextPage);
+                            }
+                        } else if c.app.active_page == CarouselPage::Shelf
+                            && c.app.focused_field == FocusedField::None
+                        {
+                            let step: isize = if vk == 0x25 || vk == 0x26 { -1 } else { 1 };
+                            match c.app.shelf_mode {
+                                crate::app::ShelfMode::Files => {
+                                    let len = c.app.shelf.items.len();
+                                    if len > 0 {
+                                        let cur = c.app.selected_shelf_idx.unwrap_or(0) as isize;
+                                        let next = (cur + step).rem_euclid(len as isize) as usize;
+                                        c.handle_action(UiAction::ShelfSelect(next));
+                                    }
+                                }
+                                crate::app::ShelfMode::Clipboard => {
+                                    let len = c.app.clipboard_history.items.len();
+                                    if len > 0 {
+                                        let cur = c
+                                            .app
+                                            .selected_clip_id
+                                            .and_then(|id| {
+                                                c.app
+                                                    .clipboard_history
+                                                    .items
+                                                    .iter()
+                                                    .position(|e| e.id == id)
+                                            })
+                                            .unwrap_or(0) as isize;
+                                        let next = (cur + step).rem_euclid(len as isize) as usize;
+                                        let next_id = c.app.clipboard_history.items[next].id;
+                                        c.handle_action(UiAction::ClipSelect(next_id));
+                                    }
+                                }
+                                crate::app::ShelfMode::Phone => {}
+                            }
+                        }
+                    }
+                    0x08 => {
+                        if c.app.focused_field == FocusedField::OnboardingApiKey {
+                            c.app.onboarding_api_input.pop();
+                            c.app.dirty = true;
+                        } else if c.app.focused_field == FocusedField::ClipSearch {
+                            c.app.clip_search_query.pop();
+                            c.app.clip_scroll_x = 0.0;
+                            c.app.dirty = true;
+                        } else if c.app.focused_field == FocusedField::NotificationReply {
+                            if c.app.inbox_reply_id.is_some() {
+                                c.app.inbox_reply_text.pop();
+                            } else {
+                                c.app.notif_reply_text.pop();
+                            }
+                            c.app.dirty = true;
+                        }
+                    }
+                    0x0D => {
+                        if c.app.focused_field == FocusedField::OnboardingApiKey {
+                            c.handle_action(UiAction::OnboardingNextStep);
+                        } else if c.app.focused_field == FocusedField::ClipSearch {
+                            c.app.focused_field = FocusedField::None;
+                            c.focus_for_typing(false);
+                            c.app.dirty = true;
+                        } else if c.app.focused_field == FocusedField::NotificationReply {
+                            if let Some(inbox_id) = c.app.inbox_reply_id {
+                                c.handle_action(UiAction::NotifInboxSendReply(inbox_id));
+                            } else if c.app.phone_notif_reply_open {
+                                c.handle_action(UiAction::PhoneNotifSendReply);
+                            } else {
+                                c.handle_action(UiAction::NotificationSendReply);
+                            }
+                            c.focus_for_typing(false);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SYSKEYDOWN => {
+            if wparam.0 as u32 == 0x20 {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_CHAR => {
+            let code = wparam.0 as u32;
+            with_ctx(|c| {
+                if let Some(ch) = char::from_u32(code) {
+                    if !ch.is_control() && c.app.focused_field == FocusedField::AiPrompt {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        c.app.ai_editor.insert_str(s);
+                        c.app.ai_prompt = c.app.ai_editor.text.clone();
+                        c.app.dirty = true;
+                    } else if !ch.is_control() && c.app.focused_field == FocusedField::ClipSearch {
+                        if c.app.clip_search_query.len() < 80 {
+                            c.app.clip_search_query.push(ch);
+                            c.app.clip_scroll_x = 0.0;
+                            c.app.dirty = true;
+                        }
+                    } else if !ch.is_control() && c.app.focused_field == FocusedField::NotificationReply {
+                        if c.app.inbox_reply_id.is_some() {
+                            if c.app.inbox_reply_text.len() < 400 {
+                                c.app.inbox_reply_text.push(ch);
+                                c.app.dirty = true;
+                            }
+                        } else if c.app.notif_reply_text.len() < 400 {
+                            c.app.notif_reply_text.push(ch);
+                            c.app.dirty = true;
+                        }
+                    } else if !ch.is_control() && c.app.focused_field == FocusedField::OnboardingApiKey {
+                        if c.app.onboarding_api_input.len() < 160 {
+                            c.app.onboarding_api_input.push(ch);
+                            c.app.dirty = true;
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        _ => return None,
+    };
+    Some(res)
+}
+
+#[inline]
+pub(super) fn is_point_inside_rounded_rect(
+    px: f32,
+    py: f32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    r_top: f32,
+    r_bot: f32,
+) -> bool {
+    if px < left || px > right || py < top || py > bottom {
+        return false;
+    }
+    let hw = ((right - left) * 0.5).max(0.0);
+    let hh = ((bottom - top) * 0.5).max(0.0);
+    let rt = r_top.clamp(0.0, hw.min(hh));
+    let rb = r_bot.clamp(0.0, hw.min(hh));
+
+    if rt > 0.0 && py < top + rt {
+        if px < left + rt {
+            let dx = (left + rt) - px;
+            let dy = (top + rt) - py;
+            return dx * dx + dy * dy <= rt * rt;
+        }
+        if px > right - rt {
+            let dx = px - (right - rt);
+            let dy = (top + rt) - py;
+            return dx * dx + dy * dy <= rt * rt;
+        }
+    }
+    if rb > 0.0 && py > bottom - rb {
+        if px < left + rb {
+            let dx = (left + rb) - px;
+            let dy = py - (bottom - rb);
+            return dx * dx + dy * dy <= rb * rb;
+        }
+        if px > right - rb {
+            let dx = px - (right - rb);
+            let dy = py - (bottom - rb);
+            return dx * dx + dy * dy <= rb * rb;
+        }
+    }
+    true
+}
+
+/// Returns `true` ONLY when `(lx, ly)` in canvas DIPs is strictly inside the
+/// **unstretched** base Notch silhouette (or an interactive detached pill),
+/// excluding any outer transparent margin, drop shadow, or outward magnetic
+/// edge-stretch bulge so clicks in the hover/stretch zone always pass through.
+pub(super) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_down: bool) -> bool {
+    if app.lifecycle == NotchLifecycle::Hidden && app.visibility_t.value < 0.02 {
+        if (app.config.top_edge_hint || lbtn_down || app.drag_hover) && !app.fullscreen_hidden {
+            let cx = CANVAS_LOGICAL_W * 0.5;
+            let half_trig = app.config.hidden_trigger_width_px.clamp(36.0, 180.0) * 0.5;
+            let trig_h = app.config.hidden_trigger_height_px.clamp(3.0, 10.0);
+            return lx >= cx - half_trig && lx <= cx + half_trig && ly >= 0.0 && ly <= trig_h;
+        }
+        return false;
+    }
+
+    if !app.fullscreen_hidden && app.lifecycle != NotchLifecycle::EyesPeek {
+        for (vis_val, bounds) in [
+            (app.side_rec.vis_t.value, app.side_rec.base_bounds_dip),
+            (app.side_focus.vis_t.value, app.side_focus.base_bounds_dip),
+        ] {
+            if vis_val > 0.05 {
+                if let Some((l, t, r, b)) = bounds {
+                    let rad = (b - t) * 0.49;
+                    if is_point_inside_rounded_rect(lx, ly, l, t, r, b, rad, rad) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    let sc = app.effective_scale();
+    let pw = app.pill_w.value.max(16.0);
+    let ph = app.pill_h.value.max(2.0);
+    let cx = CANVAS_LOGICAL_W * 0.5;
+    let left = cx - pw * 0.5;
+    let right = cx + pw * 0.5;
+    let top = app.notch_top_y_dip;
+    let bottom = top + ph;
+
+    let is_island = app.lifecycle != NotchLifecycle::EyesPeek
+        && app.config.shape_mode == NotchShapeMode::DynamicIsland;
+    let r_bot = app.bottom_r.value.clamp(0.0, (pw * 0.5).min(ph * 0.5));
+    let r_top = if is_island {
+        let ex = app.expand_t.value.clamp(0.0, 1.0);
+        (ph * 0.49 + (app.bottom_r.value.max(22.0) - ph * 0.49) * ex)
+            .min(ph * 0.49)
+            .max(6.0)
+    } else {
+        0.0
+    };
+    let eff_r_bot = if is_island { r_top } else { r_bot };
+    if is_point_inside_rounded_rect(lx, ly, left, top, right, bottom, r_top, eff_r_bot) {
+        return true;
+    }
+
+    // Detached interactive Translation pill below Notch (when visible)
+    let tr_t = app.translation_pill.pill_t.value.clamp(0.0, 1.0);
+    if tr_t > 0.05 && app.visibility_t.value > 0.05 {
+        let tr_y = top + ph + (-18.0 + 27.0 * tr_t);
+        if is_point_inside_rounded_rect(lx, ly, cx - 204.0, tr_y, cx + 204.0, tr_y + 68.0, 16.0, 16.0) {
+            return true;
+        }
+    }
+
+    // Detached interactive GitHub Update pill below Notch
+    if app.update_pill_t.value > 0.05 && app.visibility_t.value > 0.05 && !app.update_pill_dismissed {
+        if let Some((ul, ut, uw, uh)) = app.update_pill_bounds_dip {
+            if lx >= ul && lx <= ul + uw && ly >= ut && ly <= ut + uh {
+                return true;
+            }
+        }
+    }
+
+    // Dual Live Activities detached right bubble (when split in compact mode)
+    let split_t = app.split_gap_t.value.clamp(0.0, 1.0);
+    if app.lifecycle != NotchLifecycle::EyesPeek && app.expand_t.value < 0.20 && split_t > 0.05 {
+        let acts = app.live_activities(get_tick_ms());
+        if let Some(sec_act) = acts.get(1) {
+            let bw = match sec_act {
+                crate::app::LiveActivity::ProcessActive => 68.0 * sc,
+                _ => 38.0 * sc,
+            };
+            let ear = app.ear_r.value * app.visibility_t.value.clamp(0.18, 1.0);
+            let gap = 8.0 * sc * split_t;
+            let bx = right + ear * 0.35 + gap - bw * (1.0 - split_t) * 0.5;
+            if is_point_inside_rounded_rect(lx, ly, bx, top, bx + bw, bottom, ph * 0.49, ph * 0.49) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[inline]
+pub(super) fn is_any_mouse_button_down() -> bool {
+    unsafe {
+        let bits = GetAsyncKeyState(VK_LBUTTON.0 as i32)
+            | GetAsyncKeyState(VK_RBUTTON.0 as i32)
+            | GetAsyncKeyState(VK_MBUTTON.0 as i32);
+        (bits as u16 & 0x8000) != 0
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::win32::fullscreen::MonitorRect;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn base_notch_hit_test_excludes_outer_stretch_zone_and_corners() {
+        let mons = vec![MonitorRect {
+            name: "Primary".into(),
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            is_primary: true,
+        }];
+        let mut app = AppState::new(AppConfig::default(), String::new(), mons, 1.0);
+        app.lifecycle = NotchLifecycle::Collapsed;
+        app.pill_w.snap(240.0);
+        app.pill_h.snap(36.0);
+        app.bottom_r.snap(16.0);
+        app.notch_top_y_dip = 0.0;
+        // Simulate active outward bottom stretch bulge
+        app.edge_bulge_y.snap(14.0);
+
+        let cx = CANVAS_LOGICAL_W * 0.5;
+        // Strictly inside base Notch
+        assert!(is_point_inside_base_notch(&app, cx, 18.0, false));
+        // 1.5px below unstretched base Notch (inside magnetic stretch zone) -> click-through!
+        assert!(!is_point_inside_base_notch(&app, cx, 37.5, false));
+        // 1px left of unstretched left wall -> click-through!
+        assert!(!is_point_inside_base_notch(&app, cx - 121.0, 18.0, false));
+        // Outer bottom-left corner outside radius 16 -> click-through!
+        assert!(!is_point_inside_base_notch(&app, cx - 119.5, 35.5, false));
+    }
+}

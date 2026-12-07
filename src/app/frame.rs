@@ -547,6 +547,7 @@ impl AppState {
         self.inbox_reply_id = None;
         self.inbox_reply_text.clear();
         self.notch_resizing = false;
+        self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
         self.mascot_eyes.last_activity_ms = get_tick_ms();
         if resolved == CarouselPage::Shelf
@@ -624,6 +625,7 @@ impl AppState {
         self.inbox_reply_id = None;
         self.inbox_reply_text.clear();
         self.notch_resizing = false;
+        self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
         if let Some(mut srv) = self.phone_drop_server.take() {
             srv.stop_now();
@@ -665,6 +667,7 @@ impl AppState {
         self.inbox_reply_id = None;
         self.inbox_reply_text.clear();
         self.notch_resizing = false;
+        self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
         if let Some(mut srv) = self.phone_drop_server.take() {
             srv.stop_now();
@@ -720,6 +723,7 @@ impl AppState {
         self.inbox_reply_id = None;
         self.inbox_reply_text.clear();
         self.notch_resizing = false;
+        self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
         self.mascot_eyes.sleep_t.set_target(0.0);
         self.mascot_eyes.gaze_x.set_target(0.0);
@@ -949,6 +953,12 @@ impl AppState {
 
     /// Returns the unified `(width, height)` in base DIPs shared across ALL expanded tabs.
     pub fn unified_expanded_dims(&self) -> (f32, f32) {
+        if let Some(live_h) = self.notch_resize_live_h {
+            let h = live_h.clamp(260.0, 424.0);
+            let t = ((h - 288.0) / (404.0 - 288.0)).clamp(0.0, 1.0);
+            let w = 570.0 + (740.0 - 570.0) * t;
+            return (w, h);
+        }
         let active_preset = self
             .notch_resize_preview_preset
             .unwrap_or(self.config.expanded_size_preset);
@@ -977,7 +987,8 @@ impl AppState {
     /// while honoring explicit user overrides and staying clear inside canvas bounds.
     pub fn expanded_dims_for_page(&self, page: CarouselPage) -> (f32, f32) {
         let (base_w, base_h) = self.unified_expanded_dims();
-        if self.notch_resize_preview_preset.is_some()
+        if self.notch_resize_live_h.is_some()
+            || self.notch_resize_preview_preset.is_some()
             || self.config.expanded_width_override >= 420.0
             || self.config.expanded_height_override >= 180.0
         {
@@ -1758,10 +1769,14 @@ impl AppState {
         moved |= self.kbd_flip_t.step(dt);
 
         // Detached GitHub Update Pill spring
-        let want_upd_pill = self.available_update.is_some()
+        let want_upd_pill = (self.available_update.is_some()
             && !self.update_pill_dismissed
             && self.lifecycle == NotchLifecycle::Collapsed
-            && !self.fullscreen_hidden;
+            && !self.fullscreen_hidden)
+            || !matches!(
+                self.update_download.phase,
+                crate::widgets::update_checker::UpdateInstallPhase::Idle
+            ) && self.lifecycle == NotchLifecycle::Collapsed && !self.fullscreen_hidden;
         self.update_pill_t.set_target(if want_upd_pill { 1.0 } else { 0.0 });
         moved |= self.update_pill_t.step(dt);
 
@@ -1996,6 +2011,20 @@ impl AppState {
             let drag_near = ctx_enabled
                 && (self.drag_hover || self.drag_overlay_t.value > 0.02)
                 && self.cursor_pos.0 >= 0.0;
+            let battery_low = self.battery.has_battery
+                && !self.battery.on_ac
+                && !self.battery.charging
+                && self.battery.percent > 0
+                && self.battery.percent < 15;
+            let pomodoro_focus_active = self.focus_timer_running && !self.focus_is_break;
+            let local_hour = unsafe {
+                windows::Win32::System::SystemInformation::GetLocalTime().wHour
+            };
+            self.mascot_context_override = if ctx_enabled {
+                classify_mascot_context(drag_near, battery_low, pomodoro_focus_active, local_hour)
+            } else {
+                MascotContextOverride::None
+            };
             let idle_sleep_now = ctx_enabled
                 && !self.mouse_inside_notch
                 && !drag_near
@@ -2013,16 +2042,18 @@ impl AppState {
                 self.mascot_eyes.wake_perk_t.set_target(0.0);
             }
 
+            let midnight_drowsy = self.mascot_context_override == MascotContextOverride::LateNightSleepy;
             let want_sleep = idle_sleep_now
                 || (!self.mouse_inside_notch
                     && !drag_near
-                    && (cur_expr == MascotExpression::SleepyDoze
+                    && (midnight_drowsy
+                        || cur_expr == MascotExpression::SleepyDoze
                         || (now.saturating_sub(self.mascot_eyes.last_activity_ms) >= 18_000
                             && self.config.mascot_expr_enabled[MascotExpression::SleepyDoze.index()])));
             self.mascot_eyes.sleep_t.set_target(if idle_sleep_now {
                 1.0
             } else if want_sleep {
-                0.85
+                if midnight_drowsy { 0.62 } else { 0.85 }
             } else {
                 0.0
             });

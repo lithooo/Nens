@@ -865,10 +865,179 @@ unsafe fn extract_shell_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<Vec<
 }
 
 // =================================================================================================
-// Active-Only WASAPI Loopback PCM Stream (PC System Audio -> Phone Headphones, 0% Idle CPU)
+// Active-Only WASAPI Loopback Stream (48 kHz Stereo IMA-ADPCM + 24 kHz Legacy PCM Fallback)
 // =================================================================================================
 
-pub(super) fn stream_loopback_pcm_24khz(stream: &mut TcpStream, stop: Arc<AtomicBool>) {
+const ADPCM_FRAME_SAMPLES: usize = 960; // 20 ms @ 48 kHz
+
+const IMA_INDEX_TABLE: [i8; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
+];
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
+    449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630,
+    9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767,
+];
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ImaAdpcmState {
+    pub(super) predictor: i32,
+    pub(super) index: usize,
+}
+
+impl ImaAdpcmState {
+    fn encode_sample(&mut self, sample: i16) -> u8 {
+        let step = IMA_STEP_TABLE[self.index.min(88)];
+        let mut diff = sample as i32 - self.predictor;
+        let mut nibble: u8 = if diff < 0 {
+            diff = -diff;
+            8
+        } else {
+            0
+        };
+        let mut vpdiff = step >> 3;
+        if diff >= step {
+            nibble |= 4;
+            diff -= step;
+            vpdiff += step;
+        }
+        let step2 = step >> 1;
+        if diff >= step2 {
+            nibble |= 2;
+            diff -= step2;
+            vpdiff += step2;
+        }
+        let step4 = step >> 2;
+        if diff >= step4 {
+            nibble |= 1;
+            vpdiff += step4;
+        }
+        if (nibble & 8) != 0 {
+            self.predictor -= vpdiff;
+        } else {
+            self.predictor += vpdiff;
+        }
+        self.predictor = self.predictor.clamp(-32768, 32767);
+        self.index = (self.index as i32 + IMA_INDEX_TABLE[(nibble & 0x0F) as usize] as i32)
+            .clamp(0, 88) as usize;
+        nibble & 0x0F
+    }
+
+    fn decode_sample(&mut self, nibble: u8) -> i16 {
+        let n = (nibble & 0x0F) as usize;
+        let step = IMA_STEP_TABLE[self.index.min(88)];
+        let mut vpdiff = step >> 3;
+        if (n & 4) != 0 {
+            vpdiff += step;
+        }
+        if (n & 2) != 0 {
+            vpdiff += step >> 1;
+        }
+        if (n & 1) != 0 {
+            vpdiff += step >> 2;
+        }
+        if (n & 8) != 0 {
+            self.predictor -= vpdiff;
+        } else {
+            self.predictor += vpdiff;
+        }
+        self.predictor = self.predictor.clamp(-32768, 32767);
+        self.index = (self.index as i32 + IMA_INDEX_TABLE[n] as i32).clamp(0, 88) as usize;
+        self.predictor as i16
+    }
+}
+
+/// Encodes one self-contained 48 kHz stereo IMA-ADPCM frame (`NENS_ADPCM_48K_V1`).
+/// Empty slices emit a 10-byte silence keepalive frame (`samples_per_ch == 0`).
+pub(super) fn encode_adpcm_stereo_frame(
+    pcm_l: &[i16],
+    pcm_r: &[i16],
+    st_l: &mut ImaAdpcmState,
+    st_r: &mut ImaAdpcmState,
+) -> Vec<u8> {
+    let count = pcm_l.len().min(pcm_r.len()).min(u16::MAX as usize);
+    if count == 0 {
+        st_l.predictor = 0;
+        st_r.predictor = 0;
+        st_l.index = 0;
+        st_r.index = 0;
+        return vec![b'N', b'A', 0, 0, 0, 0, 0, 0, 0, 0];
+    }
+    let mut out = Vec::with_capacity(10 + count.saturating_sub(1));
+    out.push(b'N');
+    out.push(b'A');
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    out.extend_from_slice(&pcm_l[0].to_le_bytes());
+    out.push(st_l.index.min(88) as u8);
+    out.extend_from_slice(&pcm_r[0].to_le_bytes());
+    out.push(st_r.index.min(88) as u8);
+
+    st_l.predictor = pcm_l[0] as i32;
+    st_r.predictor = pcm_r[0] as i32;
+    for i in 1..count {
+        let nl = st_l.encode_sample(pcm_l[i]);
+        let nr = st_r.encode_sample(pcm_r[i]);
+        out.push((nl & 0x0F) | ((nr & 0x0F) << 4));
+    }
+    out
+}
+
+/// Decodes a framed `NENS_ADPCM_48K_V1` packet into interleaved stereo i16 PCM (`[L, R, ...]`).
+pub(super) fn decode_adpcm_stereo_frame(frame: &[u8]) -> Option<Vec<i16>> {
+    if frame.len() < 10 || frame[0] != b'N' || frame[1] != b'A' {
+        return None;
+    }
+    let samples = u16::from_le_bytes([frame[2], frame[3]]) as usize;
+    if samples == 0 {
+        return Some(vec![0i16; ADPCM_FRAME_SAMPLES * 2]);
+    }
+    if frame.len() < 10 + (samples - 1) {
+        return None;
+    }
+    let pred_l = i16::from_le_bytes([frame[4], frame[5]]);
+    let idx_l = (frame[6] as usize).min(88);
+    let pred_r = i16::from_le_bytes([frame[7], frame[8]]);
+    let idx_r = (frame[9] as usize).min(88);
+    let mut st_l = ImaAdpcmState {
+        predictor: pred_l as i32,
+        index: idx_l,
+    };
+    let mut st_r = ImaAdpcmState {
+        predictor: pred_r as i32,
+        index: idx_r,
+    };
+    let mut pcm = Vec::with_capacity(samples * 2);
+    pcm.push(pred_l);
+    pcm.push(pred_r);
+    for &b in &frame[10..10 + (samples - 1)] {
+        pcm.push(st_l.decode_sample(b & 0x0F));
+        pcm.push(st_r.decode_sample((b >> 4) & 0x0F));
+    }
+    Some(pcm)
+}
+
+fn send_audio_stream_chunk(
+    stream: &mut TcpStream,
+    chunked_enc_key: Option<&[u8; 32]>,
+    payload: &[u8],
+) -> bool {
+    if let Some(key) = chunked_enc_key {
+        write_chunked_aes_gcm_frame(stream, key, payload).is_ok() && stream.flush().is_ok()
+    } else {
+        stream.write_all(payload).is_ok()
+    }
+}
+
+pub(super) fn stream_loopback_audio(
+    stream: &mut TcpStream,
+    stop: Arc<AtomicBool>,
+    chunked_enc_key: Option<[u8; 32]>,
+    use_adpcm_48k: bool,
+) {
     use windows::Win32::Media::Audio::{
         eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
         MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
@@ -879,7 +1048,21 @@ pub(super) fn stream_loopback_pcm_24khz(stream: &mut TcpStream, stop: Arc<Atomic
         COINIT_MULTITHREADED,
     };
 
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm; rate=24000; channels=2; bits=16\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    let hdr = if use_adpcm_48k {
+        if chunked_enc_key.is_some() {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Nens-Orig-Content-Type: audio/nens-adpcm; rate=48000; channels=2\r\nX-Nens-Audio-Codec: adpcm48; rate=48000; channels=2\r\nX-Nens-Stream-Enc: {STREAM_ENC_HEADER_VALUE}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            )
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/nens-adpcm; rate=48000; channels=2\r\nX-Nens-Audio-Codec: adpcm48; rate=48000; channels=2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".to_string()
+        }
+    } else if chunked_enc_key.is_some() {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Nens-Orig-Content-Type: audio/pcm; rate=24000; channels=2; bits=16\r\nX-Nens-Stream-Enc: {STREAM_ENC_HEADER_VALUE}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        )
+    } else {
+        "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm; rate=24000; channels=2; bits=16\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".to_string()
+    };
     if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
@@ -913,7 +1096,7 @@ pub(super) fn stream_loopback_pcm_24khz(stream: &mut TcpStream, stop: Arc<Atomic
         if pwfx.is_null() {
             return;
         }
-        let wfx = *pwfx;
+        let wfx: WAVEFORMATEX = *pwfx;
         let channels = wfx.nChannels.max(1) as usize;
         let sample_rate = wfx.nSamplesPerSec.max(8000) as f64;
         let bits = wfx.wBitsPerSample;
@@ -941,11 +1124,17 @@ pub(super) fn stream_loopback_pcm_24khz(stream: &mut TcpStream, stop: Arc<Atomic
             return;
         }
 
-        let ratio = sample_rate / 24_000.0;
+        let target_hz = if use_adpcm_48k { 48_000.0 } else { 24_000.0 };
+        let ratio = sample_rate / target_hz;
         let mut src_l = Vec::<f32>::with_capacity(4096);
         let mut src_r = Vec::<f32>::with_capacity(4096);
         let mut frac_pos = 0.0f64;
         let mut pcm_out = Vec::<u8>::with_capacity(4096);
+        let mut ring_l = Vec::<i16>::with_capacity(ADPCM_FRAME_SAMPLES * 2);
+        let mut ring_r = Vec::<i16>::with_capacity(ADPCM_FRAME_SAMPLES * 2);
+        let mut st_l = ImaAdpcmState::default();
+        let mut st_r = ImaAdpcmState::default();
+        let mut idle_ticks = 0u32;
 
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
@@ -995,13 +1184,25 @@ pub(super) fn stream_loopback_pcm_24khz(stream: &mut TcpStream, stop: Arc<Atomic
             }
 
             if src_l.is_empty() {
-                // Keepalive minimal 10ms silence when Windows renders zero audio packets
-                let silent_chunk = [0u8; 960];
-                if stream.write_all(&silent_chunk).is_err() {
-                    break;
+                if use_adpcm_48k {
+                    idle_ticks += 1;
+                    if idle_ticks >= 2 {
+                        idle_ticks = 0;
+                        let silence = encode_adpcm_stereo_frame(&[], &[], &mut st_l, &mut st_r);
+                        if !send_audio_stream_chunk(stream, chunked_enc_key.as_ref(), &silence) {
+                            break;
+                        }
+                    }
+                } else {
+                    // Keepalive minimal 10ms silence when Windows renders zero audio packets
+                    let silent_chunk = [0u8; 960];
+                    if !send_audio_stream_chunk(stream, chunked_enc_key.as_ref(), &silent_chunk) {
+                        break;
+                    }
                 }
                 continue;
             }
+            idle_ticks = 0;
 
             pcm_out.clear();
             let n_in = src_l.len();
@@ -1012,19 +1213,100 @@ pub(super) fn stream_loopback_pcm_24khz(stream: &mut TcpStream, stop: Arc<Atomic
                 let r = src_r[i0] + (src_r[i0 + 1] - src_r[i0]) * t;
                 let il = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
                 let ir = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
-                pcm_out.extend_from_slice(&il.to_le_bytes());
-                pcm_out.extend_from_slice(&ir.to_le_bytes());
+                if use_adpcm_48k {
+                    ring_l.push(il);
+                    ring_r.push(ir);
+                } else {
+                    pcm_out.extend_from_slice(&il.to_le_bytes());
+                    pcm_out.extend_from_slice(&ir.to_le_bytes());
+                }
                 frac_pos += ratio;
             }
             frac_pos -= n_in as f64;
             if frac_pos < 0.0 {
                 frac_pos = 0.0;
             }
-            if !pcm_out.is_empty() && stream.write_all(&pcm_out).is_err() {
+
+            if use_adpcm_48k {
+                while ring_l.len() >= ADPCM_FRAME_SAMPLES {
+                    let pkt = encode_adpcm_stereo_frame(
+                        &ring_l[..ADPCM_FRAME_SAMPLES],
+                        &ring_r[..ADPCM_FRAME_SAMPLES],
+                        &mut st_l,
+                        &mut st_r,
+                    );
+                    ring_l.drain(..ADPCM_FRAME_SAMPLES);
+                    ring_r.drain(..ADPCM_FRAME_SAMPLES);
+                    if !send_audio_stream_chunk(stream, chunked_enc_key.as_ref(), &pkt) {
+                        let _ = client.Stop();
+                        return;
+                    }
+                }
+            } else if !pcm_out.is_empty()
+                && !send_audio_stream_chunk(stream, chunked_enc_key.as_ref(), &pcm_out)
+            {
                 break;
             }
         }
         let _ = client.Stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ima_adpcm_48khz_stereo_roundtrip_preserves_waveform() {
+        let mut pcm_l = Vec::with_capacity(ADPCM_FRAME_SAMPLES * 2);
+        let mut pcm_r = Vec::with_capacity(ADPCM_FRAME_SAMPLES * 2);
+        for i in 0..(ADPCM_FRAME_SAMPLES * 2) {
+            let t = i as f32 / 48_000.0;
+            pcm_l.push((f32::sin(2.0 * std::f32::consts::PI * 440.0 * t) * 18_000.0) as i16);
+            pcm_r.push((f32::cos(2.0 * std::f32::consts::PI * 660.0 * t) * 18_000.0) as i16);
+        }
+
+        let mut st_l = ImaAdpcmState::default();
+        let mut st_r = ImaAdpcmState::default();
+        // Frame 1 adapts step index from initial 0; Frame 2 represents steady-state streaming.
+        let pkt1 = encode_adpcm_stereo_frame(
+            &pcm_l[..ADPCM_FRAME_SAMPLES],
+            &pcm_r[..ADPCM_FRAME_SAMPLES],
+            &mut st_l,
+            &mut st_r,
+        );
+        let pkt2 = encode_adpcm_stereo_frame(
+            &pcm_l[ADPCM_FRAME_SAMPLES..],
+            &pcm_r[ADPCM_FRAME_SAMPLES..],
+            &mut st_l,
+            &mut st_r,
+        );
+        assert_eq!(pkt1.len(), 10 + (ADPCM_FRAME_SAMPLES - 1));
+        assert_eq!(pkt2.len(), 10 + (ADPCM_FRAME_SAMPLES - 1));
+        assert_eq!(&pkt2[..2], b"NA");
+
+        let decoded1 = decode_adpcm_stereo_frame(&pkt1).expect("valid adpcm frame 1");
+        let decoded2 = decode_adpcm_stereo_frame(&pkt2).expect("valid adpcm frame 2");
+        assert_eq!(decoded1.len(), ADPCM_FRAME_SAMPLES * 2);
+        assert_eq!(decoded2.len(), ADPCM_FRAME_SAMPLES * 2);
+
+        let mut max_err = 0i32;
+        let mut sq_err = 0f64;
+        for i in 0..ADPCM_FRAME_SAMPLES {
+            let dl = (decoded2[i * 2] as i32 - pcm_l[ADPCM_FRAME_SAMPLES + i] as i32).abs();
+            let dr = (decoded2[i * 2 + 1] as i32 - pcm_r[ADPCM_FRAME_SAMPLES + i] as i32).abs();
+            max_err = max_err.max(dl).max(dr);
+            sq_err += (dl as f64).powi(2) + (dr as f64).powi(2);
+        }
+        let rms = (sq_err / (ADPCM_FRAME_SAMPLES * 2) as f64).sqrt();
+        assert!(max_err < 1800, "unexpectedly large steady-state ADPCM error: {max_err}");
+        assert!(rms < 550.0, "unexpectedly high steady-state ADPCM RMS error: {rms:.1}");
+
+        let silence = encode_adpcm_stereo_frame(&[], &[], &mut st_l, &mut st_r);
+        assert_eq!(silence.len(), 10);
+        let decoded_sil = decode_adpcm_stereo_frame(&silence).expect("valid silence frame");
+        assert_eq!(decoded_sil.len(), ADPCM_FRAME_SAMPLES * 2);
+        assert!(decoded_sil.iter().all(|&s| s == 0));
     }
 }
 

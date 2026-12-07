@@ -236,6 +236,11 @@ pub fn encode_qr(text: &str) -> Option<Vec<Vec<bool>>> {
 // =================================================================================================
 
 static PEER_AES_GCM_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static PEER_AES_GCM_V2_SUPPORTED: AtomicBool = AtomicBool::new(true);
+static PEER_STREAM_ENC_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+pub const STREAM_ENC_HEADER_VALUE: &str = "aes256gcm-chunked";
+const CHUNKED_STREAM_MAX_FRAME_BYTES: usize = 512 * 1024;
 
 pub fn set_peer_aes_gcm_supported(v: bool) {
     PEER_AES_GCM_SUPPORTED.store(v, Ordering::Relaxed);
@@ -243,6 +248,99 @@ pub fn set_peer_aes_gcm_supported(v: bool) {
 
 pub fn peer_aes_gcm_supported() -> bool {
     PEER_AES_GCM_SUPPORTED.load(Ordering::Relaxed)
+}
+
+pub fn set_peer_aes_gcm_v2_supported(v: bool) {
+    PEER_AES_GCM_V2_SUPPORTED.store(v, Ordering::Relaxed);
+    if v {
+        PEER_AES_GCM_SUPPORTED.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn peer_aes_gcm_v2_supported() -> bool {
+    PEER_AES_GCM_V2_SUPPORTED.load(Ordering::Relaxed)
+}
+
+pub fn set_peer_stream_enc_supported(v: bool) {
+    PEER_STREAM_ENC_SUPPORTED.store(v, Ordering::Relaxed);
+}
+
+pub fn peer_stream_enc_supported() -> bool {
+    PEER_STREAM_ENC_SUPPORTED.load(Ordering::Relaxed)
+}
+
+pub fn header_requests_chunked_stream_enc(header_block: &str) -> bool {
+    for line in header_block.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("x-nens-stream-enc")
+                && v.trim().eq_ignore_ascii_case(STREAM_ENC_HEADER_VALUE)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Writes one chunked AES-256-GCM frame: `[u32 BE frame_len][12B nonce][ciphertext + 16B tag]`.
+pub fn write_chunked_aes_gcm_frame<W: std::io::Write>(
+    writer: &mut W,
+    key: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<(), String> {
+    if plaintext.is_empty() {
+        return Ok(());
+    }
+    let (nonce, ct) = aes256_gcm_encrypt(key, plaintext)?;
+    let frame_len = u32::try_from(12usize + ct.len())
+        .map_err(|_| "chunked stream frame too large".to_string())?;
+    writer
+        .write_all(&frame_len.to_be_bytes())
+        .map_err(|e| format!("chunked stream write len failed: {e}"))?;
+    writer
+        .write_all(&nonce)
+        .map_err(|e| format!("chunked stream write nonce failed: {e}"))?;
+    writer
+        .write_all(&ct)
+        .map_err(|e| format!("chunked stream write payload failed: {e}"))?;
+    Ok(())
+}
+
+/// Writes the 4-byte `0u32` EOF sentinel for an `aes256gcm-chunked` stream.
+pub fn write_chunked_aes_gcm_eof<W: std::io::Write>(writer: &mut W) -> Result<(), String> {
+    writer
+        .write_all(&0u32.to_be_bytes())
+        .map_err(|e| format!("chunked stream write eof failed: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("chunked stream flush eof failed: {e}"))?;
+    Ok(())
+}
+
+/// Reads and decrypts the next chunked AES-256-GCM frame, returning `Ok(None)` on `0u32` EOF sentinel.
+pub fn read_chunked_aes_gcm_frame<R: std::io::Read>(
+    reader: &mut R,
+    key: &[u8; 32],
+) -> Result<Option<Vec<u8>>, String> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("chunked stream read len failed: {e}"))?;
+    let frame_len = u32::from_be_bytes(len_buf) as usize;
+    if frame_len == 0 {
+        return Ok(None);
+    }
+    if !(28..=CHUNKED_STREAM_MAX_FRAME_BYTES).contains(&frame_len) {
+        return Err(format!("invalid chunked stream frame length: {frame_len}"));
+    }
+    let mut frame = vec![0u8; frame_len];
+    reader
+        .read_exact(&mut frame)
+        .map_err(|e| format!("chunked stream read frame failed: {e}"))?;
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&frame[..12]);
+    let plain = aes256_gcm_decrypt(key, &nonce, &frame[12..])?;
+    Ok(Some(plain))
 }
 
 pub fn derive_aes256_key_from_token(token: &str) -> [u8; 32] {
@@ -656,5 +754,35 @@ mod tests {
             validate_and_record_v2_replay(&n2, now + 35, now),
             Err("timestamp_out_of_window")
         );
+    }
+
+    #[test]
+    fn chunked_aes_gcm_stream_roundtrip_and_tamper_detection() {
+        let key = derive_aes256_key_from_token("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        let chunk_a = vec![0x42u8; 70_000];
+        let chunk_b = b"tail-segment-my-notch-stream".to_vec();
+
+        let mut wire = Vec::new();
+        write_chunked_aes_gcm_frame(&mut wire, &key, &chunk_a).expect("write frame 1");
+        write_chunked_aes_gcm_frame(&mut wire, &key, &chunk_b).expect("write frame 2");
+        write_chunked_aes_gcm_eof(&mut wire).expect("write eof");
+
+        let mut cursor = std::io::Cursor::new(&wire);
+        let dec_a = read_chunked_aes_gcm_frame(&mut cursor, &key)
+            .expect("read frame 1")
+            .expect("frame 1 present");
+        let dec_b = read_chunked_aes_gcm_frame(&mut cursor, &key)
+            .expect("read frame 2")
+            .expect("frame 2 present");
+        let eof = read_chunked_aes_gcm_frame(&mut cursor, &key).expect("read eof");
+        assert_eq!(dec_a, chunk_a);
+        assert_eq!(dec_b, chunk_b);
+        assert!(eof.is_none());
+
+        // Tamper bit inside first ciphertext frame must fail GCM tag verification
+        let mut tampered = wire.clone();
+        tampered[20] ^= 0x55;
+        let mut t_cur = std::io::Cursor::new(&tampered);
+        assert!(read_chunked_aes_gcm_frame(&mut t_cur, &key).is_err());
     }
 }

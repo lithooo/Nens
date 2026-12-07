@@ -90,6 +90,35 @@ pub(super) fn stream_fixed_body_to_file(
     Ok(written)
 }
 
+pub(super) fn stream_chunked_aes_gcm_body_to_file(
+    stream: &mut TcpStream,
+    dst_path: &Path,
+    key: &[u8; 32],
+    progress: &PhoneProgressState,
+    hwnd_raw: usize,
+) -> Result<u64, String> {
+    let f = File::create(dst_path).map_err(|e| format!("create failed: {e}"))?;
+    let mut out = BufWriter::with_capacity(65_536, f);
+    let mut written = 0u64;
+    let mut last_notify = Instant::now();
+
+    while let Some(plain) = read_chunked_aes_gcm_frame(stream, key)? {
+        out.write_all(&plain)
+            .map_err(|e| format!("disk write failed: {e}"))?;
+        written += plain.len() as u64;
+        if last_notify.elapsed() >= Duration::from_millis(80) {
+            last_notify = Instant::now();
+            if let Ok(mut pg) = progress.lock() {
+                pg.bytes_done = written;
+                pg.updated_tick_ms = now_tick_u64();
+            }
+            post_window_msg(hwnd_raw, WM_APP_PHONE_PROGRESS);
+        }
+    }
+    out.flush().map_err(|e| format!("flush failed: {e}"))?;
+    Ok(written)
+}
+
 pub(super) fn stream_chunked_body_to_file(
     stream: &mut TcpStream,
     dst_path: &Path,
@@ -303,7 +332,11 @@ pub(super) fn list_sandboxed_pc_dir(
     Ok((norm_root, safe_rel, entries))
 }
 
-pub(super) fn stream_file_download(stream: &mut TcpStream, file_path: &Path) {
+pub(super) fn stream_file_download(
+    stream: &mut TcpStream,
+    file_path: &Path,
+    chunked_enc_key: Option<&[u8; 32]>,
+) {
     let Ok(meta) = fs::metadata(file_path) else {
         let _ = write_json_response(stream, 404, r#"{"ok":false,"error":"file not found"}"#);
         return;
@@ -322,9 +355,15 @@ pub(super) fn stream_file_download(stream: &mut TcpStream, file_path: &Path) {
         .unwrap_or("download.bin")
         .replace('"', "");
     let total = meta.len();
-    let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nConnection: close\r\n\r\n"
-    );
+    let hdr = if chunked_enc_key.is_some() {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Nens-Stream-Enc: {STREAM_ENC_HEADER_VALUE}\r\nX-Nens-Unencrypted-Size: {total}\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nConnection: close\r\n\r\n"
+        )
+    } else {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nConnection: close\r\n\r\n"
+        )
+    };
     if stream.write_all(hdr.as_bytes()).is_err() {
         return;
     }
@@ -333,12 +372,19 @@ pub(super) fn stream_file_download(stream: &mut TcpStream, file_path: &Path) {
         match f.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if stream.write_all(&buf[..n]).is_err() {
+                if let Some(key) = chunked_enc_key {
+                    if write_chunked_aes_gcm_frame(stream, key, &buf[..n]).is_err() {
+                        return;
+                    }
+                } else if stream.write_all(&buf[..n]).is_err() {
                     return;
                 }
             }
             Err(_) => return,
         }
+    }
+    if chunked_enc_key.is_some() {
+        let _ = write_chunked_aes_gcm_eof(stream);
     }
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);

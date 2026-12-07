@@ -1,0 +1,35 @@
+# Created with Nens Phase 5 WinGet packaging
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: lithooo.Nens
+PackageVersion: 0.81.0
+PackageLocale: en-US
+Publisher: lithooo
+PublisherUrl: https://github.com/lithooo
+PublisherSupportUrl: https://github.com/lithooo/Nens/issues
+Author: lithooo
+PackageName: Nens
+PackageUrl: https://github.com/lithooo/Nens
+License: MIT
+LicenseUrl: https://github.com/lithooo/Nens/blob/main/LICENSE
+ShortDescription: Hardware-accelerated Dynamic Island utility for Windows with AI, media, clipboard shelf, and Android phone continuity.
+Description: >-
+  Nens transforms the top edge of your Windows display into an OLED Dynamic Island
+  with synchronized SMTC media playback and lyrics, Gemini AI chat and live voice,
+  smart clipboard and file shelf, Pomodoro/timer focus studio, native screen
+  recorder, Egyptian prayer times, bilingual English/Arabic RTL support, and
+  encrypted LAN/Tailscale/Cloudflare continuity with Nens Companion on Android.
+Moniker: nens
+Tags:
+  - dynamic-island
+  - notch
+  - utility
+  - media
+  - clipboard
+  - continuity
+  - android
+  - pomodoro
+  - rust
+ReleaseNotesUrl: https://github.com/lithooo/Nens/releases/tag/v0.81.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

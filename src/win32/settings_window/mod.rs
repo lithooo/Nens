@@ -1,0 +1,1079 @@
+//! Modern macOS/iOS-inspired Dark Mode Settings Studio window (`MyNotchSettingsWindow`),
+//! rendered natively with hardware-accelerated Direct2D + DirectWrite via a DXGI HWND SwapChain.
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Factory1, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, SWP_NOMOVE, SWP_NOSIZE,
+    SW_RESTORE, SW_SHOWNORMAL, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+};
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::config::{
+    self, AccentColorMode, AiQuickActionMode, AppConfig, AppLanguage, ExpandedSizePreset,
+    FloatingLyricsStyle, FocusSoundKind, HotkeySpec, MascotExpression, MediaBgMode, MediaBgPreset,
+    MotionPreset, NotchShapeMode, PageId, RecFormat, RecFps, RecQuality, RecResolution,
+    RecTarget as CfgRecTarget, TtsVoicePref, ACCENT_PRESETS, EGYPT_CITY_PRESETS, EYE_TINT_PRESETS,
+};
+use crate::logger::{self, redact_secret};
+use crate::render::geometry::{rgba, sample_desktop_wallpaper_palette};
+use crate::render::ui::{
+    draw_floating_lyrics_styled, draw_mascot_eyes_expr, draw_media_bg_backdrop_custom,
+    draw_text_aligned, draw_text_bi, fill_rounded, rect, resolve_media_bg_palette, stroke_rounded,
+};
+use crate::widgets::ui_sounds::{play_ui_sound, UiSoundKind};
+use crate::util::clipboard;
+use crate::widgets::phone_drop::{
+    build_pairing_qr_payload, detect_lan_ip, detect_pc_name, detect_tailscale_ip,
+    launch_add_firewall_rule, PhoneConnectionRoute,
+};
+use crate::win32::fullscreen::MonitorRect;
+use crate::win32::window::{
+    WM_APP_PHONE_PROBE_REQ, WM_APP_PHONE_RING_REQ, WM_APP_REFRESH_MODELS, WM_APP_TEST_LAB_ACTION,
+};
+
+pub(super) static PHONE_STATUS_SNAPSHOT: OnceLock<Mutex<(PhoneConnectionRoute, Option<u8>, Option<bool>)>> = OnceLock::new();
+
+pub fn set_phone_status_snapshot(
+    route: PhoneConnectionRoute,
+    battery_pct: Option<u8>,
+    charging: Option<bool>,
+) {
+    let slot = PHONE_STATUS_SNAPSHOT.get_or_init(|| Mutex::new((PhoneConnectionRoute::Unpaired, None, None)));
+    if let Ok(mut g) = slot.lock() {
+        *g = (route, battery_pct, charging);
+    }
+    refresh_if_open();
+}
+
+pub fn refresh_if_open() {
+    if let Ok(g) = get_bridge().lock() {
+        if g.settings_hwnd != 0 {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                    Some(HWND(g.settings_hwnd as _)),
+                    None,
+                    false,
+                );
+            }
+        }
+    }
+}
+
+pub const WM_APP_SETTINGS_UPDATED: u32 = 0x8000 + 35;
+pub const WM_APP_PREVIEW_DAILY_GLANCE: u32 = 0x8000 + 50;
+pub(super) const TIMER_SETTINGS_PREVIEW: usize = 9001;
+
+pub(super) const LOGICAL_W: f32 = 850.0;
+pub(super) const LOGICAL_H: f32 = 570.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    General,
+    DisplayAutoHide,
+    Appearance,
+    Pages,
+    MusicLyrics,
+    Ai,
+    Prayer,
+    ShelfClipboard,
+    PhoneDrop,
+    HudPopups,
+    Diagnostics,
+    TestLab,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 12] = [
+        SettingsSection::General,
+        SettingsSection::DisplayAutoHide,
+        SettingsSection::Appearance,
+        SettingsSection::Pages,
+        SettingsSection::MusicLyrics,
+        SettingsSection::Ai,
+        SettingsSection::Prayer,
+        SettingsSection::ShelfClipboard,
+        SettingsSection::PhoneDrop,
+        SettingsSection::HudPopups,
+        SettingsSection::Diagnostics,
+        SettingsSection::TestLab,
+    ];
+
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            SettingsSection::General => "General",
+            SettingsSection::DisplayAutoHide => "Display & Auto-Hide",
+            SettingsSection::Appearance => "Appearance",
+            SettingsSection::Pages => "Pages",
+            SettingsSection::MusicLyrics => "Music & Lyrics",
+            SettingsSection::Ai => "Ask AI",
+            SettingsSection::Prayer => "Prayer Times",
+            SettingsSection::ShelfClipboard => "Shelf & Clipboard",
+            SettingsSection::PhoneDrop => "Phone Drop",
+            SettingsSection::HudPopups => "HUD & Popups",
+            SettingsSection::Diagnostics => "Diagnostics",
+            SettingsSection::TestLab => "Test Lab",
+        }
+    }
+
+    pub(super) fn badge_color(self) -> D2D1_COLOR_F {
+        match self {
+            SettingsSection::General => rgba(10, 132, 255, 1.0),
+            SettingsSection::DisplayAutoHide => rgba(175, 82, 222, 1.0),
+            SettingsSection::Appearance => rgba(255, 55, 95, 1.0),
+            SettingsSection::Pages => rgba(50, 215, 75, 1.0),
+            SettingsSection::MusicLyrics => rgba(255, 69, 58, 1.0),
+            SettingsSection::Ai => rgba(94, 92, 230, 1.0),
+            SettingsSection::Prayer => rgba(48, 209, 88, 1.0),
+            SettingsSection::ShelfClipboard => rgba(255, 159, 10, 1.0),
+            SettingsSection::PhoneDrop => rgba(56, 189, 248, 1.0),
+            SettingsSection::HudPopups => rgba(100, 210, 255, 1.0),
+            SettingsSection::Diagnostics => rgba(142, 142, 147, 1.0),
+            SettingsSection::TestLab => rgba(16, 185, 129, 1.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditField {
+    None,
+    SearchSettings,
+    ApiKey,
+    Lat,
+    Lng,
+    CustomModel,
+    PersonaInstruction,
+    ShelfCleanCustom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordTarget {
+    None,
+    AiHotkey,
+    SnipHotkey,
+    OcrHotkey,
+    QuickAiHotkey,
+    RecorderHotkey,
+    DictationHotkey,
+    TranslateHotkey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SliderKind {
+    SpecularRim,
+    AmbientGlow,
+    CornerRoundness,
+    WidthScale,
+    FontScale,
+    ExpandedWidthOverride,
+    ExpandedHeightOverride,
+    TopOffsetPx,
+    TopEdgeHintOpacity,
+    MascotEyeSize,
+    SpringSpeedScale,
+    MagneticPullStrength,
+    SnapBreakDistance,
+    DropletRippleIntensity,
+    VisualizerSensitivity,
+    LyricsFontScale,
+    FloatLyricsMaxW,
+    AlbumLiquidBgIntensity,
+    MediaBgCustomR,
+    MediaBgCustomG,
+    MediaBgCustomB,
+    UiMicroSoundsVolume,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum SettingsAction {
+    SelectSection(SettingsSection),
+    SetLanguage(AppLanguage),
+    ToggleStartup,
+    SelectDisplay(usize),
+    ToggleFollowMonitor,
+    ToggleMonitorDroplet,
+    SetExpandedSizePreset(ExpandedSizePreset),
+    SetScalePreset(Option<f32>), // None = Auto
+    AdjustHoverOpenDelay(i32),
+    AdjustHiddenTriggerWidth(f32),
+    AdjustHiddenTriggerHeight(f32),
+    AdjustCollapseDelay(f32),
+    AdjustHideDelay(f32),
+    AdjustOutsideClickHideDelay(f32),
+    SetMotionPreset(MotionPreset),
+    ToggleTopEdgeHint,
+    ToggleHideFullscreen,
+    ToggleRememberLastTab,
+    ToggleTrackChangeToast,
+    AdjustTrackChangeSecs(f32),
+    SetTtsVoicePref(TtsVoicePref),
+    ToggleDailyGlance,
+    PreviewDailyGlance,
+    CycleRecTarget,
+    CycleRecResolution,
+    CycleRecFps,
+    CycleRecFormat,
+    CycleRecQuality,
+    ToggleRecCursor,
+    ToggleRecSysAudio,
+    ToggleRecMicAudio,
+    ToggleRecExcludeNotch,
+    ToggleRecCountdown,
+    ToggleRecAutoShelf,
+    SetSliderRatio(SliderKind, f32),
+    SetAccentAuto,
+    SetAccentCustom([u8; 3]),
+    SetMediaBgMode(MediaBgMode),
+    SetMediaBgCustomRgb([u8; 3]),
+    ToggleMascotPeek,
+    ToggleMascotSingleExprPerPeek,
+    AdjustPeekInterval(f32),
+    AdjustPeekDuration(f32),
+    ToggleMascotExpression(usize),
+    ToggleMascotCursorTracking,
+    SetMascotEyeTint([u8; 3]),
+    ToggleVisualizerEnabled,
+    SetFloatingLyricsStyle(FloatingLyricsStyle),
+    SetFocusPreset(FocusSoundKind),
+    PickFocusAudioFile,
+    ToggleFocusCustomAudio,
+    ClearFocusAudioFile,
+    ToggleLyricsDefault,
+    FocusField(EditField),
+    ToggleShowKey,
+    PasteApiKey,
+    ClearApiKey,
+    SetModelName(String),
+    ApplyCustomModel,
+    SelectPersona(String),
+    ToggleWebSearchSetting,
+    ToggleAutoFallbackSetting,
+    RefreshModels,
+    StartRecordHotkey(RecordTarget),
+    CycleQuickAiMode,
+    ResetHotkeys,
+    SelectCityPreset(usize),
+    TogglePrayerReminders,
+    TogglePrayerChime,
+    TogglePrayerIdlePill,
+    ToggleClipboardHistory,
+    SetShelfAutoCleanMins(u32),
+    ApplyShelfCleanCustom,
+    ToggleHudVolume,
+    ToggleHudBattery,
+    ToggleHudBrightness,
+    ToggleHudKeyboard,
+    ToggleHudCaps,
+    ToggleHudDeviceConnections,
+    TogglePrivacyIndicators,
+    ToggleSystemMonitor,
+    ToggleNetworkInMonitor,
+    ToggleTelemetryPill,
+    ToggleFocusDeepSyncDnd,
+    ToggleMascotEyes,
+    ToggleNotchNotifications,
+    TogglePhoneNotificationsInNotch,
+    ClearMutedApps,
+    ToggleDictationHoldMode,
+    CycleOcrLanguage,
+    ToggleOcrGeminiVision,
+    ToggleOcrVisionFallback,
+    ToggleProcessMonitor,
+    ToggleProcessMonitorChime,
+    PhoneCopyPairJson,
+    PhoneRegenerateToken,
+    PhoneProbeNow,
+    PhoneRingNow,
+    PhoneUnpair,
+    PhoneSelectDevice(usize),
+    PhoneRemoveDevice(usize),
+    TogglePhoneAutoSyncClipboard,
+    TogglePhoneBatteryAlerts,
+    PhonePickReceiveDir,
+    PhoneOpenReceiveDir,
+    PhoneResetReceiveDir,
+    PhoneAddFirewallRule,
+    TogglePhoneCloudflareTunnel,
+    TogglePhoneStrictLanEncryption,
+    ToggleVirtualCam,
+    CopyVirtualCamUrl,
+    OpenVirtualCamPreview,
+    TogglePageEnabled(PageId),
+    MovePageOrder(usize, i32),
+    ResetPageOrder,
+    OpenDiagnosticLog,
+    RefreshDiagnostics,
+    ExportDiagnosticsZip,
+    ReportGithubIssue,
+    SetShapeMode(NotchShapeMode),
+    ToggleAlbumLiquidBg,
+    ToggleGooeyLiquidMerge,
+    ToggleBeatReactiveGlow,
+    ToggleAnimatedTabIcons,
+    ToggleMagneticHoverButtons,
+    ToggleSmartGreetingOnWake,
+    ToggleMascotContextAware,
+    ToggleUiMicroSounds,
+    TestUiMicroSound,
+    ExportBackupJson,
+    ImportBackupJson,
+    ToggleCheckUpdatesOnStartup,
+    CheckUpdatesNow,
+    ReplayOnboarding,
+    JumpSearchResult(SettingsSection),
+    ClearSearch,
+    TriggerTestLab(u32),
+    SaveAndApply,
+    CloseWindow,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct HitBox {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) w: f32,
+    pub(super) h: f32,
+    pub(super) action: SettingsAction,
+    pub(super) slider: Option<SliderKind>,
+}
+
+impl HitBox {
+    pub(super) fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+#[derive(Clone)]
+pub struct PendingSettingsUpdate {
+    pub config: AppConfig,
+    pub api_key: String,
+}
+
+pub(super) struct SettingsRenderer {
+    pub(super) _d3d: ID3D11Device,
+    pub(super) swap_chain: IDXGISwapChain1,
+    pub(super) d2d_factory: ID2D1Factory1,
+    pub(super) _d2d_device: ID2D1Device,
+    pub(super) dc: ID2D1DeviceContext,
+    pub(super) target_bmp: Option<ID2D1Bitmap1>,
+    pub(super) dwrite: IDWriteFactory,
+    pub(super) round_stroke: Option<ID2D1StrokeStyle>,
+    pub(super) f_h1: IDWriteTextFormat,
+    pub(super) f_h2: IDWriteTextFormat,
+    pub(super) f_body: IDWriteTextFormat,
+    pub(super) f_bold: IDWriteTextFormat,
+    pub(super) f_small: IDWriteTextFormat,
+    pub(super) f_mono: IDWriteTextFormat,
+    pub(super) f_pixel: IDWriteTextFormat,
+    pub(super) w_px: u32,
+    pub(super) h_px: u32,
+    pub(super) dpi_scale: f32,
+}
+
+pub(super) struct SettingsBridge {
+    pub(super) notch_hwnd: usize,
+    pub(super) settings_hwnd: usize,
+    pub(super) config: AppConfig,
+    pub(super) api_key: String,
+    pub(super) lat_buf: String,
+    pub(super) lng_buf: String,
+    pub(super) custom_model_buf: String,
+    pub(super) persona_inst_buf: String,
+    pub(super) shelf_clean_buf: String,
+    pub(super) search_query: String,
+    pub(super) show_key: bool,
+    pub(super) models_busy: bool,
+    pub(super) monitors: Vec<MonitorRect>,
+    pub(super) section: SettingsSection,
+    pub(super) focused: EditField,
+    pub(super) recording: RecordTarget,
+    pub(super) active_slider: Option<(SliderKind, f32, f32)>,
+    pub(super) cursor_dip: (f32, f32),
+    pub(super) scroll_y: f32,
+    pub(super) max_scroll_y: f32,
+    pub(super) status_msg: String,
+    pub(super) log_tail_lines: Vec<String>,
+    pub(super) hit_boxes: Vec<HitBox>,
+    pub(super) renderer: Option<SettingsRenderer>,
+    pub(super) pending_update: Option<PendingSettingsUpdate>,
+    pub(super) anim_start_ms: u64,
+}
+
+static BRIDGE: OnceLock<Arc<Mutex<SettingsBridge>>> = OnceLock::new();
+static CLASS_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static SETTINGS_WALLPAPER_PALETTE: OnceLock<Mutex<Option<[(u8, u8, u8); 4]>>> = OnceLock::new();
+static SETTINGS_WALLPAPER_SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn get_or_spawn_settings_wallpaper_palette() -> Option<[(u8, u8, u8); 4]> {
+    if !SETTINGS_WALLPAPER_SPAWNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        std::thread::Builder::new()
+            .name("SettingsWallpaper".into())
+            .spawn(|| {
+                if let Some(pal) = sample_desktop_wallpaper_palette() {
+                    if let Ok(mut g) = SETTINGS_WALLPAPER_PALETTE
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                    {
+                        *g = Some(pal);
+                    }
+                }
+            })
+            .ok();
+    }
+    SETTINGS_WALLPAPER_PALETTE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+}
+
+pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
+    BRIDGE.get_or_init(|| {
+        Arc::new(Mutex::new(SettingsBridge {
+            notch_hwnd: 0,
+            settings_hwnd: 0,
+            config: AppConfig::default(),
+            api_key: String::new(),
+            lat_buf: "30.0444".to_string(),
+            lng_buf: "31.2357".to_string(),
+            custom_model_buf: AppConfig::default().ai_model,
+            persona_inst_buf: String::new(),
+            shelf_clean_buf: "120m".to_string(),
+            search_query: String::new(),
+            show_key: false,
+            models_busy: false,
+            monitors: Vec::new(),
+            section: SettingsSection::General,
+            focused: EditField::None,
+            recording: RecordTarget::None,
+            active_slider: None,
+            cursor_dip: (-1.0, -1.0),
+            scroll_y: 0.0,
+            max_scroll_y: 140.0,
+            status_msg: format!("Config: {}", config::config_file_path().display()),
+            log_tail_lines: Vec::new(),
+            hit_boxes: Vec::with_capacity(64),
+            renderer: None,
+            pending_update: None,
+            anim_start_ms: crate::app::get_tick_ms(),
+        }))
+    })
+}
+
+pub(super) fn sync_preview_timer(hwnd: HWND, sec: SettingsSection) {
+    unsafe {
+        if matches!(
+            sec,
+            SettingsSection::Appearance
+                | SettingsSection::MusicLyrics
+                | SettingsSection::DisplayAutoHide
+                | SettingsSection::HudPopups
+        ) {
+            let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 33, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn set_scroll_for_capture(scroll_y: f32) {
+    if let Ok(mut g) = get_bridge().lock() {
+        g.scroll_y = scroll_y.max(0.0);
+    }
+    if let Some(hwnd) = active_settings_hwnd() {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+pub fn notify_models_refreshed(cfg: &AppConfig) {
+    let hwnd_opt = {
+        let Ok(mut g) = get_bridge().lock() else { return };
+        g.models_busy = false;
+        g.config.cached_ai_models = cfg.cached_ai_models.clone();
+        g.config.ai_model = cfg.ai_model.clone();
+        g.custom_model_buf = cfg.ai_model.clone();
+        g.status_msg = format!("Discovered {} Gemini models", g.config.cached_ai_models.len());
+        if g.settings_hwnd != 0 {
+            Some(HWND(g.settings_hwnd as _))
+        } else {
+            None
+        }
+    };
+    if let Some(hwnd) = hwnd_opt {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+pub fn notify_models_failed() {
+    let hwnd_opt = {
+        let Ok(mut g) = get_bridge().lock() else { return };
+        g.models_busy = false;
+        g.status_msg = "Model refresh failed — check API key or network".into();
+        if g.settings_hwnd != 0 {
+            Some(HWND(g.settings_hwnd as _))
+        } else {
+            None
+        }
+    };
+    if let Some(hwnd) = hwnd_opt {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+pub fn active_settings_hwnd() -> Option<HWND> {
+    let raw = get_bridge().lock().ok()?.settings_hwnd;
+    if raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(raw as _);
+    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        Some(hwnd)
+    } else {
+        None
+    }
+}
+
+pub fn take_pending_update() -> Option<PendingSettingsUpdate> {
+    get_bridge().lock().ok()?.pending_update.take()
+}
+
+pub fn open_or_focus(
+    notch_hwnd: HWND,
+    cfg: &AppConfig,
+    api_key: &str,
+    monitors: &[MonitorRect],
+    section: SettingsSection,
+) {
+    {
+        if let Ok(mut g) = get_bridge().lock() {
+            g.notch_hwnd = notch_hwnd.0 as usize;
+            g.config = cfg.clone();
+            g.api_key = api_key.to_string();
+            g.lat_buf = format!("{:.4}", cfg.prayer.latitude);
+            g.lng_buf = format!("{:.4}", cfg.prayer.longitude);
+            g.custom_model_buf = cfg.ai_model.clone();
+            g.persona_inst_buf = cfg
+                .ai_personas
+                .iter()
+                .find(|p| p.id == cfg.ai_active_persona)
+                .map(|p| p.instruction.clone())
+                .unwrap_or_default();
+            g.shelf_clean_buf = if cfg.shelf_auto_clean_mins == 0 {
+                "120m".to_string()
+            } else {
+                format!("{}m", cfg.shelf_auto_clean_mins)
+            };
+            g.monitors = monitors.to_vec();
+            g.section = section;
+            g.focused = EditField::None;
+            g.recording = RecordTarget::None;
+            g.scroll_y = 0.0;
+            g.status_msg = format!("Config: {}", config::config_file_path().display());
+            if section == SettingsSection::Diagnostics {
+                g.log_tail_lines = read_log_tail(10);
+            }
+        }
+    }
+
+    if let Some(existing) = active_settings_hwnd() {
+        logger::event("Bringing Dark Mode Settings window to foreground");
+        sync_preview_timer(existing, section);
+        unsafe {
+            let _ = ShowWindow(existing, SW_RESTORE);
+            let _ = ShowWindow(existing, SW_SHOWNORMAL);
+            let _ = SetWindowPos(existing, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetForegroundWindow(existing);
+            let _ = InvalidateRect(Some(existing), None, false);
+        }
+        return;
+    }
+
+    unsafe {
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            logger::error("Settings window GetModuleHandleW failed");
+            return;
+        };
+        let cls_w = w("MyNotchSettingsWindow");
+        if !CLASS_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(settings_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls_w.as_ptr()),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+        }
+
+        let mon = monitors.get(cfg.monitor_index).or_else(|| monitors.first()).cloned();
+        let dpi = GetDpiForWindow(notch_hwnd);
+        let scale = if dpi > 0 { (dpi as f32 / 96.0).clamp(1.0, 2.5) } else { 1.0 };
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
+        let mut adj = RECT {
+            left: 0,
+            top: 0,
+            right: (LOGICAL_W * scale).round() as i32,
+            bottom: (LOGICAL_H * scale).round() as i32,
+        };
+        let _ = AdjustWindowRectEx(&mut adj, style, false, Default::default());
+        let w_px = adj.right - adj.left;
+        let h_px = adj.bottom - adj.top;
+
+        let (x, y) = if let Some(m) = mon {
+            let mw = m.rect.right - m.rect.left;
+            let mh = m.rect.bottom - m.rect.top;
+            (m.rect.left + (mw - w_px) / 2, m.rect.top + (mh - h_px) / 2)
+        } else {
+            (180, 100)
+        };
+
+        let title_w = w("Nens Settings");
+        match CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            style,
+            x,
+            y,
+            w_px,
+            h_px,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        ) {
+            Ok(hwnd) => {
+                if let Ok(mut g) = get_bridge().lock() {
+                    g.settings_hwnd = hwnd.0 as usize;
+                }
+                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                logger::event(&format!(
+                    "Opened Dark Mode Settings Studio window HWND=0x{:X} ({}x{})",
+                    hwnd.0 as usize, w_px, h_px
+                ));
+            }
+            Err(e) => {
+                logger::error(&format!("Failed creating Dark Mode Settings window: {e}"));
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let dark: i32 = 1;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+
+            let dpi = GetDpiForWindow(hwnd);
+            let sc = if dpi > 0 { (dpi as f32 / 96.0).clamp(1.0, 2.5) } else { 1.0 };
+            let mut cr = RECT::default();
+            let _ = GetClientRect(hwnd, &mut cr);
+            let cw = (cr.right - cr.left).max(320) as u32;
+            let ch = (cr.bottom - cr.top).max(240) as u32;
+
+            match SettingsRenderer::new(hwnd, cw, ch, sc) {
+                Ok(r) => {
+                    if let Ok(mut g) = get_bridge().lock() {
+                        g.renderer = Some(r);
+                        let sec = g.section;
+                        drop(g);
+                        sync_preview_timer(hwnd, sec);
+                    }
+                }
+                Err(e) => logger::error(&format!("Settings Direct2D init failed: {e}")),
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_SETTINGS_PREVIEW {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_SIZE | WM_DPICHANGED => {
+            let dpi = GetDpiForWindow(hwnd);
+            let sc = if dpi > 0 { (dpi as f32 / 96.0).clamp(1.0, 2.5) } else { 1.0 };
+            let mut cr = RECT::default();
+            let _ = GetClientRect(hwnd, &mut cr);
+            let cw = (cr.right - cr.left).max(16) as u32;
+            let ch = (cr.bottom - cr.top).max(16) as u32;
+            if let Ok(mut g) = get_bridge().lock() {
+                if let Some(r) = &mut g.renderer {
+                    r.resize(cw, ch, sc);
+                }
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let slider_drag = get_bridge().lock().ok().and_then(|mut g| {
+                let sc = g.renderer.as_ref().map(|r| r.dpi_scale).unwrap_or(1.0);
+                let x = x_px / sc;
+                let y = y_px / sc;
+                g.cursor_dip = (x, y);
+                if let Some((kind, sx, sw)) = g.active_slider {
+                    let ratio = ((x - sx) / sw.max(1.0)).clamp(0.0, 1.0);
+                    return Some((kind, ratio));
+                }
+                None
+            });
+            if let Some((kind, ratio)) = slider_drag {
+                handle_action(hwnd, SettingsAction::SetSliderRatio(kind, ratio));
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let slider_hit = get_bridge().lock().ok().and_then(|mut g| {
+                let sc = g.renderer.as_ref().map(|r| r.dpi_scale).unwrap_or(1.0);
+                let x = x_px / sc;
+                let y = y_px / sc;
+                g.cursor_dip = (x, y);
+                if let Some(hb) = g.hit_boxes.iter().rev().find(|hb| hb.contains(x, y)).cloned() {
+                    if let Some(kind) = hb.slider {
+                        g.active_slider = Some((kind, hb.x, hb.w));
+                        let ratio = ((x - hb.x) / hb.w.max(1.0)).clamp(0.0, 1.0);
+                        return Some((kind, ratio));
+                    }
+                }
+                None
+            });
+            if let Some((kind, ratio)) = slider_hit {
+                handle_action(hwnd, SettingsAction::SetSliderRatio(kind, ratio));
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let kind = get_bridge()
+                .lock()
+                .ok()
+                .map(|g| {
+                    let (x, y) = g.cursor_dip;
+                    for hb in g.hit_boxes.iter().rev() {
+                        if hb.contains(x, y) {
+                            return match hb.action {
+                                SettingsAction::FocusField(_) => 2,
+                                _ => 1,
+                            };
+                        }
+                    }
+                    0
+                })
+                .unwrap_or(0);
+            if kind > 0 {
+                let id = if kind == 2 { IDC_IBEAM } else { IDC_HAND };
+                if let Ok(hcur) = LoadCursorW(None, id) {
+                    windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(hcur));
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONUP => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let (was_slider, act_opt) = get_bridge()
+                .lock()
+                .ok()
+                .map(|mut g| {
+                    let was = g.active_slider.take().is_some();
+                    let sc = g.renderer.as_ref().map(|r| r.dpi_scale).unwrap_or(1.0);
+                    let x = x_px / sc;
+                    let y = y_px / sc;
+                    g.cursor_dip = (x, y);
+                    let hit = g
+                        .hit_boxes
+                        .iter()
+                        .rev()
+                        .find(|hb| hb.contains(x, y))
+                        .map(|hb| hb.action.clone());
+                    (was, hit)
+                })
+                .unwrap_or((false, None));
+            if was_slider {
+                save_and_apply(hwnd);
+            } else if let Some(act) = act_opt {
+                handle_action(hwnd, act);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            if let Ok(mut g) = get_bridge().lock() {
+                let max_s = g.max_scroll_y.max(0.0);
+                g.scroll_y = (g.scroll_y - delta * 32.0).clamp(0.0, max_s);
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u32;
+            handle_key_down(hwnd, vk);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let code = wparam.0 as u32;
+            handle_char_input(code);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            if let Ok(mut g) = get_bridge().lock() {
+                render_settings(&mut g);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
+            if let Ok(mut g) = get_bridge().lock() {
+                g.settings_hwnd = 0;
+                g.renderer = None;
+            }
+            logger::event("Standalone Dark Mode Settings window closed");
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+
+mod actions;
+mod sections;
+mod widgets;
+
+use actions::*;
+use sections::*;
+use widgets::*;
+
+impl SettingsRenderer {
+    pub(super) fn new(hwnd: HWND, w_px: u32, h_px: u32, dpi_scale: f32) -> Result<Self, String> {
+        unsafe {
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
+            let mut dev = None;
+            if D3D11CreateDevice(
+                None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels), D3D11_SDK_VERSION, Some(&mut dev), None, None,
+            ).is_err() {
+                D3D11CreateDevice(
+                    None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels), D3D11_SDK_VERSION, Some(&mut dev), None, None,
+                ).map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+            }
+            let d3d = dev.ok_or("null d3d device")?;
+            let dxgi_dev: IDXGIDevice = d3d.cast().map_err(|e| e.to_string())?;
+            let adapter = dxgi_dev.GetAdapter().map_err(|e| e.to_string())?;
+            let factory: IDXGIFactory2 = adapter.GetParent().map_err(|e| e.to_string())?;
+
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w_px,
+                Height: h_px,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+                Flags: 0,
+            };
+            let swap_chain = factory
+                .CreateSwapChainForHwnd(&d3d, hwnd, &desc, None, None)
+                .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?;
+
+            let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                Some(&D2D1_FACTORY_OPTIONS::default()),
+            ).map_err(|e| e.to_string())?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi_dev).map_err(|e| e.to_string())?;
+            let dc = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).map_err(|e| e.to_string())?;
+            let target_bmp = Self::make_target(&dc, &swap_chain, dpi_scale)?;
+            dc.SetTarget(&target_bmp);
+            dc.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
+
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| e.to_string())?;
+            let mk = |fam: &str, wt, sz: f32| -> Result<IDWriteTextFormat, String> {
+                let f = w(fam);
+                let l = w("en-us");
+                let fmt = dwrite.CreateTextFormat(PCWSTR(f.as_ptr()), None, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sz, PCWSTR(l.as_ptr())).map_err(|e| e.to_string())?;
+                if let Ok(el) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                    let _ = fmt.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &el);
+                }
+                Ok(fmt)
+            };
+
+            let round_stroke = {
+                let props = D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 2.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
+                };
+                ID2D1Factory::CreateStrokeStyle(&d2d_factory, &props, None).ok()
+            };
+
+            Ok(Self {
+                _d3d: d3d,
+                swap_chain,
+                d2d_factory,
+                _d2d_device: d2d_device,
+                dc,
+                target_bmp: Some(target_bmp),
+                dwrite: dwrite.clone(),
+                round_stroke,
+                f_h1: mk("Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 20.0)?,
+                f_h2: mk("Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 16.0)?,
+                f_body: mk("Segoe UI", DWRITE_FONT_WEIGHT_REGULAR, 13.0)?,
+                f_bold: mk("Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5)?,
+                f_small: mk("Segoe UI", DWRITE_FONT_WEIGHT_MEDIUM, 11.2)?,
+                f_mono: mk("Consolas", DWRITE_FONT_WEIGHT_REGULAR, 11.5)?,
+                f_pixel: mk("Consolas", DWRITE_FONT_WEIGHT_BOLD, 12.2)?,
+                w_px,
+                h_px,
+                dpi_scale,
+            })
+        }
+    }
+
+    pub(super) fn make_target(dc: &ID2D1DeviceContext, sc: &IDXGISwapChain1, scale: f32) -> Result<ID2D1Bitmap1, String> {
+        unsafe {
+            let surf: IDXGISurface = sc.GetBuffer(0).map_err(|e| e.to_string())?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0 * scale,
+                dpiY: 96.0 * scale,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            dc.CreateBitmapFromDxgiSurface(&surf, Some(&props)).map_err(|e| e.to_string())
+        }
+    }
+
+    pub(super) fn resize(&mut self, w_px: u32, h_px: u32, dpi_scale: f32) {
+        if w_px == self.w_px && h_px == self.h_px && (dpi_scale - self.dpi_scale).abs() < 0.01 {
+            return;
+        }
+        unsafe {
+            self.dc.SetTarget(None);
+            self.target_bmp = None;
+            let _ = self.swap_chain.ResizeBuffers(2, w_px, h_px, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default());
+            if let Ok(bmp) = Self::make_target(&self.dc, &self.swap_chain, dpi_scale) {
+                self.dc.SetTarget(&bmp);
+                self.target_bmp = Some(bmp);
+                self.dc.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
+            }
+        }
+        self.w_px = w_px;
+        self.h_px = h_px;
+        self.dpi_scale = dpi_scale;
+    }
+}
+
+pub(super) fn read_log_tail(max_lines: usize) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(logger::log_file_path()) else {
+        return vec!["No log lines captured yet.".to_string()];
+    };
+    let all: Vec<&str> = raw.lines().collect();
+    let start = all.len().saturating_sub(max_lines);
+    all[start..].iter().map(|s| (*s).to_string()).collect()
+}
+
+pub(super) fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub(super) fn parse_shelf_clean_duration(raw: &str) -> Option<u32> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let val = if let Some(h) = s.strip_suffix('h') {
+        h.trim().parse::<u32>().ok()?.saturating_mul(60)
+    } else if let Some(m) = s.strip_suffix('m') {
+        m.trim().parse::<u32>().ok()?
+    } else {
+        s.parse::<u32>().ok()?
+    };
+    if (1..=10080).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}

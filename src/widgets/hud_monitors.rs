@@ -2,7 +2,7 @@
 //! iOS Privacy Indicators (Camera & Microphone), Event-Driven Device Connections (USB / Bluetooth),
 //! and gated Live Mini System & Network Monitor (CPU %, RAM %, Network Down/Up).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -157,7 +157,7 @@ impl SmartHudMonitors {
             num_cpus: read_logical_cpu_count(),
             proc_gpu: ProcessGpuMonitor::default(),
             dev_notify: None,
-            connected_bt: query_connected_bt_names(),
+            connected_bt: query_connected_bt_devices().into_keys().collect(),
             last_device_event_ms: 0,
         };
         mon.last_brightness = mon.read_brightness();
@@ -320,18 +320,21 @@ impl SmartHudMonitors {
         let connected = code == DBT_DEVICEARRIVAL;
 
         // 1. Check Bluetooth connected device state diff (very fast OS cache lookup)
-        let cur_bt = query_connected_bt_names();
+        let cur_bt_map = query_connected_bt_devices();
+        let cur_bt: HashSet<String> = cur_bt_map.keys().cloned().collect();
         if cur_bt != self.connected_bt {
             let added = cur_bt.difference(&self.connected_bt).next().cloned();
             let removed = self.connected_bt.difference(&cur_bt).next().cloned();
             self.connected_bt = cur_bt;
             if let Some(name) = added {
+                let bt_addr = cur_bt_map.get(&name).copied().unwrap_or(0);
+                let battery_pct = query_bluetooth_device_battery_pct(&name, bt_addr);
                 self.last_device_event_ms = now_ms;
                 return Some(DeviceEventInfo {
                     kind: DeviceKind::Bluetooth,
                     name,
                     connected: true,
-                    battery_pct: None,
+                    battery_pct,
                     charging: false,
                 });
             }
@@ -1003,8 +1006,158 @@ fn is_capture_endpoint_active() -> bool {
     }
 }
 
-fn query_connected_bt_names() -> HashSet<String> {
-    let mut out = HashSet::new();
+pub fn bt_addr_hex_u64(addr: u64) -> String {
+    format!("{addr:012X}")
+}
+
+/// Queries Windows PnP `DEVPKEY_Bluetooth_Battery` (`{104EA319-6EE2-4701-BD47-8DDBF425BBE5}`, pid 2)
+/// across present devices, matching by 12-hex BT MAC in instance ID or friendly device name.
+pub fn query_bluetooth_device_battery_pct(device_name: &str, bt_addr: u64) -> Option<u8> {
+    use windows::core::GUID;
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+        SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, DIGCF_ALLCLASSES, DIGCF_PRESENT,
+        HDEVINFO, SP_DEVINFO_DATA,
+    };
+    use windows::Win32::Devices::Properties::{
+        DEVPROPTYPE, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_UINT32,
+    };
+    use windows::Win32::Foundation::DEVPROPKEY;
+
+    // DEVPKEY_Bluetooth_Battery = {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2
+    const DEVPKEY_BT_BATTERY: DEVPROPKEY = DEVPROPKEY {
+        fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5),
+        pid: 2,
+    };
+    // DEVPKEY_Device_FriendlyName = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14
+    const DEVPKEY_FRIENDLY_NAME: DEVPROPKEY = DEVPROPKEY {
+        fmtid: GUID::from_u128(0xA45C254E_DF1C_4EFD_8020_67D146A850E0),
+        pid: 14,
+    };
+    // DEVPKEY_Device_DeviceDesc = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 2
+    const DEVPKEY_DEV_DESC: DEVPROPKEY = DEVPROPKEY {
+        fmtid: GUID::from_u128(0xA45C254E_DF1C_4EFD_8020_67D146A850E0),
+        pid: 2,
+    };
+
+    let addr_hex = if bt_addr != 0 { Some(bt_addr_hex_u64(bt_addr)) } else { None };
+    let name_low = device_name.trim().to_ascii_lowercase();
+
+    unsafe {
+        let Ok(dev_info) = SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES | DIGCF_PRESENT) else {
+            return None;
+        };
+        struct InfoGuard(HDEVINFO);
+        impl Drop for InfoGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SetupDiDestroyDeviceInfoList(self.0);
+                }
+            }
+        }
+        let _guard = InfoGuard(dev_info);
+
+        let mut idx = 0u32;
+        loop {
+            let mut dev_data = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInfo(dev_info, idx, &mut dev_data).is_err() {
+                break;
+            }
+            idx += 1;
+
+            let mut prop_type = DEVPROPTYPE(0);
+            let mut bat_buf = [0u8; 8];
+            let mut req_sz = 0u32;
+            if SetupDiGetDevicePropertyW(
+                dev_info,
+                &dev_data,
+                &DEVPKEY_BT_BATTERY,
+                &mut prop_type,
+                Some(&mut bat_buf),
+                Some(&mut req_sz),
+                0,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let pct_opt = if prop_type == DEVPROP_TYPE_BYTE && req_sz >= 1 {
+                Some(bat_buf[0].min(100))
+            } else if prop_type == DEVPROP_TYPE_UINT32 && req_sz >= 4 {
+                let v = u32::from_le_bytes([bat_buf[0], bat_buf[1], bat_buf[2], bat_buf[3]]);
+                Some(v.min(100) as u8)
+            } else {
+                None
+            };
+            let Some(pct) = pct_opt else {
+                continue;
+            };
+
+            let mut id_w = [0u16; 256];
+            let mut id_len = 0u32;
+            let inst_id = if SetupDiGetDeviceInstanceIdW(
+                dev_info,
+                &dev_data,
+                Some(&mut id_w),
+                Some(&mut id_len),
+            )
+            .is_ok()
+            {
+                slice_z_to_string(&id_w)
+            } else {
+                String::new()
+            };
+
+            let read_prop_str = |key: &DEVPROPKEY| -> String {
+                let mut wbuf = [0u16; 256];
+                let mut ptype = DEVPROPTYPE(0);
+                let mut rsz = 0u32;
+                let byte_slice = std::slice::from_raw_parts_mut(
+                    wbuf.as_mut_ptr() as *mut u8,
+                    std::mem::size_of_val(&wbuf),
+                );
+                if SetupDiGetDevicePropertyW(
+                    dev_info,
+                    &dev_data,
+                    key,
+                    &mut ptype,
+                    Some(byte_slice),
+                    Some(&mut rsz),
+                    0,
+                )
+                .is_ok()
+                {
+                    slice_z_to_string(&wbuf)
+                } else {
+                    String::new()
+                }
+            };
+
+            let inst_up = inst_id.to_ascii_uppercase();
+            if let Some(ref hex) = addr_hex {
+                if inst_up.contains(hex) {
+                    return Some(pct);
+                }
+            }
+            if !name_low.is_empty() {
+                let fname = read_prop_str(&DEVPKEY_FRIENDLY_NAME).to_ascii_lowercase();
+                let desc = read_prop_str(&DEVPKEY_DEV_DESC).to_ascii_lowercase();
+                if (!fname.is_empty() && (fname.contains(&name_low) || name_low.contains(&fname)))
+                    || (!desc.is_empty() && (desc.contains(&name_low) || name_low.contains(&desc)))
+                {
+                    return Some(pct);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn query_connected_bt_devices() -> HashMap<String, u64> {
+    let mut out = HashMap::new();
     unsafe {
         let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
             dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
@@ -1025,7 +1178,8 @@ fn query_connected_bt_names() -> HashSet<String> {
                 if info.fConnected.as_bool() {
                     let name = slice_z_to_string(&info.szName);
                     if !name.is_empty() {
-                        out.insert(name);
+                        let addr = info.Address.Anonymous.ullLong;
+                        out.insert(name, addr);
                     }
                 }
                 info = BLUETOOTH_DEVICE_INFO {
@@ -1330,5 +1484,13 @@ mod tests {
         assert_eq!(wmo_weather_label(2, false), "Partly Cloudy");
         assert_eq!(wmo_weather_label(63, false), "Rain");
         assert_eq!(wmo_weather_label(95, false), "Thunderstorm");
+    }
+
+    #[test]
+    fn bluetooth_addr_hex_and_battery_clamp_work() {
+        assert_eq!(bt_addr_hex_u64(0x001122AABBCC), "001122AABBCC");
+        assert_eq!(bt_addr_hex_u64(0), "000000000000");
+        // Safe on any machine even with no matching BT device attached
+        assert!(query_bluetooth_device_battery_pct("__NonExistent_Nens_BT_Device__", 0).is_none());
     }
 }

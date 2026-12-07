@@ -74,6 +74,13 @@ impl RecTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AppLanguage {
+    #[default]
+    En,
+    Ar,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecResolution {
     R480p,
@@ -1271,6 +1278,10 @@ pub fn generate_pairing_token_256() -> String {
     hex
 }
 
+fn default_virtual_cam_port() -> u16 {
+    47822
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedPhoneDevice {
     #[serde(default)]
@@ -1296,6 +1307,10 @@ pub struct PhoneDropConfig {
     #[serde(default)]
     pub paired_device: Option<PairedPhoneDevice>,
     #[serde(default)]
+    pub paired_devices: Vec<PairedPhoneDevice>,
+    #[serde(default)]
+    pub active_device_idx: usize,
+    #[serde(default)]
     pub auto_sync_clipboard_to_phone: bool,
     #[serde(default = "default_true")]
     pub phone_battery_alerts: bool,
@@ -1305,6 +1320,10 @@ pub struct PhoneDropConfig {
     pub cloudflare_tunnel_enabled: bool,
     #[serde(default)]
     pub strict_lan_encryption: bool,
+    #[serde(default = "default_true")]
+    pub virtual_cam_enabled: bool,
+    #[serde(default = "default_virtual_cam_port")]
+    pub virtual_cam_port: u16,
 }
 
 impl Default for PhoneDropConfig {
@@ -1314,11 +1333,15 @@ impl Default for PhoneDropConfig {
             listen_port: default_phone_drop_port(),
             receive_dir: String::new(),
             paired_device: None,
+            paired_devices: Vec::new(),
+            active_device_idx: 0,
             auto_sync_clipboard_to_phone: false,
             phone_battery_alerts: true,
             phone_notifications_in_notch: true,
             cloudflare_tunnel_enabled: true,
             strict_lan_encryption: false,
+            virtual_cam_enabled: true,
+            virtual_cam_port: default_virtual_cam_port(),
         }
     }
 }
@@ -1333,6 +1356,60 @@ impl PhoneDropConfig {
             let _ = fs::create_dir_all(&p);
             p
         }
+    }
+
+    pub fn sync_active_device(&mut self) {
+        if self.paired_devices.is_empty() {
+            self.active_device_idx = 0;
+            self.paired_device = None;
+        } else {
+            if self.active_device_idx >= self.paired_devices.len() {
+                self.active_device_idx = 0;
+            }
+            self.paired_device = Some(self.paired_devices[self.active_device_idx].clone());
+        }
+    }
+
+    pub fn upsert_paired_device(&mut self, dev: PairedPhoneDevice) {
+        let name_low = dev.phone_name.trim().to_ascii_lowercase();
+        let existing_idx = self.paired_devices.iter().position(|d| {
+            (!name_low.is_empty() && d.phone_name.trim().eq_ignore_ascii_case(&name_low))
+                || (!dev.phone_lan_ip.trim().is_empty() && d.phone_lan_ip.trim() == dev.phone_lan_ip.trim())
+                || (!dev.phone_tailscale_ip.trim().is_empty() && d.phone_tailscale_ip.trim() == dev.phone_tailscale_ip.trim())
+        });
+        match existing_idx {
+            Some(idx) => {
+                self.paired_devices[idx] = dev;
+                self.active_device_idx = idx;
+            }
+            None => {
+                self.paired_devices.push(dev);
+                self.active_device_idx = self.paired_devices.len() - 1;
+            }
+        }
+        self.sync_active_device();
+    }
+
+    pub fn select_active_device(&mut self, idx: usize) -> bool {
+        if idx < self.paired_devices.len() {
+            self.active_device_idx = idx;
+            self.sync_active_device();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_paired_device(&mut self, idx: usize) -> Option<PairedPhoneDevice> {
+        if idx >= self.paired_devices.len() {
+            return None;
+        }
+        let removed = self.paired_devices.remove(idx);
+        if self.active_device_idx >= self.paired_devices.len() {
+            self.active_device_idx = self.paired_devices.len().saturating_sub(1);
+        }
+        self.sync_active_device();
+        Some(removed)
     }
 }
 
@@ -1625,6 +1702,8 @@ pub struct AppConfig {
     pub onboarding_completed: bool,
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
+    #[serde(default)]
+    pub language: AppLanguage,
     /// Optional plaintext override if user manually adds `gemini_api_key` to `config.json`.
     /// When saved through the app UI, the key is stored encrypted in `gemini.key` via DPAPI and kept empty here.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1755,6 +1834,7 @@ impl Default for AppConfig {
             focus_custom_mixes: default_focus_custom_mixes(),
             onboarding_completed: true,
             check_updates_on_startup: true,
+            language: AppLanguage::En,
             gemini_api_key: String::new(),
         }
     }
@@ -2172,6 +2252,13 @@ pub fn sanitize_loaded_config(cfg: &mut AppConfig) {
     if cfg.phone_drop.listen_port == 0 {
         cfg.phone_drop.listen_port = default_phone_drop_port();
     }
+    if cfg.phone_drop.paired_devices.is_empty() {
+        if let Some(legacy_dev) = cfg.phone_drop.paired_device.clone() {
+            cfg.phone_drop.paired_devices.push(legacy_dev);
+            cfg.phone_drop.active_device_idx = 0;
+        }
+    }
+    cfg.phone_drop.sync_active_device();
     cfg.gemini_api_key.clear();
 }
 
@@ -2479,5 +2566,42 @@ mod tests {
         assert!((parsed.config.album_liquid_bg_intensity - 1.15).abs() < 0.001);
         assert!((parsed.config.ui_micro_sounds_volume - 0.55).abs() < 0.001);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn multi_device_phone_drop_migration_and_switching() {
+        let legacy = PairedPhoneDevice {
+            phone_name: "Pixel".into(),
+            phone_lan_ip: "192.168.1.50".into(),
+            phone_tailscale_ip: String::new(),
+            phone_port: 47821,
+            paired_at_epoch: 100,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.phone_drop.paired_device = Some(legacy.clone());
+        sanitize_loaded_config(&mut cfg);
+        assert_eq!(cfg.phone_drop.paired_devices.len(), 1);
+        assert_eq!(cfg.phone_drop.active_device_idx, 0);
+        assert_eq!(cfg.phone_drop.paired_device.as_ref().unwrap().phone_name, "Pixel");
+
+        let dev2 = PairedPhoneDevice {
+            phone_name: "Galaxy".into(),
+            phone_lan_ip: "192.168.1.88".into(),
+            phone_tailscale_ip: "100.64.0.9".into(),
+            phone_port: 47821,
+            paired_at_epoch: 200,
+        };
+        cfg.phone_drop.upsert_paired_device(dev2);
+        assert_eq!(cfg.phone_drop.paired_devices.len(), 2);
+        assert_eq!(cfg.phone_drop.active_device_idx, 1);
+        assert_eq!(cfg.phone_drop.paired_device.as_ref().unwrap().phone_name, "Galaxy");
+
+        assert!(cfg.phone_drop.select_active_device(0));
+        assert_eq!(cfg.phone_drop.paired_device.as_ref().unwrap().phone_name, "Pixel");
+
+        let removed = cfg.phone_drop.remove_paired_device(0).expect("remove first");
+        assert_eq!(removed.phone_name, "Pixel");
+        assert_eq!(cfg.phone_drop.paired_devices.len(), 1);
+        assert_eq!(cfg.phone_drop.paired_device.as_ref().unwrap().phone_name, "Galaxy");
     }
 }

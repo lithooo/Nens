@@ -74,6 +74,35 @@ pub enum LiveActivity {
     WebcamActive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MascotContextOverride {
+    #[default]
+    None,
+    DragTrack,
+    LowBatteryAlert,
+    PomodoroFocused,
+    LateNightSleepy,
+}
+
+pub fn classify_mascot_context(
+    drag_near: bool,
+    battery_low: bool,
+    pomodoro_focus_active: bool,
+    local_hour: u16,
+) -> MascotContextOverride {
+    if drag_near {
+        MascotContextOverride::DragTrack
+    } else if battery_low {
+        MascotContextOverride::LowBatteryAlert
+    } else if pomodoro_focus_active {
+        MascotContextOverride::PomodoroFocused
+    } else if local_hour < 5 {
+        MascotContextOverride::LateNightSleepy
+    } else {
+        MascotContextOverride::None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MascotEyeState {
     pub blink_t: f32,
@@ -613,6 +642,8 @@ pub enum UiAction {
     ToggleAudioOutputPopover,
     RefreshAudioOutputs,
     SelectAudioOutput(String),
+    ExportDiagnosticsZip,
+    ReportGithubIssue,
 }
 
 #[derive(Debug, Clone)]
@@ -852,6 +883,8 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::ToggleAudioOutputPopover => 3320,
         UiAction::RefreshAudioOutputs => 3321,
         UiAction::SelectAudioOutput(_) => 3322,
+        UiAction::ExportDiagnosticsZip => 3323,
+        UiAction::ReportGithubIssue => 3324,
     }
 }
 
@@ -966,6 +999,7 @@ pub struct AppState {
     pub weather_last_fetch_ms: u64,
     pub pc_idle_ms: u64,
     pub mascot_idle_sleeping: bool,
+    pub mascot_context_override: MascotContextOverride,
     pub mascot_demo_sleep_until_ms: u64,
     pub odometers: HashMap<u64, OdometerStringState>,
     pub lyrics_scroll: Spring,
@@ -1213,6 +1247,7 @@ pub struct AppState {
 
     // Phase 1 State
     pub available_update: Option<AvailableUpdate>,
+    pub update_download: crate::widgets::update_checker::UpdateDownloadProgress,
     pub update_pill_dismissed: bool,
     pub update_pill_t: Spring,
     pub update_pill_bounds_dip: Option<(f32, f32, f32, f32)>,
@@ -1272,6 +1307,8 @@ pub struct AppState {
     pub shelf_file_filter: ShelfFileFilter,
     pub notch_resizing: bool,
     pub notch_resize_start_y: f32,
+    pub notch_resize_start_h: f32,
+    pub notch_resize_live_h: Option<f32>,
     pub notch_resize_preview_preset: Option<ExpandedSizePreset>,
     pub resize_grip_bounds_dip: Option<(f32, f32, f32, f32)>,
 }
@@ -1428,6 +1465,7 @@ impl AppState {
             weather_last_fetch_ms: 0,
             pc_idle_ms: 0,
             mascot_idle_sleeping: false,
+            mascot_context_override: MascotContextOverride::None,
             mascot_demo_sleep_until_ms: 0,
             odometers: HashMap::new(),
             lyrics_scroll: Spring::new(0.0, 185.0, 24.0),
@@ -1677,6 +1715,7 @@ impl AppState {
             seek_preview_ratio: None,
 
             available_update: None,
+            update_download: crate::widgets::update_checker::UpdateDownloadProgress::default(),
             update_pill_dismissed: false,
             update_pill_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
             update_pill_bounds_dip: None,
@@ -1735,6 +1774,8 @@ impl AppState {
             shelf_file_filter: ShelfFileFilter::All,
             notch_resizing: false,
             notch_resize_start_y: 0.0,
+            notch_resize_start_h: 340.0,
+            notch_resize_live_h: None,
             notch_resize_preview_preset: None,
             resize_grip_bounds_dip: None,
         };

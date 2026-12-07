@@ -73,8 +73,8 @@ pub use compact::{draw_floating_lyrics_styled, draw_mascot_eyes_expr};
 pub use overlays::compute_metaball_neck;
 pub use primitives::{
     button_magnetic_offset, draw_media_bg_backdrop_custom, draw_rounded_bitmap,
-    draw_text_aligned, draw_text_aligned_rtl, draw_text_tabular, fill_rounded, rect,
-    resolve_media_bg_palette, stroke_rounded,
+    draw_text_aligned, draw_text_aligned_rtl, draw_text_bi, draw_text_tabular, fill_rounded,
+    mirror_rect_x, rect, resolve_media_bg_palette, stroke_rounded,
 };
 
 use ai::*;
@@ -91,6 +91,7 @@ static LOGGED_END_DRAW_ERR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
+    crate::i18n::set_active_language(app.config.language);
     let media_rev = app.media.artwork_revision;
     let media_bytes = app.media.thumbnail_bytes.clone();
     gpu.sync_cached_bitmaps(media_rev, &media_bytes, 0, None);
@@ -827,9 +828,11 @@ fn harmonized_accent(app: &AppState) -> (f32, f32, f32) {
         MediaBgMode::AlbumArtAdaptive => {}
     }
 
-    let raw_r = (app.ambient_r.value / 255.0).clamp(0.0, 1.0);
-    let raw_g = (app.ambient_g.value / 255.0).clamp(0.0, 1.0);
-    let raw_b = (app.ambient_b.value / 255.0).clamp(0.0, 1.0);
+    let (raw_r, raw_g, raw_b) = clamp_ambient_rgb_luminance([
+        app.ambient_r.value,
+        app.ambient_g.value,
+        app.ambient_b.value,
+    ]);
     let amt = app.ambient_alpha.value.clamp(0.0, 1.0);
 
     let ts = resolve_theme_spec(app);
@@ -839,9 +842,9 @@ fn harmonized_accent(app: &AppState) -> (f32, f32, f32) {
         (0.86_f32, 0.89_f32, 0.96_f32)
     };
 
-    let tinted_r = lerp(0.92, raw_r, 0.65);
-    let tinted_g = lerp(0.92, raw_g, 0.65);
-    let tinted_b = lerp(0.92, raw_b, 0.65);
+    let tinted_r = lerp(0.92, raw_r, 0.72);
+    let tinted_g = lerp(0.92, raw_g, 0.72);
+    let tinted_b = lerp(0.92, raw_b, 0.72);
 
     (
         lerp(base_r, tinted_r, amt),
@@ -888,13 +891,17 @@ unsafe fn draw_expanded_content(
     }
 
     // 1. Whisper-clean Minimal Header: Date & Time (left) · Optional Transient Toast (center) · Wave + Borderless Pin/Gear (right)
+    // Horizontally mirrored around header center when Arabic RTL is active.
+    let rtl = crate::i18n::is_rtl(app.config.language);
+    let hdr_cx = inner_x + inner_w * 0.5;
     let hdr_y = 12.0;
     let dt_str = format_header_datetime();
+    let dt_r = mirror_rect_x(rect(inner_x, hdr_y, inner_x + 150.0, hdr_y + 20.0), hdr_cx, rtl);
     draw_text_aligned(
         dc,
         &gpu.styles.small,
         &dt_str,
-        rect(inner_x, hdr_y, inner_x + 150.0, hdr_y + 20.0),
+        dt_r,
         rgba(255, 255, 255, 0.62 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
@@ -937,10 +944,10 @@ unsafe fn draw_expanded_content(
         }
     }
 
-    // Header Right: Borderless Minimal Settings, Pin, and Quick Webcam Mirror Icons
+    // Header Right (or Left in Arabic RTL): Borderless Minimal Settings, Pin, and Quick Webcam Mirror Icons
     let gear_id = action_control_id(&UiAction::OpenSettingsSection(SettingsSection::General));
     let (g_hov, g_prs) = app.control_anim(gear_id);
-    let gear_cx = inner_x + inner_w - 11.0;
+    let gear_cx = crate::i18n::mirror_x(inner_x, inner_w, inner_x + inner_w - 23.0, 24.0, rtl) + 12.0;
     let gear_cy = hdr_y + 10.0;
     if g_hov > 0.02 {
         fill_rounded(dc, rect(gear_cx - 12.0, gear_cy - 11.0, gear_cx + 12.0, gear_cy + 11.0), 11.0, rgba(255, 255, 255, 0.11 * g_hov * fade));
@@ -953,7 +960,7 @@ unsafe fn draw_expanded_content(
 
     let pin_id = action_control_id(&UiAction::TogglePin);
     let (p_hov, p_prs) = app.control_anim(pin_id);
-    let pin_cx = gear_cx - 26.0;
+    let pin_cx = if rtl { gear_cx + 26.0 } else { gear_cx - 26.0 };
     let pin_cy = gear_cy;
     if app.pinned {
         paint_radial_glow(dc, pin_cx, pin_cy, 15.0, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.24 * fade));
@@ -973,7 +980,7 @@ unsafe fn draw_expanded_content(
     // Quick Instant Webcam Mirror Toggle Button
     let cam_id = action_control_id(&UiAction::WebcamToggleOverlay);
     let (c_hov, c_prs) = app.control_anim(cam_id);
-    let cam_cx = pin_cx - 26.0;
+    let cam_cx = if rtl { pin_cx + 26.0 } else { pin_cx - 26.0 };
     let cam_cy = gear_cy;
     let cam_on = app.webcam_overlay_open || app.active_page == CarouselPage::Mirror;
     if cam_on {
@@ -994,7 +1001,7 @@ unsafe fn draw_expanded_content(
     // Persistent Notification Inbox Bell Button + Unread Badge
     let bell_id = action_control_id(&UiAction::ToggleNotifInbox);
     let (b_hov, b_prs) = app.control_anim(bell_id);
-    let bell_cx = cam_cx - 26.0;
+    let bell_cx = if rtl { cam_cx + 26.0 } else { cam_cx - 26.0 };
     let bell_cy = gear_cy;
     let unread_cnt = app.unread_inbox_count();
     if app.notif_inbox_open {
@@ -1032,9 +1039,9 @@ unsafe fn draw_expanded_content(
     dc.SetTransform(&notch_base_tx(app, cx, sc));
     push_hit(app, cx, sc, bell_cx - 12.0, hdr_y - 1.0, 24.0, 22.0, UiAction::ToggleNotifInbox);
 
-    let mut hdr_left_edge = bell_cx - 16.0;
+    let mut hdr_left_edge = if rtl { bell_cx + 16.0 } else { bell_cx - 16.0 };
     if app.config.visualizer_enabled && app.media.has_session {
-        let wave_x = bell_cx - 38.0;
+        let wave_x = if rtl { bell_cx + 22.0 } else { bell_cx - 38.0 };
         draw_mini_spectrum(
             dc,
             &app.spectrum,
@@ -1045,15 +1052,15 @@ unsafe fn draw_expanded_content(
             fade,
         );
         push_hit(app, cx, sc, wave_x - 4.0, hdr_y - 1.0, 28.0, 22.0, UiAction::SelectPage(CarouselPage::Music));
-        hdr_left_edge = wave_x - 10.0;
+        hdr_left_edge = if rtl { wave_x + 26.0 } else { wave_x - 10.0 };
     }
 
     // iOS Privacy Indicator Dots (Green = Camera, Orange = Microphone w/ 1-click mute)
     if app.config.privacy_indicators_enabled {
-        let mut px = hdr_left_edge - 6.0;
+        let mut px = if rtl { hdr_left_edge + 6.0 } else { hdr_left_edge - 6.0 };
         if app.privacy.mic_active {
             draw_mic_privacy_dot(dc, app, cx, sc, px, gear_cy, 3.2, app.privacy.mic_muted, fade);
-            px -= 12.0;
+            if rtl { px += 12.0; } else { px -= 12.0; }
         }
         if app.privacy.camera_active {
             paint_radial_glow(dc, px, gear_cy, 7.5, 7.5, rgba(48, 209, 88, 0.30 * fade));

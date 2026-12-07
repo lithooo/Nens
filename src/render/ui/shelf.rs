@@ -75,11 +75,13 @@ pub(super) unsafe fn draw_page_shelf(
     let allow_hits = interactive && app.lightbox_target.is_none() && !phone_open;
 
     // Clean Apple Header: "Shelf" + iOS Liquid Segmented Control [Files | Clipboard] + quiet borderless Clear icon
+    let rtl = crate::i18n::is_rtl(app.config.language);
+    let title_r = mirror_rect_x(rect(x + 6.0, y, x + 94.0, y + 26.0), x + w * 0.5, rtl);
     draw_text_aligned(
         dc,
         &gpu.styles.title,
         "Shelf",
-        rect(x + 6.0, y, x + 94.0, y + 26.0),
+        title_r,
         rgba(255, 255, 255, 0.94 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
@@ -686,22 +688,65 @@ pub(super) unsafe fn draw_page_shelf(
                 12.0,
                 if search_focused { rgba(28, 28, 34, fade) } else { rgba(18, 18, 20, fade) },
             );
+            if search_focused {
+                stroke_rounded(dc, search_r, 12.0, rgba(56, 189, 248, 0.55 * fade), 1.0);
+            }
             let has_q = !app.clip_search_query.is_empty();
+            let q_lower = app.clip_search_query.trim().to_ascii_lowercase();
+            let total_clip_cnt = app.clipboard_history.items.len();
+            let items: Vec<_> = app
+                .clipboard_history
+                .items
+                .iter()
+                .filter(|item| {
+                    if q_lower.is_empty() {
+                        return true;
+                    }
+                    item.preview.to_ascii_lowercase().contains(&q_lower)
+                        || matches!(&item.payload, ClipboardPayload::Text(t) if t.to_ascii_lowercase().contains(&q_lower))
+                        || item
+                            .url_meta
+                            .as_ref()
+                            .map(|m| {
+                                m.title.to_ascii_lowercase().contains(&q_lower)
+                                    || m.domain.to_ascii_lowercase().contains(&q_lower)
+                            })
+                            .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+
             let s_txt = if has_q {
-                app.clip_search_query.as_str()
+                app.clip_search_query.clone()
+            } else if search_focused {
+                String::new()
             } else {
-                "Search clipboard..."
+                "Search clipboard... (Ctrl+F)".to_string()
             };
             let s_rtl = has_q && contains_arabic_rtl(&app.clip_search_query);
+            let caret_show = search_focused && ((app.phase_radians * 2.5).sin() > -0.1);
+            let disp_txt = if caret_show { format!("{s_txt}|") } else { s_txt };
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,
-                s_txt,
-                rect(search_r.left + 10.0, search_r.top, search_r.right - if has_q { 22.0 } else { 8.0 }, search_r.bottom),
-                rgba(255, 255, 255, if has_q { 0.94 } else { 0.44 } * fade),
+                &disp_txt,
+                rect(search_r.left + 10.0, search_r.top, search_r.right - if has_q { 52.0 } else { 8.0 }, search_r.bottom),
+                rgba(255, 255, 255, if has_q || search_focused { 0.94 } else { 0.44 } * fade),
                 if s_rtl { DWRITE_TEXT_ALIGNMENT_TRAILING } else { DWRITE_TEXT_ALIGNMENT_LEADING },
                 true,
             );
+            if has_q {
+                let cnt_r = rect(search_r.right - 52.0, search_r.top, search_r.right - 20.0, search_r.bottom);
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.small,
+                    &format!("{}/{}", items.len(), total_clip_cnt),
+                    cnt_r,
+                    rgba(148, 163, 184, 0.85 * fade),
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    true,
+                );
+            }
             if allow_hits {
                 push_hit(app, cx, sc, search_r.left, search_r.top, search_w - if has_q { 20.0 } else { 0.0 }, top_bar_h - 2.0, UiAction::ClipFocusSearch);
                 if has_q {
@@ -732,27 +777,6 @@ pub(super) unsafe fn draw_page_shelf(
             let strip_top = list_r.top + top_bar_h + 6.0;
             let strip_bot = list_r.bottom - 4.0;
             let card_h = (strip_bot - strip_top).max(64.0);
-            let q_lower = app.clip_search_query.trim().to_ascii_lowercase();
-            let items: Vec<_> = app
-                .clipboard_history
-                .items
-                .iter()
-                .filter(|item| {
-                    if q_lower.is_empty() {
-                        return true;
-                    }
-                    item.preview.to_ascii_lowercase().contains(&q_lower)
-                        || item
-                            .url_meta
-                            .as_ref()
-                            .map(|m| {
-                                m.title.to_ascii_lowercase().contains(&q_lower)
-                                    || m.domain.to_ascii_lowercase().contains(&q_lower)
-                            })
-                            .unwrap_or(false)
-                })
-                .cloned()
-                .collect();
 
             if allow_hits {
                 app.shelf_scroll_bounds_dip = Some(scale_bounds_dip(

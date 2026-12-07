@@ -269,10 +269,17 @@ pub(super) unsafe fn draw_compact_content(
         let art_size = (ph - 12.0).clamp(18.0, 24.0);
         let art_x = left + 12.0;
         let art_y = (ph - art_size) * 0.5;
-        if let Some(bmp) = &gpu.media_art_bmp {
-            draw_rounded_bitmap(dc, bmp, rect(art_x, art_y, art_x + art_size, art_y + art_size), 5.0, fade);
-        } else {
-            draw_vector_note(dc, rect(art_x, art_y, art_x + art_size, art_y + art_size), rgba_f(acc_r, acc_g, acc_b, fade));
+        app.last_compact_art_rect = Some((art_x, art_y, art_size, art_size, 5.0));
+        let morphing_music_art = app.expand_t.value > 0.02
+            && app.expand_t.value < 0.98
+            && app.active_page == CarouselPage::Music
+            && gpu.media_art_bmp.is_some();
+        if !morphing_music_art {
+            if let Some(bmp) = &gpu.media_art_bmp {
+                draw_rounded_bitmap(dc, bmp, rect(art_x, art_y, art_x + art_size, art_y + art_size), 5.0, fade);
+            } else {
+                draw_vector_note(dc, rect(art_x, art_y, art_x + art_size, art_y + art_size), rgba_f(acc_r, acc_g, acc_b, fade));
+            }
         }
 
         let eq_x = left + pw - 32.0;
@@ -527,10 +534,17 @@ pub(super) unsafe fn draw_compact_content(
     }
 
     if app.media.has_session {
-        if let Some(bmp) = &gpu.media_art_bmp {
-            draw_rounded_bitmap(dc, bmp, rect(art_x, art_y, art_x + art_size, art_y + art_size), 5.0, fade);
-        } else {
-            draw_vector_note(dc, rect(art_x, art_y, art_x + art_size, art_y + art_size), rgba_f(acc_r, acc_g, acc_b, fade));
+        app.last_compact_art_rect = Some((art_x, art_y, art_size, art_size, 5.0));
+        let morphing_music_art = app.expand_t.value > 0.02
+            && app.expand_t.value < 0.98
+            && app.active_page == CarouselPage::Music
+            && gpu.media_art_bmp.is_some();
+        if !morphing_music_art {
+            if let Some(bmp) = &gpu.media_art_bmp {
+                draw_rounded_bitmap(dc, bmp, rect(art_x, art_y, art_x + art_size, art_y + art_size), 5.0, fade);
+            } else {
+                draw_vector_note(dc, rect(art_x, art_y, art_x + art_size, art_y + art_size), rgba_f(acc_r, acc_g, acc_b, fade));
+            }
         }
         let eq_x = left + pw - 34.0 - priv_reserve;
         if app.config.visualizer_enabled {

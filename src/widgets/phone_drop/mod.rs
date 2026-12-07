@@ -76,8 +76,9 @@ pub use client::{
     spawn_send_files_to_phone, spawn_sync_focus_dnd,
 };
 pub use crypto::{
-    build_pairing_qr_payload, clipboard_fingerprint_sha256, detect_clipboard_image_mime, encode_qr,
-    looks_like_binary_clipboard_garbage, PairingQrPayload,
+    build_pairing_qr_payload, clear_replay_cache, clipboard_fingerprint_sha256,
+    detect_clipboard_image_mime, encode_qr, looks_like_binary_clipboard_garbage,
+    set_peer_aes_gcm_supported, PairingQrPayload,
 };
 pub use discovery::{
     current_cloudflare_tunnel_url, detect_lan_ip, detect_lan_mac, detect_pc_name,
@@ -387,6 +388,7 @@ pub struct PhoneDaemonRuntime {
     pub receive_dir: PathBuf,
     pub paired_device: Option<PairedPhoneDevice>,
     pub listen_port: u16,
+    pub strict_lan_encryption: bool,
 }
 
 
@@ -954,8 +956,12 @@ mod tests {
             .as_millis();
         let recv_dir = std::env::temp_dir().join(format!("mynotch_power_br_{rt}"));
         let _ = fs::create_dir_all(&recv_dir);
+        let probe_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let eph_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
         let mut cfg = PhoneDropConfig::default();
-        cfg.listen_port = 49321;
+        cfg.listen_port = eph_port;
         cfg.pair_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
         cfg.receive_dir = recv_dir.to_string_lossy().to_string();
 
@@ -1024,6 +1030,140 @@ mod tests {
             assert_eq!(st_br, 200);
             assert!(body_br.contains("\"ok\":true"));
         }
+
+        daemon.stop_now();
+        let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn aes256_gcm_v2_aad_replay_and_strict_lan_encryption_work() {
+        let rt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let recv_dir = std::env::temp_dir().join(format!("mynotch_sec_v2_{rt}"));
+        let _ = fs::create_dir_all(&recv_dir);
+        let probe_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let token = crate::config::generate_pairing_token_256();
+        let key = derive_aes256_key_from_token(&token);
+        let mut cfg = PhoneDropConfig::default();
+        cfg.listen_port = port;
+        cfg.pair_token = token.clone();
+        cfg.receive_dir = recv_dir.to_string_lossy().to_string();
+        cfg.strict_lan_encryption = false;
+
+        clear_replay_cache();
+        let dm: PhoneDropMailbox = Arc::new(Mutex::new(Vec::new()));
+        let pm: PhonePairMailbox = Arc::new(Mutex::new(None));
+        let prog = PhoneProgressState::default();
+        let cm: PhoneContinuityMailbox = Arc::new(Mutex::new(Vec::new()));
+        let rs: SharedRemotePcStatus = Arc::new(Mutex::new(RemotePcStatusSnapshot::default()));
+        let mut daemon = PhoneDropDaemon::start(
+            HWND(std::ptr::null_mut()),
+            &cfg,
+            dm,
+            pm,
+            prog,
+            cm,
+            rs,
+        )
+        .expect("daemon start");
+
+        fn raw_http(port: u16, hdr: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+            let mut s = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+            s.write_all(hdr.as_bytes()).unwrap();
+            if !body.is_empty() {
+                s.write_all(body).unwrap();
+            }
+            let _ = s.flush();
+            let mut raw = Vec::new();
+            let _ = s.read_to_end(&mut raw);
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr_txt = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let code = hdr_txt
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(0);
+            (code, hdr_txt, raw[split + 4..].to_vec())
+        }
+
+        // 1. Valid AES-GCM-v2 GET /ping roundtrip + AAD response decryption
+        let now_ts = current_unix_secs();
+        let ping_aad = build_aes_gcm_v2_aad("GET", "/ping", now_ts);
+        let (nonce1, _empty_ct) = aes256_gcm_encrypt_with_aad(&key, b"", Some(&ping_aad)).unwrap();
+        let b64_n1 = encode_nonce_b64(&nonce1);
+        let req_v2_ping = format!(
+            "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {b64_n1}\r\nX-Nens-Ts: {now_ts}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (st1, rh1, rb1) = raw_http(port, &req_v2_ping, b"");
+        assert_eq!(st1, 200);
+        let parsed1 = parse_enc_headers_v2_from_block(&rh1).expect("v2 resp headers");
+        assert_eq!(parsed1.version, EncProtocolVersion::V2);
+        let resp_aad1 = build_aes_gcm_v2_aad("GET", "/ping", parsed1.ts_secs.unwrap());
+        let plain1 = aes256_gcm_decrypt_with_aad(&key, &parsed1.nonce, &rb1, Some(&resp_aad1))
+            .expect("decrypt v2 resp");
+        let txt1 = String::from_utf8_lossy(&plain1);
+        assert!(txt1.contains("\"ok\":true"));
+        assert!(txt1.contains("\"enc_v2_supported\":true"));
+
+        // 2. Duplicate v2 nonce -> 409 Conflict
+        let (st_dup, _, _) = raw_http(port, &req_v2_ping, b"");
+        assert_eq!(st_dup, 409);
+
+        // 3. Stale timestamp (> 30s skew) -> 403 Forbidden
+        let stale_ts = now_ts - 45;
+        let nonce_stale = [3u8; 12];
+        let req_stale = format!(
+            "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {}\r\nX-Nens-Ts: {stale_ts}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            encode_nonce_b64(&nonce_stale)
+        );
+        let (st_stale, _, _) = raw_http(port, &req_stale, b"");
+        assert_eq!(st_stale, 403);
+
+        // 4. Wrong-path AAD on POST /remote/action -> 400 Bad Request
+        let wrong_aad = build_aes_gcm_v2_aad("POST", "/remote/brightness", now_ts);
+        let (nonce_bad, ct_bad) =
+            aes256_gcm_encrypt_with_aad(&key, br#"{"action":"play_pause"}"#, Some(&wrong_aad)).unwrap();
+        let req_bad_aad = format!(
+            "POST /remote/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {}\r\nX-Nens-Ts: {now_ts}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            encode_nonce_b64(&nonce_bad),
+            ct_bad.len()
+        );
+        let (st_bad, _, _) = raw_http(port, &req_bad_aad, &ct_bad);
+        assert_eq!(st_bad, 400);
+
+        // 5. Enable strict_lan_encryption: unencrypted GET /ping -> 426, POST /pair -> 200, v2 GET /ping -> 200
+        cfg.strict_lan_encryption = true;
+        daemon.sync_config(&cfg);
+
+        let req_plain_ping = format!(
+            "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (st_426, _, _) = raw_http(port, &req_plain_ping, b"");
+        assert_eq!(st_426, 426);
+
+        let pair_body = br#"{"phone_name":"StrictTestPhone"}"#;
+        let req_plain_pair = format!(
+            "POST /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pair_body.len()
+        );
+        let (st_pair, _, _) = raw_http(port, &req_plain_pair, pair_body);
+        assert_eq!(st_pair, 200);
+
+        let (nonce2, _) = aes256_gcm_encrypt_with_aad(&key, b"", Some(&ping_aad)).unwrap();
+        let req_v2_ok = format!(
+            "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {}\r\nX-Nens-Ts: {now_ts}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            encode_nonce_b64(&nonce2)
+        );
+        let (st_v2_ok, _, _) = raw_http(port, &req_v2_ok, b"");
+        assert_eq!(st_v2_ok, 200);
 
         daemon.stop_now();
         let _ = fs::remove_dir_all(&recv_dir);

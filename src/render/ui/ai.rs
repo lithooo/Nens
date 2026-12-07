@@ -111,52 +111,28 @@ pub(super) unsafe fn draw_page_ai(
     let sw_w = 112.0_f32;
     let sw_l = (x + (w - sw_w) * 0.5).max(mod_r.right + 8.0);
     let sw_r_box = rect(sw_l, y + 1.0, sw_l + sw_w, y + 23.0);
-    fill_rounded(dc, sw_r_box, 11.0, rgba(255, 255, 255, 0.055 * fade));
-    let seg_w = sw_w * 0.5;
-    for (si, mode_item) in AiMode::ALL.iter().enumerate() {
-        let sl = sw_l + si as f32 * seg_w + 1.5;
-        let sr = sl + seg_w - 3.0;
-        let seg_r = rect(sl, y + 2.5, sr, y + 21.5);
-        let selected = active_mode == *mode_item;
-        let act_m = UiAction::AiSetMode(*mode_item);
-        let (sh, _) = app.control_anim(action_control_id(&act_m));
-        if selected || sh > 0.04 {
-            fill_rounded(
-                dc,
-                seg_r,
-                9.5,
-                if selected {
-                    rgba(255, 255, 255, 0.16 * fade)
-                } else {
-                    rgba(255, 255, 255, 0.07 * sh * fade)
-                },
-            );
-        }
-        draw_text_aligned(
-            dc,
-            &gpu.styles.caption,
-            mode_item.label(),
-            seg_r,
-            if selected {
-                rgba(255, 255, 255, 0.98 * fade)
-            } else {
-                rgba(255, 255, 255, lerp(0.54, 0.88, sh) * fade)
-            },
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
-        );
-        if *mode_item == AiMode::Live && app.live_state.active {
-            fill_rounded(
-                dc,
-                rect(sr - 7.5, y + 4.5, sr - 3.5, y + 8.5),
-                2.0,
-                rgba(52, 211, 153, fade),
-            );
-        }
-        if allow_ui_hits {
-            push_hit(app, cx, sc, seg_r.left, y + 1.0, seg_w - 3.0, 22.0, act_m);
-        }
-    }
+    let live_dot = if app.live_state.active {
+        Some((1usize, rgba(52, 211, 153, fade)))
+    } else {
+        None
+    };
+    draw_ios_segmented_control_n(
+        gpu,
+        dc,
+        app,
+        cx,
+        sc,
+        sw_r_box,
+        app.seg_ai_mode_t.value,
+        &[
+            (AiMode::ALL[0].label(), UiAction::AiSetMode(AiMode::ALL[0])),
+            (AiMode::ALL[1].label(), UiAction::AiSetMode(AiMode::ALL[1])),
+        ],
+        None,
+        live_dot,
+        fade,
+        allow_ui_hits,
+    );
 
     // Quiet single-chip Persona cycler tucked gracefully in Chat mode when space fits
     if active_mode == AiMode::Chat {

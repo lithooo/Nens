@@ -252,6 +252,32 @@ impl AppState {
                 self.text_preview_title = format!("Phone Photo · {name}");
             }
         }
+        let lookup_key = match &target {
+            LightboxTarget::Clipboard(id) => Some(0x8000_0000_0000_0000u64 | *id),
+            LightboxTarget::Shelf(idx) => Some(*idx as u64 + 1),
+            LightboxTarget::PhonePhoto(_) => None,
+        };
+        let raw_dip = lookup_key
+            .and_then(|k| self.shelf_card_bounds_dip.iter().find(|b| b.0 == k).copied())
+            .map(|(_, l, t, r, b)| (l, t, r, b))
+            .or_else(|| {
+                if matches!(&target, LightboxTarget::PhonePhoto(_)) {
+                    self.last_phone_thumb_rect.take()
+                } else {
+                    None
+                }
+            });
+        self.lightbox_source_rect = raw_dip.map(|(l, t, r, b)| {
+            let sc = self.effective_scale().max(0.25);
+            let cx = CANVAS_LOGICAL_W * 0.5;
+            let top = self.notch_top_y_dip;
+            (
+                cx + (l - cx) / sc,
+                (t - top) / sc,
+                cx + (r - cx) / sc,
+                (b - top) / sc,
+            )
+        });
         self.last_lightbox_target = Some(target.clone());
         self.lightbox_target = Some(target);
         self.lightbox_t.set_target(1.0);
@@ -507,6 +533,10 @@ impl AppState {
                 if page == CarouselPage::Music {
                     self.maybe_fetch_lyrics(hwnd.0 as usize);
                 }
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.content_sharpness_t.snap(0.0);
+                    self.content_sharpness_t.set_target(1.0);
+                }
                 let next_target = self.page_pos.target.round() - 1.0;
                 self.page_pos.set_target(next_target);
                 self.sync_webcam_activation(hwnd);
@@ -530,6 +560,10 @@ impl AppState {
                 }
                 if page == CarouselPage::Music {
                     self.maybe_fetch_lyrics(hwnd.0 as usize);
+                }
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.content_sharpness_t.snap(0.0);
+                    self.content_sharpness_t.set_target(1.0);
                 }
                 let next_target = self.page_pos.target.round() + 1.0;
                 self.page_pos.set_target(next_target);
@@ -770,30 +804,149 @@ impl AppState {
                 self.recompute_targets();
                 self.dirty = true;
             }
-            UiAction::FocusIslandTogglePause => {
-                if self.focus_timer_running {
-                    self.focus_timer_running = false;
-                    self.focus_side_paused = true;
-                    self.set_status("Focus timer paused");
-                } else if self.focus_side_paused {
-                    if self.focus_timer_rem_secs <= 0.5 {
-                        self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
-                    }
-                    self.focus_timer_running = true;
-                    self.focus_side_paused = false;
-                    self.set_status("Focus timer resumed");
+            UiAction::FocusSetMode(mode) => {
+                if self.focus_timer_mode != mode {
+                    self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                    self.focus_timer_mode = mode;
+                    self.seg_focus_mode_t.set_target(match mode {
+                        FocusTimerMode::Pomodoro => 0.0,
+                        FocusTimerMode::Timer => 1.0,
+                        FocusTimerMode::Stopwatch => 2.0,
+                    });
+                    self.recompute_targets();
+                    self.dirty = true;
                 }
+            }
+            UiAction::QuickTimerPreset(mins) => {
+                let secs = mins.clamp(1, 180) * 60;
+                self.quick_timer_total_secs = secs;
+                self.quick_timer_rem_secs = secs as f32;
+                self.quick_timer_running = false;
+                self.quick_timer_side_paused = false;
+                self.set_status(format!("Quick Timer set to {mins}m"));
                 self.recompute_targets();
                 self.dirty = true;
             }
-            UiAction::FocusIslandStop => {
-                self.focus_is_break = false;
-                self.focus_timer_running = false;
-                self.focus_side_paused = false;
-                self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
-                self.recompute_targets();
-                self.set_status("Focus timer stopped");
+            UiAction::QuickTimerNudge(delta_secs) => {
+                let base = self.quick_timer_rem_secs.round() as i32;
+                let next = (base + delta_secs).clamp(60, 180 * 60) as u32;
+                self.quick_timer_rem_secs = next as f32;
+                if !self.quick_timer_running {
+                    self.quick_timer_total_secs = next;
+                }
                 self.dirty = true;
+            }
+            UiAction::QuickTimerToggle => {
+                if self.quick_timer_rem_secs <= 0.5 {
+                    self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                }
+                self.quick_timer_running = !self.quick_timer_running;
+                self.quick_timer_side_paused = false;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::QuickTimerReset => {
+                self.quick_timer_running = false;
+                self.quick_timer_side_paused = false;
+                self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::StopwatchToggle => {
+                self.stopwatch_running = !self.stopwatch_running;
+                self.stopwatch_side_paused = false;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::StopwatchReset => {
+                self.stopwatch_running = false;
+                self.stopwatch_side_paused = false;
+                self.stopwatch_elapsed_secs = 0.0;
+                self.stopwatch_laps.clear();
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::StopwatchLap => {
+                if self.stopwatch_running || self.stopwatch_elapsed_secs > 0.05 {
+                    self.stopwatch_laps.insert(0, self.stopwatch_elapsed_secs);
+                    self.stopwatch_laps.truncate(8);
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusIslandTogglePause => {
+                if let Some((mode, _, running, _)) = self.left_island_timer_snapshot() {
+                    match mode {
+                        FocusTimerMode::Pomodoro => {
+                            if running {
+                                self.focus_timer_running = false;
+                                self.focus_side_paused = true;
+                                self.set_status("Focus timer paused");
+                            } else {
+                                if self.focus_timer_rem_secs <= 0.5 {
+                                    self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                                }
+                                self.focus_timer_running = true;
+                                self.focus_side_paused = false;
+                                self.set_status("Focus timer resumed");
+                            }
+                        }
+                        FocusTimerMode::Timer => {
+                            if running {
+                                self.quick_timer_running = false;
+                                self.quick_timer_side_paused = true;
+                                self.set_status("Quick Timer paused");
+                            } else {
+                                if self.quick_timer_rem_secs <= 0.5 {
+                                    self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                                }
+                                self.quick_timer_running = true;
+                                self.quick_timer_side_paused = false;
+                                self.set_status("Quick Timer resumed");
+                            }
+                        }
+                        FocusTimerMode::Stopwatch => {
+                            if running {
+                                self.stopwatch_running = false;
+                                self.stopwatch_side_paused = true;
+                                self.set_status("Stopwatch paused");
+                            } else {
+                                self.stopwatch_running = true;
+                                self.stopwatch_side_paused = false;
+                                self.set_status("Stopwatch resumed");
+                            }
+                        }
+                    }
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusIslandStop => {
+                if let Some((mode, _, _, _)) = self.left_island_timer_snapshot() {
+                    match mode {
+                        FocusTimerMode::Pomodoro => {
+                            self.focus_is_break = false;
+                            self.focus_timer_running = false;
+                            self.focus_side_paused = false;
+                            self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                            self.set_status("Focus timer stopped");
+                        }
+                        FocusTimerMode::Timer => {
+                            self.quick_timer_running = false;
+                            self.quick_timer_side_paused = false;
+                            self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                            self.set_status("Quick Timer stopped");
+                        }
+                        FocusTimerMode::Stopwatch => {
+                            self.stopwatch_running = false;
+                            self.stopwatch_side_paused = false;
+                            self.stopwatch_elapsed_secs = 0.0;
+                            self.stopwatch_laps.clear();
+                            self.set_status("Stopwatch reset");
+                        }
+                    }
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
             }
             UiAction::FocusToggleDeepMode => {
                 let next = !self.deep_focus_active;
@@ -852,6 +1005,11 @@ impl AppState {
             }
             UiAction::RecorderSetTarget(t) => {
                 self.config.recorder.target = t;
+                self.seg_rec_target_t.set_target(match t {
+                    RecTarget::FullScreen => 0.0,
+                    RecTarget::Region => 1.0,
+                    RecTarget::ActiveWindow => 2.0,
+                });
                 let _ = crate::config::save_config(&self.config);
                 self.dirty = true;
             }
@@ -867,6 +1025,10 @@ impl AppState {
             }
             UiAction::RecorderSetFormat(f) => {
                 self.config.recorder.format = f;
+                self.seg_rec_format_t.set_target(match f {
+                    RecFormat::Mp4 => 0.0,
+                    RecFormat::Gif => 1.0,
+                });
                 let _ = crate::config::save_config(&self.config);
                 self.dirty = true;
             }
@@ -1173,6 +1335,12 @@ impl AppState {
                 self.request_phone_gallery_refresh(hwnd);
             }
             UiAction::PhonePhotoQuickLook(id) => {
+                let card_key = 0x4000_0000_0000_0000u64 | id;
+                self.last_phone_thumb_rect = self
+                    .shelf_card_bounds_dip
+                    .iter()
+                    .find(|b| b.0 == card_key)
+                    .map(|(_, l, t, r, b)| (*l, *t, *r, *b));
                 if let Some(item) = self.phone_gallery_items.iter().find(|p| p.id == id).cloned() {
                     if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
                         self.set_status("Loading full-res photo from phone...");
@@ -2087,6 +2255,10 @@ impl AppState {
                         self.expanded_sub_trans_t.set_target(1.0);
                     }
                     self.ai_mode = mode;
+                    self.seg_ai_mode_t.set_target(match mode {
+                        AiMode::Chat => 0.0,
+                        AiMode::Live => 1.0,
+                    });
                     self.ai_show_history_menu = false;
                     self.ai_show_model_menu = false;
                     self.ai_confirm_clear_history = false;
@@ -2414,6 +2586,7 @@ impl AppState {
             }
             UiAction::ToggleMirrorSource(phone) => {
                 self.mirror_use_phone_cam = phone;
+                self.seg_mirror_t.set_target(if phone { 1.0 } else { 0.0 });
                 self.sync_webcam_activation(hwnd);
                 self.set_status(if phone { "Mirror: Phone Camera" } else { "Mirror: PC Webcam" });
                 self.dirty = true;
@@ -2538,6 +2711,11 @@ impl AppState {
             UiAction::SetShelfFileFilter(filter) => {
                 if self.shelf_file_filter != filter {
                     self.shelf_file_filter = filter;
+                    let idx = ShelfFileFilter::ALL
+                        .iter()
+                        .position(|f| *f == filter)
+                        .unwrap_or(0) as f32;
+                    self.seg_shelf_filter_t.set_target(idx);
                     self.shelf_scroll = 0.0;
                     self.selected_shelf_idx = None;
                     self.dirty = true;

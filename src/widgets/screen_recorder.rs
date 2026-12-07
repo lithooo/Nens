@@ -1314,7 +1314,7 @@ unsafe fn record_mp4_inner(
 // Pure-Rust GIF89a + LZW Encoder (0..215 = 6x6x6 RGB cube, 216..255 = 40 grayscale ramp)
 // =================================================================================================
 
-fn build_232_palette() -> [u8; 256 * 3] {
+pub(crate) fn build_232_palette() -> [u8; 256 * 3] {
     let mut pal = [0u8; 256 * 3];
     let mut idx = 0usize;
     for r in 0..6 {
@@ -1337,7 +1337,7 @@ fn build_232_palette() -> [u8; 256 * 3] {
 }
 
 #[inline]
-fn quantize_bgra_to_232(
+pub(crate) fn quantize_bgra_to_232(
     bgra: &[u8],
     src_w: usize,
     src_h: usize,
@@ -1370,7 +1370,7 @@ fn quantize_bgra_to_232(
     }
 }
 
-fn write_gif_header<W: Write>(w: &mut W, width: u16, height: u16, pal: &[u8; 768]) -> std::io::Result<()> {
+pub(crate) fn write_gif_header<W: Write>(w: &mut W, width: u16, height: u16, pal: &[u8; 768]) -> std::io::Result<()> {
     w.write_all(b"GIF89a")?;
     w.write_all(&width.to_le_bytes())?;
     w.write_all(&height.to_le_bytes())?;
@@ -1384,7 +1384,7 @@ fn write_gif_header<W: Write>(w: &mut W, width: u16, height: u16, pal: &[u8; 768
     Ok(())
 }
 
-fn write_gif_frame<W: Write>(
+pub(crate) fn write_gif_frame<W: Write>(
     w: &mut W,
     width: u16,
     height: u16,

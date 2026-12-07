@@ -563,6 +563,25 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
                 let fade = ((ex - 0.16) / 0.65).clamp(0.0, 1.0) * (vis / 0.15).clamp(0.0, 1.0) * (1.0 - ds * 1.8).max(0.0) * (0.76 + 0.24 * sharp);
                 draw_expanded_content(gpu, &dc, app, center_x, sc, base_left, base_w, base_h, fade);
             }
+
+            // Matched-Geometry Album Art glide when expanding/collapsing Music tab
+            if ex > 0.02 && ex < 0.98 && app.active_page == CarouselPage::Music && app.media.has_session {
+                if let (Some((cx0, cy0, cw0, ch0, cr0)), Some((ex0, ey0, ew0, eh0, er0)), Some(bmp)) = (
+                    app.last_compact_art_rect,
+                    app.last_expanded_art_rect,
+                    &gpu.media_art_bmp,
+                ) {
+                    let m_t = smooth_step(0.02, 0.98, ex);
+                    let gx = lerp(cx0, ex0, m_t);
+                    let gy = lerp(cy0, ey0, m_t);
+                    let gw = lerp(cw0, ew0, m_t);
+                    let gh = lerp(ch0, eh0, m_t);
+                    let gr = lerp(cr0, er0, m_t);
+                    let g_alpha = (vis / 0.14).clamp(0.0, 1.0) * (1.0 - ds * 1.8).max(0.0);
+                    dc.SetTransform(&content_tx);
+                    draw_rounded_bitmap(&dc, bmp, rect(gx, gy, gx + gw, gy + gh), gr, g_alpha);
+                }
+            }
         }
 
         dc.SetTransform(&Matrix3x2::identity());
@@ -1063,6 +1082,8 @@ unsafe fn draw_expanded_content(
     {
         let slide_v = app.page_pos.velocity.abs();
         let slide_dir = app.page_pos.velocity.signum();
+        let mut base_page_tx = Matrix3x2::default();
+        dc.GetTransform(&mut base_page_tx);
         dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         for (slot_idx, &page) in enabled_pages.iter().enumerate() {
             let delta = wrapped_page_delta_n(slot_idx, pos, page_count);
@@ -1070,8 +1091,12 @@ unsafe fn draw_expanded_content(
             if dist >= 0.99 {
                 continue;
             }
-            let px = page_x_base + delta * stride;
-            let p_fade = fade * (1.0 - dist * 0.90).clamp(0.0, 1.0);
+            let px = page_x_base + delta * stride * 0.92;
+            let ease_dist = smooth_step(0.0, 0.95, dist);
+            let p_fade = fade * (1.0 - ease_dist).clamp(0.0, 1.0);
+            let p_scale = lerp(1.0, 0.96, ease_dist);
+            let page_tx = scale_around_point(px + page_w * 0.5, content_y + content_h * 0.5, p_scale) * base_page_tx;
+            dc.SetTransform(&page_tx);
             let interactive = page == app.active_page && dist < 0.25;
             if slide_v > 1.4 && dist < 0.85 {
                 let smear_dx = -slide_dir * (slide_v * 1.15).min(10.0);
@@ -1096,6 +1121,7 @@ unsafe fn draw_expanded_content(
                 CarouselPage::Mirror => draw_webcam_mirror_panel(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
             }
         }
+        dc.SetTransform(&base_page_tx);
         dc.PopAxisAlignedClip();
     }
 
@@ -1138,10 +1164,6 @@ unsafe fn draw_expanded_content(
     // 4. Silky Apple iOS Bottom Dots <-> Borderless Magnified Icon Dock (NO Settings icon, NO border capsule)
     let dt = app.dock_t.value.clamp(0.0, 1.08);
     let dt_clamped = dt.clamp(0.0, 1.0);
-    let smooth_step = |e0: f32, e1: f32, x: f32| -> f32 {
-        let u = ((x - e0) / (e1 - e0).max(0.001)).clamp(0.0, 1.0);
-        u * u * (3.0 - 2.0 * u)
-    };
     let dot_y = lerp(ph - 11.5, ph - 14.5, smooth_step(0.0, 1.0, dt_clamped));
 
     let dot_widths: Vec<f32> = enabled_pages
@@ -1326,26 +1348,54 @@ unsafe fn draw_expanded_content(
         }
     }
 
-    // Elastic Worm Active Pagination Pill (centered strictly on item_ys[i] with zero grey-dot bleed)
+    // iOS-style Split-Wrap Pagination Pill (smooth glide on adjacent, split edge dissolve on Camera <-> Media wrap)
     if dot_fade > 0.015 && dt_clamped < 0.28 && !dot_centers.is_empty() {
         let worm_i = app.page_worm_pos.rem_euclid(page_count as f32);
         let i0 = (worm_i.floor() as usize) % page_count;
         let i1 = (i0 + 1) % page_count;
         let frac = worm_i - worm_i.floor();
-        let (worm_cx, worm_cy) = if (dot_centers[i1] - dot_centers[i0]).abs() < (total_dots_w * 0.65) {
-            (lerp(dot_centers[i0], dot_centers[i1], frac), lerp(item_ys[i0], item_ys[i1], frac))
-        } else {
-            (dot_centers[i0], item_ys[i0])
-        };
         let worm_fade = (1.0 - dt_clamped / 0.28).clamp(0.0, 1.0) * dot_fade;
-        let worm_w = 15.0 + 18.0 * app.page_worm_stretch;
-        let worm_h = lerp(5.4, 4.0, (app.page_worm_stretch * 0.5).clamp(0.0, 1.0));
-        fill_rounded(
-            dc,
-            rect(worm_cx - worm_w * 0.5, worm_cy - worm_h * 0.5, worm_cx + worm_w * 0.5, worm_cy + worm_h * 0.5),
-            worm_h * 0.5,
-            rgba(255, 255, 255, 0.96 * worm_fade),
-        );
+        let is_wrap_boundary = page_count > 2 && i0 == page_count - 1 && i1 == 0 && frac > 0.001 && frac < 0.999;
+
+        if is_wrap_boundary {
+            let out_t = smooth_step(0.0, 0.65, frac);
+            let out_a = worm_fade * (1.0 - out_t);
+            let out_w = lerp(15.0, 5.4, out_t);
+            if out_a > 0.02 {
+                let ox = dot_centers[i0];
+                let oy = item_ys[i0];
+                fill_rounded(
+                    dc,
+                    rect(ox - out_w * 0.5, oy - 2.7, ox + out_w * 0.5, oy + 2.7),
+                    2.7,
+                    rgba(255, 255, 255, 0.96 * out_a),
+                );
+            }
+            let in_t = smooth_step(0.35, 1.0, frac);
+            let in_a = worm_fade * in_t;
+            let in_w = lerp(5.4, 15.0, in_t);
+            if in_a > 0.02 {
+                let ix = dot_centers[i1];
+                let iy = item_ys[i1];
+                fill_rounded(
+                    dc,
+                    rect(ix - in_w * 0.5, iy - 2.7, ix + in_w * 0.5, iy + 2.7),
+                    2.7,
+                    rgba(255, 255, 255, 0.96 * in_a),
+                );
+            }
+        } else {
+            let worm_cx = lerp(dot_centers[i0], dot_centers[i1], frac);
+            let worm_cy = lerp(item_ys[i0], item_ys[i1], frac);
+            let worm_w = 15.0 + 10.0 * app.page_worm_stretch;
+            let worm_h = lerp(5.4, 4.6, (app.page_worm_stretch / 0.45).clamp(0.0, 1.0));
+            fill_rounded(
+                dc,
+                rect(worm_cx - worm_w * 0.5, worm_cy - worm_h * 0.5, worm_cx + worm_w * 0.5, worm_cy + worm_h * 0.5),
+                worm_h * 0.5,
+                rgba(255, 255, 255, 0.96 * worm_fade),
+            );
+        }
     }
 
     // Subtle Bottom-Edge Drag Resize Grip Pill + Preset Tag while Dragging
@@ -1894,17 +1944,25 @@ unsafe fn draw_webcam_mirror_panel(
         true,
     );
 
-    // PC Cam | Phone Cam toggle pill
-    let pc_r = rect(x + w - 246.0, y + 3.0, x + w - 180.0, y + hdr_h - 1.0);
-    let ph_r = rect(x + w - 176.0, y + 3.0, x + w - 102.0, y + hdr_h - 1.0);
-    fill_rounded(dc, pc_r, 9.0, if !app.mirror_use_phone_cam { rgba(99, 102, 241, 0.88 * fade) } else { rgba(24, 24, 28, fade) });
-    fill_rounded(dc, ph_r, 9.0, if app.mirror_use_phone_cam { rgba(99, 102, 241, 0.88 * fade) } else { rgba(24, 24, 28, fade) });
-    draw_text_aligned(dc, &gpu.styles.caption, "PC Cam", pc_r, rgba(255, 255, 255, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    draw_text_aligned(dc, &gpu.styles.caption, "Phone", ph_r, rgba(255, 255, 255, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    if interactive {
-        push_hit(app, cx, sc, pc_r.left, pc_r.top, 66.0, hdr_h - 4.0, UiAction::ToggleMirrorSource(false));
-        push_hit(app, cx, sc, ph_r.left, ph_r.top, 74.0, hdr_h - 4.0, UiAction::ToggleMirrorSource(true));
-    }
+    // PC Cam | Phone Cam spring segmented toggle pill
+    let mirror_track = rect(x + w - 246.0, y + 2.0, x + w - 102.0, y + hdr_h);
+    draw_ios_segmented_control_n(
+        gpu,
+        dc,
+        app,
+        cx,
+        sc,
+        mirror_track,
+        app.seg_mirror_t.value,
+        &[
+            ("PC Cam", UiAction::ToggleMirrorSource(false)),
+            ("Phone", UiAction::ToggleMirrorSource(true)),
+        ],
+        Some((99.0 / 255.0, 102.0 / 255.0, 241.0 / 255.0)),
+        None,
+        fade,
+        interactive,
+    );
 
     let close_r = rect(x + w - 98.0, y + 3.0, x + w - 4.0, y + hdr_h - 1.0);
     fill_rounded(dc, close_r, 10.0, rgba(255, 255, 255, 0.12 * fade));

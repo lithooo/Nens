@@ -3702,6 +3702,9 @@ unsafe extern "system" fn wnd_proc(
                         c.app.phone_battery_pct = None;
                         c.app.phone_charging = false;
                         c.app.phone_last_battery_alert = None;
+                        crate::widgets::phone_drop::clear_replay_cache();
+                        crate::widgets::phone_drop::set_peer_aes_gcm_supported(false);
+                        c.app.refresh_onboarding_qr();
                     }
                     settings_window::set_phone_status_snapshot(
                         c.app.phone_live_route,

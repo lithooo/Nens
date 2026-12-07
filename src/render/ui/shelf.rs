@@ -341,44 +341,28 @@ pub(super) unsafe fn draw_page_shelf(
 
     if app.shelf_mode == ShelfMode::Files {
         let bar_y = body_y;
-        let gap = 5.0_f32;
-        let filters = ShelfFileFilter::ALL;
-        let chip_w = ((w - 16.0 - gap * (filters.len() as f32 - 1.0)) / filters.len() as f32).max(44.0);
-        for (fi, f) in filters.iter().enumerate() {
-            let fx = x + 8.0 + fi as f32 * (chip_w + gap);
-            let fr = rect(fx, bar_y, fx + chip_w, bar_y + 20.0);
-            let active = app.shelf_file_filter == *f;
-            let act = UiAction::SetShelfFileFilter(*f);
-            let cid = action_control_id(&act);
-            let (ch, _) = app.control_anim(cid);
-            fill_rounded(
-                dc,
-                fr,
-                10.0,
-                if active {
-                    rgba_f(acc_r, acc_g, acc_b, 0.28 * fade)
-                } else {
-                    rgba(18, 18, 22, lerp(0.85, 1.0, ch) * fade)
-                },
-            );
-            draw_text_aligned(
-                dc,
-                &gpu.styles.caption,
-                f.label(),
-                fr,
-                if active {
-                    rgba(255, 255, 255, 0.98 * fade)
-                } else {
-                    rgba(186, 194, 210, lerp(0.74, 0.95, ch) * fade)
-                },
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
-            if allow_hits {
-                push_hit(app, cx, sc, fr.left, fr.top, chip_w, 20.0, act);
-            }
-        }
-        body_y += 24.0;
+        let filter_items = [
+            (ShelfFileFilter::All.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::All)),
+            (ShelfFileFilter::Images.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Images)),
+            (ShelfFileFilter::Pdfs.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Pdfs)),
+            (ShelfFileFilter::Audio.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Audio)),
+            (ShelfFileFilter::Pinned.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Pinned)),
+        ];
+        draw_ios_segmented_control_n(
+            gpu,
+            dc,
+            app,
+            cx,
+            sc,
+            rect(x + 8.0, bar_y, x + w - 8.0, bar_y + 21.0),
+            app.seg_shelf_filter_t.value,
+            &filter_items,
+            Some((acc_r, acc_g, acc_b)),
+            None,
+            fade,
+            allow_hits,
+        );
+        body_y += 25.0;
     }
 
     let body_h = (y + h - 2.0 - body_y).max(60.0);
@@ -490,6 +474,7 @@ pub(super) unsafe fn draw_page_shelf(
                         },
                     );
                 }
+                draw_card_cursor_spotlight(dc, cr, 14.0, app, cx, sc, fade);
 
                 let icon_sz = 40.0;
                 let icon_x = cx_c + (card_w - icon_sz) * 0.5;
@@ -843,6 +828,7 @@ pub(super) unsafe fn draw_page_shelf(
                     rgba(18 + (8.0 * hov.max(rh)) as u8, 18 + (8.0 * hov.max(rh)) as u8, 20 + (10.0 * hov.max(rh)) as u8, fade)
                 };
                 fill_rounded(dc, cr, 14.0, fill_col);
+                draw_card_cursor_spotlight(dc, cr, 14.0, app, cx, sc, fade);
 
                 let smart = item.smart_kind();
                 let is_img = matches!(&item.payload, ClipboardPayload::Image(_));
@@ -1296,6 +1282,7 @@ pub(super) unsafe fn draw_page_shelf(
 
                     let cr = rect(cx_c, cy_c, cx_c + card_w, cy_c + card_h);
                     fill_rounded(dc, cr, 12.0, rgba(255, 255, 255, lerp(0.06, 0.13, hov) * fade));
+                    draw_card_cursor_spotlight(dc, cr, 12.0, app, cx, sc, fade);
                     if let Some(bmp) = gpu.get_or_load_phone_gallery_thumb(item.id, &item.thumb_bytes) {
                         draw_fitted_bitmap(dc, &bmp, cr, 12.0, fade, false);
                     }

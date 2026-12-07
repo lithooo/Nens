@@ -1746,6 +1746,153 @@ pub(super) unsafe fn draw_ios_segmented_control_3(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_ios_segmented_control_n(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    track: D2D_RECT_F,
+    slide_t: f32,
+    items: &[(&str, UiAction)],
+    pill_accent: Option<(f32, f32, f32)>,
+    dot_idx: Option<(usize, D2D1_COLOR_F)>,
+    fade: f32,
+    interactive: bool,
+) {
+    let count = items.len().max(1);
+    let tw = (track.right - track.left).max(60.0);
+    let th = (track.bottom - track.top).max(18.0);
+    fill_rounded(dc, track, th * 0.5, rgba(255, 255, 255, 0.06 * fade));
+
+    let pad = 2.0_f32;
+    let seg_w = (tw - pad * 2.0) / count as f32;
+    let t = slide_t.clamp(0.0, (count - 1) as f32);
+    let frac_sub = t - t.floor();
+    let transit_stretch = ((frac_sub * (1.0 - frac_sub)).max(0.0) * 4.0) * 5.5;
+    let pill_w = seg_w + transit_stretch;
+    let pill_l = (track.left + pad + t * seg_w - transit_stretch * 0.5)
+        .clamp(track.left + pad, track.right - pad - pill_w);
+    let pill_r = rect(pill_l, track.top + pad, pill_l + pill_w, track.bottom - pad);
+    let pill_col = if let Some((ar, ag, ab)) = pill_accent {
+        rgba_f(ar, ag, ab, 0.28 * fade)
+    } else {
+        rgba(255, 255, 255, 0.17 * fade)
+    };
+    fill_rounded(dc, pill_r, (th - pad * 2.0) * 0.5, pill_col);
+
+    for (idx, (lbl, act)) in items.iter().enumerate() {
+        let sx = track.left + pad + idx as f32 * seg_w;
+        let sr = rect(sx, track.top, sx + seg_w, track.bottom);
+        let strength = (1.0 - (t - idx as f32).abs()).clamp(0.0, 1.0);
+        let cid = action_control_id(act);
+        let (hov, _) = app.control_anim(cid);
+        if strength < 0.15 && hov > 0.04 {
+            fill_rounded(
+                dc,
+                rect(sx + 1.0, track.top + pad, sx + seg_w - 1.0, track.bottom - pad),
+                (th - pad * 2.0) * 0.5,
+                rgba(255, 255, 255, 0.055 * hov * fade),
+            );
+        }
+        draw_text_aligned(
+            dc,
+            if strength > 0.5 { &gpu.styles.bold } else { &gpu.styles.caption },
+            lbl,
+            sr,
+            rgba(255, 255, 255, lerp(lerp(0.56, 0.86, hov), 0.98, strength) * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if let Some((di, dc_col)) = dot_idx {
+            if idx == di {
+                fill_rounded(
+                    dc,
+                    rect(sr.right - 8.5, track.top + 4.5, sr.right - 4.5, track.top + 8.5),
+                    2.0,
+                    dc_col,
+                );
+            }
+        }
+        if interactive {
+            push_hit(app, cx, sc, sr.left, track.top, seg_w, th, act.clone());
+        }
+    }
+}
+
+/// Smooth Hermite interpolation on `[e0, e1]` (shared across UI transitions).
+#[inline]
+pub(super) fn smooth_step(e0: f32, e1: f32, x: f32) -> f32 {
+    let u = ((x - e0) / (e1 - e0).max(0.0001)).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Subtle cursor-tracked OLED radial sheen (`rgba(255,255,255,0.045)`) strictly bounded
+/// inside the hovered interactive card's rounded-rectangle silhouette.
+pub(super) unsafe fn draw_card_cursor_spotlight(
+    dc: &ID2D1DeviceContext,
+    card_r: D2D_RECT_F,
+    radius: f32,
+    app: &AppState,
+    cx: f32,
+    sc: f32,
+    fade: f32,
+) {
+    let glow = app.cursor_glow_t.value.clamp(0.0, 1.0);
+    if glow <= 0.02 || !app.mouse_inside_notch || app.cursor_pos.0 < 0.0 {
+        return;
+    }
+    let sc_safe = sc.max(0.25);
+    let cur_x = cx + (app.cursor_glow_x - cx) / sc_safe;
+    let cur_y = (app.cursor_glow_y - app.notch_top_y_dip) / sc_safe;
+    if cur_x < card_r.left - 36.0
+        || cur_x > card_r.right + 36.0
+        || cur_y < card_r.top - 36.0
+        || cur_y > card_r.bottom + 36.0
+    {
+        return;
+    }
+    let w = (card_r.right - card_r.left).max(24.0);
+    let h = (card_r.bottom - card_r.top).max(24.0);
+    let r_x = (w * 0.65).max(52.0);
+    let r_y = (h * 0.65).max(52.0);
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba(255, 255, 255, 0.045 * fade * glow),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba(255, 255, 255, 0.0),
+        },
+    ];
+    let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(
+        dc,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    ) else {
+        return;
+    };
+    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+        center: Vector2::new(cur_x, cur_y),
+        gradientOriginOffset: Vector2::new(0.0, 0.0),
+        radiusX: r_x,
+        radiusY: r_y,
+    };
+    if let Ok(brush) = dc.CreateRadialGradientBrush(&props, None, &col) {
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: card_r,
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &brush,
+        );
+    }
+}
+
 pub(super) unsafe fn draw_vector_trash(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
     if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
         // Lid + handle

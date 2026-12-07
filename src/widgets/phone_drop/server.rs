@@ -86,6 +86,7 @@ impl PhoneDropDaemon {
             receive_dir: cfg.effective_receive_dir(),
             paired_device: cfg.paired_device.clone(),
             listen_port: bound_port,
+            strict_lan_encryption: cfg.strict_lan_encryption,
         }));
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -200,10 +201,18 @@ impl PhoneDropDaemon {
     }
 
     pub fn sync_config(&self, cfg: &PhoneDropConfig) {
+        let mut token_changed = false;
         if let Ok(mut g) = self.runtime.lock() {
+            if g.pair_token != cfg.pair_token {
+                token_changed = true;
+            }
             g.pair_token = cfg.pair_token.clone();
             g.receive_dir = cfg.effective_receive_dir();
             g.paired_device = cfg.paired_device.clone();
+            g.strict_lan_encryption = cfg.strict_lan_encryption;
+        }
+        if token_changed {
+            clear_replay_cache();
         }
         let prev = self.tunnel_enabled.swap(cfg.cloudflare_tunnel_enabled, Ordering::SeqCst);
         if prev && !cfg.cloudflare_tunnel_enabled {
@@ -291,16 +300,38 @@ pub(super) fn read_request_body_capped(stream: &mut TcpStream, content_len: u64,
     Ok(buf)
 }
 
+#[derive(Clone)]
+pub(super) struct ResponseEncCtx {
+    pub key: [u8; 32],
+    pub version: EncProtocolVersion,
+    pub method: String,
+    pub path_only: String,
+}
+
+fn is_strict_encryption_exempt(method: &str, path_only: &str) -> bool {
+    (method == "POST" && (path_only == "/pair" || path_only == "/upload"))
+        || (method == "GET"
+            && (path_only == "/remote/file"
+                || path_only == "/remote/screen"
+                || path_only == "/api/screen/stream"
+                || path_only == "/remote/audio/stream"))
+}
+
 pub(super) fn read_request_body_maybe_enc(
     stream: &mut TcpStream,
     content_len: u64,
     max_bytes: usize,
-    req_nonce: Option<&[u8; 12]>,
+    req_enc: Option<&ParsedEncHeaders>,
+    req_aad: Option<&[u8]>,
     enc_key: &[u8; 32],
 ) -> Result<Vec<u8>, String> {
     let raw = read_request_body_capped(stream, content_len, max_bytes)?;
-    if let Some(nonce) = req_nonce {
-        aes256_gcm_decrypt(enc_key, nonce, &raw)
+    if let Some(enc) = req_enc {
+        if raw.is_empty() {
+            Ok(raw)
+        } else {
+            aes256_gcm_decrypt_with_aad(enc_key, &enc.nonce, &raw, req_aad)
+        }
     } else {
         Ok(raw)
     }
@@ -411,19 +442,63 @@ pub(super) fn handle_daemon_tcp_client(
             Ok(g) => g.clone(),
             Err(_) => return,
         };
-        let req_nonce = parse_enc_headers_from_block(&hdr_str);
-        if req_nonce.is_some() {
+        let req_enc = parse_enc_headers_v2_from_block(&hdr_str);
+        if req_enc.is_none() && header_declares_enc_v2(&hdr_str) {
+            let _ = write_json_response(
+                &mut stream,
+                400,
+                r#"{"ok":false,"error":"invalid_enc_v2_headers"}"#,
+            );
+            return;
+        }
+        let mut req_aad: Option<Vec<u8>> = None;
+        if let Some(ref parsed) = req_enc {
+            if parsed.version == EncProtocolVersion::V2 {
+                let ts_secs = parsed.ts_secs.unwrap_or(0);
+                if let Err(reason) = validate_and_record_v2_replay(
+                    &parsed.nonce,
+                    ts_secs,
+                    current_unix_secs(),
+                ) {
+                    let (status, msg) = if reason == "nonce_replayed" {
+                        (409, r#"{"ok":false,"error":"nonce_replayed"}"#)
+                    } else {
+                        (403, r#"{"ok":false,"error":"timestamp_out_of_window"}"#)
+                    };
+                    let _ = write_json_response(&mut stream, status, msg);
+                    return;
+                }
+                req_aad = Some(build_aes_gcm_v2_aad(method, path_only, ts_secs));
+            }
             set_peer_aes_gcm_supported(true);
         }
         let enc_key = derive_aes256_key_from_token(&rt_snap.pair_token);
-        let resp_enc: Option<&[u8; 32]> = req_nonce.as_ref().map(|_| &enc_key);
+        let resp_enc_ctx = req_enc.as_ref().map(|parsed| ResponseEncCtx {
+            key: enc_key,
+            version: parsed.version,
+            method: method.to_ascii_uppercase(),
+            path_only: path_only.to_string(),
+        });
+        let resp_enc: Option<&ResponseEncCtx> = resp_enc_ctx.as_ref();
+
+        if rt_snap.strict_lan_encryption
+            && req_enc.is_none()
+            && !is_strict_encryption_exempt(method, path_only)
+        {
+            let _ = write_json_response(
+                &mut stream,
+                426,
+                r#"{"ok":false,"error":"encryption_required","required":"aes256gcm"}"#,
+            );
+            return;
+        }
 
         if method == "POST" && path_only == "/remote/input" {
             if !constant_time_eq(&auth_bearer, &rt_snap.pair_token) {
                 let _ = write_json_response(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#);
                 return;
             }
-            let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_nonce.as_ref(), &enc_key) else {
+            let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
                 let _ = write_json_response(&mut stream, 400, r#"{"ok":false,"error":"invalid input"}"#);
                 return;
             };
@@ -442,7 +517,7 @@ pub(super) fn handle_daemon_tcp_client(
         }
 
     if method == "POST" && (path_only == "/pair" || path_only == "/ping") {
-        let Ok(body_bytes) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_nonce.as_ref(), &enc_key) else {
+        let Ok(body_bytes) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response(&mut stream, 400, r#"{"ok":false,"error":"incomplete body"}"#);
             return;
         };
@@ -529,6 +604,7 @@ pub(super) fn handle_daemon_tcp_client(
             "port": rt_snap.listen_port,
             "tunnel_url": current_cloudflare_tunnel_url(),
             "enc_supported": true,
+            "enc_v2_supported": true,
         })
         .to_string();
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
@@ -551,6 +627,7 @@ pub(super) fn handle_daemon_tcp_client(
             "port": rt_snap.listen_port,
             "tunnel_url": current_cloudflare_tunnel_url(),
             "enc_supported": true,
+            "enc_v2_supported": true,
         })
         .to_string();
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
@@ -640,12 +717,13 @@ pub(super) fn handle_daemon_tcp_client(
             },
         );
 
-        let stream_res = if !is_chunked && req_nonce.is_some() && content_len <= 64 * 1024 * 1024 {
+        let stream_res = if !is_chunked && req_enc.is_some() && content_len <= 64 * 1024 * 1024 {
             match read_request_body_maybe_enc(
                 &mut stream,
                 content_len,
                 64 * 1024 * 1024,
-                req_nonce.as_ref(),
+                req_enc.as_ref(),
+                req_aad.as_deref(),
                 &enc_key,
             ) {
                 Ok(plain) => match fs::write(&dst_path, &plain) {
@@ -766,7 +844,7 @@ pub(super) fn handle_daemon_tcp_client(
     .to_string();
 
     if method == "POST" && path_only == "/clipboard" {
-        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024 * 1024, req_nonce.as_ref(), &enc_key) else {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid clipboard body"}"#, resp_enc);
             return;
         };
@@ -836,7 +914,7 @@ pub(super) fn handle_daemon_tcp_client(
     }
 
     if method == "POST" && path_only == "/open-url" {
-        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_nonce.as_ref(), &enc_key) else {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid url payload"}"#, resp_enc);
             return;
         };
@@ -866,7 +944,7 @@ pub(super) fn handle_daemon_tcp_client(
     }
 
     if method == "POST" && path_only == "/phone-notification" {
-        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_nonce.as_ref(), &enc_key) else {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid notification payload"}"#, resp_enc);
             return;
         };
@@ -1073,7 +1151,7 @@ pub(super) fn handle_daemon_tcp_client(
             || path_only == "/remote/media"
             || path_only == "/remote/brightness")
     {
-        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_nonce.as_ref(), &enc_key) else {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid remote action"}"#, resp_enc);
             return;
         };
@@ -1242,7 +1320,7 @@ pub(super) fn handle_daemon_tcp_client(
     }
 
     if method == "POST" && path_only == "/remote/app-volume" {
-        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_nonce.as_ref(), &enc_key) else {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid app-volume payload"}"#, resp_enc);
             return;
         };
@@ -1289,7 +1367,7 @@ pub(super) fn handle_daemon_tcp_client(
     }
 
     if method == "POST" && path_only == "/remote/audio-output" {
-        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_nonce.as_ref(), &enc_key) else {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid audio-output payload"}"#, resp_enc);
             return;
         };
@@ -1331,7 +1409,7 @@ pub(super) fn handle_daemon_tcp_client(
     }
 
     if method == "POST" && path_only == "/remote/focus/action" {
-        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 32 * 1024, req_nonce.as_ref(), &enc_key) else {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 32 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid focus action"}"#, resp_enc);
             return;
         };
@@ -1412,7 +1490,8 @@ pub(super) fn handle_daemon_tcp_client(
             &mut stream,
             content_len,
             4 * 1024 * 1024,
-            req_nonce.as_ref(),
+            req_enc.as_ref(),
+            req_aad.as_deref(),
             &enc_key,
         ) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid webcam frame"}"#, resp_enc);
@@ -1438,19 +1517,40 @@ pub(super) fn write_json_keepalive_enc(
     stream: &mut TcpStream,
     status: u16,
     json_body: &str,
-    enc_key: Option<&[u8; 32]>,
+    enc_ctx: Option<&ResponseEncCtx>,
 ) -> std::io::Result<()> {
-    if let Some(key) = enc_key {
-        if let Ok((nonce, ct)) = aes256_gcm_encrypt(key, json_body.as_bytes()) {
-            let reason = if status == 200 { "OK" } else { "Error" };
-            let b64_nonce = encode_nonce_b64(&nonce);
-            let hdr = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nX-Nens-Enc: aes256gcm\r\nX-Nens-Nonce: {b64_nonce}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-                ct.len()
-            );
-            stream.write_all(hdr.as_bytes())?;
-            stream.write_all(&ct)?;
-            return stream.flush();
+    if let Some(ctx) = enc_ctx {
+        match ctx.version {
+            EncProtocolVersion::V2 => {
+                let ts = current_unix_secs();
+                let aad = build_aes_gcm_v2_aad(&ctx.method, &ctx.path_only, ts);
+                if let Ok((nonce, ct)) =
+                    aes256_gcm_encrypt_with_aad(&ctx.key, json_body.as_bytes(), Some(&aad))
+                {
+                    let reason = if status == 200 { "OK" } else { "Error" };
+                    let b64_nonce = encode_nonce_b64(&nonce);
+                    let hdr = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {b64_nonce}\r\nX-Nens-Ts: {ts}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        ct.len()
+                    );
+                    stream.write_all(hdr.as_bytes())?;
+                    stream.write_all(&ct)?;
+                    return stream.flush();
+                }
+            }
+            EncProtocolVersion::V1 => {
+                if let Ok((nonce, ct)) = aes256_gcm_encrypt(&ctx.key, json_body.as_bytes()) {
+                    let reason = if status == 200 { "OK" } else { "Error" };
+                    let b64_nonce = encode_nonce_b64(&nonce);
+                    let hdr = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nX-Nens-Enc: aes256gcm\r\nX-Nens-Nonce: {b64_nonce}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        ct.len()
+                    );
+                    stream.write_all(hdr.as_bytes())?;
+                    stream.write_all(&ct)?;
+                    return stream.flush();
+                }
+            }
         }
     }
     write_json_keepalive(stream, status, json_body)
@@ -1460,9 +1560,9 @@ pub(super) fn write_json_response_enc(
     stream: &mut TcpStream,
     status: u16,
     json_body: &str,
-    enc_key: Option<&[u8; 32]>,
+    enc_ctx: Option<&ResponseEncCtx>,
 ) -> std::io::Result<()> {
-    write_binary_response_enc(stream, status, "application/json", json_body.as_bytes(), enc_key)
+    write_binary_response_enc(stream, status, "application/json", json_body.as_bytes(), enc_ctx)
 }
 
 pub(super) fn write_binary_response_enc(
@@ -1470,27 +1570,50 @@ pub(super) fn write_binary_response_enc(
     status: u16,
     content_type: &str,
     body: &[u8],
-    enc_key: Option<&[u8; 32]>,
+    enc_ctx: Option<&ResponseEncCtx>,
 ) -> std::io::Result<()> {
-    if let Some(key) = enc_key {
-        if let Ok((nonce, ct)) = aes256_gcm_encrypt(key, body) {
-            let reason = match status {
-                200 => "OK",
-                400 => "Bad Request",
-                401 => "Unauthorized",
-                404 => "Not Found",
-                _ => "Internal Server Error",
-            };
-            let b64_nonce = encode_nonce_b64(&nonce);
-            let hdr = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nX-Nens-Enc: aes256gcm\r\nX-Nens-Nonce: {b64_nonce}\r\nX-Nens-Orig-Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                ct.len()
-            );
-            stream.write_all(hdr.as_bytes())?;
-            stream.write_all(&ct)?;
-            let _ = stream.flush();
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            return Ok(());
+    if let Some(ctx) = enc_ctx {
+        let reason = match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            409 => "Conflict",
+            426 => "Upgrade Required",
+            _ => "Internal Server Error",
+        };
+        match ctx.version {
+            EncProtocolVersion::V2 => {
+                let ts = current_unix_secs();
+                let aad = build_aes_gcm_v2_aad(&ctx.method, &ctx.path_only, ts);
+                if let Ok((nonce, ct)) = aes256_gcm_encrypt_with_aad(&ctx.key, body, Some(&aad)) {
+                    let b64_nonce = encode_nonce_b64(&nonce);
+                    let hdr = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {b64_nonce}\r\nX-Nens-Ts: {ts}\r\nX-Nens-Orig-Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ct.len()
+                    );
+                    stream.write_all(hdr.as_bytes())?;
+                    stream.write_all(&ct)?;
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    return Ok(());
+                }
+            }
+            EncProtocolVersion::V1 => {
+                if let Ok((nonce, ct)) = aes256_gcm_encrypt(&ctx.key, body) {
+                    let b64_nonce = encode_nonce_b64(&nonce);
+                    let hdr = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nX-Nens-Enc: aes256gcm\r\nX-Nens-Nonce: {b64_nonce}\r\nX-Nens-Orig-Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ct.len()
+                    );
+                    stream.write_all(hdr.as_bytes())?;
+                    stream.write_all(&ct)?;
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    return Ok(());
+                }
+            }
         }
     }
     write_binary_response(stream, status, content_type, body)
@@ -1521,7 +1644,10 @@ pub(super) fn write_binary_response(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        426 => "Upgrade Required",
         _ => "Internal Server Error",
     };
     let hdr = format!(

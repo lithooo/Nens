@@ -285,30 +285,42 @@ mod tests {
     }
 
     #[test]
-    fn unified_expanded_size_identical_across_all_tabs() {
+    fn per_tab_expanded_size_morphs_cleanly_within_canvas_and_respects_overrides() {
         let mut app = AppState::new(AppConfig::default(), String::new(), test_monitors(), 1.0);
         app.expand_page(CarouselPage::Music);
-        let w0 = app.pill_w.target;
-        let h0 = app.pill_h.target;
-        assert!((w0 - 570.0).abs() < 0.01);
-        assert!((h0 - 288.0).abs() < 0.01);
+        let (mw, mh) = (app.pill_w.target, app.pill_h.target);
+        assert!((mw - 570.0).abs() < 0.01);
+        assert!((mh - 276.0).abs() < 0.01);
 
         for &page in &CarouselPage::ALL {
             app.expand_page(page);
             assert!(
-                (app.pill_w.target - w0).abs() < 0.01 && (app.pill_h.target - h0).abs() < 0.01,
-                "Tab {:?} jumped size: ({}, {}) vs ({w0}, {h0})",
+                app.pill_w.target >= 440.0 && app.pill_w.target <= 760.0,
+                "Tab {:?} width out of safe canvas range: {}",
                 page,
-                app.pill_w.target,
+                app.pill_w.target
+            );
+            assert!(
+                app.pill_h.target >= 240.0 && app.pill_h.target <= 434.0,
+                "Tab {:?} height out of safe canvas range: {}",
+                page,
                 app.pill_h.target
             );
         }
 
-        // Toggle lyrics mode too -> unified size stays solid & calm
+        // Toggle lyrics mode expands Music slightly for lyrics comfort
         app.config.lyrics_mode = true;
         app.expand_page(CarouselPage::Music);
-        assert!((app.pill_w.target - w0).abs() < 0.01);
-        assert!((app.pill_h.target - h0).abs() < 0.01);
+        assert!((app.pill_h.target - 288.0).abs() < 0.01);
+
+        // Explicit user overrides remain unified across all tabs
+        app.config.expanded_width_override = 640.0;
+        app.config.expanded_height_override = 330.0;
+        for &page in &CarouselPage::ALL {
+            app.expand_page(page);
+            assert!((app.pill_w.target - 640.0).abs() < 0.01);
+            assert!((app.pill_h.target - 330.0).abs() < 0.01);
+        }
     }
 
     #[test]
@@ -765,5 +777,65 @@ mod tests {
         app.execute_action(hwnd, UiAction::FocusIslandStop);
         assert!(!app.focus_side_paused);
         assert!(!app.side_focus_active());
+    }
+
+    #[test]
+    fn quick_timer_and_stopwatch_drive_left_island_and_completion_toast() {
+        let mut app = AppState::new(AppConfig::default(), String::new(), test_monitors(), 1.0);
+        let hwnd = windows::Win32::Foundation::HWND(std::ptr::null_mut());
+        app.lifecycle = NotchLifecycle::Collapsed;
+        app.last_tick_ms = 1000;
+
+        // Switch Focus mode to Quick Timer and configure 60s
+        app.execute_action(hwnd, UiAction::FocusSetMode(FocusTimerMode::Timer));
+        assert_eq!(app.focus_timer_mode, FocusTimerMode::Timer);
+        app.execute_action(hwnd, UiAction::QuickTimerPreset(1));
+        assert_eq!(app.quick_timer_total_secs, 60);
+        assert!((app.quick_timer_rem_secs - 60.0).abs() < 0.01);
+
+        // Start timer -> Left Side Dynamic Island activates with running snapshot
+        app.execute_action(hwnd, UiAction::QuickTimerToggle);
+        assert!(app.quick_timer_running);
+        assert!(app.side_focus_active());
+        let (mode, time_str, running, is_break) =
+            app.left_island_timer_snapshot().expect("timer snapshot");
+        assert!(running);
+        assert!(!is_break);
+        assert_eq!(mode, FocusTimerMode::Timer);
+        assert_eq!(time_str, "01:00");
+
+        // Pause/Resume from Left Side Island works in Timer mode too
+        app.execute_action(hwnd, UiAction::FocusIslandTogglePause);
+        assert!(!app.quick_timer_running);
+        assert!(app.quick_timer_side_paused);
+        assert!(app.side_focus_active());
+        app.execute_action(hwnd, UiAction::FocusIslandTogglePause);
+        assert!(app.quick_timer_running);
+        assert!(!app.quick_timer_side_paused);
+
+        // Simulate final tick down to 0 -> triggers completion toast & resets cleanly
+        app.quick_timer_rem_secs = 0.01;
+        app.last_tick_ms = app.last_tick_ms.wrapping_sub(30);
+        let _ = app.step_frame();
+        assert!(!app.quick_timer_running);
+        assert!(!app.side_focus_active());
+        assert!(app.last_toast_text.contains("Timer Done"));
+        assert!((app.toast_pill_t.target - 1.0).abs() < 0.01);
+
+        // Switch to Stopwatch, start, advance, record lap, reset
+        app.execute_action(hwnd, UiAction::FocusSetMode(FocusTimerMode::Stopwatch));
+        assert_eq!(app.focus_timer_mode, FocusTimerMode::Stopwatch);
+        app.execute_action(hwnd, UiAction::StopwatchToggle);
+        assert!(app.stopwatch_running);
+        assert!(app.side_focus_active());
+        app.last_tick_ms = app.last_tick_ms.wrapping_sub(40);
+        let _ = app.step_frame();
+        assert!(app.stopwatch_elapsed_secs > 0.0);
+        app.execute_action(hwnd, UiAction::StopwatchLap);
+        assert_eq!(app.stopwatch_laps.len(), 1);
+        app.execute_action(hwnd, UiAction::FocusIslandStop);
+        assert!(!app.stopwatch_running);
+        assert!(!app.side_focus_active());
+        assert!(app.stopwatch_laps.is_empty());
     }
 }

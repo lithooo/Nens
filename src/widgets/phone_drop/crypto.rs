@@ -1,5 +1,5 @@
 #![allow(unused_imports, dead_code)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
@@ -263,21 +263,121 @@ pub fn decode_nonce_12(b64: &str) -> Option<[u8; 12]> {
     Some(out)
 }
 
-pub fn parse_enc_headers_from_block(header_block: &str) -> Option<[u8; 12]> {
-    let mut is_gcm = false;
+pub const REPLAY_WINDOW_SECS: i64 = 30;
+const REPLAY_CACHE_TTL: Duration = Duration::from_secs(60);
+const REPLAY_CACHE_MAX_ENTRIES: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncProtocolVersion {
+    V1,
+    V2,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedEncHeaders {
+    pub version: EncProtocolVersion,
+    pub nonce: [u8; 12],
+    pub ts_secs: Option<i64>,
+}
+
+pub fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn build_aes_gcm_v2_aad(method: &str, path_only: &str, ts_secs: i64) -> Vec<u8> {
+    format!("{} {}|{}", method.to_ascii_uppercase(), path_only, ts_secs).into_bytes()
+}
+
+fn replay_cache_map() -> &'static Mutex<HashMap<[u8; 12], Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 12], Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
+}
+
+pub fn clear_replay_cache() {
+    if let Ok(mut g) = replay_cache_map().lock() {
+        g.clear();
+    }
+}
+
+pub fn validate_and_record_v2_replay(
+    nonce: &[u8; 12],
+    ts_secs: i64,
+    now_secs: i64,
+) -> Result<(), &'static str> {
+    if (now_secs - ts_secs).abs() > REPLAY_WINDOW_SECS {
+        return Err("timestamp_out_of_window");
+    }
+    let now_inst = Instant::now();
+    let mut guard = replay_cache_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, seen| now_inst.saturating_duration_since(*seen) <= REPLAY_CACHE_TTL);
+    if guard.contains_key(nonce) {
+        return Err("nonce_replayed");
+    }
+    if guard.len() >= REPLAY_CACHE_MAX_ENTRIES {
+        if let Some(oldest_k) = guard.iter().min_by_key(|(_, &t)| t).map(|(k, _)| *k) {
+            guard.remove(&oldest_k);
+        }
+    }
+    guard.insert(*nonce, now_inst);
+    Ok(())
+}
+
+pub fn header_declares_enc_v2(header_block: &str) -> bool {
+    for line in header_block.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("x-nens-enc")
+                && v.trim().eq_ignore_ascii_case("aes256gcm-v2")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn parse_enc_headers_v2_from_block(header_block: &str) -> Option<ParsedEncHeaders> {
+    let mut version: Option<EncProtocolVersion> = None;
     let mut nonce = None;
+    let mut ts_secs: Option<i64> = None;
     for line in header_block.lines() {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if kl == "x-nens-enc" && val.eq_ignore_ascii_case("aes256gcm") {
-                is_gcm = true;
+            if kl == "x-nens-enc" {
+                if val.eq_ignore_ascii_case("aes256gcm-v2") {
+                    version = Some(EncProtocolVersion::V2);
+                } else if val.eq_ignore_ascii_case("aes256gcm") {
+                    version = Some(EncProtocolVersion::V1);
+                }
             } else if kl == "x-nens-nonce" {
                 nonce = decode_nonce_12(val);
+            } else if kl == "x-nens-ts" {
+                ts_secs = val.parse::<i64>().ok();
             }
         }
     }
-    if is_gcm { nonce } else { None }
+    match (version, nonce) {
+        (Some(EncProtocolVersion::V2), Some(n)) => Some(ParsedEncHeaders {
+            version: EncProtocolVersion::V2,
+            nonce: n,
+            ts_secs: Some(ts_secs?),
+        }),
+        (Some(EncProtocolVersion::V1), Some(n)) => Some(ParsedEncHeaders {
+            version: EncProtocolVersion::V1,
+            nonce: n,
+            ts_secs,
+        }),
+        _ => None,
+    }
+}
+
+pub fn parse_enc_headers_from_block(header_block: &str) -> Option<[u8; 12]> {
+    parse_enc_headers_v2_from_block(header_block)
+        .filter(|p| p.version == EncProtocolVersion::V1)
+        .map(|p| p.nonce)
 }
 
 struct CachedAesGcmAlg(windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE);
@@ -325,6 +425,14 @@ fn cached_aes_gcm_alg(
 }
 
 pub fn aes256_gcm_encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<([u8; 12], Vec<u8>), String> {
+    aes256_gcm_encrypt_with_aad(key, plaintext, None)
+}
+
+pub fn aes256_gcm_encrypt_with_aad(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    aad: Option<&[u8]>,
+) -> Result<([u8; 12], Vec<u8>), String> {
     use windows::Win32::Security::Cryptography::{
         BCryptDestroyKey, BCryptEncrypt, BCryptGenRandom, BCryptGenerateSymmetricKey,
         BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
@@ -356,11 +464,17 @@ pub fn aes256_gcm_encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<([u8; 12],
         let _kg = KeyGuard(hkey);
 
         let mut tag = [0u8; 16];
+        let (pb_auth, cb_auth) = match aad {
+            Some(a) if !a.is_empty() => (a.as_ptr() as *mut u8, a.len() as u32),
+            _ => (std::ptr::null_mut(), 0),
+        };
         let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
             cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
             dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
             pbNonce: nonce.as_mut_ptr(),
             cbNonce: nonce.len() as u32,
+            pbAuthData: pb_auth,
+            cbAuthData: cb_auth,
             pbTag: tag.as_mut_ptr(),
             cbTag: tag.len() as u32,
             ..Default::default()
@@ -391,6 +505,15 @@ pub fn aes256_gcm_decrypt(
     key: &[u8; 32],
     nonce: &[u8; 12],
     ciphertext_and_tag: &[u8],
+) -> Result<Vec<u8>, String> {
+    aes256_gcm_decrypt_with_aad(key, nonce, ciphertext_and_tag, None)
+}
+
+pub fn aes256_gcm_decrypt_with_aad(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext_and_tag: &[u8],
+    aad: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
         BCryptDecrypt, BCryptDestroyKey, BCryptGenerateSymmetricKey,
@@ -425,11 +548,17 @@ pub fn aes256_gcm_decrypt(
         }
         let _kg = KeyGuard(hkey);
 
+        let (pb_auth, cb_auth) = match aad {
+            Some(a) if !a.is_empty() => (a.as_ptr() as *mut u8, a.len() as u32),
+            _ => (std::ptr::null_mut(), 0),
+        };
         let mut auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
             cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
             dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
             pbNonce: nonce_mut.as_mut_ptr(),
             cbNonce: nonce_mut.len() as u32,
+            pbAuthData: pb_auth,
+            cbAuthData: cb_auth,
             pbTag: tag.as_mut_ptr(),
             cbTag: tag.len() as u32,
             ..Default::default()
@@ -477,5 +606,55 @@ mod tests {
         let (e_nonce, e_ct) = aes256_gcm_encrypt(&key, b"").expect("empty encrypt");
         let e_dec = aes256_gcm_decrypt(&key, &e_nonce, &e_ct).expect("empty decrypt");
         assert!(e_dec.is_empty());
+    }
+
+    #[test]
+    fn aes256_gcm_v2_aad_roundtrip_and_tamper_detection() {
+        let key = derive_aes256_key_from_token("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        let ts = 1_750_000_000;
+        let aad = build_aes_gcm_v2_aad("POST", "/remote/action", ts);
+        let msg = br#"{"action":"play_pause"}"#;
+        let (nonce, ct) = aes256_gcm_encrypt_with_aad(&key, msg, Some(&aad)).expect("encrypt v2");
+        let dec = aes256_gcm_decrypt_with_aad(&key, &nonce, &ct, Some(&aad)).expect("decrypt v2");
+        assert_eq!(dec, msg);
+
+        // Wrong method/path/timestamp AAD must fail authentication
+        let bad_path_aad = build_aes_gcm_v2_aad("POST", "/remote/shutdown", ts);
+        assert!(aes256_gcm_decrypt_with_aad(&key, &nonce, &ct, Some(&bad_path_aad)).is_err());
+        let bad_ts_aad = build_aes_gcm_v2_aad("POST", "/remote/action", ts + 1);
+        assert!(aes256_gcm_decrypt_with_aad(&key, &nonce, &ct, Some(&bad_ts_aad)).is_err());
+        assert!(aes256_gcm_decrypt_with_aad(&key, &nonce, &ct, None).is_err());
+
+        // Header parser accepts v2 cleanly
+        let hdr = format!(
+            "GET /ping HTTP/1.1\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {}\r\nX-Nens-Ts: {ts}\r\n\r\n",
+            encode_nonce_b64(&nonce)
+        );
+        let parsed = parse_enc_headers_v2_from_block(&hdr).expect("parse v2");
+        assert_eq!(parsed.version, EncProtocolVersion::V2);
+        assert_eq!(parsed.ts_secs, Some(ts));
+        assert_eq!(parsed.nonce, nonce);
+    }
+
+    #[test]
+    fn nonce_replay_cache_enforces_window_and_uniqueness() {
+        clear_replay_cache();
+        let now = 2_000_000_000;
+        let n1 = [7u8; 12];
+        assert!(validate_and_record_v2_replay(&n1, now - 10, now).is_ok());
+        assert_eq!(
+            validate_and_record_v2_replay(&n1, now - 10, now),
+            Err("nonce_replayed")
+        );
+
+        let n2 = [8u8; 12];
+        assert_eq!(
+            validate_and_record_v2_replay(&n2, now - 35, now),
+            Err("timestamp_out_of_window")
+        );
+        assert_eq!(
+            validate_and_record_v2_replay(&n2, now + 35, now),
+            Err("timestamp_out_of_window")
+        );
     }
 }

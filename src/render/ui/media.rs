@@ -135,17 +135,27 @@ pub(super) unsafe fn draw_page_music(
 
     let art_dim = if app.media.is_playing { fade } else { fade * 0.84 };
     let art_rad = lerp(14.0, 10.0, lm);
+    app.last_expanded_art_rect = Some((art_x, art_y, art_sz, art_sz, art_rad));
+    let morphing_music_art = app.expand_t.value > 0.02
+        && app.expand_t.value < 0.98
+        && app.active_page == CarouselPage::Music
+        && gpu.media_art_bmp.is_some();
     let xf = app.art_crossfade_t.value.clamp(0.0, 1.0);
-    if xf < 0.99 {
-        if let Some(prev_bmp) = &gpu.prev_media_art_bmp {
-            draw_rounded_bitmap(dc, prev_bmp, art_r, art_rad, art_dim * (1.0 - xf));
+    if !morphing_music_art {
+        if xf < 0.99 {
+            if let Some(prev_bmp) = &gpu.prev_media_art_bmp {
+                draw_rounded_bitmap(dc, prev_bmp, art_r, art_rad, art_dim * (1.0 - xf));
+            }
+        }
+        if let Some(bmp) = &gpu.media_art_bmp {
+            draw_rounded_bitmap(dc, bmp, art_r, art_rad, art_dim * if gpu.prev_media_art_bmp.is_some() { xf } else { 1.0 });
+        } else {
+            fill_rounded(dc, art_r, art_rad, rgba(255, 255, 255, 0.08 * art_dim));
+            draw_vector_note(dc, art_r, rgba_f(acc_r, acc_g, acc_b, 0.72 * art_dim));
         }
     }
-    if let Some(bmp) = &gpu.media_art_bmp {
-        draw_rounded_bitmap(dc, bmp, art_r, art_rad, art_dim * if gpu.prev_media_art_bmp.is_some() { xf } else { 1.0 });
-    } else {
-        fill_rounded(dc, art_r, art_rad, rgba(255, 255, 255, 0.08 * art_dim));
-        draw_vector_note(dc, art_r, rgba_f(acc_r, acc_g, acc_b, 0.72 * art_dim));
+    if !app.config.lyrics_mode {
+        draw_card_cursor_spotlight(dc, rect(x + 4.0, y + 6.0, x + w - 4.0, y + h - 6.0), 18.0, app, cx, sc, fade);
     }
     if interactive && app.lightbox_target.is_none() {
         push_hit(app, cx, sc, art_r.left, art_r.top, art_sz, art_sz, UiAction::MediaFocusApp);

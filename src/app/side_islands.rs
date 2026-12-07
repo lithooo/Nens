@@ -53,8 +53,41 @@ impl AppState {
             && !(self.lifecycle == NotchLifecycle::Expanded && self.active_page == CarouselPage::Record)
     }
 
+    /// Returns active or paused timer snapshot for the left Side Dynamic Island:
+    /// `(mode, formatted_time, is_running, is_break_phase)`.
+    pub fn left_island_timer_snapshot(&self) -> Option<(FocusTimerMode, String, bool, bool)> {
+        let fmt_mm_ss = |secs_f: f32| -> String {
+            let s = secs_f.ceil().max(0.0) as u32;
+            format!("{:02}:{:02}", s / 60, s % 60)
+        };
+        let fmt_sw = |secs_f: f32| -> String {
+            let tenths = (secs_f * 10.0).floor().max(0.0) as u32;
+            let s = tenths / 10;
+            format!("{:02}:{:02}.{}", s / 60, s % 60, tenths % 10)
+        };
+        if self.focus_timer_running {
+            return Some((FocusTimerMode::Pomodoro, fmt_mm_ss(self.focus_timer_rem_secs), true, self.focus_is_break));
+        }
+        if self.quick_timer_running {
+            return Some((FocusTimerMode::Timer, fmt_mm_ss(self.quick_timer_rem_secs), true, false));
+        }
+        if self.stopwatch_running {
+            return Some((FocusTimerMode::Stopwatch, fmt_sw(self.stopwatch_elapsed_secs), true, false));
+        }
+        if self.focus_side_paused {
+            return Some((FocusTimerMode::Pomodoro, fmt_mm_ss(self.focus_timer_rem_secs), false, self.focus_is_break));
+        }
+        if self.quick_timer_side_paused {
+            return Some((FocusTimerMode::Timer, fmt_mm_ss(self.quick_timer_rem_secs), false, false));
+        }
+        if self.stopwatch_side_paused {
+            return Some((FocusTimerMode::Stopwatch, fmt_sw(self.stopwatch_elapsed_secs), false, false));
+        }
+        None
+    }
+
     pub fn side_focus_active(&self) -> bool {
-        (self.focus_timer_running || self.focus_side_paused)
+        self.left_island_timer_snapshot().is_some()
             && !self.fullscreen_hidden
             && !matches!(self.lifecycle, NotchLifecycle::Hidden | NotchLifecycle::EyesPeek)
             && !matches!(self.monitor_switch_phase, MonitorSwitchPhase::PullingUp { .. })

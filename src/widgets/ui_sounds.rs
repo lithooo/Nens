@@ -12,6 +12,7 @@ pub enum UiSoundKind {
     TabSwitch,
     PhoneFileReceived,
     ClipboardSynced,
+    TimerComplete,
 }
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -69,6 +70,7 @@ fn synthesize_wav(kind: UiSoundKind, volume: f32) -> Vec<u8> {
         UiSoundKind::TabSwitch => 22,
         UiSoundKind::PhoneFileReceived => 175,
         UiSoundKind::ClipboardSynced => 78,
+        UiSoundKind::TimerComplete => 240,
     };
     let frames = ((SAMPLE_RATE * dur_ms) / 1000) as usize;
     let mut pcm = Vec::<i16>::with_capacity(frames * 2);
@@ -125,6 +127,19 @@ fn synthesize_wav(kind: UiSoundKind, volume: f32) -> Vec<u8> {
                 let s2 = (std::f32::consts::TAU * 1046.50 * t2).sin();
                 (s1 * e1 * 0.45 + s2 * e2 * 0.52) * 0.65
             }
+            UiSoundKind::TimerComplete => {
+                // Soft ascending dual-bell completion chime: C6 (1046.5Hz) -> E6 (1318.5Hz)
+                let e1 = (t / 0.008).clamp(0.0, 1.0) * (-t * 16.0).exp();
+                let t2 = (t - 0.085).max(0.0);
+                let e2 = if t >= 0.085 {
+                    (t2 / 0.008).clamp(0.0, 1.0) * (-t2 * 13.0).exp()
+                } else {
+                    0.0
+                };
+                let n1 = (std::f32::consts::TAU * 1046.50 * t).sin() * 0.8 + (std::f32::consts::TAU * 2093.0 * t).sin() * 0.14;
+                let n2 = (std::f32::consts::TAU * 1318.51 * t2).sin() * 0.8 + (std::f32::consts::TAU * 2637.0 * t2).sin() * 0.14;
+                (n1 * e1 * 0.50 + n2 * e2 * 0.58) * 0.72
+            }
         };
 
         let val = (sample * master * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
@@ -170,6 +185,7 @@ mod tests {
             UiSoundKind::TabSwitch,
             UiSoundKind::PhoneFileReceived,
             UiSoundKind::ClipboardSynced,
+            UiSoundKind::TimerComplete,
         ] {
             let wav = synthesize_wav(kind, 0.5);
             assert!(wav.len() > 44);

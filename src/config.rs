@@ -1303,6 +1303,8 @@ pub struct PhoneDropConfig {
     pub phone_notifications_in_notch: bool,
     #[serde(default = "default_true")]
     pub cloudflare_tunnel_enabled: bool,
+    #[serde(default)]
+    pub strict_lan_encryption: bool,
 }
 
 impl Default for PhoneDropConfig {
@@ -1316,6 +1318,7 @@ impl Default for PhoneDropConfig {
             phone_battery_alerts: true,
             phone_notifications_in_notch: true,
             cloudflare_tunnel_enabled: true,
+            strict_lan_encryption: false,
         }
     }
 }

@@ -292,16 +292,38 @@ pub(super) unsafe fn draw_clipboard_lightbox(
         push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::LightboxClose);
     }
 
-    let mx = left + 34.0;
-    let my = 14.0;
-    let mw = (pw - 68.0).max(280.0);
-    let mh = (ph - 28.0).max(190.0);
-    let zoom = lerp(0.93, 1.0, lb);
-    dc.SetTransform(&(scale_around_point(cx, my + mh * 0.5, zoom) * notch_base_tx(app, cx, sc)));
+    let target_mx = left + 34.0;
+    let target_my = 14.0;
+    let target_mw = (pw - 68.0).max(280.0);
+    let target_mh = (ph - 28.0).max(190.0);
+    let morph = smooth_step(0.0, 1.0, lb);
+    let (mx, my, mw, mh, modal_rad) = if let Some((sl, st, sr, sb)) = app.lightbox_source_rect {
+        let sw = (sr - sl).max(24.0);
+        let sh = (sb - st).max(24.0);
+        (
+            lerp(sl, target_mx, morph),
+            lerp(st, target_my, morph),
+            lerp(sw, target_mw, morph),
+            lerp(sh, target_mh, morph),
+            lerp(12.0, 16.0, morph),
+        )
+    } else {
+        let zoom = lerp(0.92, 1.0, morph);
+        let w_z = target_mw * zoom;
+        let h_z = target_mh * zoom;
+        (
+            target_mx + (target_mw - w_z) * 0.5,
+            target_my + (target_mh - h_z) * 0.5,
+            w_z,
+            h_z,
+            16.0,
+        )
+    };
+    dc.SetTransform(&notch_base_tx(app, cx, sc));
 
     let mr = rect(mx, my, mx + mw, my + mh);
-    fill_rounded(dc, rect(mx - 4.0, my + 4.0, mx + mw + 4.0, my + mh + 10.0), 18.0, rgba(0, 0, 0, 0.38 * vis_a));
-    fill_rounded(dc, mr, 16.0, rgba(22, 22, 26, 0.98 * vis_a));
+    fill_rounded(dc, rect(mx - 4.0, my + 4.0, mx + mw + 4.0, my + mh + 10.0), modal_rad + 2.0, rgba(0, 0, 0, 0.38 * vis_a));
+    fill_rounded(dc, mr, modal_rad, rgba(18, 18, 20, 0.98 * vis_a));
     if active {
         // Clicking modal interior shouldn't dismiss overlay
         let keep_act = match &target {
@@ -312,17 +334,23 @@ pub(super) unsafe fn draw_clipboard_lightbox(
         push_hit(app, cx, sc, mx, my, mw, mh, keep_act);
     }
 
-    let header_r = rect(mx + 14.0, my + 6.0, mx + mw - 42.0, my + 28.0);
+    let ui_a = vis_a * smooth_step(0.30, 0.85, lb);
+    let header_r = rect(mx + 14.0, my + 6.0, (mx + mw - 42.0).max(mx + 40.0), my + 28.0);
     let close_r = rect(mx + mw - 34.0, my + 6.0, mx + mw - 10.0, my + 28.0);
-    let (clh, _) = app.control_anim(action_control_id(&UiAction::LightboxClose));
-    fill_rounded(dc, close_r, 8.0, rgba(255, 255, 255, lerp(0.08, 0.20, clh) * vis_a));
-    draw_text_aligned(dc, &gpu.styles.bold, "×", close_r, rgba(255, 255, 255, 0.95 * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    if ui_a > 0.02 {
+        let (clh, _) = app.control_anim(action_control_id(&UiAction::LightboxClose));
+        fill_rounded(dc, close_r, 8.0, rgba(255, 255, 255, lerp(0.08, 0.20, clh) * ui_a));
+        draw_text_aligned(dc, &gpu.styles.bold, "×", close_r, rgba(255, 255, 255, 0.95 * ui_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    }
     if active {
         push_hit(app, cx, sc, close_r.left, close_r.top, 24.0, 22.0, UiAction::LightboxClose);
     }
 
-    let box_r = rect(mx + 14.0, my + 34.0, mx + mw - 14.0, my + mh - 46.0);
-    fill_rounded(dc, box_r, 10.0, rgba(255, 255, 255, 0.03 * vis_a));
+    let pad_lr = lerp(4.0, 14.0, morph);
+    let pad_t = lerp(4.0, 34.0, morph);
+    let pad_b = lerp(4.0, 46.0, morph);
+    let box_r = rect(mx + pad_lr, my + pad_t, (mx + mw - pad_lr).max(mx + pad_lr + 16.0), (my + mh - pad_b).max(my + pad_t + 16.0));
+    fill_rounded(dc, box_r, lerp(10.0, 12.0, morph), rgba(255, 255, 255, 0.03 * vis_a));
     let btn_y = my + mh - 38.0;
 
     match target {

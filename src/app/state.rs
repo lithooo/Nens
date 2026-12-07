@@ -210,6 +210,24 @@ pub struct StoredNotification {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusTimerMode {
+    #[default]
+    Pomodoro,
+    Timer,
+    Stopwatch,
+}
+
+impl FocusTimerMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pomodoro => "Pomodoro",
+            Self::Timer => "Timer",
+            Self::Stopwatch => "Stopwatch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShelfFileFilter {
     #[default]
     All,
@@ -426,6 +444,14 @@ pub enum UiAction {
     FocusTimerPreset(u32),
     FocusTimerToggle,
     FocusTimerReset,
+    FocusSetMode(FocusTimerMode),
+    QuickTimerPreset(u32),
+    QuickTimerNudge(i32),
+    QuickTimerToggle,
+    QuickTimerReset,
+    StopwatchToggle,
+    StopwatchReset,
+    StopwatchLap,
     FocusToggleDeepMode,
     FocusToggleAutoCycle,
     FocusIslandTogglePause,
@@ -663,6 +689,14 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::FocusTimerPreset(m) => 2820 + *m,
         UiAction::FocusTimerToggle => 2860,
         UiAction::FocusTimerReset => 2861,
+        UiAction::FocusSetMode(m) => 2862 + (*m as u32),
+        UiAction::QuickTimerPreset(m) => 2865 + (*m % 10),
+        UiAction::QuickTimerNudge(d) => if *d < 0 { 2875 } else { 2876 },
+        UiAction::QuickTimerToggle => 2877,
+        UiAction::QuickTimerReset => 2878,
+        UiAction::StopwatchToggle => 2879,
+        UiAction::StopwatchReset => 2880,
+        UiAction::StopwatchLap => 2881,
         UiAction::FocusToggleDeepMode => 2285,
         UiAction::FocusToggleAutoCycle => 2286,
         UiAction::FocusIslandTogglePause => 2290,
@@ -914,6 +948,16 @@ pub struct AppState {
     pub focus_timer_running: bool,
     pub deep_focus_active: bool,
     pub focus_is_break: bool,
+    pub focus_timer_mode: FocusTimerMode,
+    pub seg_focus_mode_t: Spring,
+    pub quick_timer_total_secs: u32,
+    pub quick_timer_rem_secs: f32,
+    pub quick_timer_running: bool,
+    pub quick_timer_side_paused: bool,
+    pub stopwatch_elapsed_secs: f32,
+    pub stopwatch_running: bool,
+    pub stopwatch_side_paused: bool,
+    pub stopwatch_laps: Vec<f32>,
     pub translation_pill: TranslationPillState,
     pub tele_cpu_anim: f32,
     pub tele_ram_anim: f32,
@@ -952,6 +996,11 @@ pub struct AppState {
     pub press_recoil_t: Spring,
     pub last_press_pos: (f32, f32),
     pub seg_shelf_t: Spring,
+    pub seg_shelf_filter_t: Spring,
+    pub seg_mirror_t: Spring,
+    pub seg_rec_target_t: Spring,
+    pub seg_rec_format_t: Spring,
+    pub seg_ai_mode_t: Spring,
     pub toast_pill_t: Spring,
     pub side_rec: SideIslandState,
     pub side_focus: SideIslandState,
@@ -1096,6 +1145,8 @@ pub struct AppState {
     pub selected_shelf_idx: Option<usize>,
     pub lightbox_target: Option<LightboxTarget>,
     pub last_lightbox_target: Option<LightboxTarget>,
+    pub lightbox_source_rect: Option<(f32, f32, f32, f32)>,
+    pub last_phone_thumb_rect: Option<(f32, f32, f32, f32)>,
     pub lightbox_t: Spring,
     pub media_preview: MediaPreviewPlayer,
     pub pdf_preview: PdfPreviewState,
@@ -1179,6 +1230,8 @@ pub struct AppState {
     pub page_worm_vel: f32,
     pub page_worm_stretch: f32,
     pub mirror_use_phone_cam: bool,
+    pub last_compact_art_rect: Option<(f32, f32, f32, f32, f32)>,
+    pub last_expanded_art_rect: Option<(f32, f32, f32, f32, f32)>,
     pub phone_webcam_jpeg: Option<Vec<u8>>,
     pub phone_webcam_seq: u64,
     pub phone_webcam_last_rx_ms: u64,
@@ -1263,6 +1316,15 @@ impl AppState {
                 0.0
             };
         let is_paired = config.phone_drop.paired_device.is_some();
+        let init_rec_target = match config.recorder.target {
+            RecTarget::FullScreen => 0.0,
+            RecTarget::Region => 1.0,
+            RecTarget::ActiveWindow => 2.0,
+        };
+        let init_rec_format = match config.recorder.format {
+            RecFormat::Mp4 => 0.0,
+            RecFormat::Gif => 1.0,
+        };
         let mut app = Self {
             config,
             api_key: api_key.clone(),
@@ -1348,6 +1410,16 @@ impl AppState {
             focus_timer_running: false,
             deep_focus_active: false,
             focus_is_break: false,
+            focus_timer_mode: FocusTimerMode::Pomodoro,
+            seg_focus_mode_t: Spring::from_freq_damping(0.0, 21.0, 0.76),
+            quick_timer_total_secs: 5 * 60,
+            quick_timer_rem_secs: (5 * 60) as f32,
+            quick_timer_running: false,
+            quick_timer_side_paused: false,
+            stopwatch_elapsed_secs: 0.0,
+            stopwatch_running: false,
+            stopwatch_side_paused: false,
+            stopwatch_laps: Vec::with_capacity(8),
             translation_pill: TranslationPillState::default(),
             tele_cpu_anim: 0.0,
             tele_ram_anim: 0.0,
@@ -1386,6 +1458,11 @@ impl AppState {
             press_recoil_t: Spring::from_freq_damping(0.0, 24.0, 0.65),
             last_press_pos: (CANVAS_LOGICAL_W * 0.5, 18.0),
             seg_shelf_t: Spring::from_freq_damping(0.0, 19.0, 0.74),
+            seg_shelf_filter_t: Spring::from_freq_damping(0.0, 21.0, 0.76),
+            seg_mirror_t: Spring::from_freq_damping(0.0, 21.0, 0.76),
+            seg_rec_target_t: Spring::from_freq_damping(init_rec_target, 21.0, 0.76),
+            seg_rec_format_t: Spring::from_freq_damping(init_rec_format, 21.0, 0.76),
+            seg_ai_mode_t: Spring::from_freq_damping(0.0, 21.0, 0.76),
             toast_pill_t: Spring::from_freq_damping(0.0, 22.0, 0.78),
             side_rec: SideIslandState::new(8.0),
             side_focus: SideIslandState::new(8.0),
@@ -1535,6 +1612,8 @@ impl AppState {
             selected_shelf_idx: None,
             lightbox_target: None,
             last_lightbox_target: None,
+            lightbox_source_rect: None,
+            last_phone_thumb_rect: None,
             lightbox_t: Spring::new(0.0, 340.0, 26.0),
             media_preview: MediaPreviewPlayer::new(),
             pdf_preview: PdfPreviewState::new(),
@@ -1615,6 +1694,8 @@ impl AppState {
             page_worm_vel: 0.0,
             page_worm_stretch: 0.0,
             mirror_use_phone_cam: false,
+            last_compact_art_rect: None,
+            last_expanded_art_rect: None,
             phone_webcam_jpeg: None,
             phone_webcam_seq: 0,
             phone_webcam_last_rx_ms: 0,
@@ -2393,6 +2474,14 @@ impl AppState {
         tune(&mut self.mascot_eyes.gaze_x, 185.0, 21.0);
         tune(&mut self.mascot_eyes.gaze_y, 185.0, 21.0);
         tune(&mut self.mascot_eyes.wake_perk_t, 240.0, 18.0);
+        tune(&mut self.seg_shelf_t, 360.0, 28.0);
+        tune(&mut self.seg_shelf_filter_t, 440.0, 31.8);
+        tune(&mut self.seg_mirror_t, 440.0, 31.8);
+        tune(&mut self.seg_rec_target_t, 440.0, 31.8);
+        tune(&mut self.seg_rec_format_t, 440.0, 31.8);
+        tune(&mut self.seg_ai_mode_t, 440.0, 31.8);
+        tune(&mut self.seg_focus_mode_t, 440.0, 31.8);
+        tune(&mut self.lightbox_t, 340.0, 26.0);
         tune(&mut self.mascot_eyes.happy_squint_t, 170.0, 20.0);
     }
 

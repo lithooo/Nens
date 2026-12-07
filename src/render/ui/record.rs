@@ -271,44 +271,42 @@ pub(super) unsafe fn draw_page_record(
         dc.DrawLine(Vector2::new(right_x - 10.0, body_y + 6.0), Vector2::new(right_x - 10.0, body_y + body_h - 6.0), &div, 0.9, None);
     }
 
-    // 2. Right Control Center Strip: Clean Target Segmented Bar + Format Pill
+    // 2. Right Control Center Strip: Spring-Animated Target Segmented Bar + Format Pill
     let row1_y = body_y + 8.0;
     let fmt_w = 88.0;
     let tgt_w = (right_w - fmt_w - 10.0).max(150.0);
-    draw_inline_chip_row(
+    draw_ios_segmented_control_n(
         gpu,
         dc,
         app,
         cx,
         sc,
-        right_x,
-        row1_y,
-        tgt_w,
-        28.0,
+        rect(right_x, row1_y, right_x + tgt_w, row1_y + 28.0),
+        app.seg_rec_target_t.value,
         &[
-            (RecTarget::FullScreen, "Screen", UiAction::RecorderSetTarget(RecTarget::FullScreen)),
-            (RecTarget::Region, "Region", UiAction::RecorderSetTarget(RecTarget::Region)),
-            (RecTarget::ActiveWindow, "Window", UiAction::RecorderSetTarget(RecTarget::ActiveWindow)),
+            ("Screen", UiAction::RecorderSetTarget(RecTarget::FullScreen)),
+            ("Region", UiAction::RecorderSetTarget(RecTarget::Region)),
+            ("Window", UiAction::RecorderSetTarget(RecTarget::ActiveWindow)),
         ],
-        rec.target,
+        None,
+        None,
         fade,
         interactive,
     );
-    draw_inline_chip_row(
+    draw_ios_segmented_control_n(
         gpu,
         dc,
         app,
         cx,
         sc,
-        right_x + tgt_w + 10.0,
-        row1_y,
-        fmt_w,
-        28.0,
+        rect(right_x + tgt_w + 10.0, row1_y, right_x + tgt_w + 10.0 + fmt_w, row1_y + 28.0),
+        app.seg_rec_format_t.value,
         &[
-            (RecFormat::Mp4, "MP4", UiAction::RecorderSetFormat(RecFormat::Mp4)),
-            (RecFormat::Gif, "GIF", UiAction::RecorderSetFormat(RecFormat::Gif)),
+            ("MP4", UiAction::RecorderSetFormat(RecFormat::Mp4)),
+            ("GIF", UiAction::RecorderSetFormat(RecFormat::Gif)),
         ],
-        rec.format,
+        None,
+        None,
         fade,
         interactive,
     );

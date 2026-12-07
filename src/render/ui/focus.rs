@@ -24,9 +24,9 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::app::{
-    action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
-    LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
-    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusTimerMode, FocusedField,
+    HitTarget, HudKind, LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner,
+    PillContentKey, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
     AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
@@ -126,44 +126,34 @@ pub(super) unsafe fn draw_page_focus(
     draw_text_aligned(
         dc,
         &gpu.styles.bold,
-        "Focus & Pomodoro",
-        rect(x, y_in + 2.0, x + 150.0, y_in + 2.0 + bar_h),
+        "Focus",
+        rect(x, y_in + 2.0, x + 56.0, y_in + 2.0 + bar_h),
         rgba(255, 255, 255, 0.94 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
 
-    // Daily Focus Stats Pill (persisted today mins + completed count + streak days)
-    let today_str = AppState::today_date_string();
-    let (today_mins, today_cnt) = if app.config.focus_stats_date == today_str {
-        (app.config.focus_today_secs / 60, app.config.focus_today_sessions)
-    } else {
-        (0, 0)
-    };
-    let stats_txt = if app.config.focus_streak_days > 0 {
-        format!("{}m · {} done · {}d streak", today_mins, today_cnt, app.config.focus_streak_days)
-    } else {
-        format!("Today {}m · {} done", today_mins, today_cnt)
-    };
-
     let focus_playing = app.focus_sounds.is_playing();
     let deep_on = app.deep_focus_active;
-    let deep_w = if deep_on { 94.0 } else { 88.0 };
-    let fbadge_w = if focus_playing { 82.0 } else { 68.0 };
+    let deep_w = if deep_on { 86.0 } else { 82.0 };
+    let fbadge_w = if focus_playing { 76.0 } else { 64.0 };
     let deep_r = rect(x + w - deep_w, y_in + 3.0, x + w, y_in + bar_h + 1.0);
     let fbadge_r = rect(deep_r.left - 6.0 - fbadge_w, y_in + 3.0, deep_r.left - 6.0, y_in + bar_h + 1.0);
-    let stats_r = rect(x + 144.0, y_in + 3.0, (fbadge_r.left - 6.0).max(x + 150.0), y_in + bar_h + 1.0);
-
-    if stats_r.right - stats_r.left > 72.0 {
-        fill_rounded(dc, stats_r, 12.0, rgba(18, 18, 20, 0.92 * fade));
-        draw_text_aligned(
+    let seg_r = rect(x + 56.0, y_in + 3.0, (fbadge_r.left - 8.0).min(x + 286.0), y_in + bar_h + 1.0);
+    if seg_r.right - seg_r.left >= 120.0 {
+        draw_ios_segmented_control_3(
+            gpu,
             dc,
-            &gpu.styles.small,
-            &stats_txt,
-            stats_r,
-            rgba(255, 255, 255, 0.66 * fade),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
+            app,
+            cx,
+            sc,
+            seg_r,
+            app.seg_focus_mode_t.value,
+            (FocusTimerMode::Pomodoro.label(), UiAction::FocusSetMode(FocusTimerMode::Pomodoro)),
+            (FocusTimerMode::Timer.label(), UiAction::FocusSetMode(FocusTimerMode::Timer)),
+            (FocusTimerMode::Stopwatch.label(), UiAction::FocusSetMode(FocusTimerMode::Stopwatch)),
+            fade,
+            interactive,
         );
     }
 
@@ -463,122 +453,275 @@ pub(super) unsafe fn draw_page_focus(
         mx += mw + 5.0;
     }
 
-    // Smart Pomodoro Strip with Circular Progress Ring, Focus/Break Phase, Presets, Auto Cycle & Controls
+    // Smart Pomodoro / Quick Timer / Stopwatch Strip
     let pom_y = body_y + 104.0;
     let pom_h = 34.0;
     let pom_r = rect(x, pom_y, x + w, pom_y + pom_h);
     fill_rounded(dc, pom_r, 15.0, rgba(18, 18, 20, fade));
+    draw_card_cursor_spotlight(dc, pom_r, 15.0, app, cx, sc, fade);
 
-    let denom_secs = if app.focus_is_break {
-        (app.config.focus_break_mins.clamp(1, 60) * 60) as f32
-    } else {
-        app.focus_timer_total_secs.max(60) as f32
-    };
-    let ring_frac = (app.focus_timer_rem_secs / denom_secs).clamp(0.0, 1.0);
-    let ring_cx = x + 19.0;
-    let ring_cy = pom_y + pom_h * 0.5;
-    let ring_col = if app.focus_is_break {
-        rgba(56, 189, 248, 0.96 * fade)
-    } else if app.focus_timer_running {
-        rgba(52, 211, 153, 0.96 * fade)
-    } else {
-        rgba_f(acc_r, acc_g, acc_b, 0.90 * fade)
-    };
-    draw_circular_progress_ring(dc, ring_cx, ring_cy, 10.5, ring_frac, 2.3, ring_col, rgba(255, 255, 255, 0.14 * fade));
-
-    let rem_s = app.focus_timer_rem_secs.ceil().max(0.0) as u32;
-    let timer_str = format!("{:02}:{:02}", rem_s / 60, rem_s % 60);
-    draw_per_digit_odometer(
-        gpu,
-        dc,
-        app,
-        109,
-        &gpu.styles.bold,
-        &timer_str,
-        rect(x + 35.0, pom_y + 2.0, x + 90.0, pom_y + 20.0),
-        if app.focus_timer_running { ring_col } else { rgba(255, 255, 255, 0.94 * fade) },
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-    );
-    draw_text_aligned(
-        dc,
-        &gpu.styles.small,
-        if app.focus_is_break { "BREAK" } else { "FOCUS" },
-        rect(x + 35.0, pom_y + 18.0, x + 90.0, pom_y + 32.0),
-        rgba(255, 255, 255, 0.52 * fade),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    );
-
-    let mut px_c = x + 92.0;
-    for mins in [15u32, 25, 45] {
-        let act = UiAction::FocusTimerPreset(mins);
-        let (mh, _) = app.control_anim(action_control_id(&act));
-        let active_p = !app.focus_is_break && app.focus_timer_total_secs == mins * 60;
-        let pr = rect(px_c, pom_y + 6.0, px_c + 34.0, pom_y + 28.0);
-        fill_rounded(
-            dc,
-            pr,
-            10.0,
-            if active_p {
-                rgba_f(acc_r, acc_g, acc_b, 0.28 * fade)
+    match app.focus_timer_mode {
+        FocusTimerMode::Pomodoro => {
+            let denom_secs = if app.focus_is_break {
+                (app.config.focus_break_mins.clamp(1, 60) * 60) as f32
             } else {
-                rgba(255, 255, 255, lerp(0.05, 0.13, mh) * fade)
-            },
-        );
-        draw_text_aligned(dc, &gpu.styles.caption, &format!("{mins}m"), pr, rgba(255, 255, 255, if active_p { 0.98 } else { 0.72 } * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        if interactive {
-            push_hit(app, cx, sc, pr.left, pr.top, 34.0, 22.0, act);
+                app.focus_timer_total_secs.max(60) as f32
+            };
+            let ring_frac = (app.focus_timer_rem_secs / denom_secs).clamp(0.0, 1.0);
+            let ring_cx = x + 19.0;
+            let ring_cy = pom_y + pom_h * 0.5;
+            let ring_col = if app.focus_is_break {
+                rgba(56, 189, 248, 0.96 * fade)
+            } else if app.focus_timer_running {
+                rgba(52, 211, 153, 0.96 * fade)
+            } else {
+                rgba_f(acc_r, acc_g, acc_b, 0.90 * fade)
+            };
+            draw_circular_progress_ring(dc, ring_cx, ring_cy, 10.5, ring_frac, 2.3, ring_col, rgba(255, 255, 255, 0.14 * fade));
+
+            let rem_s = app.focus_timer_rem_secs.ceil().max(0.0) as u32;
+            let timer_str = format!("{:02}:{:02}", rem_s / 60, rem_s % 60);
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                109,
+                &gpu.styles.bold,
+                &timer_str,
+                rect(x + 35.0, pom_y + 2.0, x + 90.0, pom_y + 20.0),
+                if app.focus_timer_running { ring_col } else { rgba(255, 255, 255, 0.94 * fade) },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+            let today_str = AppState::today_date_string();
+            let today_mins = if app.config.focus_stats_date == today_str { app.config.focus_today_secs / 60 } else { 0 };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                &if app.focus_is_break { "BREAK".into() } else { format!("FOCUS · {}m", today_mins) },
+                rect(x + 35.0, pom_y + 18.0, x + 96.0, pom_y + 32.0),
+                rgba(255, 255, 255, 0.52 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+
+            let mut px_c = x + 96.0;
+            for mins in [15u32, 25, 45] {
+                let act = UiAction::FocusTimerPreset(mins);
+                let (mh, _) = app.control_anim(action_control_id(&act));
+                let active_p = !app.focus_is_break && app.focus_timer_total_secs == mins * 60;
+                let pr = rect(px_c, pom_y + 6.0, px_c + 34.0, pom_y + 28.0);
+                fill_rounded(
+                    dc,
+                    pr,
+                    10.0,
+                    if active_p {
+                        rgba_f(acc_r, acc_g, acc_b, 0.28 * fade)
+                    } else {
+                        rgba(255, 255, 255, lerp(0.05, 0.13, mh) * fade)
+                    },
+                );
+                draw_text_aligned(dc, &gpu.styles.caption, &format!("{mins}m"), pr, rgba(255, 255, 255, if active_p { 0.98 } else { 0.72 } * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                if interactive {
+                    push_hit(app, cx, sc, pr.left, pr.top, 34.0, 22.0, act);
+                }
+                px_c += 37.0;
+            }
+
+            let auto_r = rect(px_c + 2.0, pom_y + 6.0, px_c + 42.0, pom_y + 28.0);
+            let (ah, _) = app.control_anim(action_control_id(&UiAction::FocusToggleAutoCycle));
+            fill_rounded(
+                dc,
+                auto_r,
+                10.0,
+                if app.config.focus_auto_cycle {
+                    rgba(56, 189, 248, lerp(0.20, 0.34, ah) * fade)
+                } else {
+                    rgba(255, 255, 255, lerp(0.05, 0.12, ah) * fade)
+                },
+            );
+            draw_text_aligned(dc, &gpu.styles.small, "Auto", auto_r, rgba(255, 255, 255, if app.config.focus_auto_cycle { 0.96 } else { 0.56 } * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if interactive {
+                push_hit(app, cx, sc, auto_r.left, auto_r.top, 40.0, 22.0, UiAction::FocusToggleAutoCycle);
+            }
+
+            let tog_r = rect(x + w - 114.0, pom_y + 6.0, x + w - 58.0, pom_y + 28.0);
+            let (th, _) = app.control_anim(action_control_id(&UiAction::FocusTimerToggle));
+            fill_rounded(
+                dc,
+                tog_r,
+                10.0,
+                if app.focus_timer_running {
+                    rgba(251, 191, 36, lerp(0.22, 0.36, th) * fade)
+                } else {
+                    rgba(52, 211, 153, lerp(0.22, 0.36, th) * fade)
+                },
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                if app.focus_timer_running { "Pause" } else { "Start" },
+                tog_r,
+                rgba(255, 255, 255, 0.96 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if interactive {
+                push_hit(app, cx, sc, tog_r.left, tog_r.top, 56.0, 22.0, UiAction::FocusTimerToggle);
+            }
+            let rst_r = rect(x + w - 54.0, pom_y + 6.0, x + w - 6.0, pom_y + 28.0);
+            let (rh, _) = app.control_anim(action_control_id(&UiAction::FocusTimerReset));
+            fill_rounded(dc, rst_r, 10.0, rgba(255, 255, 255, lerp(0.06, 0.14, rh) * fade));
+            draw_text_aligned(dc, &gpu.styles.caption, "Reset", rst_r, rgba(255, 255, 255, 0.80 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if interactive {
+                push_hit(app, cx, sc, rst_r.left, rst_r.top, 48.0, 22.0, UiAction::FocusTimerReset);
+            }
         }
-        px_c += 38.0;
-    }
+        FocusTimerMode::Timer => {
+            let denom = app.quick_timer_total_secs.max(60) as f32;
+            let ring_frac = (app.quick_timer_rem_secs / denom).clamp(0.0, 1.0);
+            let ring_col = if app.quick_timer_running {
+                rgba(56, 189, 248, 0.96 * fade)
+            } else {
+                rgba_f(acc_r, acc_g, acc_b, 0.90 * fade)
+            };
+            draw_circular_progress_ring(dc, x + 19.0, pom_y + pom_h * 0.5, 10.5, ring_frac, 2.3, ring_col, rgba(255, 255, 255, 0.14 * fade));
 
-    let auto_r = rect(px_c + 2.0, pom_y + 6.0, px_c + 42.0, pom_y + 28.0);
-    let (ah, _) = app.control_anim(action_control_id(&UiAction::FocusToggleAutoCycle));
-    fill_rounded(
-        dc,
-        auto_r,
-        10.0,
-        if app.config.focus_auto_cycle {
-            rgba(56, 189, 248, lerp(0.20, 0.34, ah) * fade)
-        } else {
-            rgba(255, 255, 255, lerp(0.05, 0.12, ah) * fade)
-        },
-    );
-    draw_text_aligned(dc, &gpu.styles.small, "Auto", auto_r, rgba(255, 255, 255, if app.config.focus_auto_cycle { 0.96 } else { 0.56 } * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    if interactive {
-        push_hit(app, cx, sc, auto_r.left, auto_r.top, 40.0, 22.0, UiAction::FocusToggleAutoCycle);
-    }
+            let rem_s = app.quick_timer_rem_secs.ceil().max(0.0) as u32;
+            let timer_str = format!("{:02}:{:02}", rem_s / 60, rem_s % 60);
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                110,
+                &gpu.styles.bold,
+                &timer_str,
+                rect(x + 35.0, pom_y + 2.0, x + 90.0, pom_y + 20.0),
+                if app.quick_timer_running { ring_col } else { rgba(255, 255, 255, 0.94 * fade) },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+            draw_text_aligned(dc, &gpu.styles.small, "TIMER", rect(x + 35.0, pom_y + 18.0, x + 88.0, pom_y + 32.0), rgba(255, 255, 255, 0.52 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
 
-    let tog_r = rect(x + w - 114.0, pom_y + 6.0, x + w - 58.0, pom_y + 28.0);
-    let (th, _) = app.control_anim(action_control_id(&UiAction::FocusTimerToggle));
-    fill_rounded(
-        dc,
-        tog_r,
-        10.0,
-        if app.focus_timer_running {
-            rgba(251, 191, 36, lerp(0.22, 0.36, th) * fade)
-        } else {
-            rgba(52, 211, 153, lerp(0.22, 0.36, th) * fade)
-        },
-    );
-    draw_text_aligned(
-        dc,
-        &gpu.styles.caption,
-        if app.focus_timer_running { "Pause" } else { "Start" },
-        tog_r,
-        rgba(255, 255, 255, 0.96 * fade),
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        true,
-    );
-    if interactive {
-        push_hit(app, cx, sc, tog_r.left, tog_r.top, 56.0, 22.0, UiAction::FocusTimerToggle);
-    }
-    let rst_r = rect(x + w - 54.0, pom_y + 6.0, x + w - 6.0, pom_y + 28.0);
-    let (rh, _) = app.control_anim(action_control_id(&UiAction::FocusTimerReset));
-    fill_rounded(dc, rst_r, 10.0, rgba(255, 255, 255, lerp(0.06, 0.14, rh) * fade));
-    draw_text_aligned(dc, &gpu.styles.caption, "Reset", rst_r, rgba(255, 255, 255, 0.80 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    if interactive {
-        push_hit(app, cx, sc, rst_r.left, rst_r.top, 48.0, 22.0, UiAction::FocusTimerReset);
+            let mut px_c = x + 88.0;
+            for mins in [1u32, 5, 10, 15, 30] {
+                if px_c + 30.0 > x + w - 166.0 {
+                    break;
+                }
+                let act = UiAction::QuickTimerPreset(mins);
+                let (mh, _) = app.control_anim(action_control_id(&act));
+                let active_p = app.quick_timer_total_secs == mins * 60;
+                let pr = rect(px_c, pom_y + 6.0, px_c + 29.0, pom_y + 28.0);
+                fill_rounded(
+                    dc,
+                    pr,
+                    9.0,
+                    if active_p { rgba(56, 189, 248, 0.28 * fade) } else { rgba(255, 255, 255, lerp(0.05, 0.13, mh) * fade) },
+                );
+                draw_text_aligned(dc, &gpu.styles.small, &format!("{mins}m"), pr, rgba(255, 255, 255, if active_p { 0.98 } else { 0.72 } * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                if interactive {
+                    push_hit(app, cx, sc, pr.left, pr.top, 29.0, 22.0, act);
+                }
+                px_c += 32.0;
+            }
+            let m1_r = rect(x + w - 166.0, pom_y + 6.0, x + w - 142.0, pom_y + 28.0);
+            let p1_r = rect(x + w - 140.0, pom_y + 6.0, x + w - 116.0, pom_y + 28.0);
+            fill_rounded(dc, m1_r, 8.0, rgba(255, 255, 255, 0.08 * fade));
+            fill_rounded(dc, p1_r, 8.0, rgba(255, 255, 255, 0.08 * fade));
+            draw_text_aligned(dc, &gpu.styles.small, "-1", m1_r, rgba(226, 232, 240, 0.90 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            draw_text_aligned(dc, &gpu.styles.small, "+1", p1_r, rgba(226, 232, 240, 0.90 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if interactive {
+                push_hit(app, cx, sc, m1_r.left, m1_r.top, 24.0, 22.0, UiAction::QuickTimerNudge(-60));
+                push_hit(app, cx, sc, p1_r.left, p1_r.top, 24.0, 22.0, UiAction::QuickTimerNudge(60));
+            }
+
+            let tog_r = rect(x + w - 112.0, pom_y + 6.0, x + w - 58.0, pom_y + 28.0);
+            fill_rounded(
+                dc,
+                tog_r,
+                10.0,
+                if app.quick_timer_running { rgba(251, 191, 36, 0.30 * fade) } else { rgba(52, 211, 153, 0.30 * fade) },
+            );
+            draw_text_aligned(dc, &gpu.styles.caption, if app.quick_timer_running { "Pause" } else { "Start" }, tog_r, rgba(255, 255, 255, 0.96 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if interactive {
+                push_hit(app, cx, sc, tog_r.left, tog_r.top, 54.0, 22.0, UiAction::QuickTimerToggle);
+            }
+            let rst_r = rect(x + w - 54.0, pom_y + 6.0, x + w - 6.0, pom_y + 28.0);
+            fill_rounded(dc, rst_r, 10.0, rgba(255, 255, 255, 0.09 * fade));
+            draw_text_aligned(dc, &gpu.styles.caption, "Reset", rst_r, rgba(255, 255, 255, 0.82 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if interactive {
+                push_hit(app, cx, sc, rst_r.left, rst_r.top, 48.0, 22.0, UiAction::QuickTimerReset);
+            }
+        }
+        FocusTimerMode::Stopwatch => {
+            let sw_col = if app.stopwatch_running { rgba(52, 211, 153, 0.96 * fade) } else { rgba(148, 163, 184, 0.86 * fade) };
+            stroke_rounded(dc, rect(x + 12.0, pom_y + 10.0, x + 26.0, pom_y + 24.0), 7.0, sw_col, 1.8);
+            if app.stopwatch_running {
+                fill_rounded(dc, rect(x + 16.5, pom_y + 14.5, x + 21.5, pom_y + 19.5), 2.5, sw_col);
+            }
+            let tenths = (app.stopwatch_elapsed_secs * 10.0).floor().max(0.0) as u32;
+            let s = tenths / 10;
+            let sw_str = format!("{:02}:{:02}.{}", s / 60, s % 60, tenths % 10);
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                111,
+                &gpu.styles.bold,
+                &sw_str,
+                rect(x + 34.0, pom_y + 2.0, x + 104.0, pom_y + 20.0),
+                if app.stopwatch_running { sw_col } else { rgba(255, 255, 255, 0.94 * fade) },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+            draw_text_aligned(dc, &gpu.styles.small, "STOPWATCH", rect(x + 34.0, pom_y + 18.0, x + 106.0, pom_y + 32.0), rgba(255, 255, 255, 0.52 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+
+            let lap_summary = if app.stopwatch_laps.is_empty() {
+                "Tap Lap to split".to_string()
+            } else {
+                app.stopwatch_laps
+                    .iter()
+                    .take(2)
+                    .enumerate()
+                    .map(|(li, v)| {
+                        let lt = (*v * 10.0).floor().max(0.0) as u32;
+                        let ls = lt / 10;
+                        format!("L{} {:02}:{:02}.{}", app.stopwatch_laps.len() - li, ls / 60, ls % 60, lt % 10)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                &lap_summary,
+                rect(x + 110.0, pom_y + 5.0, (x + w - 166.0).max(x + 116.0), pom_y + 29.0),
+                rgba(186, 200, 224, 0.84 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+
+            let lap_r = rect(x + w - 162.0, pom_y + 6.0, x + w - 116.0, pom_y + 28.0);
+            fill_rounded(dc, lap_r, 10.0, rgba(56, 189, 248, 0.22 * fade));
+            draw_text_aligned(dc, &gpu.styles.caption, "Lap", lap_r, rgba(186, 230, 253, 0.96 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if interactive {
+                push_hit(app, cx, sc, lap_r.left, lap_r.top, 46.0, 22.0, UiAction::StopwatchLap);
+            }
+            let tog_r = rect(x + w - 112.0, pom_y + 6.0, x + w - 58.0, pom_y + 28.0);
+            fill_rounded(
+                dc,
+                tog_r,
+                10.0,
+                if app.stopwatch_running { rgba(251, 191, 36, 0.30 * fade) } else { rgba(52, 211, 153, 0.30 * fade) },
+            );
+            draw_text_aligned(dc, &gpu.styles.caption, if app.stopwatch_running { "Pause" } else { "Start" }, tog_r, rgba(255, 255, 255, 0.96 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if interactive {
+                push_hit(app, cx, sc, tog_r.left, tog_r.top, 54.0, 22.0, UiAction::StopwatchToggle);
+            }
+            let rst_r = rect(x + w - 54.0, pom_y + 6.0, x + w - 6.0, pom_y + 28.0);
+            fill_rounded(dc, rst_r, 10.0, rgba(255, 255, 255, 0.09 * fade));
+            draw_text_aligned(dc, &gpu.styles.caption, "Reset", rst_r, rgba(255, 255, 255, 0.82 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if interactive {
+                push_hit(app, cx, sc, rst_r.left, rst_r.top, 48.0, 22.0, UiAction::StopwatchReset);
+            }
+        }
     }
 
     // Tactile Rubber-Banding Master Focus Volume Bar

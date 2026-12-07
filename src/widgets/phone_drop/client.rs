@@ -425,9 +425,12 @@ pub fn send_http_binary_to_phone_hybrid(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     let mut body = raw[split + 4..].to_vec();
-    if let Some(resp_nonce) = parse_enc_headers_from_block(&hdr_txt) {
+    if let Some(parsed) = parse_enc_headers_v2_from_block(&hdr_txt) {
         let key = derive_aes256_key_from_token(token);
-        body = aes256_gcm_decrypt(&key, &resp_nonce, &body)
+        let path_only = path_and_query.split_once('?').map(|(p, _)| p).unwrap_or(path_and_query);
+        let aad = (parsed.version == EncProtocolVersion::V2)
+            .then(|| build_aes_gcm_v2_aad("GET", path_only, parsed.ts_secs.unwrap_or(0)));
+        body = aes256_gcm_decrypt_with_aad(&key, &parsed.nonce, &body, aad.as_deref())
             .map_err(|e| format!("Decrypt binary response failed ({route_label}): {e}"))?;
         set_peer_aes_gcm_supported(true);
     }
@@ -685,8 +688,11 @@ pub fn send_http_to_phone_hybrid(
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    let resp_body = if let Some(resp_nonce) = parse_enc_headers_from_block(&hdr_txt) {
-        let plain = aes256_gcm_decrypt(&key, &resp_nonce, body_slice)
+    let resp_body = if let Some(parsed) = parse_enc_headers_v2_from_block(&hdr_txt) {
+        let path_only = path_and_query.split_once('?').map(|(p, _)| p).unwrap_or(path_and_query);
+        let aad = (parsed.version == EncProtocolVersion::V2)
+            .then(|| build_aes_gcm_v2_aad(method, path_only, parsed.ts_secs.unwrap_or(0)));
+        let plain = aes256_gcm_decrypt_with_aad(&key, &parsed.nonce, body_slice, aad.as_deref())
             .map_err(|e| format!("Decrypt response failed ({route_label}): {e}"))?;
         set_peer_aes_gcm_supported(true);
         String::from_utf8_lossy(&plain).into_owned()

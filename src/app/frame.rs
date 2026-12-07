@@ -973,6 +973,33 @@ impl AppState {
         (w, h)
     }
 
+    /// Returns subtly morphed expanded `(width, height)` in base DIPs per active tab
+    /// while honoring explicit user overrides and staying clear inside canvas bounds.
+    pub fn expanded_dims_for_page(&self, page: CarouselPage) -> (f32, f32) {
+        let (base_w, base_h) = self.unified_expanded_dims();
+        if self.notch_resize_preview_preset.is_some()
+            || self.config.expanded_width_override >= 420.0
+            || self.config.expanded_height_override >= 180.0
+        {
+            return (base_w, base_h);
+        }
+        let (dw, dh) = match page {
+            CarouselPage::Music => (
+                0.0,
+                if self.config.lyrics_mode { 0.0 } else { -12.0 },
+            ),
+            CarouselPage::Focus => (0.0, -8.0),
+            CarouselPage::Prayer | CarouselPage::Record => (0.0, 0.0),
+            CarouselPage::Shelf => (18.0, 18.0),
+            CarouselPage::Ai => (20.0, 24.0),
+            CarouselPage::Mirror => (10.0, 20.0),
+        };
+        (
+            (base_w + dw).clamp(440.0, 760.0),
+            (base_h + dh).clamp(240.0, 434.0),
+        )
+    }
+
     pub fn recompute_targets(&mut self) {
         self.update_side_island_targets();
         let s = self.effective_scale();
@@ -1000,7 +1027,7 @@ impl AppState {
                     (1.0, peek_w * s * ws, peek_h * s, 10.0 * s, 16.0 * s * cr, 0.0)
                 }
                 NotchLifecycle::Expanded => {
-                    let (ew, eh) = self.unified_expanded_dims();
+                    let (ew, eh) = self.expanded_dims_for_page(self.active_page);
                     (1.0, ew * s * ws, eh * s, 14.0 * s, 26.0 * s * cr, 1.0)
                 }
                 NotchLifecycle::Collapsed => {
@@ -1147,7 +1174,13 @@ impl AppState {
         } else {
             0.92
         });
-        self.cursor_glow_t.set_target(0.0);
+        self.cursor_glow_t.set_target(
+            if self.mouse_inside_notch && self.lifecycle == NotchLifecycle::Expanded {
+                1.0
+            } else {
+                0.0
+            },
+        );
 
         self.visibility_t.set_target(vis);
         self.pill_w.set_target(tw);
@@ -1247,10 +1280,25 @@ impl AppState {
             || !self.hover_t.is_settled()
             || !self.volume_bar_t.is_settled()
             || !self.brightness_bar_t.is_settled()
+            || !self.seg_shelf_t.is_settled()
+            || !self.seg_shelf_filter_t.is_settled()
+            || !self.seg_mirror_t.is_settled()
+            || !self.seg_rec_target_t.is_settled()
+            || !self.seg_rec_format_t.is_settled()
+            || !self.seg_ai_mode_t.is_settled()
+            || !self.lightbox_t.is_settled()
+            || !self.cursor_glow_t.is_settled()
+            || !self.expanded_sub_trans_t.is_settled()
+            || !self.content_sharpness_t.is_settled()
+            || self.page_worm_vel.abs() > 0.004
+            || self.page_worm_stretch > 0.004
             || !self.mute_shake_t.is_settled()
             || !self.drag_overlay_t.is_settled()
             || !self.shelf_drop_bounce_t.is_settled()
+            || !self.seg_focus_mode_t.is_settled()
             || self.focus_timer_running
+            || self.quick_timer_running
+            || self.stopwatch_running
             || !self.lyrics_scroll.is_settled()
             || !self.lyric_line_t.is_settled()
             || !self.float_lyric_t.is_settled()
@@ -1269,6 +1317,11 @@ impl AppState {
             || !self.mag_pull_y.is_settled()
             || !self.press_recoil_t.is_settled()
             || !self.seg_shelf_t.is_settled()
+            || !self.seg_shelf_filter_t.is_settled()
+            || !self.seg_mirror_t.is_settled()
+            || !self.seg_rec_target_t.is_settled()
+            || !self.seg_rec_format_t.is_settled()
+            || !self.seg_ai_mode_t.is_settled()
             || !self.toast_pill_t.is_settled()
             || !self.side_rec.is_settled()
             || !self.side_focus.is_settled()
@@ -1434,10 +1487,25 @@ impl AppState {
             || !self.hover_t.is_settled()
             || !self.volume_bar_t.is_settled()
             || !self.brightness_bar_t.is_settled()
+            || !self.seg_shelf_t.is_settled()
+            || !self.seg_shelf_filter_t.is_settled()
+            || !self.seg_mirror_t.is_settled()
+            || !self.seg_rec_target_t.is_settled()
+            || !self.seg_rec_format_t.is_settled()
+            || !self.seg_ai_mode_t.is_settled()
+            || !self.lightbox_t.is_settled()
+            || !self.cursor_glow_t.is_settled()
+            || !self.expanded_sub_trans_t.is_settled()
+            || !self.content_sharpness_t.is_settled()
+            || self.page_worm_vel.abs() > 0.004
+            || self.page_worm_stretch > 0.004
             || !self.mute_shake_t.is_settled()
             || !self.drag_overlay_t.is_settled()
             || !self.shelf_drop_bounce_t.is_settled()
+            || !self.seg_focus_mode_t.is_settled()
             || self.focus_timer_running
+            || self.quick_timer_running
+            || self.stopwatch_running
             || !self.lyrics_scroll.is_settled()
             || !self.app_mixer_t.is_settled()
             || !self.audio_output_t.is_settled()
@@ -1600,6 +1668,25 @@ impl AppState {
                 }
             }
         }
+        if self.quick_timer_running {
+            self.quick_timer_rem_secs = (self.quick_timer_rem_secs - dt).max(0.0);
+            moved = true;
+            if self.quick_timer_rem_secs <= 0.0 {
+                self.quick_timer_running = false;
+                self.quick_timer_side_paused = false;
+                self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
+                self.play_ui_sound_kind(UiSoundKind::TimerComplete);
+                let mins = self.quick_timer_total_secs / 60;
+                let secs = self.quick_timer_total_secs % 60;
+                self.set_status(format!("Timer Done · {:02}:{:02}", mins, secs));
+                self.recompute_targets();
+                self.dirty = true;
+            }
+        }
+        if self.stopwatch_running {
+            self.stopwatch_elapsed_secs += dt;
+            moved = true;
+        }
         moved |= self.translation_pill.pill_t.step(dt);
         moved |= self.lyrics_scroll.step(dt);
         moved |= self.lyric_line_t.step(dt);
@@ -1619,6 +1706,12 @@ impl AppState {
         moved |= self.mag_pull_y.step(dt);
         moved |= self.press_recoil_t.step(dt);
         moved |= self.seg_shelf_t.step(dt);
+        moved |= self.seg_shelf_filter_t.step(dt);
+        moved |= self.seg_mirror_t.step(dt);
+        moved |= self.seg_rec_target_t.step(dt);
+        moved |= self.seg_rec_format_t.step(dt);
+        moved |= self.seg_ai_mode_t.step(dt);
+        moved |= self.seg_focus_mode_t.step(dt);
         moved |= self.toast_pill_t.step(dt);
         self.update_side_island_targets();
         moved |= self.side_rec.step(dt);
@@ -1737,14 +1830,20 @@ impl AppState {
             moved = true;
         }
 
-        // Elastic Worm Pagination Pill spring + velocity stretch
+        // iOS-style circular split-wrap pagination pill spring (ω0 = 26, ζ = 0.82)
+        let n_pages = self.enabled_pages().len().max(1) as f32;
         let worm_target = self.page_slot(self.active_page).unwrap_or(0) as f32;
-        let worm_diff = worm_target - self.page_worm_pos;
+        let mut worm_diff = worm_target - self.page_worm_pos;
+        if worm_diff > n_pages * 0.5 {
+            worm_diff -= n_pages;
+        } else if worm_diff < -n_pages * 0.5 {
+            worm_diff += n_pages;
+        }
         if worm_diff.abs() > 0.0015 || self.page_worm_vel.abs() > 0.004 {
-            let accel = worm_diff * 260.0 - self.page_worm_vel * 22.0;
+            let accel = worm_diff * 676.0 - self.page_worm_vel * 42.64;
             self.page_worm_vel += accel * dt;
-            self.page_worm_pos += self.page_worm_vel * dt;
-            self.page_worm_stretch = (self.page_worm_vel.abs() * 0.14).clamp(0.0, 1.35);
+            self.page_worm_pos = (self.page_worm_pos + self.page_worm_vel * dt).rem_euclid(n_pages);
+            self.page_worm_stretch = (self.page_worm_vel.abs() * 0.08).clamp(0.0, 0.45);
             moved = true;
         } else {
             self.page_worm_pos = worm_target;

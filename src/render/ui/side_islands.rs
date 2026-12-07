@@ -24,9 +24,9 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::app::{
-    action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
-    LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
-    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusTimerMode, FocusedField,
+    HitTarget, HudKind, LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner,
+    PillContentKey, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
     AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
@@ -284,12 +284,18 @@ pub(super) unsafe fn draw_side_dynamic_islands(
         // Body click opens Focus tab (pushed first so Pause/Stop buttons override)
         push_side_hit(app, left, top, w, h, UiAction::ExpandTo(CarouselPage::Focus));
 
+        let (t_mode, rem_str, is_running, is_break) = app
+            .left_island_timer_snapshot()
+            .unwrap_or((FocusTimerMode::Pomodoro, "00:00".into(), false, false));
+
         let dot_cy = top + h * 0.5;
         let dot_cx = left + 15.0 * sc;
-        let accent = if !app.focus_timer_running {
+        let accent = if !is_running {
             rgba(148, 163, 184, 0.85 * foc_vis)
-        } else if app.focus_is_break {
+        } else if is_break {
             rgba(251, 191, 36, 0.95 * foc_vis)
+        } else if t_mode == FocusTimerMode::Timer {
+            rgba(56, 189, 248, 0.96 * foc_vis)
         } else {
             rgba(52, 211, 153, 0.96 * foc_vis)
         };
@@ -300,7 +306,7 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             accent,
             1.6,
         );
-        if app.focus_timer_running {
+        if is_running {
             fill_rounded(
                 dc,
                 rect(dot_cx - 2.0 * sc, dot_cy - 2.0 * sc, dot_cx + 2.0 * sc, dot_cy + 2.0 * sc),
@@ -309,12 +315,12 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             );
         }
 
-        let rem_s = app.focus_timer_rem_secs.ceil().max(0.0) as u32;
-        let rem_str = format!("{:02}:{:02}", rem_s / 60, rem_s % 60);
-        let text_col = if !app.focus_timer_running {
+        let text_col = if !is_running {
             rgba(203, 213, 225, 0.90 * foc_vis)
-        } else if app.focus_is_break {
+        } else if is_break {
             rgba(253, 230, 138, 0.96 * foc_vis)
+        } else if t_mode == FocusTimerMode::Timer {
+            rgba(186, 230, 253, 0.96 * foc_vis)
         } else {
             rgba(209, 250, 229, 0.96 * foc_vis)
         };
@@ -325,7 +331,7 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             117,
             &gpu.styles.bold,
             &rem_str,
-            rect(left + 25.0 * sc, top, left + 92.0 * sc, top + h),
+            rect(left + 25.0 * sc, top, left + 96.0 * sc, top + h),
             text_col,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
@@ -339,7 +345,7 @@ pub(super) unsafe fn draw_side_dynamic_islands(
 
             let r_pause = rect(pause_x, btn_y, pause_x + btn_sz, btn_y + btn_sz);
             fill_rounded(dc, r_pause, btn_sz * 0.5, rgba(255, 255, 255, 0.11 * a));
-            let p_sym = if app.focus_timer_running { "⏸" } else { "▶" };
+            let p_sym = if is_running { "⏸" } else { "▶" };
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,

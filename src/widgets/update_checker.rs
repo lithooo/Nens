@@ -10,7 +10,7 @@ use crate::logger;
 use crate::widgets::gemini::winhttp_request;
 
 pub const WM_APP_UPDATE_CHECK_DONE: u32 = 0x8000 + 65;
-pub const RUNNING_APP_VERSION: &str = "0.76.0";
+pub const RUNNING_APP_VERSION: &str = "0.80.0";
 
 #[derive(Debug, Clone)]
 pub struct AvailableUpdate {
@@ -218,6 +218,7 @@ mod tests {
         assert_eq!(upd.version_tag, "v0.69.0");
         assert_eq!(upd.download_url, "https://example.com/69.zip");
         assert!(parse_latest_newer_release(sample, "0.69.0").is_none());
-        assert!(!is_newer_version("v0.76-alpha", RUNNING_APP_VERSION));
+        assert!(!is_newer_version("v0.80.0", RUNNING_APP_VERSION));
+        assert!(is_newer_version("v0.80.1", RUNNING_APP_VERSION));
     }
 }

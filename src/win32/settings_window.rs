@@ -336,6 +336,7 @@ enum SettingsAction {
     PhoneResetReceiveDir,
     PhoneAddFirewallRule,
     TogglePhoneCloudflareTunnel,
+    TogglePhoneStrictLanEncryption,
     TogglePageEnabled(PageId),
     MovePageOrder(usize, i32),
     ResetPageOrder,
@@ -1680,6 +1681,8 @@ fn handle_action(hwnd: HWND, act: SettingsAction) {
             SettingsAction::PhoneRegenerateToken => {
                 g.config.phone_drop.pair_token = config::generate_pairing_token_256();
                 g.config.phone_drop.paired_device = None;
+                crate::widgets::phone_drop::clear_replay_cache();
+                crate::widgets::phone_drop::set_peer_aes_gcm_supported(false);
                 g.status_msg = "Generated new 256-bit pairing token — scan QR once from phone".into();
                 should_save_immediate = true;
             }
@@ -1704,9 +1707,12 @@ fn handle_action(hwnd: HWND, act: SettingsAction) {
                 return;
             }
             SettingsAction::PhoneUnpair => {
+                g.config.phone_drop.pair_token = config::generate_pairing_token_256();
                 g.config.phone_drop.paired_device = None;
+                crate::widgets::phone_drop::clear_replay_cache();
+                crate::widgets::phone_drop::set_peer_aes_gcm_supported(false);
                 set_phone_status_snapshot(PhoneConnectionRoute::Unpaired, None, None);
-                g.status_msg = "Phone unpaired — scan QR to pair a device".into();
+                g.status_msg = "Unpaired & rotated 256-bit token — scan new QR to pair".into();
                 should_save_immediate = true;
             }
             SettingsAction::TogglePhoneAutoSyncClipboard => {
@@ -1748,6 +1754,15 @@ fn handle_action(hwnd: HWND, act: SettingsAction) {
                     "Cloudflare Tunnel enabled (443 remote backup)".into()
                 } else {
                     "Cloudflare Tunnel disabled".into()
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePhoneStrictLanEncryption => {
+                g.config.phone_drop.strict_lan_encryption = !g.config.phone_drop.strict_lan_encryption;
+                g.status_msg = if g.config.phone_drop.strict_lan_encryption {
+                    "Strict LAN Encryption ON (AES-256-GCM required)".into()
+                } else {
+                    "Strict LAN Encryption OFF (mixed v1/plain compatibility)".into()
                 };
                 should_save_immediate = true;
             }
@@ -3657,27 +3672,27 @@ unsafe fn draw_active_section(
                 dc,
                 &r.f_bold,
                 &format!("{}{}", live_route.label(), bat_suffix),
-                rect(x + 34.0, y + 10.0, x + w - 278.0, y + 36.0),
+                rect(x + 34.0, y + 10.0, x + w - 306.0, y + 36.0),
                 status_col,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             );
 
             if let Some(dev) = g.config.phone_drop.paired_device.clone() {
-                let ring_r = rect(x + w - 274.0, y + 10.0, x + w - 190.0, y + 38.0);
+                let ring_r = rect(x + w - 300.0, y + 10.0, x + w - 220.0, y + 38.0);
                 fill_rounded(dc, ring_r, 8.0, rgba(251, 191, 36, 0.22));
                 draw_text_aligned(dc, &r.f_small, "Ring Phone", ring_r, rgba(254, 240, 138, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                g.hit_boxes.push(HitBox { x: ring_r.left, y: ring_r.top, w: 84.0, h: 28.0, action: SettingsAction::PhoneRingNow, slider: None });
+                g.hit_boxes.push(HitBox { x: ring_r.left, y: ring_r.top, w: 80.0, h: 28.0, action: SettingsAction::PhoneRingNow, slider: None });
 
-                let probe_r = rect(x + w - 184.0, y + 10.0, x + w - 98.0, y + 38.0);
+                let probe_r = rect(x + w - 214.0, y + 10.0, x + w - 134.0, y + 38.0);
                 fill_rounded(dc, probe_r, 8.0, rgba(56, 189, 248, 0.20));
                 draw_text_aligned(dc, &r.f_small, "Test Ping", probe_r, rgba(186, 230, 253, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                g.hit_boxes.push(HitBox { x: probe_r.left, y: probe_r.top, w: 86.0, h: 28.0, action: SettingsAction::PhoneProbeNow, slider: None });
+                g.hit_boxes.push(HitBox { x: probe_r.left, y: probe_r.top, w: 80.0, h: 28.0, action: SettingsAction::PhoneProbeNow, slider: None });
 
-                let unp_r = rect(x + w - 90.0, y + 10.0, x + w - 14.0, y + 38.0);
+                let unp_r = rect(x + w - 128.0, y + 10.0, x + w - 14.0, y + 38.0);
                 fill_rounded(dc, unp_r, 8.0, rgba(244, 63, 94, 0.20));
-                draw_text_aligned(dc, &r.f_small, "Unpair", unp_r, rgba(254, 202, 202, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                g.hit_boxes.push(HitBox { x: unp_r.left, y: unp_r.top, w: 76.0, h: 28.0, action: SettingsAction::PhoneUnpair, slider: None });
+                draw_text_aligned(dc, &r.f_small, "Unpair & Rotate", unp_r, rgba(254, 202, 202, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox { x: unp_r.left, y: unp_r.top, w: 114.0, h: 28.0, action: SettingsAction::PhoneUnpair, slider: None });
 
                 draw_row_divider(dc, x, y + 48.0, w);
                 draw_text_aligned(dc, &r.f_body, "Device Name", rect(x + 16.0, y + 52.0, x + 170.0, y + 84.0), rgba(165, 172, 190, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
@@ -3760,8 +3775,8 @@ unsafe fn draw_active_section(
             y += qr_card_h + 16.0;
 
             // 3. Receive Folder & Windows Firewall
-            y = draw_card_header(dc, r, x, y, "Received Files Destination, Tunnel & Windows Firewall");
-            draw_card_box(dc, rect(x, y, x + w, y + 196.0));
+            y = draw_card_header(dc, r, x, y, "Received Files Destination, Tunnel, Encryption & Firewall");
+            draw_card_box(dc, rect(x, y, x + w, y + 248.0));
             let recv_disp = g.config.phone_drop.effective_receive_dir().to_string_lossy().into_owned();
             draw_text_aligned(dc, &r.f_small, &recv_disp, rect(x + 16.0, y + 10.0, x + w - 16.0, y + 36.0), rgba(186, 230, 253, 0.95), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             let chg_r = rect(x + 16.0, y + 40.0, x + 132.0, y + 68.0);
@@ -3802,9 +3817,21 @@ unsafe fn draw_active_section(
                 "Cloudflare Tunnel (HTTPS Port 443 Mobile Data Failover)",
                 g.config.phone_drop.cloudflare_tunnel_enabled,
                 SettingsAction::TogglePhoneCloudflareTunnel,
+                true,
+            );
+            draw_toggle_row(
+                dc,
+                r,
+                g,
+                x,
+                y + 194.0,
+                w,
+                "Strict LAN Encryption (Require AES-256-GCM)",
+                g.config.phone_drop.strict_lan_encryption,
+                SettingsAction::TogglePhoneStrictLanEncryption,
                 false,
             );
-            y += 212.0;
+            y += 264.0;
 
             // 4. Apple-Style Continuity Automation Card
             y = draw_card_header(dc, r, x, y, "Continuity Clipboard, Battery Alerts & Phone Notifications");

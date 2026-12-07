@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1RenderTarget, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0,
@@ -28,7 +29,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -63,8 +65,11 @@ use crate::win32::drag_drop::{
 
 pub const WM_APP_BASKET_ACTION: u32 = 0x8000 + 69;
 
-const BASKET_W: f32 = 304.0;
-const BASKET_H: f32 = 192.0;
+const BASKET_W: f32 = 328.0;
+const BASKET_H: f32 = 204.0;
+const BASKET_PAD: f32 = 12.0;
+const BASKET_GAP: f32 = 9.0;
+const BASKET_TOP_Y: f32 = 32.0;
 const TIMER_BASKET_ANIM: usize = 9102;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +137,7 @@ fn bridge() -> &'static Arc<Mutex<BasketBridge>> {
                 Spring::from_freq_damping(0.0, 22.0, 0.72),
                 Spring::from_freq_damping(0.0, 22.0, 0.72),
             ],
-            scale_t: Spring::from_freq_damping(0.72, 24.0, 0.72),
+            scale_t: Spring::from_freq_damping(0.88, 26.0, 0.78),
             closing: false,
             opened_ms: 0,
             drag_seen: false,
@@ -155,16 +160,34 @@ pub fn is_basket_open() -> bool {
     bridge().lock().map(|g| g.hwnd != 0).unwrap_or(false)
 }
 
+unsafe fn clamp_basket_origin(cursor_x: i32, cursor_y: i32, win_w: i32, win_h: i32, dpi: f32) -> (i32, i32) {
+    let pt = POINT { x: cursor_x, y: cursor_y };
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (wl, wt, wr, wb) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        let r = mi.rcWork;
+        (r.left, r.top, r.right, r.bottom)
+    } else {
+        (0, 0, 1920, 1080)
+    };
+    let wx = (cursor_x + (22.0 * dpi) as i32).clamp(wl + 12, (wr - win_w - 12).max(wl + 12));
+    let wy = (cursor_y - win_h / 2).clamp(wt + 12, (wb - win_h - 12).max(wt + 12));
+    (wx, wy)
+}
+
 pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, cursor_x: i32, cursor_y: i32) {
-    let phone_lbl = phone_name
+    let phone_sub = phone_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|n| format!("Send to {n}"))
-        .unwrap_or_else(|| "Send to Phone".into());
+        .map(str::to_string)
+        .unwrap_or_else(|| "Not paired".into());
 
     if let Ok(mut g) = bridge().lock() {
         g.notch_hwnd = notch_hwnd.0 as usize;
-        g.phone_label = phone_lbl;
+        g.phone_label = phone_sub;
         g.hovered_tile = None;
         for s in &mut g.tile_hover {
             s.snap(0.0);
@@ -173,17 +196,19 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
         g.closing = false;
         g.drag_seen = false;
         g.opened_ms = crate::app::get_tick_ms();
-        g.scale_t.snap(0.74);
+        g.scale_t.snap(0.88);
         g.scale_t.target = 1.0;
 
         let existing = HWND(g.hwnd as _);
         if g.hwnd != 0 && !existing.is_invalid() {
             unsafe {
+                let dpi = g.dpi.max(1.0);
+                let (wx, wy) = clamp_basket_origin(cursor_x, cursor_y, (BASKET_W * dpi).round() as i32, (BASKET_H * dpi).round() as i32, dpi);
                 let _ = SetWindowPos(
                     existing,
                     Some(HWND_TOPMOST),
-                    cursor_x + 20,
-                    cursor_y - (BASKET_H as i32 / 2),
+                    wx,
+                    wy,
                     0,
                     0,
                     windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -208,22 +233,9 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
             let _ = RegisterClassW(&wc);
         });
 
-        let pt = POINT { x: cursor_x, y: cursor_y };
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (wl, wt, wr, wb) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            let r = mi.rcWork;
-            (r.left, r.top, r.right, r.bottom)
-        } else {
-            (0, 0, 1920, 1080)
-        };
+        let (wx, wy) = clamp_basket_origin(cursor_x, cursor_y, BASKET_W as i32, BASKET_H as i32, 1.0);
         let ww = BASKET_W as i32;
         let wh = BASKET_H as i32;
-        let wx = (cursor_x + 22).clamp(wl + 12, (wr - ww - 12).max(wl + 12));
-        let wy = (cursor_y - wh / 2).clamp(wt + 12, (wb - wh - 12).max(wt + 12));
 
         let title_w = w("Nens Basket");
         let Ok(hwnd) = CreateWindowExW(
@@ -246,11 +258,10 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
         let dpi = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let adj_w = (BASKET_W * dpi).round() as i32;
         let adj_h = (BASKET_H * dpi).round() as i32;
-        let adj_x = (cursor_x + (22.0 * dpi) as i32).clamp(wl + 12, (wr - adj_w - 12).max(wl + 12));
-        let adj_y = (cursor_y - adj_h / 2).clamp(wt + 12, (wb - adj_h - 12).max(wt + 12));
+        let (adj_x, adj_y) = clamp_basket_origin(cursor_x, cursor_y, adj_w, adj_h, dpi);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), adj_x, adj_y, adj_w, adj_h, SWP_NOACTIVATE);
 
-        let rgn = CreateRoundRectRgn(0, 0, adj_w + 1, adj_h + 1, (48.0 * dpi) as i32, (48.0 * dpi) as i32);
+        let rgn = CreateRoundRectRgn(0, 0, adj_w + 1, adj_h + 1, (52.0 * dpi) as i32, (52.0 * dpi) as i32);
         let _ = SetWindowRgn(hwnd, Some(rgn), true);
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
@@ -291,8 +302,10 @@ pub fn close_basket() {
 }
 
 fn tile_for_point(lx: f32, ly: f32) -> BasketTileIntent {
-    let right = lx >= BASKET_W * 0.5;
-    let bottom = ly >= BASKET_H * 0.54;
+    let tw = (BASKET_W - BASKET_PAD * 2.0 - BASKET_GAP) * 0.5;
+    let th = (BASKET_H - BASKET_TOP_Y - BASKET_PAD - BASKET_GAP) * 0.5;
+    let right = lx >= BASKET_PAD + tw + BASKET_GAP * 0.5;
+    let bottom = ly >= BASKET_TOP_Y + th + BASKET_GAP * 0.5;
     match (right, bottom) {
         (false, false) => BasketTileIntent::ShelfDrop,
         (true, false) => BasketTileIntent::TransformStudio,
@@ -434,33 +447,36 @@ unsafe fn render_basket(g: &mut BasketBridge) {
         * Matrix3x2::translation(cx_win, cy_win);
     dc.SetTransform(&scale_tx);
 
-    // Subtle outer OLED rim sheen tinted toward hovered tile accent
+    // Subtle outer OLED rim sheen tinted toward hovered tile accent + delicate top specular rim-light
     let sheen_col = match g.hovered_tile {
         Some(BasketTileIntent::ShelfDrop) => rgba(56, 189, 248, 0.36 * fade),
         Some(BasketTileIntent::TransformStudio) => rgba(129, 140, 248, 0.36 * fade),
         Some(BasketTileIntent::SendToPhone) => rgba(52, 211, 153, 0.36 * fade),
         Some(BasketTileIntent::AskAi) => rgba(192, 132, 252, 0.36 * fade),
-        None => rgba(255, 255, 255, 0.11 * fade),
+        None => rgba(255, 255, 255, 0.09 * fade),
     };
-    if let Ok(rim) = create_squircle_rect_path(&r.d2d_factory, 0.75, 0.75, BASKET_W - 0.75, BASKET_H - 0.75, 23.0) {
+    if let Ok(rim) = create_squircle_rect_path(&r.d2d_factory, 0.75, 0.75, BASKET_W - 0.75, BASKET_H - 0.75, 26.0) {
         if let Ok(br) = dc.CreateSolidColorBrush(&sheen_col, None) {
-            dc.DrawGeometry(&rim, &br, 1.15, None);
+            dc.DrawGeometry(&rim, &br, 1.0, None);
         }
     }
+    if let Ok(spec) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.09 * fade), None) {
+        dc.DrawLine(Vector2 { X: 28.0, Y: 1.0 }, Vector2 { X: BASKET_W - 28.0, Y: 1.0 }, &spec, 1.0, None);
+    }
 
-    let hdr_r = D2D_RECT_F { left: 14.0, top: 8.0, right: BASKET_W - 14.0, bottom: 26.0 };
+    let hdr_r = D2D_RECT_F { left: 14.0, top: 8.0, right: BASKET_W - 14.0, bottom: 28.0 };
     draw_center_text(dc, &r.f_sub, "Drop to choose action", hdr_r, rgba(161, 161, 175, 0.85 * fade));
 
-    let pad = 12.0f32;
-    let gap = 8.0f32;
-    let top_y = 30.0f32;
+    let pad = BASKET_PAD;
+    let gap = BASKET_GAP;
+    let top_y = BASKET_TOP_Y;
     let tw = (BASKET_W - pad * 2.0 - gap) * 0.5;
     let th = (BASKET_H - top_y - pad - gap) * 0.5;
 
     let tiles = [
         (BasketTileIntent::ShelfDrop, "Drop", "Shelf Tray", rgba(56, 189, 248, 0.96), 0.0, 0.0),
         (BasketTileIntent::TransformStudio, "Transform", "Multi-Format", rgba(129, 140, 248, 0.96), 1.0, 0.0),
-        (BasketTileIntent::SendToPhone, g.phone_label.as_str(), "Phone Drop", rgba(52, 211, 153, 0.96), 0.0, 1.0),
+        (BasketTileIntent::SendToPhone, "Send to Phone", g.phone_label.as_str(), rgba(52, 211, 153, 0.96), 0.0, 1.0),
         (BasketTileIntent::AskAi, "Ask AI", "Attach & Chat", rgba(192, 132, 252, 0.96), 1.0, 1.0),
     ];
 
@@ -502,16 +518,31 @@ unsafe fn render_basket(g: &mut BasketBridge) {
             a: fade,
         };
         if let Ok(br) = dc.CreateSolidColorBrush(&fill, None) {
-            if let Ok(p) = create_squircle_rect_path(&r.d2d_factory, tr.left, tr.top, tr.right, tr.bottom, 15.0) {
+            if let Ok(p) = create_squircle_rect_path(&r.d2d_factory, tr.left, tr.top, tr.right, tr.bottom, 16.0) {
                 dc.FillGeometry(&p, &br, None);
                 if hv > 0.02 {
-                    let ring_col = D2D1_COLOR_F { a: 0.65 * hv * fade, ..*accent };
+                    let stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 255, 255, 0.065 * hv * fade) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 255, 255, 0.0) },
+                    ];
+                    if let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                        let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                            center: Vector2 { X: g.drag_pt.0, Y: g.drag_pt.1 },
+                            gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+                            radiusX: tw * 0.72,
+                            radiusY: th * 0.72,
+                        };
+                        if let Ok(spot) = dc.CreateRadialGradientBrush(&rprops, None, &col) {
+                            dc.FillGeometry(&p, &spot, None);
+                        }
+                    }
+                    let ring_col = D2D1_COLOR_F { a: 0.52 * hv * fade, ..*accent };
                     if let Ok(rbr) = dc.CreateSolidColorBrush(&ring_col, None) {
-                        dc.DrawGeometry(&p, &rbr, 1.35, None);
+                        dc.DrawGeometry(&p, &rbr, 1.15, None);
                     }
                 }
             } else {
-                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 15.0, radiusY: 15.0 }, &br);
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 16.0, radiusY: 16.0 }, &br);
             }
         }
 
@@ -560,10 +591,10 @@ unsafe fn render_basket(g: &mut BasketBridge) {
             }
         }
 
-        let title_r = D2D_RECT_F { left: tr.left + 6.0, top: tr.top + 22.0, right: tr.right - 6.0, bottom: tr.top + 44.0 };
-        let sub_r = D2D_RECT_F { left: tr.left + 6.0, top: tr.top + 42.0, right: tr.right - 6.0, bottom: tr.bottom - 6.0 };
+        let title_r = D2D_RECT_F { left: tr.left + 10.0, top: tr.top + 24.0, right: tr.right - 10.0, bottom: tr.top + 46.0 };
+        let sub_r = D2D_RECT_F { left: tr.left + 10.0, top: tr.top + 44.0, right: tr.right - 10.0, bottom: tr.bottom - 7.0 };
         draw_center_text(dc, &r.f_title, title, title_r, rgba(244, 244, 246, fade));
-        draw_center_text(dc, &r.f_sub, sub, sub_r, rgba(168, 174, 190, 0.82 * fade));
+        draw_center_text(dc, &r.f_sub, sub, sub_r, rgba(168, 174, 190, 0.85 * fade));
     }
 
     dc.SetTransform(&Matrix3x2::identity());
@@ -629,8 +660,19 @@ impl BasketRenderer {
             let dwrite: IDWriteFactory = DWriteCreateFactory(windows::Win32::Graphics::DirectWrite::DWRITE_FACTORY_TYPE_SHARED).map_err(|e| e.to_string())?;
             let fw = w("Segoe UI");
             let lw = w("en-us");
-            let f_title = dwrite.CreateTextFormat(PCWSTR(fw.as_ptr()), None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.6, PCWSTR(lw.as_ptr())).map_err(|e| e.to_string())?;
-            let f_sub = dwrite.CreateTextFormat(PCWSTR(fw.as_ptr()), None, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.6, PCWSTR(lw.as_ptr())).map_err(|e| e.to_string())?;
+            let f_title = dwrite.CreateTextFormat(PCWSTR(fw.as_ptr()), None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.2, PCWSTR(lw.as_ptr())).map_err(|e| e.to_string())?;
+            let f_sub = dwrite.CreateTextFormat(PCWSTR(fw.as_ptr()), None, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.4, PCWSTR(lw.as_ptr())).map_err(|e| e.to_string())?;
+            let trim_cfg = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            if let Ok(sign_t) = dwrite.CreateEllipsisTrimmingSign(&f_title) {
+                let _ = f_title.SetTrimming(&trim_cfg, Some(&sign_t));
+            }
+            if let Ok(sign_s) = dwrite.CreateEllipsisTrimmingSign(&f_sub) {
+                let _ = f_sub.SetTrimming(&trim_cfg, Some(&sign_s));
+            }
             Ok(Self {
                 _d3d: d3d,
                 swap_chain,

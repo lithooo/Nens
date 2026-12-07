@@ -4,7 +4,7 @@
 
 **A native Rust + Direct2D OLED Dynamic Notch & productivity hub for Windows 10/11.**
 
-[![Release](https://img.shields.io/badge/Release-Alpha%20v0.76-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases)
+[![Release](https://img.shields.io/badge/Release-Alpha%20v0.80.0-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases)
 [![CI](https://github.com/lithooo/Nens/actions/workflows/ci.yml/badge.svg)](https://github.com/lithooo/Nens/actions/workflows/ci.yml)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows)](https://github.com/lithooo/Nens/releases)
 [![Rust](https://img.shields.io/badge/Desktop-Rust%20%2B%20Direct2D-F97316?style=for-the-badge&logo=rust)](#build-from-source)
@@ -41,7 +41,12 @@
 
 ---
 
-## Key Features (`v0.76-alpha`)
+## Key Features (`v0.80.0`)
+
+- **iOS / Nusa Liquid Motion**: Wrap-around carousel physics with parallax & `0.96 → 1.0` scale crossfades, continuous shortest-path worm pagination pill, spring-driven sliding indicators across all segmented controls, per-tab expanded width/height morphing synchronized with `WM_NCHITTEST` & `SetWindowRgn`, matched-geometry transitions for Album Art expand/collapse glide & Quick Look lightbox expansion, and cursor-tracked OLED radial card spotlights.
+- **Reworked Floating Basket, Transform Studio & Native Media Foundation Video Editing**: Clean `328×204` OLED mouse-jiggle Basket with specular rim-light and crisp *"Send to Phone"* typography; redesigned DPI/work-area-aware `620×616` Transform Studio with hero preview thumbnails, dynamic squircle action grid, non-overlapping presets, animated status capsule, and **native Windows Media Foundation (`IMFSourceReader`/`IMFSinkWriter`) `.mp4/.mov/.wmv` Compress, Resize, Mute, Trim, GIF & Audio extraction** with zero FFmpeg requirement (plus 1-click portable `ffmpeg.exe` install).
+- **Quick Timer & Stopwatch + Left Side Dynamic Island**: Switched-mode Focus tab (`Pomodoro | Timer | Stopwatch`) featuring a subtle completion tone + detached OLED Toast on countdown completion, stopwatch lap splits (`mm:ss.d`), and live Odometer readout with Pause/Reset controls directly on the Left Side Dynamic Island.
+- **LAN Security Hardening (`aes256gcm-v2`, Replay Guard & Strict LAN Mode)**: Authenticated `X-Nens-Enc: aes256gcm-v2` with Windows CNG AAD (`METHOD PATH|TS`), `±30s` `X-Nens-Ts` replay window, bounded `NonceReplayCache`, backward-compatible `v1` support, an opt-in **Strict LAN Encryption** toggle (`426 Upgrade Required` for unencrypted non-streaming LAN requests), and 1-click **Unpair & Rotate** token invalidation.
 
 - **Modular Windows Architecture (`src/app/`)**: Refactored Notch state, rolling odometer counters, horizontal Side Dynamic Islands, frame layout/telemetry, and UI actions into clean dedicated modules under `src/app/` with isolated `#[cfg(test)]` temporary data directories.
 - **Remote Screen Brightness, Power Controls & Wake-on-LAN MAC Discovery**: Control laptop LCD (`\\.\LCD` IOCTL) and external DDC/CI (`dxva2.dll`) display brightness smoothly from Android (`POST /remote/brightness` and `GET /remote/status` `brightness_pct`), safely trigger delayed PC **Shutdown** and **Restart** (`SE_SHUTDOWN_NAME` + HTTP `200` ACK before delayed `InitiateSystemShutdownExW`), and automatically publish the host's primary physical MAC (`pc_mac`) across QR pairing, UDP beacons, `/ping`, and `/remote/status` for one-tap Wake-on-LAN.

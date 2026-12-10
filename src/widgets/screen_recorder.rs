@@ -72,6 +72,7 @@ pub struct RecordJobOptions {
     pub record_system_audio: bool,
     pub record_mic_audio: bool,
     pub exclude_notch: bool,
+    pub max_duration_secs: u32,
 }
 
 impl RecordJobOptions {
@@ -89,6 +90,7 @@ impl RecordJobOptions {
             record_system_audio: cfg.record_system_audio,
             record_mic_audio: cfg.record_mic_audio,
             exclude_notch: cfg.exclude_notch,
+            max_duration_secs: cfg.max_duration_secs,
         }
     }
 }
@@ -560,7 +562,11 @@ fn record_gif_loop(
     let gif_fps = opts.fps.clamp(10, 24);
     let frame_period_ns = 1_000_000_000u64 / gif_fps as u64;
     let clock = RecClock::new();
-    let max_secs = 60.0_f32;
+    let max_secs = if opts.max_duration_secs > 0 {
+        (opts.max_duration_secs as f32).min(120.0)
+    } else {
+        60.0_f32
+    };
     let mut next_frame_ns: u64 = 0;
     let mut prev_frame_ms: u64 = 0;
 
@@ -1158,7 +1164,8 @@ unsafe fn record_mp4_inner(
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         let cap = GdiCapture::new(v_opts.src_w, v_opts.src_h, w, h, false)?;
         let period_ns = 1_000_000_000u64 / fps as u64;
-        let max_ns: u64 = 180 * 1_000_000_000;
+        let max_ns: Option<u64> = (v_opts.max_duration_secs > 0)
+            .then(|| (v_opts.max_duration_secs as u64).saturating_mul(1_000_000_000));
         let mut next_slot_ns: u64 = 0;
         let mut last_pts_100ns: i64 = -100_000;
         let mut local_scratch = vec![0u8; frame_bytes];
@@ -1172,7 +1179,7 @@ unsafe fn record_mp4_inner(
             v_clock.set_paused(false);
 
             let now_ns = v_clock.elapsed_ns();
-            if now_ns >= max_ns {
+            if max_ns.is_some_and(|lim| now_ns >= lim) {
                 break;
             }
             if now_ns < next_slot_ns {
@@ -1582,6 +1589,7 @@ mod tests {
                 record_system_audio: true,
                 record_mic_audio: false,
                 exclude_notch: false,
+                max_duration_secs: 0,
             };
             let (out_w, out_h) = compute_scaled_dimensions(opts.src_w, opts.src_h, opts.resolution);
             let stop = Arc::new(AtomicBool::new(false));
@@ -1676,5 +1684,20 @@ mod tests {
                 CoUninitialize();
             }
         }
+    }
+
+    #[test]
+    fn unlimited_recorder_default_removes_180s_cap() {
+        let cfg = RecorderConfig::default();
+        assert_eq!(cfg.max_duration_secs, 0);
+        assert_eq!(cfg.max_duration_label(), "Unlimited");
+        let opts = RecordJobOptions::from_config(0, 0, 1920, 1080, &cfg);
+        assert_eq!(opts.max_duration_secs, 0);
+
+        let mut custom = cfg.clone();
+        custom.max_duration_secs = 300;
+        assert_eq!(custom.max_duration_label(), "5 min");
+        let opts_lim = RecordJobOptions::from_config(0, 0, 1920, 1080, &custom);
+        assert_eq!(opts_lim.max_duration_secs, 300);
     }
 }

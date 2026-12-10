@@ -92,6 +92,9 @@ fn redact_ipv4_literals(s: &str) -> String {
 pub fn redact_diagnostics_text(raw: &str) -> String {
     let mut txt = redact_users_paths(raw);
     txt = redact_pattern_token(&txt, "Bearer ", |c| c.is_whitespace() || c == '"' || c == '\'');
+    txt = redact_pattern_token(&txt, "x-goog-api-key:", |c| c.is_whitespace() || c == '"' || c == '\'');
+    txt = redact_pattern_token(&txt, "X-Notch-Token:", |c| c.is_whitespace() || c == '"' || c == '\'');
+    txt = redact_pattern_token(&txt, "X-Nens-Nonce:", |c| c.is_whitespace() || c == '"' || c == '\'');
     txt = redact_pattern_token(&txt, "AIza", |c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
     txt = redact_pattern_token(&txt, "pair_token=", |c| c.is_whitespace() || c == '&' || c == '"');
     txt = redact_pattern_token(&txt, "token=", |c| c.is_whitespace() || c == '&' || c == '"');
@@ -266,6 +269,121 @@ pub fn export_diagnostics_zip(cfg: &AppConfig, monitors: &[MonitorRect]) -> Resu
     export_diagnostics_zip_to(cfg, monitors, &desktop_or_temp_dir())
 }
 
+fn read_combined_log_tail(max_bytes: usize) -> String {
+    let main_log = logger::log_file_path();
+    let prev_log = main_log.with_file_name("my_notch.log.1");
+    let mut combined = String::new();
+    if let Ok(prev) = fs::read_to_string(&prev_log) {
+        combined.push_str(&prev);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    if let Ok(cur) = fs::read_to_string(&main_log) {
+        combined.push_str(&cur);
+    }
+    if combined.len() > max_bytes {
+        let start = combined.len() - max_bytes;
+        let safe_start = combined
+            .char_indices()
+            .find(|(idx, _)| *idx >= start)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        combined[safe_start..].to_string()
+    } else {
+        combined
+    }
+}
+
+/// Exports a clean, secret-redacted `.txt` full diagnostic log (system summary, Tailscale/Cloudflare/network,
+/// crypto/chunked stream, FFmpeg/Transform, Recorder, and AI highlights + full log tail) into `out_dir`.
+pub fn export_full_diagnostic_log_txt_to(
+    cfg: &AppConfig,
+    monitors: &[MonitorRect],
+    out_dir: &Path,
+) -> Result<PathBuf, String> {
+    logger::flush_sync(400);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let txt_path = out_dir.join(format!("Nens_Diagnostic_Log_{ts}.txt"));
+
+    let raw_log = read_combined_log_tail(768 * 1024);
+    let clean_log = redact_diagnostics_text(&raw_log);
+    let sys_info = build_system_info_report(cfg, monitors);
+    let clean_cfg = build_redacted_config_json(cfg);
+
+    let ffmpeg_status = match crate::widgets::transform_studio::find_ffmpeg_binary() {
+        Some(p) => redact_diagnostics_text(&format!("Available ({})", p.display())),
+        None => "Not Found".to_string(),
+    };
+    let tailscale_present = crate::widgets::phone_drop::detect_tailscale_ip().is_some();
+    let firewall_rule_ok = crate::widgets::phone_drop::has_inbound_firewall_rule(cfg.phone_drop.listen_port);
+    let tunnel_active = !crate::widgets::phone_drop::current_cloudflare_tunnel_url().is_empty();
+
+    let mut highlights: Vec<&str> = clean_log
+        .lines()
+        .filter(|line| {
+            let low = line.to_ascii_lowercase();
+            low.contains("[phone-drop]")
+                || low.contains("[cloudflare]")
+                || low.contains("[screen-stream]")
+                || low.contains("aes256gcm")
+                || low.contains("chunked")
+                || low.contains("tailscale")
+                || low.contains("ffmpeg")
+                || low.contains("[transform]")
+                || low.contains("[recorder]")
+                || low.contains("[ai]")
+                || low.contains("error")
+                || low.contains("warn")
+                || low.contains("failed")
+        })
+        .collect();
+    if highlights.len() > 250 {
+        highlights = highlights.split_off(highlights.len() - 250);
+    }
+
+    let mut out = String::with_capacity(clean_log.len() + clean_cfg.len() + 4096);
+    out.push_str(&sys_info);
+    out.push_str(&format!(
+        "Phone Drop Port: {} (Tailscale Active: {tailscale_present}, Firewall Inbound Rule: {firewall_rule_ok}, Cloudflare Tunnel Active: {tunnel_active})\r\n\
+         FFmpeg: {ffmpeg_status}\r\n\
+         AI Model: {} (Auto-Fallback: {})\r\n\
+         Recorder: {:?} {:?} {}fps max_duration_secs={}\r\n\r\n",
+        cfg.phone_drop.listen_port,
+        cfg.ai_model,
+        cfg.ai_auto_fallback,
+        cfg.recorder.target,
+        cfg.recorder.resolution,
+        cfg.recorder.fps.value(),
+        cfg.recorder.max_duration_secs,
+    ));
+    out.push_str("=== Recent Network / Crypto / FFmpeg / Recorder / AI Highlights ===\r\n");
+    if highlights.is_empty() {
+        out.push_str("(No matching diagnostic events recorded yet)\r\n");
+    } else {
+        for line in highlights {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("\r\n=== Redacted Runtime Log ===\r\n");
+    out.push_str(&clean_log.replace('\n', "\r\n"));
+    out.push_str("\r\n=== Redacted Config ===\r\n");
+    out.push_str(&clean_cfg.replace('\n', "\r\n"));
+
+    fs::create_dir_all(out_dir).map_err(|e| format!("Create diagnostics dir failed: {e}"))?;
+    fs::write(&txt_path, out.as_bytes()).map_err(|e| format!("Write diagnostic log .txt failed: {e}"))?;
+    logger::event(&format!("[diagnostics] exported full .txt log {}", txt_path.display()));
+    Ok(txt_path)
+}
+
+pub fn export_full_diagnostic_log_txt(cfg: &AppConfig, monitors: &[MonitorRect]) -> Result<PathBuf, String> {
+    export_full_diagnostic_log_txt_to(cfg, monitors, &desktop_or_temp_dir())
+}
+
 pub fn reveal_in_explorer(path: &Path) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let arg = format!("/select,\"{}\"", path.display());
@@ -370,6 +488,15 @@ mod tests {
         let issue_url = build_github_issue_url(&cfg, &mons);
         assert!(issue_url.starts_with("https://github.com/lithooo/Nens/issues/new?"));
         assert!(issue_url.contains("2560x1440"));
+
+        let txt_path = export_full_diagnostic_log_txt_to(&cfg, &mons, &out_dir).expect("export txt");
+        let txt_body = fs::read_to_string(&txt_path).expect("read txt");
+        assert!(txt_path.extension().and_then(|s| s.to_str()) == Some("txt"));
+        assert!(txt_body.contains("Nens Diagnostics Summary"));
+        assert!(txt_body.contains("Recent Network / Crypto / FFmpeg / Recorder / AI Highlights"));
+        assert!(!txt_body.contains("0123456789abcdef"));
+        assert!(!txt_body.contains("192.168.50.19"));
+        assert!(!txt_body.contains("PersonalPhone"));
         let _ = fs::remove_dir_all(&out_dir);
     }
 }

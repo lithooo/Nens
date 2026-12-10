@@ -123,7 +123,18 @@ fn tr_extra(en: &str) -> Option<&'static str> {
         "Pages" => "الصفحات",
         "Music & Lyrics" => "الموسيقى والكلمات",
         "Prayer Times" => "مواقيت الصلاة",
+        "Recorder" => "المسجل",
         "HUD & Popups" => "المؤشرات والمنبثقات",
+        "Notch Shape" => "شكل النوتش",
+        "Classic" => "كلاسيكي",
+        "Floating" => "عائم",
+        "Attached to top screen bezel" => "متصل بالحافة العلوية للشاشة",
+        "Detached island w/ soft shadow" => "كبسولة عائمة بظل ناعم",
+        "Target Display & Monitor Arrangement" => "الشاشة المستهدفة وترتيب الشاشات",
+        "IN YOUR NOTCH · Drag to Reorder" => "في النوتش · اسحب لإعادة الترتيب",
+        "HIDDEN" => "مخفي",
+        "Privacy Indicator Dots (Green Camera / Orange Mic)" => "نقاط مؤشر الخصوصية (كاميرا خضراء / ميكروفون برتقالي)",
+        "Subtle Fluid UI Micro-Sounds (Expand, Tab Switch, Phone Sync)" => "أصوات واجهة سلسة لطيفة (توسيع، تبديل التبويبات، مزامنة الهاتف)",
         _ => return None,
     })
 }

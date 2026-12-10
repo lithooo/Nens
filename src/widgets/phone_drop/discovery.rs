@@ -53,6 +53,15 @@ use crate::logger;
 use super::*;
 
 pub(super) static ACTIVE_CLOUDFLARE_URL: OnceLock<Mutex<String>> = OnceLock::new();
+static CLOUDFLARE_RESTART_REQ: OnceLock<AtomicBool> = OnceLock::new();
+
+fn cloudflare_restart_cell() -> &'static AtomicBool {
+    CLOUDFLARE_RESTART_REQ.get_or_init(|| AtomicBool::new(false))
+}
+
+pub(super) fn request_cloudflare_tunnel_restart() {
+    cloudflare_restart_cell().store(true, Ordering::Release);
+}
 
 pub(super) fn cloudflare_url_cell() -> &'static Mutex<String> {
     ACTIVE_CLOUDFLARE_URL.get_or_init(|| Mutex::new(String::new()))
@@ -188,6 +197,27 @@ pub(super) fn run_cloudflare_tunnel_supervisor(
             *g = Some(child);
         }
 
+        // Watchdog for Windows network changes: kill stalled cloudflared cleanly so supervisor restarts it
+        let child_done = Arc::new(AtomicBool::new(false));
+        let watch_done = Arc::clone(&child_done);
+        let watch_stop = Arc::clone(&stop);
+        let watch_slot = Arc::clone(&child_slot);
+        let restart_watcher = std::thread::spawn(move || {
+            while !watch_done.load(Ordering::Relaxed) && !watch_stop.load(Ordering::Relaxed) {
+                if cloudflare_restart_cell().swap(false, Ordering::AcqRel) {
+                    if let Ok(mut g) = watch_slot.lock() {
+                        if let Some(mut ch) = g.take() {
+                            logger::event("[cloudflare] network changed — restarting tunnel");
+                            let _ = ch.kill();
+                            let _ = ch.wait();
+                        }
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(450));
+            }
+        });
+
         let stop_out = Arc::clone(&stop);
         let en_out = Arc::clone(&enabled);
         let rt_out = Arc::clone(&runtime);
@@ -221,6 +251,8 @@ pub(super) fn run_cloudflare_tunnel_supervisor(
             }
         }
 
+        child_done.store(true, Ordering::Release);
+        let _ = restart_watcher.join();
         if let Some(h) = out_thread {
             let _ = h.join();
         }
@@ -280,6 +312,7 @@ pub(super) fn run_udp_discovery_beacon(port: u16, stop: Arc<AtomicBool>, runtime
             let cur_ip = detect_lan_ip().unwrap_or_default();
             if cur_ip != last_lan_ip {
                 last_lan_ip = cur_ip;
+                request_cloudflare_tunnel_restart();
                 emit_udp_announce_broadcast(&sock, port, &runtime);
                 push_pc_network_update(&runtime);
             }
@@ -324,6 +357,31 @@ pub(super) fn classify_peer_route(peer_ip: IpAddr, paired_tailscale_ip: &str) ->
     }
 }
 
+
+pub fn has_inbound_firewall_rule(port: u16) -> bool {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(out) = Command::new("netsh")
+            .args(["advfirewall", "firewall", "show", "rule", "name=MyNotch Phone Drop"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let port_s = port.to_string();
+        txt.contains("Enabled:") && txt.contains("Yes") && txt.contains(&port_s)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        true
+    }
+}
 
 pub fn launch_add_firewall_rule(port: u16) -> Result<(), String> {
     #[cfg(windows)]

@@ -42,13 +42,52 @@ pub fn find_ffmpeg_binary() -> Option<PathBuf> {
             if side.is_file() {
                 return Some(side);
             }
+            let sub = dir.join("bin").join("ffmpeg.exe");
+            if sub.is_file() {
+                return Some(sub);
+            }
         }
     }
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join("ffmpeg.exe");
-        if candidate.is_file() {
-            return Some(candidate);
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("ffmpeg.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local_p = PathBuf::from(local);
+        let winget_link = local_p.join("Microsoft").join("WinGet").join("Links").join("ffmpeg.exe");
+        if winget_link.is_file() {
+            return Some(winget_link);
+        }
+        let winget_pkgs = local_p.join("Microsoft").join("WinGet").join("Packages");
+        if let Ok(rd) = fs::read_dir(&winget_pkgs) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains("ffmpeg") {
+                    if let Some(found) = find_file_recursive(&ent.path(), "ffmpeg.exe") {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(up) = std::env::var_os("USERPROFILE") {
+        let scoop = PathBuf::from(up).join("scoop").join("shims").join("ffmpeg.exe");
+        if scoop.is_file() {
+            return Some(scoop);
+        }
+    }
+    for fixed in [
+        r"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
+        r"C:\ffmpeg\bin\ffmpeg.exe",
+        r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+    ] {
+        let p = Path::new(fixed);
+        if p.is_file() {
+            return Some(p.to_path_buf());
         }
     }
     None
@@ -256,6 +295,57 @@ pub(super) fn stream_https_file(
     }
 }
 
+pub(super) fn probe_and_decode_pdf_page1(
+    wic: &IWICImagingFactory,
+    path: &Path,
+    dest_width: u32,
+) -> Option<PreviewResult> {
+    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    let clean = s.strip_prefix(r"\\?\").unwrap_or(s.as_ref());
+    let hpath = HSTRING::from(clean);
+    let file = StorageFile::GetFileFromPathAsync(&hpath).ok()?.join().ok()?;
+    let doc = PdfDocument::LoadFromFileAsync(&file).ok()?.join().ok()?;
+    let total = doc.PageCount().unwrap_or(1).max(1);
+    let page = doc.GetPage(0).ok()?;
+    let opts = PdfPageRenderOptions::new().ok()?;
+    let _ = opts.SetDestinationWidth(dest_width.max(64));
+    let _ = opts.SetBackgroundColor(windows::UI::Color {
+        A: 255,
+        R: 255,
+        G: 255,
+        B: 255,
+    });
+    let stream = InMemoryRandomAccessStream::new().ok()?;
+    page.RenderWithOptionsToStreamAsync(&stream, &opts).ok()?.join().ok()?;
+    let sz = stream.Size().unwrap_or(0) as usize;
+    let _ = stream.Seek(0);
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    let loaded = reader.LoadAsync(sz as u32).ok()?.join().ok()?;
+    let mut png_bytes = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut png_bytes).ok()?;
+    let (w, h, mut bgra) = decode_bytes_bgra(wic, &png_bytes, "pdf page1").ok()?;
+    for px in bgra.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    Some(PreviewResult {
+        width: w,
+        height: h,
+        bgra,
+        probe: MediaProbeInfo {
+            width: w,
+            height: h,
+            duration_secs: 0.0,
+            fps: 0.0,
+            has_audio: false,
+            page_count: total,
+            file_size,
+        },
+    })
+}
+
 pub(super) fn render_pdf_selected_pages_bgra(
     wic: &IWICImagingFactory,
     path: &Path,
@@ -328,8 +418,10 @@ pub(super) fn execute_pdf_tool(
     files: &[PathBuf],
     opts: &TransformOptions,
     input_bytes: u64,
+    cancel: &std::sync::atomic::AtomicBool,
     on_progress: &impl Fn(f32, &str),
 ) -> Result<TransformOutcome, String> {
+    use std::sync::atomic::Ordering;
     let dir = resolve_output_dir(&files[0], opts.save_target);
     match opts.tool {
         TransformTool::PdfMerge => {
@@ -337,10 +429,16 @@ pub(super) fn execute_pdf_tool(
             let out = unique_out_path(&dir, &opts.pdf_name, "", "pdf");
             let mut jpeg_pages = Vec::new();
             for (i, p) in files.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled by user".into());
+                }
                 on_progress(0.15 + 0.70 * (i as f32 / files.len().max(1) as f32), "Reading pages...");
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                 if ext.eq_ignore_ascii_case("pdf") {
                     for (w, h, bgra) in render_pdf_selected_pages_bgra(wic, p, 1400, None, 0)? {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err("Cancelled by user".into());
+                        }
                         jpeg_pages.push((w, h, encode_bgra_jpeg(wic, w, h, &bgra, 86)?));
                     }
                 } else if let Ok((w, h, bgra)) = decode_file_bgra(wic, p) {
@@ -370,10 +468,16 @@ pub(super) fn execute_pdf_tool(
                 _ => ConvertFormat::Png,
             };
             for (fi, p) in files.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled by user".into());
+                }
                 on_progress(0.15 + 0.7 * (fi as f32 / files.len().max(1) as f32), "Rendering pages...");
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("page");
                 let pages = render_pdf_selected_pages_bgra(wic, p, 1400, None, 0)?;
                 for (pi, (w, h, bgra)) in pages.into_iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled by user".into());
+                    }
                     let bytes = convert_bgra_to_format(wic, w, h, &bgra, img_fmt, opts.quality)?;
                     let out = unique_out_path(&dir, stem, &format!("_p{:02}", pi + 1), img_fmt.ext());
                     fs::write(&out, &bytes).map_err(|e| format!("Write page image failed: {e}"))?;
@@ -400,11 +504,17 @@ pub(super) fn execute_pdf_tool(
             };
             let range = (opts.tool == TransformTool::PdfSplit).then_some(opts.page_range.as_str());
             for (fi, p) in files.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled by user".into());
+                }
                 on_progress(0.15 + 0.75 * (fi as f32 / files.len().max(1) as f32), "Processing PDF...");
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
                 let rendered = render_pdf_selected_pages_bgra(wic, p, width, range, rot)?;
                 let mut pages = Vec::with_capacity(rendered.len());
                 for (w, h, bgra) in rendered {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled by user".into());
+                    }
                     pages.push((w, h, encode_bgra_jpeg(wic, w, h, &bgra, q)?));
                 }
                 let pdf = build_multi_image_pdf(&pages);
@@ -498,12 +608,17 @@ pub(super) fn execute_av_tool(
     files: &[PathBuf],
     opts: &TransformOptions,
     input_bytes: u64,
+    cancel: &std::sync::atomic::AtomicBool,
     on_progress: &impl Fn(f32, &str),
 ) -> Result<TransformOutcome, String> {
+    use std::sync::atomic::Ordering;
     let ffmpeg = find_ffmpeg_binary();
     let mut outs = Vec::new();
     let mut total_out = 0u64;
     for (i, p) in files.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled by user".into());
+        }
         on_progress(0.15 + 0.75 * (i as f32 / files.len().max(1) as f32), "Transcoding...");
         let dir = resolve_output_dir(p, opts.save_target);
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("media");
@@ -517,14 +632,104 @@ pub(super) fn execute_av_tool(
             continue;
         }
 
-        if let Some(out) = try_run_av_mf_native(p, &dir, stem, &in_ext, opts, &|f, lbl| {
+        // Lossless FFmpeg stream-copy fast path for Trim, Mute, and Extract Audio when FFmpeg is available,
+        // with clean fallback to native Media Foundation / re-encode if stream copy fails or FFmpeg is missing.
+        if let Some(ff) = ffmpeg.as_ref() {
+            let s_str = p.to_string_lossy().into_owned();
+            let start_s = opts.trim_start_sec.to_string();
+            let end_s = opts.trim_end_sec.max(opts.trim_start_sec + 1).to_string();
+            let copy_ext = if matches!(in_ext.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "webm") {
+                in_ext.as_str()
+            } else {
+                "mp4"
+            };
+            let fast_copy_res: Option<(PathBuf, Vec<String>)> = match opts.tool {
+                TransformTool::VideoTrim => {
+                    on_progress(0.35, "Trimming losslessly (FFmpeg stream copy)...");
+                    let o = unique_out_path(&dir, stem, "_trim", copy_ext);
+                    let a = vec![
+                        "-y".into(),
+                        "-ss".into(),
+                        start_s.clone(),
+                        "-to".into(),
+                        end_s.clone(),
+                        "-i".into(),
+                        s_str.clone(),
+                        "-c".into(),
+                        "copy".into(),
+                        "-avoid_negative_ts".into(),
+                        "make_zero".into(),
+                        o.to_string_lossy().into_owned(),
+                    ];
+                    Some((o, a))
+                }
+                TransformTool::VideoMute => {
+                    on_progress(0.35, "Muting losslessly (FFmpeg stream copy)...");
+                    let o = unique_out_path(&dir, stem, "_muted", copy_ext);
+                    let a = vec![
+                        "-y".into(),
+                        "-i".into(),
+                        s_str.clone(),
+                        "-an".into(),
+                        "-c:v".into(),
+                        "copy".into(),
+                        o.to_string_lossy().into_owned(),
+                    ];
+                    Some((o, a))
+                }
+                TransformTool::VideoExtractAudio if opts.audio_format == AudioTargetFormat::M4a => {
+                    on_progress(0.35, "Extracting audio (FFmpeg stream copy)...");
+                    let o = unique_out_path(&dir, stem, "_audio", "m4a");
+                    let a = vec![
+                        "-y".into(),
+                        "-i".into(),
+                        s_str.clone(),
+                        "-vn".into(),
+                        "-c:a".into(),
+                        "copy".into(),
+                        o.to_string_lossy().into_owned(),
+                    ];
+                    Some((o, a))
+                }
+                _ => None,
+            };
+            if let Some((out_fast, args_fast)) = fast_copy_res {
+                if run_ffmpeg_args(ff, &args_fast).is_ok()
+                    && fs::metadata(&out_fast).is_ok_and(|m| m.len() > 256)
+                {
+                    total_out += fs::metadata(&out_fast).map(|m| m.len()).unwrap_or(0);
+                    outs.push(out_fast);
+                    continue;
+                }
+                let _ = fs::remove_file(&out_fast);
+            }
+        }
+
+        match try_run_av_mf_native(p, &dir, stem, &in_ext, opts, cancel, &|f, lbl| {
             let base = i as f32 / files.len().max(1) as f32;
             let span = 0.80 / files.len().max(1) as f32;
             on_progress(0.12 + base * 0.80 + f.clamp(0.0, 1.0) * span, lbl);
-        })? {
-            total_out += fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-            outs.push(out);
-            continue;
+        }) {
+            Ok(Some(out)) => {
+                total_out += fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                outs.push(out);
+                continue;
+            }
+            Ok(None) => {}
+            Err(mf_err) => {
+                if cancel.load(Ordering::Relaxed)
+                    || mf_err.contains("Cancelled")
+                    || mf_err.contains("selected trim range")
+                    || mf_err.contains("selected range")
+                {
+                    return Err(mf_err);
+                }
+                if ffmpeg.is_none() {
+                    return Err(format!(
+                        "{NEEDS_FFMPEG_PREFIX}Native codec unavailable ({mf_err}) — click Install FFmpeg for full format support"
+                    ));
+                }
+            }
         }
 
         let Some(ff) = ffmpeg.as_ref() else {
@@ -593,11 +798,20 @@ pub(super) fn execute_av_tool(
                 ];
                 (o, a)
             }
-            TransformTool::VideoTrim | TransformTool::AudioTrim => {
+            TransformTool::VideoTrim => {
+                let o = unique_out_path(&dir, stem, "_trim", "mp4");
+                let a = vec![
+                    "-y".into(), "-ss".into(), start_s, "-to".into(), end_s,
+                    "-i".into(), s_str, "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(),
+                    "-crf".into(), "20".into(), "-c:a".into(), "aac".into(), o.to_string_lossy().into_owned(),
+                ];
+                (o, a)
+            }
+            TransformTool::AudioTrim => {
                 let o = unique_out_path(&dir, stem, "_trim", &in_ext);
                 let a = vec![
                     "-y".into(), "-ss".into(), start_s, "-to".into(), end_s,
-                    "-i".into(), s_str, "-c".into(), "copy".into(), o.to_string_lossy().into_owned(),
+                    "-i".into(), s_str, "-c:a".into(), "copy".into(), o.to_string_lossy().into_owned(),
                 ];
                 (o, a)
             }

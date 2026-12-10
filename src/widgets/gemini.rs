@@ -213,7 +213,7 @@ pub fn resolve_preferred_start_model(
     auto_fallback: bool,
 ) -> (String, Option<String>) {
     let clean_req = requested.trim().trim_start_matches("models/").to_string();
-    if !auto_fallback || !is_model_in_cooldown(&clean_req) {
+    if !auto_fallback || (!is_model_in_cooldown(&clean_req) && !is_deprecated_model(&clean_req)) {
         return (clean_req, None);
     }
     let sticky = STICKY_WORKING_MODEL.get_or_init(|| Mutex::new(None));
@@ -908,10 +908,10 @@ fn gemini_model_sort_key(id: &str) -> (std::cmp::Reverse<u32>, std::cmp::Reverse
 
 pub fn pick_preferred_default_model(models: &[String]) -> String {
     for preferred in [
-        "gemini-4-neon",
-        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-3-flash-preview",
         "gemini-3.8-flash",
-        "gemini-2.5-flash",
     ] {
         if let Some(found) = models.iter().find(|m| m.eq_ignore_ascii_case(preferred)) {
             return found.clone();
@@ -920,7 +920,7 @@ pub fn pick_preferred_default_model(models: &[String]) -> String {
     models
         .first()
         .cloned()
-        .unwrap_or_else(|| "gemini-4-neon".to_string())
+        .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string())
 }
 
 pub fn is_conversational_gemini_model(m: &Value) -> Option<String> {
@@ -1406,17 +1406,14 @@ pub fn build_fallback_candidates(primary_model: &str, available_models: &[String
     let clean_primary = primary_model.trim().trim_start_matches("models/");
     let mut out = Vec::new();
     let preferred_fast = [
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
-        "gemini-3.7-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
-        "gemini-2.5-flash",
-        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-3-flash-preview",
+        "gemini-3.8-flash",
     ];
     for p in preferred_fast {
         if !p.eq_ignore_ascii_case(clean_primary)
+            && !is_deprecated_model(p)
             && (available_models.is_empty()
                 || available_models.iter().any(|m| m.eq_ignore_ascii_case(p)))
             && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(p))
@@ -1424,9 +1421,19 @@ pub fn build_fallback_candidates(primary_model: &str, available_models: &[String
             out.push(p.to_string());
         }
     }
+    // Keep remaining verified fast defaults ahead of unverified / slow `/models` aliases so `.take(4)` hits fast HTTP 200 models.
+    for safety in preferred_fast {
+        if !safety.eq_ignore_ascii_case(clean_primary)
+            && !is_deprecated_model(safety)
+            && !out.iter().any(|x| x.eq_ignore_ascii_case(safety))
+        {
+            out.push(safety.to_string());
+        }
+    }
     for m in available_models {
         let low = m.to_ascii_lowercase();
         if m.eq_ignore_ascii_case(clean_primary)
+            || is_deprecated_model(m)
             || out.iter().any(|x| x.eq_ignore_ascii_case(m))
             || low.contains("-pro")
             || low.contains("-tts")
@@ -1436,13 +1443,6 @@ pub fn build_fallback_candidates(primary_model: &str, available_models: &[String
             continue;
         }
         out.push(m.clone());
-    }
-    for safety in ["gemini-3.7-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"] {
-        if !safety.eq_ignore_ascii_case(clean_primary)
-            && !out.iter().any(|x| x.eq_ignore_ascii_case(safety))
-        {
-            out.push(safety.to_string());
-        }
     }
     out
 }
@@ -1543,11 +1543,11 @@ fn execute_gemini_stream_http(
         let _ = note_model_transient_503(&active_model);
     }
 
-    if last_status == 0 || (500..=504).contains(&last_status) {
+    if !auto_fallback && (last_status == 0 || (500..=504).contains(&last_status)) {
         logger::warn(&format!(
-            "[ai] transient failure on '{active_model}' (status={last_status}), quick retry after 400ms..."
+            "[ai] transient failure on '{active_model}' (status={last_status}), quick retry after 300ms..."
         ));
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(300));
         (last_res, last_status, last_in, last_out, last_src) = attempt_gemini_stream_http(
             hwnd_raw,
             stream_mailbox,
@@ -1826,8 +1826,8 @@ fn winhttp_stream_post<F: FnMut(&str)>(
             return Err("WinHttpOpenRequest failed".into());
         }
 
-        // Generous streaming timeouts (10s resolve, 15s connect, 20s send, 90s receive).
-        let _ = WinHttpSetTimeouts(h_request, 10_000, 15_000, 20_000, 90_000);
+        // Tight <= 6s connect & first-byte timeout so stalled models fall back fast without ~39s hangs.
+        let _ = WinHttpSetTimeouts(h_request, 3_000, 5_000, 6_000, 6_000);
 
         let headers_w: Vec<u16> = headers.encode_utf16().collect();
         let ok = WinHttpSendRequest(
@@ -1852,6 +1852,7 @@ fn winhttp_stream_post<F: FnMut(&str)>(
                 std::ptr::null_mut(),
             );
             let mut pending_bytes: Vec<u8> = Vec::new();
+            let mut got_first_byte = false;
             loop {
                 let mut avail: u32 = 0;
                 if WinHttpQueryDataAvailable(h_request, &mut avail).is_err() || avail == 0 {
@@ -1865,6 +1866,10 @@ fn winhttp_stream_post<F: FnMut(&str)>(
                     || read == 0
                 {
                     break;
+                }
+                if !got_first_byte {
+                    got_first_byte = true;
+                    let _ = WinHttpSetTimeouts(h_request, 3_000, 5_000, 6_000, 30_000);
                 }
                 pending_bytes.extend_from_slice(&chunk[..read as usize]);
                 let valid_len = match std::str::from_utf8(&pending_bytes) {
@@ -1961,13 +1966,10 @@ pub fn extract_text_via_gemini_vision_with_mime(
 
     let mut last_err = String::from("Vision OCR request failed");
     for model in [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-3.7-flash",
         "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-3-flash-preview",
         "gemini-3.8-flash",
-        "gemini-4-hydrogen",
     ] {
         if is_model_in_cooldown(model) {
             continue;
@@ -2086,7 +2088,12 @@ fn translate_via_gemini(api_key: &str, text: &str, target_lang_name: &str) -> Re
     let headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
 
     let mut last_err = String::from("Gemini translation failed");
-    for model in ["gemini-2.5-flash-lite", "gemini-2.5-flash"] {
+    for model in [
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-3-flash-preview",
+        "gemini-3.8-flash",
+    ] {
         if is_model_in_cooldown(model) {
             continue;
         }
@@ -2271,60 +2278,57 @@ mod tests {
     #[test]
     fn sorts_models_newest_first_excluding_image_and_tts() {
         let models_json = r#"{"models":[
-            {"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]},
             {"name":"models/gemini-2.5-flash-image","supportedGenerationMethods":["generateContent"]},
             {"name":"models/gemini-2.5-flash-tts","supportedGenerationMethods":["generateContent"]},
             {"name":"models/gemini-2.5-computer-use-preview-10-2025","supportedGenerationMethods":["generateContent"]},
-            {"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]},
-            {"name":"models/gemini-3.6-flash","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-flash-lite-latest","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-3-flash-preview","supportedGenerationMethods":["generateContent"]},
             {"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]},
-            {"name":"models/gemini-4-argon","supportedGenerationMethods":["generateContent"]},
-            {"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"]},
-            {"name":"models/gemini-4-carbon","supportedGenerationMethods":["generateContent"]},
-            {"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]},
             {"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}
         ]}"#;
         let listed = parse_models_response(models_json).unwrap();
         assert_eq!(
             listed,
             vec![
-                "gemini-4-neon",
-                "gemini-4-carbon",
-                "gemini-4-hydrogen",
-                "gemini-4-argon",
                 "gemini-3.8-flash",
-                "gemini-3.6-flash",
                 "gemini-3.5-flash-lite",
-                "gemini-2.5-flash",
+                "gemini-3-flash-preview",
+                "gemini-flash-lite-latest",
             ]
         );
 
-        let page1 = r#"{"models":[{"name":"models/gemini-3.1-pro-preview","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"tok_p2"}"#;
-        let page2 = r#"{"models":[{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]}]}"#;
+        let page1 = r#"{"models":[{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"tok_p2"}"#;
+        let page2 = r#"{"models":[{"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]}]}"#;
         let (mut p1, tok1) = parse_models_page_json(page1).unwrap();
         assert_eq!(tok1.as_deref(), Some("tok_p2"));
         let (p2, tok2) = parse_models_page_json(page2).unwrap();
         assert_eq!(tok2, None);
         p1.extend(p2);
         let merged = filter_and_sort_model_objects(&p1).unwrap();
-        assert_eq!(merged, vec!["gemini-4-neon", "gemini-3.1-pro-preview"]);
+        assert_eq!(merged, vec!["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
 
-        let fbs = build_fallback_candidates("gemini-4-neon", &vec![
-            "gemini-4-neon".into(),
-            "gemini-4-hydrogen".into(),
-            "gemini-3.7-flash".into(),
-            "gemini-2.5-pro".into(),
-            "gemini-2.5-flash".into(),
+        let fbs = build_fallback_candidates("gemini-3.5-flash-lite", &vec![
+            "gemini-3.5-flash-lite".into(),
+            "gemini-flash-lite-latest".into(),
+            "gemini-3-flash-preview".into(),
+            "gemini-3.8-flash".into(),
         ]);
-        assert!(!fbs.iter().any(|m| m == "gemini-4-neon"));
-        assert!(!fbs.iter().any(|m| m == "gemini-2.5-pro"));
-        assert_eq!(fbs.first().map(|s| s.as_str()), Some("gemini-4-hydrogen"));
+        assert!(!fbs.iter().any(|m| m == "gemini-3.5-flash-lite"));
+        assert_eq!(fbs.first().map(|s| s.as_str()), Some("gemini-flash-lite-latest"));
+        assert!(fbs.iter().any(|m| m == "gemini-3-flash-preview"));
+        assert!(fbs.iter().any(|m| m == "gemini-3.8-flash"));
+
+        let (skip_retired, retired_orig) = resolve_preferred_start_model("gemini-2.5-flash", &listed, true);
+        assert_eq!(skip_retired, "gemini-3.5-flash-lite");
+        assert_eq!(retired_orig.as_deref(), Some("gemini-2.5-flash"));
     }
 
     #[test]
     fn model_cooldown_skips_rate_limited_model_and_clears_on_explicit_select() {
         let primary = "gemini-test-rate-limited-v9";
-        let fallback = "gemini-2.5-flash";
+        let fallback = "gemini-3.5-flash-lite";
         invalidate_model_cooldown(primary);
         assert!(!is_model_in_cooldown(primary));
 
@@ -2348,16 +2352,16 @@ mod tests {
     #[test]
     fn filters_chat_live_and_tts_models_cleanly() {
         let raw = vec![
+            json!({"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]}),
+            json!({"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}),
             json!({"name": "models/gemini-4-neon", "supportedGenerationMethods": ["generateContent"]}),
-            json!({"name": "models/gemini-3.8-live", "supportedGenerationMethods": ["bidiGenerateContent"]}),
             json!({"name": "models/gemini-2.5-flash-native-audio-latest", "supportedGenerationMethods": ["bidiGenerateContent"]}),
-            json!({"name": "models/gemini-3.8-flash-tts", "supportedGenerationMethods": ["generateContent"]}),
+            json!({"name": "models/gemini-2.5-flash-tts", "supportedGenerationMethods": ["generateContent"]}),
         ];
         let chat = filter_and_sort_model_objects(&raw).unwrap();
-        assert_eq!(chat, vec!["gemini-4-neon"]);
+        assert_eq!(chat, vec!["gemini-3.5-flash-lite"]);
 
         let live = extract_and_sort_live_models(&raw);
-        assert_eq!(live[0], "gemini-3.8-live");
         assert!(live.contains(&"gemini-2.5-flash-native-audio-latest".to_string()));
         assert!(!live.iter().any(|m| m.contains("image") || m.contains("neon")));
     }

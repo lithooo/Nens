@@ -708,6 +708,34 @@ pub fn spawn_reply_phone_notification(
         .ok();
 }
 
+pub fn spawn_dismiss_phone_notification(
+    device: PairedPhoneDevice,
+    token: String,
+    sbn_key: String,
+) {
+    if sbn_key.trim().is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("MyNotchPhoneDismiss".into())
+        .spawn(move || {
+            let body = serde_json::json!({
+                "sbn_key": sbn_key,
+            })
+            .to_string();
+            let _ = send_http_to_phone_hybrid(
+                &device,
+                &token,
+                "POST",
+                "/dismiss-notification",
+                "application/json",
+                "",
+                body.as_bytes(),
+            );
+        })
+        .ok();
+}
+
 pub fn send_http_to_phone_hybrid(
     device: &PairedPhoneDevice,
     token: &str,

@@ -91,13 +91,15 @@ fn transcribe_audio_bytes_via_gemini(
         api_key.trim()
     );
     let primary = if preferred_model.trim().is_empty() {
-        "gemini-2.5-flash"
+        "gemini-3.5-flash-lite"
     } else {
         preferred_model.trim()
     };
     let mut candidates = vec![primary];
-    if !primary.eq_ignore_ascii_case("gemini-2.5-flash") {
-        candidates.push("gemini-2.5-flash");
+    for fallback in ["gemini-3.5-flash-lite", "gemini-flash-lite-latest"] {
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fallback)) {
+            candidates.push(fallback);
+        }
     }
     let mut last_err = String::new();
     for model in candidates {

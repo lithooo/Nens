@@ -482,6 +482,46 @@ pub fn remove_background_local(w: u32, h: u32, bgra: &[u8], tolerance: u8) -> Ve
     feather
 }
 
+pub(super) fn generate_live_image_preview_bgra_with_wic(
+    wic: &IWICImagingFactory,
+    src_w: u32,
+    src_h: u32,
+    src_bgra: &[u8],
+    opts: &TransformOptions,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 || src_bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return None;
+    }
+    match opts.tool {
+        TransformTool::Rotate => Some(apply_rotate_bgra(src_w, src_h, src_bgra, opts.rotate_op)),
+        TransformTool::RemoveBg => Some((
+            src_w,
+            src_h,
+            remove_background_local(src_w, src_h, src_bgra, opts.bg_tolerance),
+        )),
+        TransformTool::Compress | TransformTool::Convert => {
+            if opts.tool == TransformTool::Compress && opts.format == ConvertFormat::Png {
+                return Some((src_w, src_h, src_bgra.to_vec()));
+            }
+            if opts.tool == TransformTool::Convert
+                && !matches!(opts.format, ConvertFormat::Jpeg | ConvertFormat::Webp | ConvertFormat::Pdf)
+            {
+                return Some((src_w, src_h, src_bgra.to_vec()));
+            }
+            let jpg = encode_bgra_jpeg(wic, src_w, src_h, src_bgra, opts.quality).ok()?;
+            decode_bytes_bgra(wic, &jpg, "live_preview").ok()
+        }
+        TransformTool::Resize => {
+            let pct = (opts.resize_pct as f64 / 100.0).clamp(0.1, 2.0);
+            let dw = ((src_w as f64 * pct).round() as u32).clamp(12, 640);
+            let dh = ((src_h as f64 * pct).round() as u32).clamp(12, 640);
+            let scaled = scale_bgra_wic(wic, src_w, src_h, src_bgra, dw, dh).ok()?;
+            Some((dw, dh, scaled))
+        }
+        _ => Some((src_w, src_h, src_bgra.to_vec())),
+    }
+}
+
 pub(super) fn build_ico_from_bgra(
     wic: &IWICImagingFactory,
     w: u32,

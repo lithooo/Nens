@@ -6,17 +6,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    ID2D1RenderTarget, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0,
@@ -41,18 +42,21 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient,
+    CreateRoundRectRgn, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, PtInRect, ScreenToClient,
     SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, KillTimer,
-    PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNA, WM_DESTROY, WM_PAINT, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowRect,
+    KillTimer, PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNA, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -65,12 +69,15 @@ use crate::win32::drag_drop::{
 
 pub const WM_APP_BASKET_ACTION: u32 = 0x8000 + 69;
 
-const BASKET_W: f32 = 328.0;
-const BASKET_H: f32 = 204.0;
+const BASKET_W: f32 = 316.0;
+const BASKET_H: f32 = 188.0;
+const BASKET_RADIUS: f32 = 28.0;
 const BASKET_PAD: f32 = 12.0;
-const BASKET_GAP: f32 = 9.0;
-const BASKET_TOP_Y: f32 = 32.0;
+const BASKET_GAP: f32 = 8.0;
+const BASKET_TOP_Y: f32 = 28.0;
 const TIMER_BASKET_ANIM: usize = 9102;
+const BASKET_ANIM_INTERVAL_MS: u32 = 8;
+const BASKET_WATCHDOG_MS: u32 = 55;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BasketTileIntent {
@@ -94,6 +101,10 @@ struct BasketRenderer {
     _target_bmp: ID2D1Bitmap1,
     f_title: IDWriteTextFormat,
     f_sub: IDWriteTextFormat,
+    round_stroke: Option<ID2D1StrokeStyle>,
+    br_text: ID2D1SolidColorBrush,
+    br_sub: ID2D1SolidColorBrush,
+    br_tile_rest: ID2D1SolidColorBrush,
     _w_px: u32,
     _h_px: u32,
 }
@@ -109,7 +120,10 @@ struct BasketBridge {
     scale_t: Spring,
     closing: bool,
     opened_ms: u64,
+    lbtn_released_ms: Option<u64>,
+    prev_lbtn_down: bool,
     drag_seen: bool,
+    timer_interval_ms: u32,
     drop_mailbox: Arc<Mutex<DropMailbox>>,
     _drop_target: Option<IDropTarget>,
     renderer: Option<BasketRenderer>,
@@ -140,12 +154,43 @@ fn bridge() -> &'static Arc<Mutex<BasketBridge>> {
             scale_t: Spring::from_freq_damping(0.88, 26.0, 0.78),
             closing: false,
             opened_ms: 0,
+            lbtn_released_ms: None,
+            prev_lbtn_down: true,
             drag_seen: false,
+            timer_interval_ms: 0,
             drop_mailbox: Arc::new(Mutex::new(DropMailbox::default())),
             _drop_target: None,
             renderer: None,
         }))
     })
+}
+
+unsafe fn set_basket_timer_rate(hwnd: HWND, g: &mut BasketBridge, interval_ms: u32) {
+    if g.timer_interval_ms != interval_ms && !hwnd.is_invalid() {
+        let _ = SetTimer(Some(hwnd), TIMER_BASKET_ANIM, interval_ms, None);
+        g.timer_interval_ms = interval_ms;
+    }
+}
+
+unsafe fn ensure_basket_timer(hwnd: HWND, g: &mut BasketBridge) {
+    set_basket_timer_rate(hwnd, g, BASKET_ANIM_INTERVAL_MS);
+}
+
+fn should_auto_close_after_lbtn_release(
+    lbtn_down: bool,
+    closing: bool,
+    released_ms: &mut Option<u64>,
+    now_ms: u64,
+) -> bool {
+    if closing {
+        return false;
+    }
+    if lbtn_down {
+        *released_ms = None;
+        return false;
+    }
+    let t0 = *released_ms.get_or_insert(now_ms);
+    now_ms.saturating_sub(t0) >= 120
 }
 
 pub fn take_basket_drop() -> Option<BasketDropPayload> {
@@ -195,6 +240,8 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
         }
         g.closing = false;
         g.drag_seen = false;
+        g.lbtn_released_ms = None;
+        g.prev_lbtn_down = true;
         g.opened_ms = crate::app::get_tick_ms();
         g.scale_t.snap(0.88);
         g.scale_t.target = 1.0;
@@ -213,6 +260,7 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
                     0,
                     windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+                ensure_basket_timer(existing, &mut g);
                 let _ = InvalidateRect(Some(existing), None, false);
             }
             return;
@@ -261,7 +309,14 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
         let (adj_x, adj_y) = clamp_basket_origin(cursor_x, cursor_y, adj_w, adj_h, dpi);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), adj_x, adj_y, adj_w, adj_h, SWP_NOACTIVATE);
 
-        let rgn = CreateRoundRectRgn(0, 0, adj_w + 1, adj_h + 1, (52.0 * dpi) as i32, (52.0 * dpi) as i32);
+        let rgn = CreateRoundRectRgn(
+            0,
+            0,
+            adj_w + 1,
+            adj_h + 1,
+            (BASKET_RADIUS * 2.0 * dpi) as i32,
+            (BASKET_RADIUS * 2.0 * dpi) as i32,
+        );
         let _ = SetWindowRgn(hwnd, Some(rgn), true);
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
@@ -286,9 +341,9 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
             if RegisterDragDrop(hwnd, &dt).is_ok() {
                 g._drop_target = Some(dt);
             }
+            ensure_basket_timer(hwnd, &mut g);
         }
         let _ = ShowWindow(hwnd, SW_SHOWNA);
-        let _ = SetTimer(Some(hwnd), TIMER_BASKET_ANIM, 16, None);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
@@ -298,6 +353,8 @@ pub fn close_basket() {
     if let Ok(mut g) = bridge().lock() {
         g.closing = true;
         g.scale_t.target = 0.65;
+        let hwnd = HWND(g.hwnd as _);
+        unsafe { ensure_basket_timer(hwnd, &mut g); }
     }
 }
 
@@ -321,10 +378,22 @@ unsafe extern "system" fn basket_wnd_proc(
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_RBUTTONDOWN => {
+            close_basket();
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
+            close_basket();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_BASKET_ANIM => {
             let mut destroy = false;
+            let mut should_repaint = false;
             if let Ok(mut g) = bridge().lock() {
-                g.scale_t.step(0.016);
+                let dt = (g.timer_interval_ms.max(BASKET_ANIM_INTERVAL_MS) as f32 / 1000.0).min(0.05);
+                g.scale_t.step(dt);
                 let active_idx = g.hovered_tile.map(|it| match it {
                     BasketTileIntent::ShelfDrop => 0,
                     BasketTileIntent::TransformStudio => 1,
@@ -333,36 +402,69 @@ unsafe extern "system" fn basket_wnd_proc(
                 });
                 for (i, sp) in g.tile_hover.iter_mut().enumerate() {
                     sp.target = if active_idx == Some(i) { 1.0 } else { 0.0 };
-                    sp.step(0.016);
+                    sp.step(dt);
                 }
+
                 let lbtn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                let rbtn_down = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                let esc_down = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
                 let now = crate::app::get_tick_ms();
-                // Auto-dismiss if left button was released elsewhere or user didn't hover after 3.8s
-                if !g.closing && !lbtn_down && now.saturating_sub(g.opened_ms) > 450 {
+
+                // Immediate dismiss on ESC, right-click, or a new left-click outside the basket
+                let mut outside_click = false;
+                if lbtn_down && !g.prev_lbtn_down {
+                    let mut cp = POINT::default();
+                    let mut wr = RECT::default();
+                    if GetCursorPos(&mut cp).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok() {
+                        outside_click = !PtInRect(&wr, cp).as_bool();
+                    }
+                }
+                g.prev_lbtn_down = lbtn_down;
+
+                if !g.closing && (esc_down || rbtn_down || outside_click) {
+                    g.closing = true;
+                    g.scale_t.target = 0.65;
+                } else if should_auto_close_after_lbtn_release(
+                    lbtn_down,
+                    g.closing,
+                    &mut g.lbtn_released_ms,
+                    now,
+                ) {
                     g.closing = true;
                     g.scale_t.target = 0.65;
                 } else if !g.closing && !g.drag_seen && now.saturating_sub(g.opened_ms) > 3800 {
                     g.closing = true;
                     g.scale_t.target = 0.65;
                 }
+
                 if g.closing && g.scale_t.value <= 0.72 {
                     destroy = true;
+                } else {
+                    let settled = !g.closing
+                        && g.scale_t.is_settled()
+                        && g.tile_hover.iter().all(|s| s.is_settled());
+                    if settled {
+                        set_basket_timer_rate(hwnd, &mut g, BASKET_WATCHDOG_MS);
+                    } else {
+                        set_basket_timer_rate(hwnd, &mut g, BASKET_ANIM_INTERVAL_MS);
+                        should_repaint = true;
+                    }
                 }
             }
             if destroy {
                 let _ = KillTimer(Some(hwnd), TIMER_BASKET_ANIM);
                 let _ = DestroyWindow(hwnd);
-            } else {
+            } else if should_repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
-            windows::Win32::Foundation::LRESULT(0)
+            LRESULT(0)
         }
         WM_PAINT => {
             if let Ok(mut g) = bridge().lock() {
                 render_basket(&mut g);
             }
             let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
-            windows::Win32::Foundation::LRESULT(0)
+            LRESULT(0)
         }
         WM_APP_DRAG_ENTER | WM_APP_DRAG_OVER => {
             let mut pt = POINT::default();
@@ -371,21 +473,28 @@ unsafe extern "system" fn basket_wnd_proc(
             if let Ok(mut g) = bridge().lock() {
                 let lx = pt.x as f32 / g.dpi.max(1.0);
                 let ly = pt.y as f32 / g.dpi.max(1.0);
+                let next_tile = Some(tile_for_point(lx, ly));
+                let moved = (g.drag_pt.0 - lx).abs() >= 2.0 || (g.drag_pt.1 - ly).abs() >= 2.0;
                 g.drag_seen = true;
                 g.closing = false;
                 g.scale_t.target = 1.0;
                 g.drag_pt = (lx, ly);
-                g.hovered_tile = Some(tile_for_point(lx, ly));
+                let tile_changed = g.hovered_tile != next_tile;
+                g.hovered_tile = next_tile;
+                if tile_changed || moved {
+                    ensure_basket_timer(hwnd, &mut g);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            windows::Win32::Foundation::LRESULT(0)
+            LRESULT(0)
         }
         WM_APP_DRAG_LEAVE => {
             if let Ok(mut g) = bridge().lock() {
                 g.hovered_tile = None;
+                ensure_basket_timer(hwnd, &mut g);
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
-            windows::Win32::Foundation::LRESULT(0)
+            LRESULT(0)
         }
         WM_APP_FILES_DROPPED => {
             let mut pt = POINT::default();
@@ -401,6 +510,7 @@ unsafe extern "system" fn basket_wnd_proc(
                     .unwrap_or_default();
                 g.closing = true;
                 g.scale_t.target = 0.65;
+                ensure_basket_timer(hwnd, &mut g);
                 (paths, g.notch_hwnd)
             } else {
                 (Vec::new(), 0)
@@ -414,17 +524,19 @@ unsafe extern "system" fn basket_wnd_proc(
                     let _ = PostMessageW(Some(notch), WM_APP_BASKET_ACTION, WPARAM(0), LPARAM(0));
                 }
             }
-            windows::Win32::Foundation::LRESULT(0)
+            LRESULT(0)
         }
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_BASKET_ANIM);
             let _ = RevokeDragDrop(hwnd);
             if let Ok(mut g) = bridge().lock() {
                 g.hwnd = 0;
+                g.timer_interval_ms = 0;
+                g.lbtn_released_ms = None;
                 g._drop_target = None;
                 g.renderer = None;
             }
-            windows::Win32::Foundation::LRESULT(0)
+            LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -447,25 +559,12 @@ unsafe fn render_basket(g: &mut BasketBridge) {
         * Matrix3x2::translation(cx_win, cy_win);
     dc.SetTransform(&scale_tx);
 
-    // Subtle outer OLED rim sheen tinted toward hovered tile accent + delicate top specular rim-light
-    let sheen_col = match g.hovered_tile {
-        Some(BasketTileIntent::ShelfDrop) => rgba(56, 189, 248, 0.36 * fade),
-        Some(BasketTileIntent::TransformStudio) => rgba(129, 140, 248, 0.36 * fade),
-        Some(BasketTileIntent::SendToPhone) => rgba(52, 211, 153, 0.36 * fade),
-        Some(BasketTileIntent::AskAi) => rgba(192, 132, 252, 0.36 * fade),
-        None => rgba(255, 255, 255, 0.09 * fade),
-    };
-    if let Ok(rim) = create_squircle_rect_path(&r.d2d_factory, 0.75, 0.75, BASKET_W - 0.75, BASKET_H - 0.75, 26.0) {
-        if let Ok(br) = dc.CreateSolidColorBrush(&sheen_col, None) {
-            dc.DrawGeometry(&rim, &br, 1.0, None);
-        }
-    }
-    if let Ok(spec) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.09 * fade), None) {
-        dc.DrawLine(Vector2 { X: 28.0, Y: 1.0 }, Vector2 { X: BASKET_W - 28.0, Y: 1.0 }, &spec, 1.0, None);
-    }
+    // Pure Obsidian OLED Floating Bubble (zero outer border / rim boxes)
+    r.br_tile_rest.SetOpacity(fade);
 
-    let hdr_r = D2D_RECT_F { left: 14.0, top: 8.0, right: BASKET_W - 14.0, bottom: 28.0 };
-    draw_center_text(dc, &r.f_sub, "Drop to choose action", hdr_r, rgba(161, 161, 175, 0.85 * fade));
+    let hdr_r = D2D_RECT_F { left: 14.0, top: 7.0, right: BASKET_W - 14.0, bottom: 25.0 };
+    r.br_sub.SetColor(&rgba(161, 161, 175, 0.85 * fade));
+    draw_center_text_brush(dc, &r.f_sub, "Drop to choose action", hdr_r, &r.br_sub);
 
     let pad = BASKET_PAD;
     let gap = BASKET_GAP;
@@ -480,18 +579,6 @@ unsafe fn render_basket(g: &mut BasketBridge) {
         (BasketTileIntent::AskAi, "Ask AI", "Attach & Chat", rgba(192, 132, 252, 0.96), 1.0, 1.0),
     ];
 
-    let round_stroke = ID2D1Factory::CreateStrokeStyle(
-        &r.d2d_factory,
-        &D2D1_STROKE_STYLE_PROPERTIES {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            lineJoin: D2D1_LINE_JOIN_ROUND,
-            miterLimit: 4.0,
-            ..Default::default()
-        },
-        None,
-    ).ok();
-
     for (idx, (intent, title, sub, accent, cx, cy)) in tiles.iter().enumerate() {
         let hv = g.tile_hover[idx].value.clamp(0.0, 1.15);
         let tr = D2D_RECT_F {
@@ -502,75 +589,87 @@ unsafe fn render_basket(g: &mut BasketBridge) {
         };
         let t_cx = (tr.left + tr.right) * 0.5;
         let t_cy = (tr.top + tr.bottom) * 0.5;
-        // Magnetic pull toward drag cursor + spring lift
-        let mag_x = ((g.drag_pt.0 - t_cx) * 0.04).clamp(-2.5, 2.5) * hv;
-        let mag_y = ((g.drag_pt.1 - t_cy) * 0.04).clamp(-2.5, 2.5) * hv;
-        let tile_sc = 1.0 + 0.042 * hv;
+        // Soft magnetic pull toward cursor + smooth 1.04 spring lift on hover
+        let mag_x = ((g.drag_pt.0 - t_cx) * 0.035).clamp(-2.2, 2.2) * hv;
+        let mag_y = ((g.drag_pt.1 - t_cy) * 0.035).clamp(-2.2, 2.2) * hv;
+        let tile_sc = 1.0 + 0.04 * hv;
         let tile_tx = Matrix3x2::translation(-t_cx, -t_cy)
             * Matrix3x2::scale(tile_sc, tile_sc)
             * Matrix3x2::translation(t_cx + mag_x, t_cy + mag_y);
         dc.SetTransform(&(tile_tx * scale_tx));
 
-        let fill = D2D1_COLOR_F {
-            r: (18.0 / 255.0) * (1.0 - hv) + accent.r * 0.30 * hv,
-            g: (18.0 / 255.0) * (1.0 - hv) + accent.g * 0.30 * hv,
-            b: (20.0 / 255.0) * (1.0 - hv) + accent.b * 0.30 * hv,
-            a: fade,
-        };
-        if let Ok(br) = dc.CreateSolidColorBrush(&fill, None) {
-            if let Ok(p) = create_squircle_rect_path(&r.d2d_factory, tr.left, tr.top, tr.right, tr.bottom, 16.0) {
-                dc.FillGeometry(&p, &br, None);
-                if hv > 0.02 {
-                    let stops = [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 255, 255, 0.065 * hv * fade) },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 255, 255, 0.0) },
-                    ];
-                    if let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-                        let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                            center: Vector2 { X: g.drag_pt.0, Y: g.drag_pt.1 },
-                            gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
-                            radiusX: tw * 0.72,
-                            radiusY: th * 0.72,
-                        };
-                        if let Ok(spot) = dc.CreateRadialGradientBrush(&rprops, None, &col) {
-                            dc.FillGeometry(&p, &spot, None);
-                        }
-                    }
-                    let ring_col = D2D1_COLOR_F { a: 0.52 * hv * fade, ..*accent };
-                    if let Ok(rbr) = dc.CreateSolidColorBrush(&ring_col, None) {
-                        dc.DrawGeometry(&p, &rbr, 1.15, None);
+        // Borderless soft tile surface + radial accent glow on hover (zero heavy outline boxes)
+        if let Ok(p) = create_squircle_rect_path(&r.d2d_factory, tr.left, tr.top, tr.right, tr.bottom, 15.0) {
+            dc.FillGeometry(&p, &r.br_tile_rest, None);
+            if hv > 0.02 {
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F { a: 0.22 * hv * fade, ..*accent },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.65,
+                        color: D2D1_COLOR_F { a: 0.08 * hv * fade, ..*accent },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F { a: 0.0, ..*accent },
+                    },
+                ];
+                if let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(
+                    dc,
+                    &stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: Vector2 { X: t_cx, Y: t_cy },
+                        gradientOriginOffset: Vector2 {
+                            X: (g.drag_pt.0 - t_cx).clamp(-tw * 0.3, tw * 0.3),
+                            Y: (g.drag_pt.1 - t_cy).clamp(-th * 0.3, th * 0.3),
+                        },
+                        radiusX: tw * 0.78,
+                        radiusY: th * 0.85,
+                    };
+                    if let Ok(glow) = dc.CreateRadialGradientBrush(&rprops, None, &col) {
+                        dc.FillGeometry(&p, &glow, None);
                     }
                 }
-            } else {
-                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 16.0, radiusY: 16.0 }, &br);
             }
+        } else {
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: tr, radiusX: 15.0, radiusY: 15.0 },
+                &r.br_tile_rest,
+            );
         }
 
         // Crisp vector icon inside upper tile
-        let ic_col = D2D1_COLOR_F { a: (0.85 + 0.15 * hv) * fade, ..*accent };
-        if let Ok(ibr) = dc.CreateSolidColorBrush(&ic_col, None) {
+        let ic_col = D2D1_COLOR_F { a: (0.86 + 0.14 * hv) * fade, ..*accent };
+        r.br_sub.SetColor(&ic_col);
+        {
+            let ibr = &r.br_sub;
             let iy = tr.top + 14.0;
-            let ss = round_stroke.as_ref();
+            let ss = r.round_stroke.as_ref();
             match intent {
                 BasketTileIntent::ShelfDrop => {
                     // Downward arrow into tray
-                    dc.DrawLine(Vector2 { X: t_cx, Y: iy - 5.0 }, Vector2 { X: t_cx, Y: iy + 3.0 }, &ibr, 1.6, ss);
-                    dc.DrawLine(Vector2 { X: t_cx - 3.5, Y: iy }, Vector2 { X: t_cx, Y: iy + 3.5 }, &ibr, 1.6, ss);
-                    dc.DrawLine(Vector2 { X: t_cx + 3.5, Y: iy }, Vector2 { X: t_cx, Y: iy + 3.5 }, &ibr, 1.6, ss);
-                    dc.DrawLine(Vector2 { X: t_cx - 6.0, Y: iy + 5.5 }, Vector2 { X: t_cx + 6.0, Y: iy + 5.5 }, &ibr, 1.6, ss);
+                    dc.DrawLine(Vector2 { X: t_cx, Y: iy - 5.0 }, Vector2 { X: t_cx, Y: iy + 3.0 }, ibr, 1.6, ss);
+                    dc.DrawLine(Vector2 { X: t_cx - 3.5, Y: iy }, Vector2 { X: t_cx, Y: iy + 3.5 }, ibr, 1.6, ss);
+                    dc.DrawLine(Vector2 { X: t_cx + 3.5, Y: iy }, Vector2 { X: t_cx, Y: iy + 3.5 }, ibr, 1.6, ss);
+                    dc.DrawLine(Vector2 { X: t_cx - 6.0, Y: iy + 5.5 }, Vector2 { X: t_cx + 6.0, Y: iy + 5.5 }, ibr, 1.6, ss);
                 }
                 BasketTileIntent::TransformStudio => {
-                    // Two interlocking precision rings / sparkle
+                    // Two interlocking precision rings
                     dc.DrawEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                         point: Vector2 { X: t_cx - 3.0, Y: iy },
                         radiusX: 4.0,
                         radiusY: 4.0,
-                    }, &ibr, 1.5, ss);
+                    }, ibr, 1.5, ss);
                     dc.DrawEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                         point: Vector2 { X: t_cx + 3.5, Y: iy + 1.5 },
                         radiusX: 3.2,
                         radiusY: 3.2,
-                    }, &ibr, 1.5, ss);
+                    }, ibr, 1.5, ss);
                 }
                 BasketTileIntent::SendToPhone => {
                     // Sleek phone rectangle + up arrow
@@ -578,23 +677,25 @@ unsafe fn render_basket(g: &mut BasketBridge) {
                         rect: D2D_RECT_F { left: t_cx - 4.5, top: iy - 5.5, right: t_cx + 4.5, bottom: iy + 5.5 },
                         radiusX: 2.0,
                         radiusY: 2.0,
-                    }, &ibr, 1.5, ss);
-                    dc.DrawLine(Vector2 { X: t_cx, Y: iy + 2.0 }, Vector2 { X: t_cx, Y: iy - 2.0 }, &ibr, 1.4, ss);
+                    }, ibr, 1.5, ss);
+                    dc.DrawLine(Vector2 { X: t_cx, Y: iy + 2.0 }, Vector2 { X: t_cx, Y: iy - 2.0 }, ibr, 1.4, ss);
                 }
                 BasketTileIntent::AskAi => {
                     // Crisp 4-point sparkle star
-                    dc.DrawLine(Vector2 { X: t_cx, Y: iy - 5.5 }, Vector2 { X: t_cx, Y: iy + 5.5 }, &ibr, 1.6, ss);
-                    dc.DrawLine(Vector2 { X: t_cx - 5.5, Y: iy }, Vector2 { X: t_cx + 5.5, Y: iy }, &ibr, 1.6, ss);
-                    dc.DrawLine(Vector2 { X: t_cx - 2.8, Y: iy - 2.8 }, Vector2 { X: t_cx + 2.8, Y: iy + 2.8 }, &ibr, 1.1, ss);
-                    dc.DrawLine(Vector2 { X: t_cx + 2.8, Y: iy - 2.8 }, Vector2 { X: t_cx - 2.8, Y: iy + 2.8 }, &ibr, 1.1, ss);
+                    dc.DrawLine(Vector2 { X: t_cx, Y: iy - 5.5 }, Vector2 { X: t_cx, Y: iy + 5.5 }, ibr, 1.6, ss);
+                    dc.DrawLine(Vector2 { X: t_cx - 5.5, Y: iy }, Vector2 { X: t_cx + 5.5, Y: iy }, ibr, 1.6, ss);
+                    dc.DrawLine(Vector2 { X: t_cx - 2.8, Y: iy - 2.8 }, Vector2 { X: t_cx + 2.8, Y: iy + 2.8 }, ibr, 1.1, ss);
+                    dc.DrawLine(Vector2 { X: t_cx + 2.8, Y: iy - 2.8 }, Vector2 { X: t_cx - 2.8, Y: iy + 2.8 }, ibr, 1.1, ss);
                 }
             }
         }
 
-        let title_r = D2D_RECT_F { left: tr.left + 10.0, top: tr.top + 24.0, right: tr.right - 10.0, bottom: tr.top + 46.0 };
-        let sub_r = D2D_RECT_F { left: tr.left + 10.0, top: tr.top + 44.0, right: tr.right - 10.0, bottom: tr.bottom - 7.0 };
-        draw_center_text(dc, &r.f_title, title, title_r, rgba(244, 244, 246, fade));
-        draw_center_text(dc, &r.f_sub, sub, sub_r, rgba(168, 174, 190, 0.85 * fade));
+        let title_r = D2D_RECT_F { left: tr.left + 10.0, top: tr.top + 23.0, right: tr.right - 10.0, bottom: tr.top + 43.0 };
+        let sub_r = D2D_RECT_F { left: tr.left + 10.0, top: tr.top + 42.0, right: tr.right - 10.0, bottom: tr.bottom - 6.0 };
+        r.br_text.SetOpacity(fade);
+        r.br_sub.SetColor(&rgba(168, 174, 190, (0.78 + 0.14 * hv) * fade));
+        draw_center_text_brush(dc, &r.f_title, title, title_r, &r.br_text);
+        draw_center_text_brush(dc, &r.f_sub, sub, sub_r, &r.br_sub);
     }
 
     dc.SetTransform(&Matrix3x2::identity());
@@ -673,6 +774,20 @@ impl BasketRenderer {
             if let Ok(sign_s) = dwrite.CreateEllipsisTrimmingSign(&f_sub) {
                 let _ = f_sub.SetTrimming(&trim_cfg, Some(&sign_s));
             }
+            let round_stroke = ID2D1Factory::CreateStrokeStyle(
+                &d2d_factory,
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 4.0,
+                    ..Default::default()
+                },
+                None,
+            ).ok();
+            let br_text = dc.CreateSolidColorBrush(&rgba(244, 244, 246, 1.0), None).map_err(|e| e.to_string())?;
+            let br_sub = dc.CreateSolidColorBrush(&rgba(161, 161, 175, 0.85), None).map_err(|e| e.to_string())?;
+            let br_tile_rest = dc.CreateSolidColorBrush(&rgba(16, 16, 20, 0.68), None).map_err(|e| e.to_string())?;
             Ok(Self {
                 _d3d: d3d,
                 swap_chain,
@@ -681,6 +796,10 @@ impl BasketRenderer {
                 _target_bmp: target_bmp,
                 f_title,
                 f_sub,
+                round_stroke,
+                br_text,
+                br_sub,
+                br_tile_rest,
                 _w_px: w_px,
                 _h_px: h_px,
             })
@@ -696,12 +815,34 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }
 }
 
-unsafe fn draw_center_text(dc: &ID2D1DeviceContext, fmt: &IDWriteTextFormat, txt: &str, r: D2D_RECT_F, col: D2D1_COLOR_F) {
+unsafe fn draw_center_text_brush(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    txt: &str,
+    r: D2D_RECT_F,
+    br: &ID2D1SolidColorBrush,
+) {
     let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    if let Ok(br) = dc.CreateSolidColorBrush(&col, None) {
-        let tw: Vec<u16> = txt.encode_utf16().collect();
-        dc.DrawText(&tw, fmt, &r, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    let tw: Vec<u16> = txt.encode_utf16().collect();
+    dc.DrawText(&tw, fmt, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_auto_close_after_lbtn_release;
+
+    #[test]
+    fn test_basket_release_grace_logic() {
+        let mut released_at = None;
+        assert!(!should_auto_close_after_lbtn_release(true, false, &mut released_at, 1000));
+        assert!(released_at.is_none());
+
+        assert!(!should_auto_close_after_lbtn_release(false, false, &mut released_at, 1050));
+        assert_eq!(released_at, Some(1050));
+
+        assert!(!should_auto_close_after_lbtn_release(false, false, &mut released_at, 1150));
+        assert!(should_auto_close_after_lbtn_release(false, false, &mut released_at, 1170));
     }
 }

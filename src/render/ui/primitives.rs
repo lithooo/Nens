@@ -1477,13 +1477,10 @@ pub(super) unsafe fn draw_page_dock_icon(
             }
         }
         CarouselPage::Shelf => {
-            // Lid lifts gently on hover/selection revealing a white inner document edge
-            let lift = a * 1.9;
-            fill_rounded(dc, rect(cx - 5.4, cy - 4.4 - lift, cx - 0.6, cy - 2.0 - lift), 1.0, color);
-            if a > 0.15 {
-                fill_rounded(dc, rect(cx - 3.6, cy - 3.0 - lift * 0.4, cx + 3.6, cy - 1.6), 0.7, rgba(255, 255, 255, 0.55 * a * color.a));
-            }
-            stroke_rounded(dc, rect(cx - 5.4, cy - 2.6, cx + 5.4, cy + 4.4), 1.4, color, 1.3);
+            // Uniform 1.35 stroke monochrome folder outline
+            let lift = a * 1.4;
+            stroke_rounded(dc, rect(cx - 5.4, cy - 4.6 - lift * 0.35, cx - 0.8, cy - 2.6 - lift * 0.35), 1.0, color, 1.35);
+            stroke_rounded(dc, rect(cx - 5.4, cy - 2.8, cx + 5.4, cy + 4.4), 1.6, color, 1.35);
         }
         CarouselPage::Ai => {
             let rot = a * 0.35 * (phase * 1.8).sin();
@@ -1491,75 +1488,57 @@ pub(super) unsafe fn draw_page_dock_icon(
                 let c = rot.cos();
                 let s = rot.sin();
                 if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-                    let len = 6.0 * (1.0 + a * 0.12);
-                    dc.DrawLine(Vector2::new(cx - s * len, cy - c * len), Vector2::new(cx + s * len, cy + c * len), &b, 1.4, None);
-                    dc.DrawLine(Vector2::new(cx - c * len, cy + s * len), Vector2::new(cx + c * len, cy - s * len), &b, 1.4, None);
-                    let diag = 3.2;
-                    dc.DrawLine(Vector2::new(cx - diag, cy - diag), Vector2::new(cx + diag, cy + diag), &b, 1.1, None);
-                    dc.DrawLine(Vector2::new(cx + diag, cy - diag), Vector2::new(cx - diag, cy + diag), &b, 1.1, None);
+                    let len = 5.6 * (1.0 + a * 0.10);
+                    dc.DrawLine(Vector2::new(cx - s * len, cy - c * len), Vector2::new(cx + s * len, cy + c * len), &b, 1.35, None);
+                    dc.DrawLine(Vector2::new(cx - c * len, cy + s * len), Vector2::new(cx + c * len, cy - s * len), &b, 1.35, None);
+                    let diag = 3.0;
+                    dc.DrawLine(Vector2::new(cx - diag, cy - diag), Vector2::new(cx + diag, cy + diag), &b, 1.35, None);
+                    dc.DrawLine(Vector2::new(cx + diag, cy - diag), Vector2::new(cx - diag, cy + diag), &b, 1.35, None);
                 }
             } else {
                 draw_vector_sparkle(dc, cx, cy, color);
             }
-            if a > 0.10 {
-                let tw = 0.5 + 0.5 * (phase * 4.2).sin();
-                fill_rounded(dc, rect(cx + 3.6, cy - 5.4, cx + 5.6, cy - 3.4), 1.0, rgba(255, 255, 255, tw * a * color.a));
-            }
         }
         CarouselPage::Prayer => {
             draw_vector_crescent(dc, cx, cy, color);
-            if a > 0.10 {
-                let tw = (0.45 + 0.55 * (phase * 3.4).cos()).clamp(0.0, 1.0);
-                fill_rounded(dc, rect(cx + 3.5, cy - 4.8, cx + 5.5, cy - 2.8), 1.0, rgba(255, 255, 255, tw * a * color.a));
-            }
         }
         CarouselPage::Focus => {
             draw_vector_headphones(dc, cx, cy, color);
-            if a > 0.10 {
-                let sweep_a = phase * 1.8;
-                let rx = cx + 7.2 * sweep_a.cos();
-                let ry = cy + 7.2 * sweep_a.sin();
-                fill_rounded(dc, rect(rx - 1.2, ry - 1.2, rx + 1.2, ry + 1.2), 1.2, rgba(255, 255, 255, 0.85 * a * color.a));
-            }
         }
         CarouselPage::Record => {
-            stroke_rounded(dc, rect(cx - 5.8, cy - 5.8, cx + 5.8, cy + 5.8), 5.8, color, 1.35);
-            let pulse = 2.4 + a * 0.75 * (0.5 + 0.5 * (phase * 3.6).sin());
+            stroke_rounded(dc, rect(cx - 5.6, cy - 5.6, cx + 5.6, cy + 5.6), 5.6, color, 1.35);
+            let pulse = 2.2 + a * 0.45 * (0.5 + 0.5 * (phase * 3.2).sin());
             fill_rounded(dc, rect(cx - pulse, cy - pulse, cx + pulse, cy + pulse), pulse, color);
         }
         CarouselPage::Mirror => {
             draw_vector_camera(dc, cx, cy, color);
-            if a > 0.10 {
-                let gl = (0.5 + 0.5 * (phase * 3.0).sin()) * a * color.a;
-                fill_rounded(dc, rect(cx - 1.0, cy - 0.7, cx + 1.0, cy + 1.3), 1.0, rgba(255, 255, 255, 0.85 * gl));
-            }
         }
     }
 }
 
 pub(super) unsafe fn draw_vector_camera(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    stroke_rounded(dc, rect(cx - 6.0, cy - 4.0, cx + 6.0, cy + 4.5), 2.0, color, 1.3);
+    stroke_rounded(dc, rect(cx - 5.8, cy - 3.8, cx + 5.8, cy + 4.4), 1.8, color, 1.35);
     if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
         dc.DrawEllipse(
             &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: Vector2::new(cx, cy + 0.3),
-                radiusX: 2.2,
-                radiusY: 2.2,
+                radiusX: 2.1,
+                radiusY: 2.1,
             },
             &b,
-            1.25,
+            1.35,
             None,
         );
-        dc.DrawLine(Vector2::new(cx - 2.2, cy - 4.2), Vector2::new(cx + 2.2, cy - 4.2), &b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx - 2.0, cy - 4.0), Vector2::new(cx + 2.0, cy - 4.0), &b, 1.35, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_sparkle(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
     if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx, cy - 6.0), Vector2::new(cx, cy + 6.0), &b, 1.4, None);
-        dc.DrawLine(Vector2::new(cx - 6.0, cy), Vector2::new(cx + 6.0, cy), &b, 1.4, None);
-        dc.DrawLine(Vector2::new(cx - 3.2, cy - 3.2), Vector2::new(cx + 3.2, cy + 3.2), &b, 1.1, None);
-        dc.DrawLine(Vector2::new(cx + 3.2, cy - 3.2), Vector2::new(cx - 3.2, cy + 3.2), &b, 1.1, None);
+        dc.DrawLine(Vector2::new(cx, cy - 5.6), Vector2::new(cx, cy + 5.6), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 5.6, cy), Vector2::new(cx + 5.6, cy), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 3.0, cy - 3.0), Vector2::new(cx + 3.0, cy + 3.0), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 3.0, cy - 3.0), Vector2::new(cx - 3.0, cy + 3.0), &b, 1.35, None);
     }
 }
 

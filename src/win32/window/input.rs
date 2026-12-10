@@ -440,7 +440,9 @@ pub(super) unsafe fn try_handle_input_msg(
                 for t in c.app.hit_targets.iter().rev() {
                     if t.contains(x, y) {
                         return match t.action {
-                            UiAction::AiFocusPrompt | UiAction::ClipFocusSearch => 2,
+                            UiAction::AiFocusPrompt
+                            | UiAction::ClipFocusSearch
+                            | UiAction::NotifInboxFocusReply(_) => 2,
                             _ => 1,
                         };
                     }
@@ -714,6 +716,7 @@ pub(super) unsafe fn try_handle_input_msg(
                                 | UiAction::NotificationStartReply
                                 | UiAction::PhoneNotifStartReply
                                 | UiAction::NotifInboxOpenReply(_)
+                                | UiAction::NotifInboxFocusReply(_)
                         );
                         if !keep_focus {
                             c.app.focused_field = FocusedField::None;
@@ -1395,7 +1398,9 @@ pub(super) unsafe fn try_handle_input_msg(
                             } else {
                                 c.handle_action(UiAction::NotificationSendReply);
                             }
-                            c.focus_for_typing(false);
+                            if c.app.focused_field == FocusedField::None {
+                                c.focus_for_typing(false);
+                            }
                         }
                     }
                     _ => {}

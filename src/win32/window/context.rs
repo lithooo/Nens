@@ -6,31 +6,52 @@ impl WindowContext {
     }
 
     pub fn focus_for_typing_opt(&mut self, enable: bool, restore_prev: bool) {
-        if self.typing_active == enable {
-            return;
-        }
         unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
             if enable {
+                let already_focused = self.typing_active
+                    && GetForegroundWindow() == self.hwnd
+                    && GetFocus() == self.hwnd;
+                if already_focused {
+                    return;
+                }
                 let fg = GetForegroundWindow();
                 if !fg.is_invalid() && fg != self.hwnd {
                     self.prev_foreground = Some(fg);
                 }
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
                 let new_ex = ex & !WS_EX_NOACTIVATE.0;
-                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex as isize);
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-                );
+                if new_ex != ex {
+                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex as isize);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                    );
+                }
+                let cur_tid = GetCurrentThreadId();
+                let fg_tid = if !fg.is_invalid() && fg != self.hwnd {
+                    GetWindowThreadProcessId(fg, None)
+                } else {
+                    0
+                };
+                let attached = fg_tid != 0 && fg_tid != cur_tid
+                    && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                let _ = BringWindowToTop(self.hwnd);
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = SetFocus(Some(self.hwnd));
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                }
                 self.typing_active = true;
             } else {
+                if !self.typing_active {
+                    return;
+                }
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
                 let new_ex = ex | WS_EX_NOACTIVATE.0;
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex as isize);
                 let _ = SetWindowPos(

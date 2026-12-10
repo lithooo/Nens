@@ -289,29 +289,26 @@ mod tests {
         let mut app = AppState::new(AppConfig::default(), String::new(), test_monitors(), 1.0);
         app.expand_page(CarouselPage::Music);
         let (mw, mh) = (app.pill_w.target, app.pill_h.target);
-        assert!((mw - 570.0).abs() < 0.01);
-        assert!((mh - 276.0).abs() < 0.01);
+        assert!(mw >= 440.0 && mw <= 760.0);
+        assert!(mh >= 240.0 && mh <= 434.0);
 
         for &page in &CarouselPage::ALL {
             app.expand_page(page);
             assert!(
-                app.pill_w.target >= 440.0 && app.pill_w.target <= 760.0,
-                "Tab {:?} width out of safe canvas range: {}",
+                (app.pill_w.target - mw).abs() < 0.01 && (app.pill_h.target - mh).abs() < 0.01,
+                "Tab {:?} must match uniform expanded dims ({}, {}), got ({}, {})",
                 page,
-                app.pill_w.target
-            );
-            assert!(
-                app.pill_h.target >= 240.0 && app.pill_h.target <= 434.0,
-                "Tab {:?} height out of safe canvas range: {}",
-                page,
+                mw,
+                mh,
+                app.pill_w.target,
                 app.pill_h.target
             );
         }
 
-        // Toggle lyrics mode expands Music slightly for lyrics comfort
+        // Toggle lyrics mode keeps uniform expanded height across tabs
         app.config.lyrics_mode = true;
         app.expand_page(CarouselPage::Music);
-        assert!((app.pill_h.target - 288.0).abs() < 0.01);
+        assert!((app.pill_h.target - mh).abs() < 0.01);
 
         // Explicit user overrides remain unified across all tabs
         app.config.expanded_width_override = 640.0;
@@ -615,13 +612,13 @@ mod tests {
     fn ai_edit_cancel_and_history_delete_and_mode_filters() {
         let mut cfg = AppConfig::default();
         cfg.cached_ai_models = vec![
-            "gemini-4-neon".into(),
+            "gemini-3.5-flash-lite".into(),
             "gemini-3.1-flash-image".into(),
-            "gemini-3.8-live".into(),
+            "gemini-2.5-flash-native-audio-latest".into(),
         ];
         let chat_models = cfg.effective_chat_models();
         let live_models = cfg.effective_live_models();
-        assert_eq!(chat_models, vec!["gemini-4-neon"]);
+        assert_eq!(chat_models, vec!["gemini-3.5-flash-lite"]);
         assert!(live_models.iter().all(|m| crate::config::is_live_model_id(m)));
 
         let mut app = AppState::new(cfg, String::new(), test_monitors(), 1.0);
@@ -632,7 +629,7 @@ mod tests {
             has_image: false,
             has_voice: false,
             response: Some(Ok("First answer".into())),
-            model_used: "gemini-4-neon".into(),
+            model_used: "gemini-3.5-flash-lite".into(),
             fallback_from: None,
             web_grounded: false,
             latency_ms: Some(100),
@@ -646,7 +643,7 @@ mod tests {
             has_image: false,
             has_voice: false,
             response: Some(Ok("Second answer".into())),
-            model_used: "gemini-4-neon".into(),
+            model_used: "gemini-3.5-flash-lite".into(),
             fallback_from: None,
             web_grounded: false,
             latency_ms: Some(120),

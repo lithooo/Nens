@@ -490,17 +490,10 @@ mod visual_verify {
         let ai_ans = "# Quick Summary\n- Native **Direct2D** & **WinUI3** glass\n```rust\nfn notch_fps() -> u32 { 120 }\n```\nمرحبا بك في **القاهرة**، هذه تجربة للكتابة العربية!";
         app.config.ai_web_search = true;
         app.config.cached_ai_models = vec![
-            "gemini-4-neon".into(),
-            "gemini-4-carbon".into(),
-            "gemini-4-hydrogen".into(),
-            "gemini-4-argon".into(),
-            "gemini-3.8-flash".into(),
-            "gemini-3.6-flash".into(),
             "gemini-3.5-flash-lite".into(),
-            "gemini-3.1-pro-preview".into(),
-            "gemini-2.5-flash".into(),
-            "gemini-2.5-flash-lite".into(),
-            "gemini-2.0-flash".into(),
+            "gemini-flash-lite-latest".into(),
+            "gemini-3-flash-preview".into(),
+            "gemini-3.8-flash".into(),
         ];
         app.ai_attachments.push(crate::widgets::gemini::UniversalAttachment {
             id: 501,
@@ -526,7 +519,7 @@ mod visual_verify {
             has_image: false,
             has_voice: false,
             response: Some(Ok(ai_ans.to_string())),
-            model_used: "gemini-4-neon".into(),
+            model_used: "gemini-3.5-flash-lite".into(),
             fallback_from: None,
             web_grounded: true,
             latency_ms: Some(1280),
@@ -1403,7 +1396,7 @@ mod visual_verify {
                 response: Some(Ok(
                     "For $a x^2 + b x + c = 0$, the solutions follow:\n$$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$\nAnd Euler's identity relates $e^{i\\pi} + 1 = 0$ where $\\theta \\in \\mathbb{R}$. المعادلة واضحة ومبسطة.".into()
                 )),
-                model_used: "gemini-4-neon".into(),
+                model_used: "gemini-3.5-flash-lite".into(),
                 fallback_from: None,
                 web_grounded: false,
                 latency_ms: Some(410),
@@ -2370,7 +2363,7 @@ mod visual_verify {
                 has_image: false,
                 has_voice: false,
                 response: Some(Ok("Ownership enforces **single owner** memory safety with zero GC overhead.".into())),
-                model_used: "gemini-4-neon".into(),
+                model_used: "gemini-3.5-flash-lite".into(),
                 fallback_from: None,
                 web_grounded: false,
                 latency_ms: Some(410),

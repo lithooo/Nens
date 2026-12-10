@@ -45,8 +45,9 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 RecordTarget::None => {}
             }
             g.recording = RecordTarget::None;
-            g.status_msg = format!("Captured shortcut: {} (click Save & Apply)", spec.display_string());
+            g.status_msg = format!("Captured shortcut: {}", spec.display_string());
         }
+        save_and_apply(hwnd);
         return;
     }
 
@@ -190,10 +191,14 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
         if !matches!(act, SettingsAction::StartRecordHotkey(_)) {
             g.recording = RecordTarget::None;
         }
+        if !matches!(act, SettingsAction::ToggleAiModelDropdown) {
+            g.ai_model_dropdown_open = false;
+        }
         match act {
             SettingsAction::SelectSection(s) => {
                 g.section = s;
                 g.scroll_y = 0.0;
+                g.dragging_page = None;
                 if s == SettingsSection::Diagnostics {
                     g.log_tail_lines = read_log_tail(10);
                 }
@@ -338,6 +343,12 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             SettingsAction::CycleRecQuality => {
                 let i = RecQuality::ALL.iter().position(|x| *x == g.config.recorder.quality).unwrap_or(0);
                 g.config.recorder.quality = RecQuality::ALL[(i + 1) % RecQuality::ALL.len()];
+                should_save_immediate = true;
+            }
+            SettingsAction::CycleRecMaxDuration => {
+                const DUR_OPTS: [u32; 6] = [0, 60, 180, 300, 600, 1800];
+                let i = DUR_OPTS.iter().position(|&x| x == g.config.recorder.max_duration_secs).unwrap_or(0);
+                g.config.recorder.max_duration_secs = DUR_OPTS[(i + 1) % DUR_OPTS.len()];
                 should_save_immediate = true;
             }
             SettingsAction::ToggleRecCursor => {
@@ -552,11 +563,11 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             SettingsAction::PasteApiKey => {
                 if let Some(txt) = clipboard::read_text(hwnd) {
                     g.api_key = txt.trim().to_string();
-                    g.status_msg = "Pasted key from clipboard — click Save & Apply".into();
+                    g.status_msg = "API key saved from clipboard".into();
+                    should_save_immediate = true;
                 } else {
                     g.status_msg = "Clipboard has no text".into();
                 }
-                return;
             }
             SettingsAction::ClearApiKey => {
                 g.api_key.clear();
@@ -566,7 +577,13 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 crate::widgets::gemini::invalidate_model_cooldown(&name);
                 g.custom_model_buf = name.clone();
                 g.config.ai_model = name;
+                g.ai_model_dropdown_open = false;
                 should_save_immediate = true;
+            }
+            SettingsAction::ToggleAiModelDropdown => {
+                g.ai_model_dropdown_open = !g.ai_model_dropdown_open;
+                g.ai_model_dropdown_scroll = 0.0;
+                return;
             }
             SettingsAction::ApplyCustomModel => {
                 let cleaned = g.custom_model_buf.trim().trim_start_matches("models/").to_string();
@@ -946,10 +963,20 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                     should_save_immediate = true;
                 }
             }
-            SettingsAction::MovePageOrder(idx, dir) => {
-                let target = idx as i32 + dir;
-                if target >= 0 && (target as usize) < g.config.pages.len() {
-                    g.config.pages.swap(idx, target as usize);
+            SettingsAction::StartDragPage(_, _) => {
+                return;
+            }
+            SettingsAction::ReorderPageTo(pid, target_enabled_idx) => {
+                let mut enabled_list: Vec<config::PageConfig> =
+                    g.config.pages.iter().filter(|p| p.enabled).cloned().collect();
+                let disabled_list: Vec<config::PageConfig> =
+                    g.config.pages.iter().filter(|p| !p.enabled).cloned().collect();
+                if let Some(from_idx) = enabled_list.iter().position(|p| p.id == pid) {
+                    let item = enabled_list.remove(from_idx);
+                    let insert_at = target_enabled_idx.min(enabled_list.len());
+                    enabled_list.insert(insert_at, item);
+                    enabled_list.extend(disabled_list);
+                    g.config.pages = enabled_list;
                     should_save_immediate = true;
                 }
             }
@@ -965,6 +992,24 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             SettingsAction::RefreshDiagnostics => {
                 g.log_tail_lines = read_log_tail(10);
                 g.status_msg = "Refreshed diagnostic log tail".into();
+                return;
+            }
+            SettingsAction::ExportFullDiagnosticLogTxt => {
+                let cfg_snap = g.config.clone();
+                let mons_snap = g.monitors.clone();
+                drop(g);
+                let msg = match crate::widgets::diagnostics::export_full_diagnostic_log_txt(&cfg_snap, &mons_snap) {
+                    Ok(p) => {
+                        crate::widgets::diagnostics::reveal_in_explorer(&p);
+                        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("diagnostic_log.txt");
+                        format!("Exported {fname} & opened folder")
+                    }
+                    Err(e) => format!("Diagnostic log export failed: {e}"),
+                };
+                if let Ok(mut g) = get_bridge().lock() {
+                    g.status_msg = msg;
+                }
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 return;
             }
             SettingsAction::ExportDiagnosticsZip => {
@@ -1146,16 +1191,6 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.focused = EditField::None;
                 return;
             }
-            SettingsAction::SaveAndApply => {
-                drop(g);
-                save_and_apply(hwnd);
-                return;
-            }
-            SettingsAction::CloseWindow => {
-                drop(g);
-                unsafe { let _ = DestroyWindow(hwnd); }
-                return;
-            }
         }
     }
 
@@ -1263,6 +1298,7 @@ pub(super) fn search_settings_matches(query: &str) -> Vec<(&'static str, &'stati
         ("Gemini API Key, Model & Personas", "gemini ai api key model persona web search", SettingsSection::Ai),
         ("Prayer Times, Qibla, Hijri & Adhan", "prayer adhan chime qibla hijri cairo location coordinates", SettingsSection::Prayer),
         ("Shelf Auto-Clean & Clipboard History", "shelf clipboard auto clean prune history", SettingsSection::ShelfClipboard),
+        ("Screen & Video Recorder Defaults", "record video mp4 gif fps resolution microphone audio", SettingsSection::Recorder),
         ("Android Phone Drop QR & LAN Crypto", "phone android companion qr pair tailscale port aes", SettingsSection::PhoneDrop),
         ("HUD Popups, Notifications & Privacy", "hud volume brightness battery notifications privacy mic cam", SettingsSection::HudPopups),
         ("System Diagnostics & Logs", "diagnostics log health troubleshooting", SettingsSection::Diagnostics),

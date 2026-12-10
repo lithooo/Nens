@@ -7,6 +7,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{GUID, HSTRING};
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
@@ -576,6 +577,27 @@ pub fn is_needs_ffmpeg_error(msg: &str) -> bool {
     msg.contains(NEEDS_FFMPEG_PREFIX)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MediaProbeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: f64,
+    pub fps: f32,
+    #[allow(dead_code)]
+    pub has_audio: bool,
+    pub page_count: u32,
+    #[allow(dead_code)]
+    pub file_size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewResult {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub probe: MediaProbeInfo,
+}
+
 #[derive(Debug, Clone)]
 pub struct TransformOutcome {
     pub outputs: Vec<PathBuf>,
@@ -695,13 +717,27 @@ fn unique_out_path(dir: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
     dir.join(format!("{base}_out.{ext}"))
 }
 
+#[allow(dead_code)]
 pub fn execute_transform_job(
     files: &[PathBuf],
     opts: &TransformOptions,
     on_progress: impl Fn(f32, &str),
 ) -> Result<TransformOutcome, String> {
+    let cancel = AtomicBool::new(false);
+    execute_transform_job_cancellable(files, opts, &cancel, on_progress)
+}
+
+pub fn execute_transform_job_cancellable(
+    files: &[PathBuf],
+    opts: &TransformOptions,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(f32, &str),
+) -> Result<TransformOutcome, String> {
     if files.is_empty() {
         return Err("Add at least one file".into());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled by user".into());
     }
     let input_bytes: u64 = files
         .iter()
@@ -735,6 +771,9 @@ pub fn execute_transform_job(
                 let out = unique_out_path(&dir, &opts.pdf_name, "", "pdf");
                 let mut pages = Vec::new();
                 for (i, p) in files.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled by user".into());
+                    }
                     on_progress(
                         0.15 + 0.70 * (i as f32 / files.len().max(1) as f32),
                         "Embedding pages...",
@@ -764,6 +803,9 @@ pub fn execute_transform_job(
                 let dir = resolve_output_dir(&files[0], opts.save_target);
                 let out = unique_out_path(&dir, &opts.zip_name, "", "zip");
                 let zip_bytes = build_zip_archive(files, &on_progress)?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled by user".into());
+                }
                 fs::write(&out, &zip_bytes).map_err(|e| format!("Write ZIP failed: {e}"))?;
                 let ob = fs::metadata(&out).map(|m| m.len()).unwrap_or(zip_bytes.len() as u64);
                 on_progress(1.0, "ZIP Ready");
@@ -778,6 +820,9 @@ pub fn execute_transform_job(
             TransformTool::Rename => {
                 let mut outs = Vec::new();
                 for (i, p) in files.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled by user".into());
+                    }
                     on_progress((i as f32 + 0.5) / files.len() as f32, "Renaming...");
                     let dir = resolve_output_dir(p, opts.save_target);
                     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
@@ -829,7 +874,7 @@ pub fn execute_transform_job(
             | TransformTool::PdfMerge
             | TransformTool::PdfSplit
             | TransformTool::PdfToImages
-            | TransformTool::PdfRotate => execute_pdf_tool(&wic, files, opts, input_bytes, &on_progress),
+            | TransformTool::PdfRotate => execute_pdf_tool(&wic, files, opts, input_bytes, cancel, &on_progress),
             TransformTool::VideoCompress
             | TransformTool::VideoConvert
             | TransformTool::VideoExtractAudio
@@ -838,11 +883,14 @@ pub fn execute_transform_job(
             | TransformTool::VideoMute
             | TransformTool::AudioConvert
             | TransformTool::AudioCompress
-            | TransformTool::AudioTrim => execute_av_tool(files, opts, input_bytes, &on_progress),
+            | TransformTool::AudioTrim => execute_av_tool(files, opts, input_bytes, cancel, &on_progress),
             _ => {
                 let mut outs = Vec::new();
                 let mut total_out = 0u64;
                 for (i, p) in files.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled by user".into());
+                    }
                     on_progress(
                         (i as f32 + 0.2) / files.len() as f32,
                         &format!("Processing {}...", opts.tool.label()),
@@ -945,23 +993,27 @@ pub use image::{
     apply_rotate_bgra, build_multi_image_pdf, build_zip_archive, build_zip_from_entries,
     remove_background_local, write_sample_studio_png,
 };
-pub use pdf_ffmpeg::install_portable_ffmpeg;
+pub use pdf_ffmpeg::{find_ffmpeg_binary, install_portable_ffmpeg};
 #[cfg(test)]
 pub use pdf_ffmpeg::parse_page_range;
 
-/// Decodes a clean small premultiplied BGRA preview thumbnail for Videos (MF first frame)
-/// and PDFs (WinRT page 1) without keeping full streams in memory.
-pub fn decode_any_preview_thumbnail_bgra(
+/// Probes media/image/PDF metadata and decodes a scaled BGRA preview frame safely on a background MTA thread.
+pub fn probe_and_decode_preview_mta(
     path: &Path,
+    seek_secs: f64,
     max_dim: u32,
-) -> Option<(u32, u32, Vec<u8>)> {
+) -> Option<PreviewResult> {
+    if !path.is_file() {
+        return None;
+    }
+    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match classify_extension(&ext) {
-        FileCategory::Video => mf_av::decode_first_video_frame_bgra(path, max_dim),
+        FileCategory::Video => mf_av::probe_and_decode_video_frame_mta(path, seek_secs, max_dim),
         FileCategory::Pdf => unsafe {
             let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let res = CoCreateInstance::<_, IWICImagingFactory>(
@@ -970,10 +1022,41 @@ pub fn decode_any_preview_thumbnail_bgra(
                 CLSCTX_INPROC_SERVER,
             )
             .ok()
+            .and_then(|wic| probe_and_decode_pdf_page1(&wic, path, max_dim.max(32)));
+            if co_ok {
+                CoUninitialize();
+            }
+            res
+        },
+        FileCategory::Image => unsafe {
+            let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let res = CoCreateInstance::<_, IWICImagingFactory>(
+                &CLSID_WICImagingFactory,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .ok()
             .and_then(|wic| {
-                render_pdf_selected_pages_bgra(&wic, path, max_dim.max(32), Some("1"), 0)
-                    .ok()
-                    .and_then(|mut pages| pages.drain(..).next())
+                let (orig_w, orig_h, bgra) = decode_file_bgra(&wic, path).ok()?;
+                let md = max_dim.max(32) as f64;
+                let scale = (md / orig_w.max(orig_h).max(1) as f64).min(1.0);
+                let pw = ((orig_w as f64 * scale).round() as u32).max(8);
+                let ph = ((orig_h as f64 * scale).round() as u32).max(8);
+                let scaled = scale_bgra_wic(&wic, orig_w, orig_h, &bgra, pw, ph).ok()?;
+                Some(PreviewResult {
+                    width: pw,
+                    height: ph,
+                    bgra: scaled,
+                    probe: MediaProbeInfo {
+                        width: orig_w,
+                        height: orig_h,
+                        duration_secs: 0.0,
+                        fps: 0.0,
+                        has_audio: false,
+                        page_count: 1,
+                        file_size,
+                    },
+                })
             });
             if co_ok {
                 CoUninitialize();
@@ -982,6 +1065,39 @@ pub fn decode_any_preview_thumbnail_bgra(
         },
         _ => None,
     }
+}
+
+/// Generates a real-time transformed image preview BGRA frame from a cached preview buffer on a worker thread.
+pub fn generate_live_image_preview_bgra(
+    src_w: u32,
+    src_h: u32,
+    src_bgra: &[u8],
+    opts: &TransformOptions,
+) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = CoCreateInstance::<_, IWICImagingFactory>(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()
+        .and_then(|wic| generate_live_image_preview_bgra_with_wic(&wic, src_w, src_h, src_bgra, opts));
+        if co_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+/// Decodes a clean small premultiplied BGRA preview thumbnail for Videos (MF first frame)
+/// and PDFs (WinRT page 1) without keeping full streams in memory.
+#[allow(dead_code)]
+pub fn decode_any_preview_thumbnail_bgra(
+    path: &Path,
+    max_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    probe_and_decode_preview_mta(path, 0.0, max_dim).map(|r| (r.width, r.height, r.bgra))
 }
 
 fn try_extract_zip_store(bytes: &[u8], dst_dir: &Path) -> Option<Vec<PathBuf>> {
@@ -1327,7 +1443,8 @@ mod tests {
         let run_native = |tool: TransformTool, mut opts: TransformOptions| {
             opts.tool = tool;
             opts.save_target = SaveTarget::NextToOriginal;
-            try_run_av_mf_native(&src_mp4, &dir, "synthetic_av", "mp4", &opts, &|_, _| {})
+            let cancel = AtomicBool::new(false);
+            try_run_av_mf_native(&src_mp4, &dir, "synthetic_av", "mp4", &opts, &cancel, &|_, _| {})
                 .expect("native MF ok")
                 .expect("handled natively")
         };
@@ -1384,5 +1501,82 @@ mod tests {
         assert!(fs::metadata(&m4a_out).unwrap().len() > 200);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_transform_cancel_flag_aborts_cleanly() {
+        let dir = std::env::temp_dir().join("nens_transform_cancel_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.png");
+        write_sample_studio_png(&src).unwrap();
+
+        let mut opts = TransformOptions::default();
+        opts.tool = TransformTool::Compress;
+        opts.save_target = SaveTarget::NextToOriginal;
+        let cancel = AtomicBool::new(true);
+        let res = execute_transform_job_cancellable(&[src], &opts, &cancel, |_, _| {});
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("Cancelled"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_probe_nonexistent_video_returns_none() {
+        let missing = Path::new("C:\\nonexistent_nens_video_test_12345.mp4");
+        assert!(probe_and_decode_preview_mta(missing, 0.0, 320).is_none());
+    }
+
+    #[test]
+    fn vertical_video_padded_and_negative_stride_plus_rotation_do_not_shear() {
+        // Simulate a 6x10 vertical frame whose decoder buffer uses a 32-byte-aligned stride (32 bytes/row instead of 24)
+        let w = 6usize;
+        let h = 10usize;
+        let padded_stride = 32usize;
+        let mut raw_pos = vec![0xEEu8; h * padded_stride];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * padded_stride + x * 4;
+                raw_pos[off] = (x * 20) as u8;
+                raw_pos[off + 1] = (y * 20) as u8;
+                raw_pos[off + 2] = 0xAA;
+                raw_pos[off + 3] = 0xFF;
+            }
+        }
+        // Test explicit padded positive stride AND inferred padded stride (when MF_MT_DEFAULT_STRIDE == w*4)
+        for s in [padded_stride as i32, (w * 4) as i32] {
+            let norm = mf_av::normalize_top_down_bgra(&raw_pos, w, h, s);
+            assert_eq!(norm.len(), w * h * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let p = (y * w + x) * 4;
+                    assert_eq!(norm[p], (x * 20) as u8, "sheared B at ({x},{y}) stride={s}");
+                    assert_eq!(norm[p + 1], (y * 20) as u8, "sheared G at ({x},{y}) stride={s}");
+                    assert_eq!(norm[p + 2], 0xAA);
+                }
+            }
+        }
+
+        // Test negative bottom-up padded stride
+        let mut raw_neg = vec![0xEEu8; h * padded_stride];
+        for y in 0..h {
+            let src_row = h - 1 - y;
+            for x in 0..w {
+                let off = src_row * padded_stride + x * 4;
+                raw_neg[off] = (x * 20) as u8;
+                raw_neg[off + 1] = (y * 20) as u8;
+                raw_neg[off + 2] = 0x55;
+                raw_neg[off + 3] = 0xFF;
+            }
+        }
+        let norm_neg = mf_av::normalize_top_down_bgra(&raw_neg, w, h, -(padded_stride as i32));
+        assert_eq!(norm_neg[0], 0);
+        assert_eq!(norm_neg[1], 0);
+        assert_eq!(norm_neg[((h - 1) * w + (w - 1)) * 4 + 1], ((h - 1) * 20) as u8);
+
+        // Test 90-degree rotation swaps 10x6 -> 6x10 cleanly
+        let (rw, rh, rot) = apply_rotate_bgra(10, 6, &vec![0x77u8; 10 * 6 * 4], RotateOp::Cw90);
+        assert_eq!((rw, rh), (6, 10));
+        assert_eq!(rot.len(), 6 * 10 * 4);
     }
 }

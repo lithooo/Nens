@@ -983,32 +983,10 @@ impl AppState {
         (w, h)
     }
 
-    /// Returns subtly morphed expanded `(width, height)` in base DIPs per active tab
-    /// while honoring explicit user overrides and staying clear inside canvas bounds.
-    pub fn expanded_dims_for_page(&self, page: CarouselPage) -> (f32, f32) {
-        let (base_w, base_h) = self.unified_expanded_dims();
-        if self.notch_resize_live_h.is_some()
-            || self.notch_resize_preview_preset.is_some()
-            || self.config.expanded_width_override >= 420.0
-            || self.config.expanded_height_override >= 180.0
-        {
-            return (base_w, base_h);
-        }
-        let (dw, dh) = match page {
-            CarouselPage::Music => (
-                0.0,
-                if self.config.lyrics_mode { 0.0 } else { -12.0 },
-            ),
-            CarouselPage::Focus => (0.0, -8.0),
-            CarouselPage::Prayer | CarouselPage::Record => (0.0, 0.0),
-            CarouselPage::Shelf => (18.0, 18.0),
-            CarouselPage::Ai => (20.0, 24.0),
-            CarouselPage::Mirror => (10.0, 20.0),
-        };
-        (
-            (base_w + dw).clamp(440.0, 760.0),
-            (base_h + dh).clamp(240.0, 434.0),
-        )
+    /// Returns the uniform expanded `(width, height)` in base DIPs across every Notch tab,
+    /// honoring the user's size preset, drag-resize live height, and explicit overrides.
+    pub fn expanded_dims_for_page(&self, _page: CarouselPage) -> (f32, f32) {
+        self.unified_expanded_dims()
     }
 
     pub fn recompute_targets(&mut self) {

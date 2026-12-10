@@ -1266,8 +1266,24 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                             }
                             c.sync_window_geometry();
                         }
-                        ContinuityEvent::PhoneNotification { phone_name, app_name, title, body, is_call, can_reply, reply_key, via_route } => {
-                            c.app.push_inbox_notification(
+                        ContinuityEvent::PhoneNotification {
+                            phone_name,
+                            app_name,
+                            title,
+                            body,
+                            is_call,
+                            can_reply,
+                            reply_key,
+                            sbn_key,
+                            group_key,
+                            messages,
+                            image_path,
+                            audio_path,
+                            is_voice_note,
+                            voice_note_secs,
+                            via_route,
+                        } => {
+                            c.app.push_rich_inbox_notification(
                                 StoredNotificationSource::Phone,
                                 app_name.clone(),
                                 title.clone(),
@@ -1275,6 +1291,13 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                 can_reply,
                                 reply_key.clone(),
                                 is_call,
+                                sbn_key.clone(),
+                                group_key,
+                                messages,
+                                image_path,
+                                audio_path,
+                                is_voice_note,
+                                voice_note_secs,
                             );
                             if !c.app.deep_focus_active
                                 && c.app.config.phone_drop.phone_notifications_in_notch
@@ -1291,6 +1314,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                     is_call,
                                     can_reply,
                                     reply_key,
+                                    sbn_key,
                                     expires_ms: now + dur,
                                 });
                                 let _ = ShowWindow(c.hwnd, SW_SHOWNA);

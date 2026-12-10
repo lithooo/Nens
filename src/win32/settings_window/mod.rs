@@ -109,8 +109,8 @@ pub const WM_APP_SETTINGS_UPDATED: u32 = 0x8000 + 35;
 pub const WM_APP_PREVIEW_DAILY_GLANCE: u32 = 0x8000 + 50;
 pub(super) const TIMER_SETTINGS_PREVIEW: usize = 9001;
 
-pub(super) const LOGICAL_W: f32 = 850.0;
-pub(super) const LOGICAL_H: f32 = 570.0;
+pub(super) const LOGICAL_W: f32 = 880.0;
+pub(super) const LOGICAL_H: f32 = 610.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -122,6 +122,7 @@ pub enum SettingsSection {
     Ai,
     Prayer,
     ShelfClipboard,
+    Recorder,
     PhoneDrop,
     HudPopups,
     Diagnostics,
@@ -129,7 +130,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 12] = [
+    pub const ALL: [SettingsSection; 13] = [
         SettingsSection::General,
         SettingsSection::DisplayAutoHide,
         SettingsSection::Appearance,
@@ -138,6 +139,7 @@ impl SettingsSection {
         SettingsSection::Ai,
         SettingsSection::Prayer,
         SettingsSection::ShelfClipboard,
+        SettingsSection::Recorder,
         SettingsSection::PhoneDrop,
         SettingsSection::HudPopups,
         SettingsSection::Diagnostics,
@@ -154,6 +156,7 @@ impl SettingsSection {
             SettingsSection::Ai => "Ask AI",
             SettingsSection::Prayer => "Prayer Times",
             SettingsSection::ShelfClipboard => "Shelf & Clipboard",
+            SettingsSection::Recorder => "Recorder",
             SettingsSection::PhoneDrop => "Phone Drop",
             SettingsSection::HudPopups => "HUD & Popups",
             SettingsSection::Diagnostics => "Diagnostics",
@@ -163,18 +166,19 @@ impl SettingsSection {
 
     pub(super) fn badge_color(self) -> D2D1_COLOR_F {
         match self {
-            SettingsSection::General => rgba(10, 132, 255, 1.0),
-            SettingsSection::DisplayAutoHide => rgba(175, 82, 222, 1.0),
-            SettingsSection::Appearance => rgba(255, 55, 95, 1.0),
-            SettingsSection::Pages => rgba(50, 215, 75, 1.0),
-            SettingsSection::MusicLyrics => rgba(255, 69, 58, 1.0),
-            SettingsSection::Ai => rgba(94, 92, 230, 1.0),
-            SettingsSection::Prayer => rgba(48, 209, 88, 1.0),
-            SettingsSection::ShelfClipboard => rgba(255, 159, 10, 1.0),
-            SettingsSection::PhoneDrop => rgba(56, 189, 248, 1.0),
-            SettingsSection::HudPopups => rgba(100, 210, 255, 1.0),
-            SettingsSection::Diagnostics => rgba(142, 142, 147, 1.0),
-            SettingsSection::TestLab => rgba(16, 185, 129, 1.0),
+            SettingsSection::General => rgba(100, 116, 139, 1.0),
+            SettingsSection::DisplayAutoHide => rgba(14, 165, 233, 1.0),
+            SettingsSection::Appearance => rgba(139, 92, 246, 1.0),
+            SettingsSection::Pages => rgba(34, 197, 94, 1.0),
+            SettingsSection::MusicLyrics => rgba(244, 63, 94, 1.0),
+            SettingsSection::Ai => rgba(99, 102, 241, 1.0),
+            SettingsSection::Prayer => rgba(16, 185, 129, 1.0),
+            SettingsSection::ShelfClipboard => rgba(245, 158, 11, 1.0),
+            SettingsSection::Recorder => rgba(239, 68, 68, 1.0),
+            SettingsSection::PhoneDrop => rgba(20, 184, 166, 1.0),
+            SettingsSection::HudPopups => rgba(225, 29, 72, 1.0),
+            SettingsSection::Diagnostics => rgba(113, 113, 122, 1.0),
+            SettingsSection::TestLab => rgba(6, 182, 212, 1.0),
         }
     }
 }
@@ -259,6 +263,7 @@ pub(super) enum SettingsAction {
     CycleRecFps,
     CycleRecFormat,
     CycleRecQuality,
+    CycleRecMaxDuration,
     ToggleRecCursor,
     ToggleRecSysAudio,
     ToggleRecMicAudio,
@@ -289,6 +294,7 @@ pub(super) enum SettingsAction {
     PasteApiKey,
     ClearApiKey,
     SetModelName(String),
+    ToggleAiModelDropdown,
     ApplyCustomModel,
     SelectPersona(String),
     ToggleWebSearchSetting,
@@ -344,10 +350,12 @@ pub(super) enum SettingsAction {
     CopyVirtualCamUrl,
     OpenVirtualCamPreview,
     TogglePageEnabled(PageId),
-    MovePageOrder(usize, i32),
+    StartDragPage(PageId, usize),
+    ReorderPageTo(PageId, usize),
     ResetPageOrder,
     OpenDiagnosticLog,
     RefreshDiagnostics,
+    ExportFullDiagnosticLogTxt,
     ExportDiagnosticsZip,
     ReportGithubIssue,
     SetShapeMode(NotchShapeMode),
@@ -368,8 +376,6 @@ pub(super) enum SettingsAction {
     JumpSearchResult(SettingsSection),
     ClearSearch,
     TriggerTestLab(u32),
-    SaveAndApply,
-    CloseWindow,
 }
 
 #[derive(Debug, Clone)]
@@ -439,6 +445,11 @@ pub(super) struct SettingsBridge {
     pub(super) status_msg: String,
     pub(super) log_tail_lines: Vec<String>,
     pub(super) hit_boxes: Vec<HitBox>,
+    pub(super) page_drag_slots: Vec<(usize, PageId, f32, f32)>,
+    pub(super) dragging_page: Option<(PageId, f32, usize)>,
+    pub(super) ai_model_dropdown_open: bool,
+    pub(super) ai_model_dropdown_rect: Option<D2D_RECT_F>,
+    pub(super) ai_model_dropdown_scroll: f32,
     pub(super) renderer: Option<SettingsRenderer>,
     pub(super) pending_update: Option<PendingSettingsUpdate>,
     pub(super) anim_start_ms: u64,
@@ -499,6 +510,11 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             status_msg: format!("Config: {}", config::config_file_path().display()),
             log_tail_lines: Vec::new(),
             hit_boxes: Vec::with_capacity(64),
+            page_drag_slots: Vec::new(),
+            dragging_page: None,
+            ai_model_dropdown_open: false,
+            ai_model_dropdown_rect: None,
+            ai_model_dropdown_scroll: 0.0,
             renderer: None,
             pending_update: None,
             anim_start_ms: crate::app::get_tick_ms(),
@@ -769,11 +785,25 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_MOUSEMOVE => {
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut needs_redraw = false;
             let slider_drag = get_bridge().lock().ok().and_then(|mut g| {
                 let sc = g.renderer.as_ref().map(|r| r.dpi_scale).unwrap_or(1.0);
                 let x = x_px / sc;
                 let y = y_px / sc;
+                let prev = g.cursor_dip;
                 g.cursor_dip = (x, y);
+                if (x - prev.0).abs() > 1.0 || (y - prev.1).abs() > 1.0 {
+                    needs_redraw = true;
+                }
+                if let Some((pid, _, _cur_slot)) = g.dragging_page {
+                    let next_slot = g
+                        .page_drag_slots
+                        .iter()
+                        .position(|(_, _, top, bot)| y < (top + bot) * 0.5)
+                        .unwrap_or(g.page_drag_slots.len().saturating_sub(1));
+                    g.dragging_page = Some((pid, y, next_slot));
+                    needs_redraw = true;
+                }
                 if let Some((kind, sx, sw)) = g.active_slider {
                     let ratio = ((x - sx) / sw.max(1.0)).clamp(0.0, 1.0);
                     return Some((kind, ratio));
@@ -783,18 +813,26 @@ unsafe extern "system" fn settings_wnd_proc(
             if let Some((kind, ratio)) = slider_drag {
                 handle_action(hwnd, SettingsAction::SetSliderRatio(kind, ratio));
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            } else if needs_redraw {
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut capture_drag = false;
             let slider_hit = get_bridge().lock().ok().and_then(|mut g| {
                 let sc = g.renderer.as_ref().map(|r| r.dpi_scale).unwrap_or(1.0);
                 let x = x_px / sc;
                 let y = y_px / sc;
                 g.cursor_dip = (x, y);
                 if let Some(hb) = g.hit_boxes.iter().rev().find(|hb| hb.contains(x, y)).cloned() {
+                    if let SettingsAction::StartDragPage(pid, idx) = hb.action {
+                        g.dragging_page = Some((pid, y, idx));
+                        capture_drag = true;
+                        return None;
+                    }
                     if let Some(kind) = hb.slider {
                         g.active_slider = Some((kind, hb.x, hb.w));
                         let ratio = ((x - hb.x) / hb.w.max(1.0)).clamp(0.0, 1.0);
@@ -803,7 +841,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 None
             });
-            if let Some((kind, ratio)) = slider_hit {
+            if capture_drag {
+                windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else if let Some((kind, ratio)) = slider_hit {
                 handle_action(hwnd, SettingsAction::SetSliderRatio(kind, ratio));
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -838,25 +879,33 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONUP => {
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let (was_slider, act_opt) = get_bridge()
+            let (was_slider, drag_commit, act_opt) = get_bridge()
                 .lock()
                 .ok()
                 .map(|mut g| {
                     let was = g.active_slider.take().is_some();
+                    let drag = g.dragging_page.take();
                     let sc = g.renderer.as_ref().map(|r| r.dpi_scale).unwrap_or(1.0);
                     let x = x_px / sc;
                     let y = y_px / sc;
                     g.cursor_dip = (x, y);
+                    if drag.is_some() {
+                        return (false, drag, None);
+                    }
                     let hit = g
                         .hit_boxes
                         .iter()
                         .rev()
                         .find(|hb| hb.contains(x, y))
                         .map(|hb| hb.action.clone());
-                    (was, hit)
+                    (was, None, hit)
                 })
-                .unwrap_or((false, None));
-            if was_slider {
+                .unwrap_or((false, None, None));
+            if let Some((pid, _, target_idx)) = drag_commit {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                handle_action(hwnd, SettingsAction::ReorderPageTo(pid, target_idx));
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else if was_slider {
                 save_and_apply(hwnd);
             } else if let Some(act) = act_opt {
                 handle_action(hwnd, act);
@@ -867,8 +916,18 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
             if let Ok(mut g) = get_bridge().lock() {
-                let max_s = g.max_scroll_y.max(0.0);
-                g.scroll_y = (g.scroll_y - delta * 32.0).clamp(0.0, max_s);
+                let (cx, cy) = g.cursor_dip;
+                let in_dd = g.ai_model_dropdown_open
+                    && g.ai_model_dropdown_rect
+                        .is_some_and(|dr| cx >= dr.left && cx <= dr.right && cy >= dr.top && cy <= dr.bottom);
+                if in_dd {
+                    let total = g.config.effective_models().len() as f32 * 30.0;
+                    let max_dd = (total - 208.0).max(0.0);
+                    g.ai_model_dropdown_scroll = (g.ai_model_dropdown_scroll - delta * 30.0).clamp(0.0, max_dd);
+                } else {
+                    let max_s = g.max_scroll_y.max(0.0);
+                    g.scroll_y = (g.scroll_y - delta * 32.0).clamp(0.0, max_s);
+                }
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)

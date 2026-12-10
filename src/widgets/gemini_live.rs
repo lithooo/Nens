@@ -277,7 +277,7 @@ impl GeminiLiveSession {
 
         let clean_model = model.trim().trim_start_matches("models/").to_string();
         let clean_model = if clean_model.is_empty() {
-            "gemini-3.8-live".to_string()
+            "gemini-2.5-flash-native-audio-latest".to_string()
         } else {
             clean_model
         };

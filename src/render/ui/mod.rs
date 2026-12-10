@@ -1087,10 +1087,6 @@ unsafe fn draw_expanded_content(
     }
 
     {
-        let slide_v = app.page_pos.velocity.abs();
-        let slide_dir = app.page_pos.velocity.signum();
-        let mut base_page_tx = Matrix3x2::default();
-        dc.GetTransform(&mut base_page_tx);
         dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         for (slot_idx, &page) in enabled_pages.iter().enumerate() {
             let delta = wrapped_page_delta_n(slot_idx, pos, page_count);
@@ -1099,25 +1095,9 @@ unsafe fn draw_expanded_content(
                 continue;
             }
             let px = page_x_base + delta * stride * 0.92;
-            let ease_dist = smooth_step(0.0, 0.95, dist);
+            let ease_dist = smooth_step(0.0, 0.92, dist);
             let p_fade = fade * (1.0 - ease_dist).clamp(0.0, 1.0);
-            let p_scale = lerp(1.0, 0.96, ease_dist);
-            let page_tx = scale_around_point(px + page_w * 0.5, content_y + content_h * 0.5, p_scale) * base_page_tx;
-            dc.SetTransform(&page_tx);
             let interactive = page == app.active_page && dist < 0.25;
-            if slide_v > 1.4 && dist < 0.85 {
-                let smear_dx = -slide_dir * (slide_v * 1.15).min(10.0);
-                let smear_fade = p_fade * (slide_v * 0.025).clamp(0.04, 0.15);
-                match page {
-                    CarouselPage::Music => draw_page_music(gpu, dc, app, cx, sc, px + smear_dx, content_y, page_w, content_h, smear_fade, false),
-                    CarouselPage::Shelf => draw_page_shelf(gpu, dc, app, cx, sc, px + smear_dx, content_y, page_w, content_h, smear_fade, false),
-                    CarouselPage::Ai => draw_page_ai(gpu, dc, app, cx, sc, px + smear_dx, content_y, page_w, content_h, smear_fade, false),
-                    CarouselPage::Prayer => draw_page_prayer(gpu, dc, app, cx, sc, px + smear_dx, content_y, page_w, content_h, smear_fade, false),
-                    CarouselPage::Focus => draw_page_focus(gpu, dc, app, cx, sc, px + smear_dx, content_y, page_w, content_h, smear_fade, false),
-                    CarouselPage::Record => draw_page_record(gpu, dc, app, cx, sc, px + smear_dx, content_y, page_w, content_h, smear_fade, false),
-                    CarouselPage::Mirror => draw_webcam_mirror_panel(gpu, dc, app, cx, sc, px + smear_dx, content_y, page_w, content_h, smear_fade, false),
-                }
-            }
             match page {
                 CarouselPage::Music => draw_page_music(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
                 CarouselPage::Shelf => draw_page_shelf(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
@@ -1128,7 +1108,6 @@ unsafe fn draw_expanded_content(
                 CarouselPage::Mirror => draw_webcam_mirror_panel(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
             }
         }
-        dc.SetTransform(&base_page_tx);
         dc.PopAxisAlignedClip();
     }
 
@@ -1168,10 +1147,10 @@ unsafe fn draw_expanded_content(
     push_hit(app, cx, sc, left + 2.0, arrow_cy - 18.0, 22.0, 36.0, UiAction::PrevPage);
     push_hit(app, cx, sc, left + pw - 24.0, arrow_cy - 18.0, 22.0, 36.0, UiAction::NextPage);
 
-    // 4. Silky Apple iOS Bottom Dots <-> Borderless Magnified Icon Dock (NO Settings icon, NO border capsule)
+    // 4. Minimal Bottom Pagination Dots -> Fluid Floating Pill Dock w/ Neighbor Nudge & Tooltip
     let dt = app.dock_t.value.clamp(0.0, 1.08);
     let dt_clamped = dt.clamp(0.0, 1.0);
-    let dot_y = lerp(ph - 11.5, ph - 14.5, smooth_step(0.0, 1.0, dt_clamped));
+    let dot_y = lerp(ph - 11.5, ph - 16.5, smooth_step(0.0, 1.0, dt_clamped));
 
     let dot_widths: Vec<f32> = enabled_pages
         .iter()
@@ -1186,15 +1165,15 @@ unsafe fn draw_expanded_content(
     let total_dots_w: f32 =
         dot_widths.iter().sum::<f32>() + dot_gap * (page_count.saturating_sub(1) as f32);
 
-    let icon_step = 21.0;
+    let icon_step = 24.0;
     let dock_span = (page_count.saturating_sub(1) as f32) * icon_step;
-    let hover_w = dock_span + 44.0;
+    let hover_w = dock_span + 56.0;
     app.dock_bounds_dip = Some(scale_bounds_dip(
         app.notch_top_y_dip,
         cx,
         sc,
         cx - hover_w * 0.5,
-        ph - 32.0,
+        ph - 35.0,
         cx + hover_w * 0.5,
         ph + 2.0,
     ));
@@ -1212,49 +1191,37 @@ unsafe fn draw_expanded_content(
     }
 
     let dock_start_x = cx - dock_span * 0.5;
-    let dot_fade = (1.0 - smooth_step(0.06, 0.52, dt_clamped)) * fade;
-    let icon_alpha = smooth_step(0.16, 0.72, dt_clamped) * fade;
+    let dot_fade = (1.0 - smooth_step(0.05, 0.48, dt_clamped)) * fade;
+    let icon_alpha = smooth_step(0.14, 0.72, dt_clamped) * fade;
     let base_tx = notch_base_tx(app, cx, sc);
 
-    // Precompute silky staggered icon choreography & continuous Gaussian macOS Dock magnification wave
+    // Free-floating bottom dock icons (zero pill background / zero box container)
     let mut item_ts = Vec::with_capacity(page_count);
     let mut item_xs = Vec::with_capacity(page_count);
     let mut item_ys = Vec::with_capacity(page_count);
     for (idx, _) in enabled_pages.iter().enumerate() {
-        let wave_delay = idx as f32 * 0.032;
-        let raw_t = ((dt - wave_delay) / (1.0 - (page_count as f32 * 0.025)).max(0.55)).clamp(0.0, 1.06);
-        let ease_t = smooth_step(0.0, 1.0, raw_t.clamp(0.0, 1.0)) + (raw_t - 1.0).max(0.0) * 0.6;
-        let float_lift = lerp(3.4, 0.0, ease_t.clamp(0.0, 1.05));
-        let ix = lerp(dot_centers[idx], dock_start_x + idx as f32 * icon_step, ease_t);
-        let mag_prox = if cursor_over_dock {
-            let d = cursor_log_x - ix;
-            (-((d * d) / (32.0 * 32.0))).exp() * dt_clamped
+        let wave_delay = idx as f32 * 0.028;
+        let raw_t = ((dt - wave_delay) / (1.0 - (page_count as f32 * 0.022)).max(0.58)).clamp(0.0, 1.06);
+        let ease_t = smooth_step(0.0, 1.0, raw_t.clamp(0.0, 1.0)) + (raw_t - 1.0).max(0.0) * 0.55;
+        let float_lift = lerp(3.2, 0.0, ease_t.clamp(0.0, 1.05));
+        let base_ix = lerp(dot_centers[idx], dock_start_x + idx as f32 * icon_step, ease_t);
+        let (mag_prox, nudge_x) = if cursor_over_dock {
+            let d = base_ix - cursor_log_x;
+            let norm = d / 26.0;
+            let prox = (-norm * norm).exp() * dt_clamped;
+            let nudge = norm * (-norm * norm * 0.72).exp() * 7.2 * dt_clamped;
+            (prox, nudge)
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        let iy = dot_y + float_lift - mag_prox * 3.8;
+        let ix = base_ix + nudge_x;
+        let iy = dot_y + float_lift - mag_prox * 2.6;
         item_ts.push((ease_t, mag_prox));
         item_xs.push(ix);
         item_ys.push(iy);
     }
 
-    // Organic Metaball Liquid Fusion Necks between neighboring drops during gentle coalescence/splitting
-    let bridge_env = (dt_clamped * (1.0 - dt_clamped) * 4.0).clamp(0.0, 1.0);
-    if bridge_env > 0.03 && dot_fade > 0.02 {
-        for i in 0..page_count.saturating_sub(1) {
-            let bridge_col = rgba(255, 255, 255, 0.34 * bridge_env * dot_fade);
-            draw_metaball_bridge(
-                gpu,
-                dc,
-                item_xs[i],
-                item_ys[i],
-                item_xs[i + 1],
-                item_ys[i + 1],
-                3.4 * bridge_env,
-                bridge_col,
-            );
-        }
-    }
+    let mut hovered_tooltip: Option<(CarouselPage, f32, f32, f32)> = None;
 
     for (idx, &p) in enabled_pages.iter().enumerate() {
         let dist = wrapped_page_delta_n(idx, pos, page_count).abs();
@@ -1268,9 +1235,9 @@ unsafe fn draw_expanded_content(
         if dot_fade > 0.015 {
             let covered_by_worm = dt_clamped < 0.06 && closeness > 0.85;
             if !covered_by_worm {
-                let stretch = (ease_t.clamp(0.0, 1.0) * (1.0 - ease_t.clamp(0.0, 1.0)) * 3.6).max(0.0);
-                let cur_w = lerp(5.0, 8.2, dt_clamped) + stretch * 2.8;
-                let cur_h = lerp(5.0, 8.2, dt_clamped);
+                let stretch = (ease_t.clamp(0.0, 1.0) * (1.0 - ease_t.clamp(0.0, 1.0)) * 3.4).max(0.0);
+                let cur_w = lerp(5.0, 8.0, dt_clamped) + stretch * 2.6;
+                let cur_h = lerp(5.0, 8.0, dt_clamped);
                 let dot_col = if active && dt_clamped > 0.05 {
                     rgba_f(
                         lerp(1.0, acc_r, dt_clamped),
@@ -1294,34 +1261,32 @@ unsafe fn draw_expanded_content(
         if icon_alpha > 0.015 {
             let pid = action_control_id(&UiAction::SelectPage(p));
             let (ihov, iprs) = app.control_anim(pid);
+            let focus_p = mag_prox.max(ihov);
             let mag_scale = 1.0 + 0.34 * mag_prox;
-            if active || mag_prox > 0.05 || ihov > 0.04 {
-                let glow_a = if active { 0.22 } else { 0.16 * mag_prox.max(ihov) };
-                paint_radial_glow(
-                    dc,
-                    ix,
-                    iy,
-                    9.5 * mag_scale,
-                    9.0 * mag_scale,
-                    if active {
-                        rgba_f(acc_r, acc_g, acc_b, glow_a * icon_alpha)
-                    } else {
-                        rgba(255, 255, 255, glow_a * icon_alpha)
-                    },
-                );
+
+            // Subtle radial glow behind ONLY the hovered free-floating icon (no box/pill border)
+            if focus_p > 0.08 {
+                let glow_r = 12.5 * lerp(1.0, 1.18, mag_prox);
+                let g_col = if active {
+                    rgba_f(acc_r, acc_g, acc_b, 0.24 * focus_p * icon_alpha)
+                } else {
+                    rgba(255, 255, 255, 0.16 * focus_p * icon_alpha)
+                };
+                paint_radial_glow(dc, ix, iy, glow_r, glow_r, g_col);
             }
+
             let ic_col = if active {
-                rgba_f(acc_r, acc_g, acc_b, 0.99 * icon_alpha)
+                rgba_f(lerp(acc_r, 1.0, 0.28), lerp(acc_g, 1.0, 0.28), lerp(acc_b, 1.0, 0.28), 0.98 * icon_alpha)
             } else {
-                rgba(255, 255, 255, lerp(0.60, 0.98, ihov.max(mag_prox)) * icon_alpha)
+                rgba(255, 255, 255, lerp(0.54, 0.98, focus_p) * icon_alpha)
             };
             let anim_t = if app.config.animated_tab_icons_enabled {
-                if active { 1.0 } else { ihov.max(mag_prox) }
+                if active { 1.0 } else { focus_p }
             } else {
                 0.0
             };
             let sc_eff = 0.78
-                * lerp(0.65, 1.0, ease_t.clamp(0.0, 1.05))
+                * lerp(0.68, 1.0, ease_t.clamp(0.0, 1.05))
                 * mag_scale
                 * button_tactile_scale_bounce(app, pid, ihov * 0.4, iprs);
             dc.SetTransform(&(scale_around_point(ix, iy, sc_eff) * base_tx));
@@ -1337,10 +1302,26 @@ unsafe fn draw_expanded_content(
                 app.media.is_playing,
             );
             dc.SetTransform(&base_tx);
+
+            if active && dt_clamped > 0.45 {
+                fill_rounded(
+                    dc,
+                    rect(ix - 1.5, iy + 9.2, ix + 1.5, iy + 12.2),
+                    1.5,
+                    rgba_f(acc_r, acc_g, acc_b, 0.92 * icon_alpha),
+                );
+            }
+
+            if cursor_over_dock && dt_clamped > 0.45 && (mag_prox > 0.45 || ihov > 0.45) {
+                let score = mag_prox.max(ihov);
+                if hovered_tooltip.is_none_or(|(_, _, _, best_s)| score > best_s) {
+                    hovered_tooltip = Some((p, ix, iy, score));
+                }
+            }
         }
 
         if dt_clamped > 0.45 {
-            push_hit(app, cx, sc, ix - 10.5, dot_y - 11.0, 21.0, 20.0, UiAction::SelectPage(p));
+            push_hit(app, cx, sc, ix - 11.5, dot_y - 12.0, 23.0, 22.0, UiAction::SelectPage(p));
         } else {
             push_hit(
                 app,
@@ -1355,7 +1336,28 @@ unsafe fn draw_expanded_content(
         }
     }
 
-    // iOS-style Split-Wrap Pagination Pill (smooth glide on adjacent, split edge dissolve on Camera <-> Media wrap)
+    // Minimal borderless floating label above hovered free-floating icon
+    if let Some((tip_page, tip_x, tip_y, tip_score)) = hovered_tooltip {
+        let tip_a = (smooth_step(0.45, 0.85, tip_score) * icon_alpha).clamp(0.0, 1.0);
+        if tip_a > 0.04 {
+            let tip_lbl = crate::i18n::tr(app.config.language, tip_page.label());
+            let tip_w = (tip_lbl.chars().count() as f32 * 6.2 + 16.0).clamp(48.0, 118.0);
+            let tip_cx = tip_x.clamp(left + tip_w * 0.5 + 10.0, left + pw - tip_w * 0.5 - 10.0);
+            let tip_r = rect(tip_cx - tip_w * 0.5, tip_y - 30.0, tip_cx + tip_w * 0.5, tip_y - 12.0);
+            fill_rounded(dc, tip_r, 8.0, rgba(16, 16, 20, 0.90 * tip_a));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                tip_lbl,
+                tip_r,
+                rgba(248, 250, 252, 0.95 * tip_a),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        }
+    }
+
+    // Split-Wrap Pagination Pill (smooth glide on adjacent, split edge dissolve on Camera <-> Media wrap)
     if dot_fade > 0.015 && dt_clamped < 0.28 && !dot_centers.is_empty() {
         let worm_i = app.page_worm_pos.rem_euclid(page_count as f32);
         let i0 = (worm_i.floor() as usize) % page_count;

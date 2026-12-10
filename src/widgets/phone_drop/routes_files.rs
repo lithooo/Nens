@@ -90,8 +90,120 @@ pub(super) fn stream_fixed_body_to_file(
     Ok(written)
 }
 
-pub(super) fn stream_chunked_aes_gcm_body_to_file(
-    stream: &mut TcpStream,
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` byte stream transparently into raw payload bytes.
+pub(super) struct HttpChunkedReader<R: Read> {
+    inner: R,
+    chunk_rem: u64,
+    need_crlf: bool,
+    eof: bool,
+}
+
+impl<R: Read> HttpChunkedReader<R> {
+    pub(super) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            chunk_rem: 0,
+            need_crlf: false,
+            eof: false,
+        }
+    }
+
+    fn read_line_crlf(&mut self) -> std::io::Result<String> {
+        let mut line = Vec::with_capacity(32);
+        let mut b = [0u8; 1];
+        loop {
+            let n = self.inner.read(&mut b)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading HTTP chunk line",
+                ));
+            }
+            line.push(b[0]);
+            if line.ends_with(b"\n") {
+                break;
+            }
+            if line.len() > 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "HTTP chunk header line too long",
+                ));
+            }
+        }
+        Ok(String::from_utf8_lossy(&line).into_owned())
+    }
+
+    fn consume_crlf(&mut self) -> std::io::Result<()> {
+        let mut b = [0u8; 1];
+        self.inner.read_exact(&mut b)?;
+        if b[0] == b'\r' {
+            self.inner.read_exact(&mut b)?;
+            if b[0] != b'\n' {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "malformed HTTP chunk CRLF",
+                ));
+            }
+        } else if b[0] != b'\n' {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing HTTP chunk terminator",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for HttpChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.eof || buf.is_empty() {
+            return Ok(0);
+        }
+        while self.chunk_rem == 0 {
+            if self.need_crlf {
+                self.consume_crlf()?;
+                self.need_crlf = false;
+            }
+            let line = self.read_line_crlf()?;
+            let size_hex = line.trim().split(';').next().unwrap_or("").trim();
+            let sz = u64::from_str_radix(size_hex, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid HTTP chunk length: {size_hex}"),
+                )
+            })?;
+            if sz == 0 {
+                loop {
+                    let tr = self.read_line_crlf()?;
+                    if tr.trim().is_empty() {
+                        break;
+                    }
+                }
+                self.eof = true;
+                return Ok(0);
+            }
+            self.chunk_rem = sz;
+            self.need_crlf = true;
+        }
+        let want = (self.chunk_rem as usize).min(buf.len());
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF inside HTTP chunk",
+            ));
+        }
+        self.chunk_rem -= n as u64;
+        if self.chunk_rem == 0 && self.need_crlf {
+            self.consume_crlf()?;
+            self.need_crlf = false;
+        }
+        Ok(n)
+    }
+}
+
+pub(super) fn stream_chunked_aes_gcm_body_to_file<R: Read>(
+    reader: &mut R,
     dst_path: &Path,
     key: &[u8; 32],
     progress: &PhoneProgressState,
@@ -102,7 +214,7 @@ pub(super) fn stream_chunked_aes_gcm_body_to_file(
     let mut written = 0u64;
     let mut last_notify = Instant::now();
 
-    while let Some(plain) = read_chunked_aes_gcm_frame(stream, key)? {
+    while let Some(plain) = read_chunked_aes_gcm_frame(reader, key)? {
         out.write_all(&plain)
             .map_err(|e| format!("disk write failed: {e}"))?;
         written += plain.len() as u64;
@@ -332,6 +444,19 @@ pub(super) fn list_sandboxed_pc_dir(
     Ok((norm_root, safe_rel, entries))
 }
 
+fn read_up_to_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
 pub(super) fn stream_file_download(
     stream: &mut TcpStream,
     file_path: &Path,
@@ -345,7 +470,7 @@ pub(super) fn stream_file_download(
         let _ = write_json_response(stream, 400, r#"{"ok":false,"error":"not a file"}"#);
         return;
     }
-    let Ok(mut f) = File::open(file_path) else {
+    let Ok(f) = File::open(file_path) else {
         let _ = write_json_response(stream, 403, r#"{"ok":false,"error":"cannot open file"}"#);
         return;
     };
@@ -355,9 +480,11 @@ pub(super) fn stream_file_download(
         .unwrap_or("download.bin")
         .replace('"', "");
     let total = meta.len();
+    const STREAM_CHUNK_SIZE: usize = 64 * 1024;
     let hdr = if chunked_enc_key.is_some() {
+        let enc_total = compute_chunked_aes_gcm_encoded_len(total, STREAM_CHUNK_SIZE);
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Nens-Stream-Enc: {STREAM_ENC_HEADER_VALUE}\r\nX-Nens-Unencrypted-Size: {total}\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {enc_total}\r\nX-Nens-Stream-Enc: {STREAM_ENC_HEADER_VALUE}\r\nX-Nens-Unencrypted-Size: {total}\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nConnection: close\r\n\r\n"
         )
     } else {
         format!(
@@ -367,9 +494,10 @@ pub(super) fn stream_file_download(
     if stream.write_all(hdr.as_bytes()).is_err() {
         return;
     }
-    let mut buf = [0u8; 64 * 1024];
+    let mut limited = f.take(total);
+    let mut buf = [0u8; STREAM_CHUNK_SIZE];
     loop {
-        match f.read(&mut buf) {
+        match read_up_to_full(&mut limited, &mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if let Some(key) = chunked_enc_key {
@@ -487,5 +615,172 @@ pub fn format_human_bytes(b: u64) -> String {
     } else {
         format!("{b} B")
     }
+}
+
+// =================================================================================================
+// Resumable 4 MB Chunked Upload Staging & Assembly (POST /upload/chunk & POST /upload/complete)
+// =================================================================================================
+
+pub(super) fn sanitize_upload_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("invalid upload_id".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn chunk_staging_dir(receive_dir: &Path, upload_id: &str) -> PathBuf {
+    receive_dir.join(".nens_chunks").join(upload_id)
+}
+
+fn chunk_part_path(stage_dir: &Path, chunk_index: usize) -> PathBuf {
+    stage_dir.join(format!("part_{chunk_index:06}"))
+}
+
+pub(super) fn cleanup_stale_chunk_dirs(receive_dir: &Path) {
+    let root = receive_dir.join(".nens_chunks");
+    let Ok(rd) = fs::read_dir(&root) else {
+        return;
+    };
+    let cutoff = Duration::from_secs(24 * 3600);
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if modified.elapsed().unwrap_or_default() > cutoff {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn store_upload_chunk(
+    receive_dir: &Path,
+    upload_id: &str,
+    chunk_index: usize,
+    total_chunks: usize,
+    expected_sha256: Option<&str>,
+    data: &[u8],
+) -> Result<String, String> {
+    if total_chunks == 0 || total_chunks > 4096 {
+        return Err("invalid total_chunks".into());
+    }
+    if chunk_index >= total_chunks {
+        return Err("chunk_index out of range".into());
+    }
+    let clean_id = sanitize_upload_id(upload_id)?;
+    let actual_sha = sha256_hex(data);
+    if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        if !actual_sha.eq_ignore_ascii_case(exp) {
+            return Err("chunk_sha256_mismatch".into());
+        }
+    }
+    let stage_dir = chunk_staging_dir(receive_dir, &clean_id);
+    fs::create_dir_all(&stage_dir).map_err(|e| format!("create chunk dir failed: {e}"))?;
+    let part_path = chunk_part_path(&stage_dir, chunk_index);
+    let tmp_path = stage_dir.join(format!("part_{chunk_index:06}.tmp"));
+    {
+        let mut f = File::create(&tmp_path).map_err(|e| format!("create chunk tmp failed: {e}"))?;
+        f.write_all(data)
+            .map_err(|e| format!("write chunk failed: {e}"))?;
+        f.flush().map_err(|e| format!("flush chunk failed: {e}"))?;
+    }
+    if part_path.exists() {
+        let _ = fs::remove_file(&part_path);
+    }
+    fs::rename(&tmp_path, &part_path).map_err(|e| format!("commit chunk failed: {e}"))?;
+    Ok(actual_sha)
+}
+
+pub(super) fn assemble_upload_chunks(
+    receive_dir: &Path,
+    upload_id: &str,
+    total_chunks: usize,
+    clean_name: &str,
+    expected_file_sha256: Option<&str>,
+) -> Result<(PathBuf, u64, String), Vec<usize>> {
+    if total_chunks == 0 || total_chunks > 4096 {
+        return Err(Vec::new());
+    }
+    let Ok(clean_id) = sanitize_upload_id(upload_id) else {
+        return Err(Vec::new());
+    };
+    let stage_dir = chunk_staging_dir(receive_dir, &clean_id);
+    let mut missing = Vec::new();
+    for idx in 0..total_chunks {
+        if !chunk_part_path(&stage_dir, idx).is_file() {
+            missing.push(idx);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(missing);
+    }
+
+    let _ = fs::create_dir_all(receive_dir);
+    let tmp_out = stage_dir.join("assembled.tmp");
+    let Ok(out_file) = File::create(&tmp_out) else {
+        return Err(Vec::new());
+    };
+    let mut writer = BufWriter::with_capacity(65_536, out_file);
+    let mut hasher = StreamingSha256::new();
+    let mut total_written = 0u64;
+    let mut buf = [0u8; 65_536];
+
+    for idx in 0..total_chunks {
+        let p = chunk_part_path(&stage_dir, idx);
+        let Ok(mut f) = File::open(&p) else {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(vec![idx]);
+        };
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if writer.write_all(&buf[..n]).is_err() {
+                        let _ = fs::remove_file(&tmp_out);
+                        return Err(Vec::new());
+                    }
+                    hasher.update(&buf[..n]);
+                    total_written += n as u64;
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp_out);
+                    return Err(vec![idx]);
+                }
+            }
+        }
+    }
+    if writer.flush().is_err() {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(Vec::new());
+    }
+    drop(writer);
+
+    let actual_sha = hasher.finalize_hex();
+    if let Some(exp) = expected_file_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        if !actual_sha.eq_ignore_ascii_case(exp) {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(vec![usize::MAX]);
+        }
+    }
+
+    let dst_path = unique_receive_path(receive_dir, clean_name);
+    if fs::rename(&tmp_out, &dst_path).is_err() {
+        if fs::copy(&tmp_out, &dst_path).is_err() {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(Vec::new());
+        }
+        let _ = fs::remove_file(&tmp_out);
+    }
+    let _ = fs::remove_dir_all(&stage_dir);
+    Ok((dst_path, total_written, actual_sha))
 }
 

@@ -71,7 +71,8 @@ pub use client::{
     launch_bluetooth_send, launch_windows_share, phone_gallery_cache_dir, send_file_to_phone_hybrid,
     send_http_binary_to_phone_hybrid, send_http_to_phone_hybrid, spawn_download_phone_photo,
     spawn_fetch_phone_gallery, spawn_open_url_on_phone, spawn_probe_phone_status,
-    spawn_reply_phone_notification, spawn_request_continuity_camera, spawn_ring_phone,
+    spawn_reply_phone_notification, spawn_dismiss_phone_notification,
+    spawn_request_continuity_camera, spawn_ring_phone,
     spawn_send_clipboard_image_to_phone, spawn_send_clipboard_text_to_phone,
     spawn_send_files_to_phone, spawn_sync_focus_dnd,
 };
@@ -84,7 +85,7 @@ pub use crypto::{
 };
 pub use discovery::{
     current_cloudflare_tunnel_url, detect_lan_ip, detect_lan_mac, detect_pc_name,
-    detect_tailscale_ip, launch_add_firewall_rule,
+    detect_tailscale_ip, has_inbound_firewall_rule, launch_add_firewall_rule,
 };
 pub(crate) use discovery::{is_tailscale_ipv4, is_virtual_or_vpn_adapter_name};
 pub use routes_files::format_human_bytes;
@@ -184,6 +185,14 @@ pub struct RemotePcStatusSnapshot {
     pub brightness_pct: Option<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifThreadMsg {
+    pub sender: String,
+    pub text: String,
+    pub ts_ms: u64,
+    pub is_self: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum ContinuityEvent {
     ClipboardText {
@@ -217,6 +226,13 @@ pub enum ContinuityEvent {
         is_call: bool,
         can_reply: bool,
         reply_key: String,
+        sbn_key: String,
+        group_key: String,
+        messages: Vec<NotifThreadMsg>,
+        image_path: Option<PathBuf>,
+        audio_path: Option<PathBuf>,
+        is_voice_note: bool,
+        voice_note_secs: Option<u16>,
         via_route: String,
     },
     RemoteMedia {
@@ -1282,6 +1298,312 @@ mod tests {
                 assert_eq!(rebuilt, payload);
             }
         }
+
+        daemon.stop_now();
+        let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn rich_phone_notification_parses_thread_image_and_voice_note() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let recv_dir = std::env::temp_dir().join(format!("nens_test_rich_notif_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&recv_dir);
+        fs::create_dir_all(&recv_dir).unwrap();
+
+        let token = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff".to_string();
+        let test_port = TcpListener::bind("127.0.0.1:0")
+            .expect("probe free port")
+            .local_addr()
+            .unwrap()
+            .port()
+            .max(1025);
+        let cfg = crate::config::PhoneDropConfig {
+            listen_port: test_port,
+            pair_token: token.clone(),
+            receive_dir: recv_dir.to_string_lossy().into_owned(),
+            strict_lan_encryption: false,
+            ..Default::default()
+        };
+        let mailbox: PhoneDropMailbox = Arc::new(Mutex::new(Vec::new()));
+        let pair_mailbox: PhonePairMailbox = Arc::new(Mutex::new(None));
+        let progress: PhoneProgressState = Arc::new(Mutex::new(PhoneTransferProgress::default()));
+        let cont_mb: PhoneContinuityMailbox = Arc::new(Mutex::new(Vec::new()));
+        let remote_st: SharedRemotePcStatus = Arc::new(Mutex::new(RemotePcStatusSnapshot::default()));
+
+        let mut daemon = PhoneDropDaemon::start(
+            HWND::default(),
+            &cfg,
+            mailbox,
+            pair_mailbox,
+            progress,
+            cont_mb.clone(),
+            remote_st,
+        )
+        .expect("start daemon");
+        let port = daemon.listen_port();
+
+        let fake_jpg = b"\xFF\xD8\xFF\xE0JFIF_TEST_THUMBNAIL";
+        let fake_ogg = b"OggS_TEST_VOICE_NOTE";
+        let payload = serde_json::json!({
+            "phone_name": "Pixel 9",
+            "app_name": "WhatsApp",
+            "title": "Design Team",
+            "body": "Alex: Voice message (0:14)",
+            "is_call": false,
+            "can_reply": true,
+            "reply_key": "wa_rk_42",
+            "sbn_key": "0|com.whatsapp|101|tag|1001",
+            "group_key": "wa_thread_design",
+            "messages": [
+                { "sender": "Maya", "text": "Mockups ready?", "ts": 1700000001000u64 },
+                { "sender": "Alex", "text": "Uploading now", "ts": 1700000002000u64 }
+            ],
+            "image_b64": crate::util::base64::encode(fake_jpg),
+            "audio_b64": crate::util::base64::encode(fake_ogg),
+            "audio_mime": "audio/ogg; codecs=opus",
+            "is_voice_note": true,
+            "voice_note_secs": 14
+        })
+        .to_string();
+
+        let req = format!(
+            "POST /phone-notification HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(payload.as_bytes()).unwrap();
+        let _ = stream.flush();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let resp = String::from_utf8_lossy(&raw);
+        assert!(resp.contains("200 OK"), "unexpected response: {resp}");
+
+        let events = cont_mb.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ContinuityEvent::PhoneNotification {
+                phone_name,
+                app_name,
+                title,
+                can_reply,
+                reply_key,
+                sbn_key,
+                group_key,
+                messages,
+                image_path,
+                audio_path,
+                is_voice_note,
+                voice_note_secs,
+                ..
+            } => {
+                assert_eq!(phone_name, "Pixel 9");
+                assert_eq!(app_name, "WhatsApp");
+                assert_eq!(title, "Design Team");
+                assert!(*can_reply);
+                assert_eq!(reply_key, "wa_rk_42");
+                assert_eq!(sbn_key, "0|com.whatsapp|101|tag|1001");
+                assert_eq!(group_key, "wa_thread_design");
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[0].sender, "Maya");
+                assert_eq!(messages[1].text, "Uploading now");
+                assert!(*is_voice_note);
+                assert_eq!(*voice_note_secs, Some(14));
+                let ip = image_path.as_ref().expect("image file saved");
+                assert_eq!(fs::read(ip).unwrap(), fake_jpg);
+                let _ = fs::remove_file(ip);
+                let ap = audio_path.as_ref().expect("audio file saved");
+                assert_eq!(ap.extension().and_then(|s| s.to_str()), Some("ogg"));
+                assert_eq!(fs::read(ap).unwrap(), fake_ogg);
+                let _ = fs::remove_file(ap);
+            }
+            other => panic!("unexpected continuity event: {other:?}"),
+        }
+
+        drop(events);
+        daemon.stop_now();
+        let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn aes256gcm_chunked_roundtrip_and_http_chunked_unwrap_work() {
+        let key = derive_aes256_key_from_token("test_chunked_roundtrip_token_64chars_0123456789abcdef0123456789ab");
+        let mut plain = Vec::with_capacity(140_000);
+        for i in 0..140_000usize {
+            plain.push(((i * 31 + 7) & 0xFF) as u8);
+        }
+        assert_eq!(
+            compute_chunked_aes_gcm_encoded_len(plain.len() as u64, 65_536),
+            (65_536 + 32) * 2 + ((140_000 - 131_072) + 32) + 4
+        );
+
+        let mut binary_stream = Vec::new();
+        for ch in plain.chunks(65_536) {
+            write_chunked_aes_gcm_frame(&mut binary_stream, &key, ch).unwrap();
+        }
+        write_chunked_aes_gcm_eof(&mut binary_stream).unwrap();
+        assert_eq!(
+            binary_stream.len() as u64,
+            compute_chunked_aes_gcm_encoded_len(plain.len() as u64, 65_536)
+        );
+
+        // Simulate Cloudflare Transfer-Encoding: chunked wrapping of binary_stream
+        let mut http_wrapped = Vec::new();
+        for piece in binary_stream.chunks(7493) {
+            let hdr = format!("{:x}\r\n", piece.len());
+            http_wrapped.extend_from_slice(hdr.as_bytes());
+            http_wrapped.extend_from_slice(piece);
+            http_wrapped.extend_from_slice(b"\r\n");
+        }
+        http_wrapped.extend_from_slice(b"0\r\n\r\n");
+
+        let mut dechunker = routes_files::HttpChunkedReader::new(std::io::Cursor::new(&http_wrapped));
+        let mut recovered = Vec::new();
+        while let Some(frame) = read_chunked_aes_gcm_frame(&mut dechunker, &key).expect("decode frame") {
+            recovered.extend_from_slice(&frame);
+        }
+        assert_eq!(recovered, plain);
+    }
+
+    #[test]
+    fn early_timestamp_validation_and_4mb_chunked_upload_assembly_work() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        clear_replay_cache();
+        let recv_dir = std::env::temp_dir().join(format!("nens_test_4mb_chunks_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&recv_dir);
+        fs::create_dir_all(&recv_dir).unwrap();
+
+        let token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string();
+        let test_port = TcpListener::bind("127.0.0.1:0")
+            .expect("probe free port")
+            .local_addr()
+            .unwrap()
+            .port()
+            .max(1025);
+        let cfg = crate::config::PhoneDropConfig {
+            listen_port: test_port,
+            pair_token: token.clone(),
+            receive_dir: recv_dir.to_string_lossy().into_owned(),
+            strict_lan_encryption: true,
+            ..Default::default()
+        };
+        let mailbox: PhoneDropMailbox = Arc::new(Mutex::new(Vec::new()));
+        let pair_mailbox: PhonePairMailbox = Arc::new(Mutex::new(None));
+        let progress: PhoneProgressState = Arc::new(Mutex::new(PhoneTransferProgress::default()));
+        let cont_mb: PhoneContinuityMailbox = Arc::new(Mutex::new(Vec::new()));
+        let remote_st: SharedRemotePcStatus = Arc::new(Mutex::new(RemotePcStatusSnapshot::default()));
+
+        let mut daemon = PhoneDropDaemon::start(
+            HWND::default(),
+            &cfg,
+            mailbox.clone(),
+            pair_mailbox,
+            progress,
+            cont_mb,
+            remote_st,
+        )
+        .expect("start daemon");
+        let port = daemon.listen_port();
+        let key = derive_aes256_key_from_token(&token);
+
+        let raw_http = |req_hdr: &str, body: &[u8]| -> (u16, String, Vec<u8>) {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            stream.write_all(req_hdr.as_bytes()).unwrap();
+            if !body.is_empty() {
+                stream.write_all(body).unwrap();
+            }
+            let _ = stream.flush();
+            let mut raw = Vec::new();
+            let _ = stream.read_to_end(&mut raw);
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+            let hdr_txt = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let status = hdr_txt
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let resp_body = if split + 4 <= raw.len() { raw[split + 4..].to_vec() } else { Vec::new() };
+            (status, hdr_txt, resp_body)
+        };
+
+        // 1. Early timestamp validation: stale X-Nens-Timestamp on a 100 MB header MUST reject with 403 immediately
+        // without waiting to read the 100 MB body!
+        let stale_ts = current_unix_secs() - 120;
+        let nonce_stale = [0x44u8; 12];
+        let req_stale = format!(
+            "POST /upload?name=huge.bin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {}\r\nX-Nens-Timestamp: {stale_ts}\r\nExpect: 100-continue\r\nContent-Length: 104857600\r\nConnection: close\r\n\r\n",
+            encode_nonce_b64(&nonce_stale)
+        );
+        let (st_stale, _, body_stale) = raw_http(&req_stale, b"");
+        assert_eq!(st_stale, 403);
+        assert!(String::from_utf8_lossy(&body_stale).contains("timestamp_out_of_window"));
+
+        // 2. 4 MB chunked resumable upload assembly (2 chunks: 4 MiB + 128 KiB) with SHA-256 verification
+        let chunk0_len = 4 * 1024 * 1024;
+        let chunk1_len = 128 * 1024;
+        let mut full_data = vec![0u8; chunk0_len + chunk1_len];
+        for (i, b) in full_data.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(17) ^ (i >> 8)) & 0xFF) as u8;
+        }
+        let full_sha = sha256_hex(&full_data);
+        let upload_id = "upl_test_4mb_001";
+
+        for (idx, chunk) in [(&full_data[..chunk0_len]), (&full_data[chunk0_len..])].into_iter().enumerate() {
+            let chunk_sha = sha256_hex(chunk);
+            let ts = current_unix_secs();
+            let aad = build_aes_gcm_v2_aad("POST", "/upload/chunk", ts);
+            let (nonce, ct) = aes256_gcm_encrypt_with_aad(&key, chunk, Some(&aad)).unwrap();
+            let req = format!(
+                "POST /upload/chunk?upload_id={upload_id}&chunk_index={idx}&total_chunks=2&filename=big_video.mp4&sha256={chunk_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {}\r\nX-Nens-Ts: {ts}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                encode_nonce_b64(&nonce),
+                ct.len()
+            );
+            let (st, rh, rb) = raw_http(&req, &ct);
+            assert_eq!(st, 200, "chunk {idx} failed: {rh}");
+            let parsed = parse_enc_headers_v2_from_block(&rh).unwrap();
+            let ra = build_aes_gcm_v2_aad("POST", "/upload/chunk", parsed.ts_secs.unwrap());
+            let rp = aes256_gcm_decrypt_with_aad(&key, &parsed.nonce, &rb, Some(&ra)).unwrap();
+            assert!(String::from_utf8_lossy(&rp).contains("\"ok\":true"));
+        }
+
+        // Complete assembly + full-file SHA-256 check
+        let complete_json = serde_json::json!({
+            "upload_id": upload_id,
+            "total_chunks": 2,
+            "filename": "big_video.mp4",
+            "sha256": full_sha,
+            "phone_name": "TestPhone",
+        })
+        .to_string();
+        let ts_c = current_unix_secs();
+        let aad_c = build_aes_gcm_v2_aad("POST", "/upload/complete", ts_c);
+        let (nonce_c, ct_c) = aes256_gcm_encrypt_with_aad(&key, complete_json.as_bytes(), Some(&aad_c)).unwrap();
+        let req_c = format!(
+            "POST /upload/complete HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Nens-Enc: aes256gcm-v2\r\nX-Nens-Nonce: {}\r\nX-Nens-Ts: {ts_c}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            encode_nonce_b64(&nonce_c),
+            ct_c.len()
+        );
+        let (st_c, rh_c, rb_c) = raw_http(&req_c, &ct_c);
+        assert_eq!(st_c, 200, "complete failed: {rh_c}");
+        let parsed_c = parse_enc_headers_v2_from_block(&rh_c).unwrap();
+        let ra_c = build_aes_gcm_v2_aad("POST", "/upload/complete", parsed_c.ts_secs.unwrap());
+        let rp_c = aes256_gcm_decrypt_with_aad(&key, &parsed_c.nonce, &rb_c, Some(&ra_c)).unwrap();
+        let v_c: serde_json::Value = serde_json::from_slice(&rp_c).unwrap();
+        assert_eq!(v_c["ok"], true);
+        assert_eq!(v_c["saved_as"], "big_video.mp4");
+        assert_eq!(v_c["bytes"], (chunk0_len + chunk1_len) as u64);
+        assert_eq!(v_c["sha256"], full_sha);
+
+        let assembled_bytes = fs::read(recv_dir.join("big_video.mp4")).expect("assembled file exists");
+        assert_eq!(assembled_bytes.len(), full_data.len());
+        assert_eq!(sha256_hex(&assembled_bytes), full_sha);
 
         daemon.stop_now();
         let _ = fs::remove_dir_all(&recv_dir);

@@ -43,7 +43,7 @@ impl NotchShapeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::MacBookNotch => "MacBook Notch (Attached)",
+            Self::MacBookNotch => "Classic Notch (Attached)",
             Self::DynamicIsland => "Floating Dynamic Island",
         }
     }
@@ -247,6 +247,22 @@ pub struct RecorderConfig {
     pub quality: RecQuality,
     #[serde(default = "default_rec_true")]
     pub auto_add_shelf: bool,
+    #[serde(default)]
+    pub max_duration_secs: u32,
+}
+
+impl RecorderConfig {
+    pub fn max_duration_label(&self) -> &'static str {
+        match self.max_duration_secs {
+            0 => "Unlimited",
+            60 => "1 min",
+            180 => "3 min",
+            300 => "5 min",
+            600 => "10 min",
+            1800 => "30 min",
+            _ => "Custom",
+        }
+    }
 }
 
 fn default_rec_true() -> bool {
@@ -267,6 +283,7 @@ impl Default for RecorderConfig {
             countdown_enabled: true,
             quality: RecQuality::Balanced,
             auto_add_shelf: true,
+            max_duration_secs: 0,
         }
     }
 }
@@ -908,7 +925,7 @@ impl Default for MotionPreset {
 impl MotionPreset {
     pub fn label(self) -> &'static str {
         match self {
-            MotionPreset::FluidIos => "Fluid iOS",
+            MotionPreset::FluidIos => "Fluid",
             MotionPreset::Snappy => "Snappy",
             MotionPreset::Silky => "Silky",
             MotionPreset::ReducedMotion => "Reduced",
@@ -1133,28 +1150,27 @@ impl AiMode {
 
 pub fn default_ai_models() -> Vec<String> {
     vec![
-        "gemini-4-neon".to_string(),
-        "gemini-4-carbon".to_string(),
-        "gemini-4-hydrogen".to_string(),
-        "gemini-4-argon".to_string(),
-        "gemini-3.8-flash".to_string(),
-        "gemini-3.7-flash".to_string(),
         "gemini-3.5-flash-lite".to_string(),
-        "gemini-2.5-flash".to_string(),
+        "gemini-flash-lite-latest".to_string(),
+        "gemini-3-flash-preview".to_string(),
+        "gemini-3.8-flash".to_string(),
     ]
+}
+
+fn default_ai_model() -> String {
+    "gemini-3.5-flash-lite".to_string()
 }
 
 pub fn default_live_models() -> Vec<String> {
     vec![
-        "gemini-3.8-live".to_string(),
-        "gemini-3.1-flash-live-preview".to_string(),
         "gemini-2.5-flash-native-audio-latest".to_string(),
         "gemini-2.5-flash-native-audio-preview-12-2025".to_string(),
+        "gemini-3.1-flash-live-preview".to_string(),
     ]
 }
 
 fn default_live_model() -> String {
-    "gemini-3.8-live".to_string()
+    "gemini-2.5-flash-native-audio-latest".to_string()
 }
 
 pub fn is_conversational_model_id(id: &str) -> bool {
@@ -1493,6 +1509,7 @@ pub struct AppConfig {
     pub ocr_use_gemini_vision: bool,
     #[serde(default = "default_true")]
     pub ocr_vision_fallback: bool,
+    #[serde(default = "default_ai_model")]
     pub ai_model: String,
     #[serde(default = "default_ai_models")]
     pub cached_ai_models: Vec<String>,
@@ -1727,7 +1744,7 @@ impl Default for AppConfig {
             ocr_language: OcrLanguageMode::Auto,
             ocr_use_gemini_vision: true,
             ocr_vision_fallback: true,
-            ai_model: "gemini-4-neon".to_string(),
+            ai_model: default_ai_model(),
             cached_ai_models: default_ai_models(),
             ai_live_model: default_live_model(),
             cached_live_models: default_live_models(),
@@ -1985,16 +2002,29 @@ pub fn pinned_clipboard_file_path() -> PathBuf {
 }
 
 pub fn is_deprecated_model(model: &str) -> bool {
-    let low = model.trim().to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        "gemini-2.5-pro"
-            | "gemini-2.0-flash-exp"
-            | "gemini-1.5-flash"
-            | "gemini-1.5-pro"
-            | "gemini-1.0-pro"
-            | "gemini-pro"
-    ) || low.contains("-image")
+    let low = model.trim().trim_start_matches("models/").to_ascii_lowercase();
+    let is_retired_2_5_chat = low.starts_with("gemini-2.5-")
+        && !low.contains("native-audio")
+        && !low.contains("-tts");
+    is_retired_2_5_chat
+        || matches!(
+            low.as_str(),
+            "gemini-4-neon"
+                | "gemini-4-carbon"
+                | "gemini-4-hydrogen"
+                | "gemini-4-argon"
+                | "gemini-3.8-pro"
+                | "gemini-3.7-flash"
+                | "gemini-3.6-flash"
+                | "gemini-3.5-flash"
+                | "gemini-3.8-live"
+                | "gemini-2.0-flash-exp"
+                | "gemini-1.5-flash"
+                | "gemini-1.5-pro"
+                | "gemini-1.0-pro"
+                | "gemini-pro"
+        )
+        || low.contains("-image")
         || low.contains("computer-use")
 }
 
@@ -2070,10 +2100,10 @@ pub fn load_config_and_key() -> (AppConfig, String) {
     }
     if is_deprecated_model(&cfg.ai_model) || cfg.ai_model.trim().is_empty() {
         logger::info(&format!(
-            "Migrating deprecated/empty Gemini model '{}' -> 'gemini-4-neon'",
+            "Migrating deprecated/empty Gemini model '{}' -> 'gemini-3.5-flash-lite'",
             cfg.ai_model
         ));
-        cfg.ai_model = "gemini-4-neon".to_string();
+        cfg.ai_model = default_ai_model();
     }
     if cfg.ai_personas.is_empty() {
         cfg.ai_personas = default_ai_personas();
@@ -2241,7 +2271,7 @@ pub fn sanitize_loaded_config(cfg: &mut AppConfig) {
         }
     }
     if is_deprecated_model(&cfg.ai_model) || cfg.ai_model.trim().is_empty() {
-        cfg.ai_model = "gemini-4-neon".to_string();
+        cfg.ai_model = default_ai_model();
     }
     if cfg.ai_personas.is_empty() {
         cfg.ai_personas = default_ai_personas();
@@ -2492,10 +2522,19 @@ mod tests {
 
     #[test]
     fn deprecated_model_detection_and_defaults() {
+        assert!(is_deprecated_model("gemini-4-neon"));
+        assert!(is_deprecated_model("gemini-3.8-pro"));
+        assert!(is_deprecated_model("gemini-2.5-flash"));
+        assert!(is_deprecated_model("gemini-2.5-flash-lite"));
         assert!(is_deprecated_model("gemini-2.5-pro"));
-        assert!(!is_deprecated_model("gemini-2.5-flash"));
-        assert!(!is_deprecated_model("gemini-3.1-pro-preview"));
+        assert!(is_deprecated_model("gemini-1.5-pro"));
+        assert!(!is_deprecated_model("gemini-3.5-flash-lite"));
+        assert!(!is_deprecated_model("gemini-flash-lite-latest"));
+        assert!(!is_deprecated_model("gemini-3-flash-preview"));
+        assert!(!is_deprecated_model("gemini-3.8-flash"));
         let cfg = AppConfig::default();
+        assert_eq!(cfg.ai_model, "gemini-3.5-flash-lite");
+        assert_eq!(cfg.recorder.max_duration_secs, 0);
         assert!((cfg.outside_click_hide_delay_secs - 2.5).abs() < 0.01);
         assert_eq!(cfg.motion_preset, MotionPreset::FluidIos);
         assert_eq!(cfg.theme, ThemeKind::ClassicSolidBlack);

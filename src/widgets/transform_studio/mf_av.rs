@@ -1,19 +1,21 @@
-#![allow(unused_imports)]
 use super::*;
-
-use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::core::Interface;
 use windows::Win32::Media::MediaFoundation::{
-    IMFSample, IMFSinkWriter, IMFSourceReader, MFCreateAttributes,
+    IMF2DBuffer, IMFSample, IMFSinkWriter, IMFSourceReader, MFCreateAttributes,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFShutdown,
-    MFStartup, MFAudioFormat_AAC, MFAudioFormat_PCM, MFVideoFormat_H264,
-    MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ANY_STREAM,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_VERSION,
+    MFCreateSourceReaderFromURL, MFGetStrideForBitmapInfoHeader, MFMediaType_Audio,
+    MFMediaType_Video, MFShutdown, MFStartup, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION,
+    MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
 };
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 
 pub(super) fn supports_native_input(ext: &str) -> bool {
     matches!(
@@ -22,24 +24,73 @@ pub(super) fn supports_native_input(ext: &str) -> bool {
     )
 }
 
-fn normalize_top_down_bgra(raw: &[u8], w: usize, h: usize, stride: i32) -> Vec<u8> {
-    let abs_stride = (stride.unsigned_abs() as usize).max(w * 4);
-    let mut out = vec![0u8; w * h * 4];
-    if raw.len() < h * abs_stride && stride >= 0 {
-        let copy_len = raw.len().min(out.len());
-        out[..copy_len].copy_from_slice(&raw[..copy_len]);
+pub(super) fn normalize_top_down_bgra(raw: &[u8], w: usize, h: usize, stride: i32) -> Vec<u8> {
+    let row_bytes = w * 4;
+    let mut out = vec![0u8; row_bytes * h];
+    if w == 0 || h == 0 || raw.is_empty() {
         return out;
     }
-    let bottom_up = stride < 0;
+
+    // If MF_MT_DEFAULT_STRIDE wasn't reported (or matched packed row_bytes) yet the decoded buffer
+    // carries aligned row padding (e.g., 1080px vertical video padded to 1088px / 64-byte pitch),
+    // infer the exact row pitch from buffer size.
+    let effective_stride = if stride.unsigned_abs() as usize == row_bytes
+        && raw.len() > row_bytes * h
+        && raw.len() % h == 0
+    {
+        let inferred = (raw.len() / h) as i32;
+        if stride < 0 { -inferred } else { inferred }
+    } else {
+        stride
+    };
+
+    let abs_stride = (effective_stride.unsigned_abs() as usize).max(row_bytes);
+    if raw.len() == row_bytes * h && abs_stride > row_bytes {
+        // Buffer was already tightly packed by ConvertToContiguousBuffer.
+        out.copy_from_slice(raw);
+        return out;
+    }
+    if raw.len() < h * abs_stride && effective_stride >= 0 {
+        // Partial/padded trailing row: copy row-by-row up to available bytes.
+        for row in 0..h {
+            let src_off = row * abs_stride;
+            if src_off >= raw.len() {
+                break;
+            }
+            let avail = (raw.len() - src_off).min(row_bytes);
+            let dst_off = row * row_bytes;
+            out[dst_off..dst_off + avail].copy_from_slice(&raw[src_off..src_off + avail]);
+        }
+        return out;
+    }
+    let bottom_up = effective_stride < 0;
     for row in 0..h {
         let src_row = if bottom_up { h - 1 - row } else { row };
         let src_off = src_row * abs_stride;
-        if src_off + w * 4 <= raw.len() {
-            let dst_off = row * w * 4;
-            out[dst_off..dst_off + w * 4].copy_from_slice(&raw[src_off..src_off + w * 4]);
+        if src_off + row_bytes <= raw.len() {
+            let dst_off = row * row_bytes;
+            out[dst_off..dst_off + row_bytes].copy_from_slice(&raw[src_off..src_off + row_bytes]);
         }
     }
     out
+}
+
+fn rotate_bgra_if_needed(w: usize, h: usize, bgra: Vec<u8>, rot_deg: u32) -> (usize, usize, Vec<u8>) {
+    match rot_deg % 360 {
+        90 => {
+            let (rw, rh, rbuf) = apply_rotate_bgra(w as u32, h as u32, &bgra, RotateOp::Cw90);
+            (rw as usize, rh as usize, rbuf)
+        }
+        180 => {
+            let (rw, rh, rbuf) = apply_rotate_bgra(w as u32, h as u32, &bgra, RotateOp::Rot180);
+            (rw as usize, rh as usize, rbuf)
+        }
+        270 => {
+            let (rw, rh, rbuf) = apply_rotate_bgra(w as u32, h as u32, &bgra, RotateOp::Ccw90);
+            (rw as usize, rh as usize, rbuf)
+        }
+        _ => (w, h, bgra),
+    }
 }
 
 fn bilinear_resize_bgra(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
@@ -83,6 +134,8 @@ struct SourceStreams {
     fps_num: u32,
     fps_den: u32,
     vid_stride: i32,
+    vid_rotation_deg: u32,
+    duration_hns: i64,
 }
 
 unsafe fn open_source_reader(src: &Path, want_vid: bool, want_aud: bool) -> Result<SourceStreams, String> {
@@ -97,6 +150,7 @@ unsafe fn open_source_reader(src: &Path, want_vid: bool, want_aud: bool) -> Resu
 
     let mut vid_idx = None;
     let mut aud_idx = None;
+    let mut native_rot_deg = 0u32;
     for idx in 0..8u32 {
         let Ok(native) = reader.GetNativeMediaType(idx, 0) else {
             break;
@@ -104,10 +158,32 @@ unsafe fn open_source_reader(src: &Path, want_vid: bool, want_aud: bool) -> Resu
         if let Ok(major) = native.GetMajorType() {
             if major == MFMediaType_Video && vid_idx.is_none() && want_vid {
                 vid_idx = Some(idx);
+                native_rot_deg = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
             } else if major == MFMediaType_Audio && aud_idx.is_none() && want_aud {
                 aud_idx = Some(idx);
             }
         }
+    }
+
+    let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+    if let Some(vi) = vid_idx {
+        let _ = reader.SetStreamSelection(vi, true);
+    }
+    if let Some(ai) = aud_idx {
+        let _ = reader.SetStreamSelection(ai, true);
+    }
+
+    let mut duration_hns = 0i64;
+    if let Ok(mut pv) = reader.GetPresentationAttribute(
+        MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+        &MF_PD_DURATION,
+    ) {
+        if let Ok(hns) = i64::try_from(&pv) {
+            duration_hns = hns.max(0);
+        } else if let Ok(hns) = u64::try_from(&pv) {
+            duration_hns = (hns.min(i64::MAX as u64)) as i64;
+        }
+        let _ = PropVariantClear(&mut pv);
     }
 
     let mut src_w = 0usize;
@@ -115,6 +191,7 @@ unsafe fn open_source_reader(src: &Path, want_vid: bool, want_aud: bool) -> Resu
     let mut fps_num = 30u32;
     let mut fps_den = 1u32;
     let mut vid_stride = 0i32;
+    let mut vid_rotation_deg = 0u32;
 
     if let Some(vi) = vid_idx {
         let req = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
@@ -136,7 +213,21 @@ unsafe fn open_source_reader(src: &Path, want_vid: bool, want_aud: bool) -> Resu
                     fps_den = d;
                 }
             }
-            vid_stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|u| u as i32).unwrap_or((src_w * 4) as i32);
+            vid_stride = cur
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|u| u as i32)
+                .unwrap_or_else(|_| {
+                    MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, src_w as u32)
+                        .unwrap_or((src_w * 4) as i32)
+                });
+            let cur_rot = cur.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
+            vid_rotation_deg = if cur_rot % 360 != 0 {
+                cur_rot % 360
+            } else if (native_rot_deg == 90 || native_rot_deg == 270) && src_w > src_h {
+                native_rot_deg
+            } else {
+                0
+            };
         }
     }
 
@@ -163,23 +254,48 @@ unsafe fn open_source_reader(src: &Path, want_vid: bool, want_aud: bool) -> Resu
         fps_num,
         fps_den,
         vid_stride,
+        vid_rotation_deg,
+        duration_hns,
     })
 }
 
-pub(super) fn decode_first_video_frame_bgra(
+pub(super) fn probe_and_decode_video_frame_mta(
     src: &Path,
+    seek_secs: f64,
     max_dim: u32,
-) -> Option<(u32, u32, Vec<u8>)> {
+) -> Option<PreviewResult> {
+    let file_size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
     unsafe {
         let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
-        let res = (|| -> Option<(u32, u32, Vec<u8>)> {
-            let s = open_source_reader(src, true, false).ok()?;
+        let res = (|| -> Option<PreviewResult> {
+            let s = open_source_reader(src, true, true).ok()?;
             let vi = s.vid_idx?;
             if s.src_w < 2 || s.src_h < 2 {
                 return None;
             }
-            for _ in 0..8 {
+            let mut duration_secs = 0.0f64;
+            if let Ok(mut pv) = s.reader.GetPresentationAttribute(
+                MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                &MF_PD_DURATION,
+            ) {
+                if let Ok(hns) = u64::try_from(&pv) {
+                    duration_secs = hns as f64 / 10_000_000.0;
+                } else if let Ok(hns) = i64::try_from(&pv) {
+                    duration_secs = (hns.max(0)) as f64 / 10_000_000.0;
+                }
+                let _ = PropVariantClear(&mut pv);
+            }
+
+            if seek_secs > 0.05 {
+                let target_hns = (seek_secs.min((duration_secs - 0.1).max(0.0)) * 10_000_000.0) as i64;
+                if target_hns > 0 {
+                    let pv = PROPVARIANT::from(target_hns);
+                    let _ = s.reader.SetCurrentPosition(&GUID::zeroed(), &pv);
+                }
+            }
+
+            for _ in 0..16 {
                 let mut flags = 0u32;
                 let mut ts = 0i64;
                 let mut sample: Option<IMFSample> = None;
@@ -193,17 +309,31 @@ pub(super) fn decode_first_video_frame_bgra(
                     return None;
                 }
                 if let Some(smp) = sample {
-                    if let Some(raw) = read_sample_bytes(&smp) {
-                        let top = normalize_top_down_bgra(&raw, s.src_w, s.src_h, s.vid_stride);
+                    if let Some(top_raw) = read_video_sample_top_down_bgra(&smp, s.src_w, s.src_h, s.vid_stride) {
+                        let (rot_w, rot_h, top) =
+                            rotate_bgra_if_needed(s.src_w, s.src_h, top_raw, s.vid_rotation_deg);
                         let md = max_dim.max(16) as f32;
-                        let scale = (md / s.src_w.max(s.src_h) as f32).min(1.0);
-                        let dw = ((s.src_w as f32 * scale).round() as usize).max(16);
-                        let dh = ((s.src_h as f32 * scale).round() as usize).max(16);
-                        let mut scaled = bilinear_resize_bgra(&top, s.src_w, s.src_h, dw, dh);
+                        let scale = (md / rot_w.max(rot_h) as f32).min(1.0);
+                        let dw = ((rot_w as f32 * scale).round() as usize).max(16);
+                        let dh = ((rot_h as f32 * scale).round() as usize).max(16);
+                        let mut scaled = bilinear_resize_bgra(&top, rot_w, rot_h, dw, dh);
                         for px in scaled.chunks_exact_mut(4) {
                             px[3] = 255;
                         }
-                        return Some((dw as u32, dh as u32, scaled));
+                        return Some(PreviewResult {
+                            width: dw as u32,
+                            height: dh as u32,
+                            bgra: scaled,
+                            probe: MediaProbeInfo {
+                                width: rot_w as u32,
+                                height: rot_h as u32,
+                                duration_secs,
+                                fps: s.fps_num as f32 / s.fps_den.max(1) as f32,
+                                has_audio: s.aud_idx.is_some(),
+                                page_count: 0,
+                                file_size,
+                            },
+                        });
                     }
                 }
             }
@@ -217,6 +347,47 @@ pub(super) fn decode_first_video_frame_bgra(
         }
         res
     }
+}
+
+#[allow(dead_code)]
+pub(super) fn decode_first_video_frame_bgra(
+    src: &Path,
+    max_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    probe_and_decode_video_frame_mta(src, 0.0, max_dim).map(|r| (r.width, r.height, r.bgra))
+}
+
+unsafe fn read_video_sample_top_down_bgra(
+    sample: &IMFSample,
+    w: usize,
+    h: usize,
+    default_stride: i32,
+) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if let Ok(buf) = sample.GetBufferByIndex(0) {
+        if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
+            let mut scanline0: *mut u8 = std::ptr::null_mut();
+            let mut pitch: i32 = 0;
+            if buf2d.Lock2D(&mut scanline0, &mut pitch).is_ok() {
+                let row_bytes = w * 4;
+                let mut out = vec![0u8; row_bytes * h];
+                if !scanline0.is_null() && pitch.unsigned_abs() as usize >= row_bytes {
+                    for row in 0..h {
+                        let src_ptr = scanline0.offset(row as isize * pitch as isize);
+                        let src_row = std::slice::from_raw_parts(src_ptr, row_bytes);
+                        let dst_off = row * row_bytes;
+                        out[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
+                    }
+                    let _ = buf2d.Unlock2D();
+                    return Some(out);
+                }
+                let _ = buf2d.Unlock2D();
+            }
+        }
+    }
+    read_sample_bytes(sample).map(|raw| normalize_top_down_bgra(&raw, w, h, default_stride))
 }
 
 unsafe fn read_sample_bytes(sample: &IMFSample) -> Option<Vec<u8>> {
@@ -347,8 +518,12 @@ pub(super) fn transcode_video(
     target_height: Option<usize>,
     trim_window: Option<(u32, u32)>,
     v_bitrate: u32,
+    cancel: &AtomicBool,
     on_progress: &impl Fn(f32, &str),
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled by user".into());
+    }
     unsafe {
         let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
         let res = (|| -> Result<(), String> {
@@ -356,12 +531,17 @@ pub(super) fn transcode_video(
             if s.vid_idx.is_none() || s.src_w < 2 || s.src_h < 2 {
                 return Err("No decodable video stream found".into());
             }
+            let (eff_w, eff_h) = if s.vid_rotation_deg == 90 || s.vid_rotation_deg == 270 {
+                (s.src_h, s.src_w)
+            } else {
+                (s.src_w, s.src_h)
+            };
             let (out_w, out_h) = if let Some(th) = target_height {
                 let th_even = ((th.max(120) / 2) * 2).max(16);
-                let w_scaled = (((s.src_w as f64) * (th_even as f64 / s.src_h as f64)).round() as usize).max(16);
+                let w_scaled = (((eff_w as f64) * (th_even as f64 / eff_h as f64)).round() as usize).max(16);
                 (((w_scaled / 2) * 2).max(16), th_even)
             } else {
-                (((s.src_w / 2) * 2).max(16), ((s.src_h / 2) * 2).max(16))
+                (((eff_w / 2) * 2).max(16), ((eff_h / 2) * 2).max(16))
             };
 
             let (sink, v_out_idx, a_out_idx) = match open_mp4_sink(
@@ -393,14 +573,30 @@ pub(super) fn transcode_video(
             let end_hns = trim_window
                 .map(|(st, en)| en.max(st + 1) as i64 * 10_000_000)
                 .unwrap_or(i64::MAX);
+            if start_hns > 0 {
+                let pv = PROPVARIANT::from(start_hns);
+                let _ = s.reader.SetCurrentPosition(&GUID::zeroed(), &pv);
+            }
+            let est_span_hns = if trim_window.is_some() {
+                (end_hns - start_hns).max(10_000_000)
+            } else {
+                s.duration_hns.max(10_000_000)
+            };
 
             let frame_dur = ((10_000_000u64 * s.fps_den as u64) / s.fps_num.max(1) as u64) as i64;
             let mut vid_done = s.vid_idx.is_none();
             let mut aud_done = s.aud_idx.is_none() || a_out_idx.is_none();
             let mut base_ts: Option<i64> = None;
+            let mut last_v_ts: i64 = -1;
+            let mut last_a_ts: i64 = -1;
             let mut frame_cnt = 0usize;
 
             while !(vid_done && aud_done) {
+                if cancel.load(Ordering::Relaxed) {
+                    drop(sink);
+                    let _ = fs::remove_file(dst);
+                    return Err("Cancelled by user".into());
+                }
                 let mut stream_idx = 0u32;
                 let mut flags = 0u32;
                 let mut ts = 0i64;
@@ -446,26 +642,37 @@ pub(super) fn transcode_video(
                 let dur = smp.GetSampleDuration().unwrap_or(0);
 
                 if Some(stream_idx) == s.vid_idx {
-                    if let Some(raw) = read_sample_bytes(&smp) {
-                        let top = normalize_top_down_bgra(&raw, s.src_w, s.src_h, s.vid_stride);
-                        let scaled = bilinear_resize_bgra(&top, s.src_w, s.src_h, out_w, out_h);
+                    if let Some(top_raw) = read_video_sample_top_down_bgra(&smp, s.src_w, s.src_h, s.vid_stride) {
+                        let mono_ts = if adj_ts <= last_v_ts { last_v_ts + frame_dur.max(1) } else { adj_ts };
+                        last_v_ts = mono_ts;
+                        let (rw, rh, top) =
+                            rotate_bgra_if_needed(s.src_w, s.src_h, top_raw, s.vid_rotation_deg);
+                        let scaled = bilinear_resize_bgra(&top, rw, rh, out_w, out_h);
                         write_sample_bytes(
                             &sink,
                             v_out_idx,
                             &scaled,
-                            adj_ts,
+                            mono_ts,
                             if dur > 0 { dur } else { frame_dur },
                         )?;
                         frame_cnt += 1;
                         if frame_cnt % 6 == 0 {
-                            on_progress(0.35 + ((frame_cnt as f32 / 180.0).min(0.55)), "Encoding MP4 natively...");
+                            let frac = (mono_ts as f32 / est_span_hns as f32).clamp(0.05, 0.96);
+                            on_progress(0.15 + frac * 0.78, "Encoding MP4 natively...");
                         }
                     }
                 } else if Some(stream_idx) == s.aud_idx {
                     if let (Some(a_idx), Some(raw)) = (a_out_idx, read_sample_bytes(&smp)) {
-                        write_sample_bytes(&sink, a_idx, &raw, adj_ts, dur)?;
+                        let mono_ts = if adj_ts <= last_a_ts { last_a_ts + 1 } else { adj_ts };
+                        last_a_ts = mono_ts;
+                        write_sample_bytes(&sink, a_idx, &raw, mono_ts, dur)?;
                     }
                 }
+            }
+            if frame_cnt == 0 {
+                drop(sink);
+                let _ = fs::remove_file(dst);
+                return Err("No video frames in selected trim range".into());
             }
             sink.Finalize().map_err(|e| format!("MP4 Finalize: {e}"))?;
             Ok(())
@@ -480,8 +687,12 @@ pub(super) fn transcode_video(
 pub(super) fn video_to_gif(
     src: &Path,
     dst: &Path,
+    cancel: &AtomicBool,
     on_progress: &impl Fn(f32, &str),
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled by user".into());
+    }
     unsafe {
         let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
         let res = (|| -> Result<(), String> {
@@ -490,9 +701,14 @@ pub(super) fn video_to_gif(
             if s.src_w < 2 || s.src_h < 2 {
                 return Err("Invalid video dimensions".into());
             }
+            let (eff_w, eff_h) = if s.vid_rotation_deg == 90 || s.vid_rotation_deg == 270 {
+                (s.src_h, s.src_w)
+            } else {
+                (s.src_w, s.src_h)
+            };
             let max_w = 560usize;
-            let dst_w = s.src_w.min(max_w).max(16);
-            let dst_h = (((s.src_h as f64) * (dst_w as f64 / s.src_w as f64)).round() as usize).max(16);
+            let dst_w = eff_w.min(max_w).max(16);
+            let dst_h = (((eff_h as f64) * (dst_w as f64 / eff_w as f64)).round() as usize).max(16);
             let pal = crate::widgets::screen_recorder::build_232_palette();
             let mut f = File::create(dst).map_err(|e| format!("Create GIF failed: {e}"))?;
             crate::widgets::screen_recorder::write_gif_header(&mut f, dst_w as u16, dst_h as u16, &pal)
@@ -503,6 +719,11 @@ pub(super) fn video_to_gif(
             let mut idx_buf = vec![0u8; dst_w * dst_h];
             let mut frames = 0usize;
             loop {
+                if cancel.load(Ordering::Relaxed) {
+                    drop(f);
+                    let _ = fs::remove_file(dst);
+                    return Err("Cancelled by user".into());
+                }
                 let mut flags = 0u32;
                 let mut ts = 0i64;
                 let mut sample: Option<IMFSample> = None;
@@ -522,9 +743,10 @@ pub(super) fn video_to_gif(
                     continue;
                 }
                 next_ts = ts + target_step_hns;
-                if let Some(raw) = read_sample_bytes(&smp) {
-                    let top = normalize_top_down_bgra(&raw, s.src_w, s.src_h, s.vid_stride);
-                    let scaled = bilinear_resize_bgra(&top, s.src_w, s.src_h, dst_w, dst_h);
+                if let Some(top_raw) = read_video_sample_top_down_bgra(&smp, s.src_w, s.src_h, s.vid_stride) {
+                    let (rw, rh, top) =
+                        rotate_bgra_if_needed(s.src_w, s.src_h, top_raw, s.vid_rotation_deg);
+                    let scaled = bilinear_resize_bgra(&top, rw, rh, dst_w, dst_h);
                     crate::widgets::screen_recorder::quantize_bgra_to_232(
                         &scaled, dst_w, dst_h, 1, dst_w, dst_h, &mut idx_buf,
                     );
@@ -557,8 +779,12 @@ pub(super) fn extract_or_transcode_audio(
     want_m4a: bool,
     a_bitrate_kbps: u32,
     trim_window: Option<(u32, u32)>,
+    cancel: &AtomicBool,
     on_progress: &impl Fn(f32, &str),
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled by user".into());
+    }
     unsafe {
         let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
         let res = (|| -> Result<(), String> {
@@ -568,6 +794,10 @@ pub(super) fn extract_or_transcode_audio(
             let end_hns = trim_window
                 .map(|(st, en)| en.max(st + 1) as i64 * 10_000_000)
                 .unwrap_or(i64::MAX);
+            if start_hns > 0 {
+                let pv = PROPVARIANT::from(start_hns);
+                let _ = s.reader.SetCurrentPosition(&GUID::zeroed(), &pv);
+            }
 
             if want_m4a {
                 let url = HSTRING::from(dst.to_string_lossy().as_ref());
@@ -576,8 +806,14 @@ pub(super) fn extract_or_transcode_audio(
                 let a_out = add_aac_audio_stream(&sink, a_bitrate_kbps)?;
                 sink.BeginWriting().map_err(|e| format!("M4A BeginWriting: {e}"))?;
                 let mut base_ts: Option<i64> = None;
+                let mut last_a_ts: i64 = -1;
                 let mut cnt = 0usize;
                 loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        drop(sink);
+                        let _ = fs::remove_file(dst);
+                        return Err("Cancelled by user".into());
+                    }
                     let mut flags = 0u32;
                     let mut ts = 0i64;
                     let mut sample: Option<IMFSample> = None;
@@ -598,20 +834,30 @@ pub(super) fn extract_or_transcode_audio(
                     }
                     let origin = *base_ts.get_or_insert(ts);
                     let adj_ts = (ts - origin).max(0);
+                    let mono_ts = if adj_ts <= last_a_ts { last_a_ts + 1 } else { adj_ts };
+                    last_a_ts = mono_ts;
                     let dur = smp.GetSampleDuration().unwrap_or(0);
                     if let Some(raw) = read_sample_bytes(&smp) {
-                        write_sample_bytes(&sink, a_out, &raw, adj_ts, dur)?;
+                        write_sample_bytes(&sink, a_out, &raw, mono_ts, dur)?;
                         cnt += 1;
                         if cnt % 20 == 0 {
                             on_progress(0.45, "Encoding AAC audio natively...");
                         }
                     }
                 }
+                if cnt == 0 {
+                    drop(sink);
+                    let _ = fs::remove_file(dst);
+                    return Err("No audio samples in selected range".into());
+                }
                 sink.Finalize().map_err(|e| format!("M4A Finalize: {e}"))?;
                 Ok(())
             } else {
                 let mut pcm_bytes = Vec::with_capacity(256 * 1024);
                 loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled by user".into());
+                    }
                     let mut flags = 0u32;
                     let mut ts = 0i64;
                     let mut sample: Option<IMFSample> = None;
@@ -665,6 +911,7 @@ pub(super) fn try_run_av_mf_native(
     stem: &str,
     in_ext: &str,
     opts: &TransformOptions,
+    cancel: &AtomicBool,
     on_progress: &impl Fn(f32, &str),
 ) -> Result<Option<PathBuf>, String> {
     if !supports_native_input(in_ext) {
@@ -675,7 +922,7 @@ pub(super) fn try_run_av_mf_native(
             let q = opts.quality.clamp(10, 100) as u32;
             let br = (500_000 + q * 75_000).clamp(500_000, 8_000_000);
             let out = unique_out_path(dir, stem, "_compressed", "mp4");
-            transcode_video(p, &out, opts, true, None, None, br, on_progress)?;
+            transcode_video(p, &out, opts, true, None, None, br, cancel, on_progress)?;
             Ok(Some(out))
         }
         TransformTool::VideoResize => {
@@ -688,13 +935,14 @@ pub(super) fn try_run_av_mf_native(
                 Some(opts.video_res.height() as usize),
                 None,
                 3_200_000,
+                cancel,
                 on_progress,
             )?;
             Ok(Some(out))
         }
         TransformTool::VideoMute => {
             let out = unique_out_path(dir, stem, "_muted", "mp4");
-            transcode_video(p, &out, opts, false, None, None, 3_600_000, on_progress)?;
+            transcode_video(p, &out, opts, false, None, None, 3_600_000, cancel, on_progress)?;
             Ok(Some(out))
         }
         TransformTool::VideoTrim => {
@@ -707,6 +955,7 @@ pub(super) fn try_run_av_mf_native(
                 None,
                 Some((opts.trim_start_sec, opts.trim_end_sec)),
                 3_600_000,
+                cancel,
                 on_progress,
             )?;
             Ok(Some(out))
@@ -714,12 +963,12 @@ pub(super) fn try_run_av_mf_native(
         TransformTool::VideoConvert => match opts.video_format {
             VideoTargetFormat::Mp4 => {
                 let out = unique_out_path(dir, stem, "_converted", "mp4");
-                transcode_video(p, &out, opts, true, None, None, 3_600_000, on_progress)?;
+                transcode_video(p, &out, opts, true, None, None, 3_600_000, cancel, on_progress)?;
                 Ok(Some(out))
             }
             VideoTargetFormat::Gif => {
                 let out = unique_out_path(dir, stem, "_converted", "gif");
-                video_to_gif(p, &out, on_progress)?;
+                video_to_gif(p, &out, cancel, on_progress)?;
                 Ok(Some(out))
             }
         },
@@ -732,7 +981,7 @@ pub(super) fn try_run_av_mf_native(
             let ext = if want_m4a { "m4a" } else { "wav" };
             let suf = if opts.tool == TransformTool::AudioCompress { "_compressed" } else { "_audio" };
             let out = unique_out_path(dir, stem, suf, ext);
-            extract_or_transcode_audio(p, &out, want_m4a, opts.audio_bitrate_kbps, None, on_progress)?;
+            extract_or_transcode_audio(p, &out, want_m4a, opts.audio_bitrate_kbps, None, cancel, on_progress)?;
             Ok(Some(out))
         }
         TransformTool::AudioTrim => {
@@ -743,11 +992,12 @@ pub(super) fn try_run_av_mf_native(
                 true,
                 opts.audio_bitrate_kbps,
                 Some((opts.trim_start_sec, opts.trim_end_sec)),
+                cancel,
                 on_progress,
             )?;
             Ok(Some(out))
         }
-    _ => Ok(None),
+        _ => Ok(None),
     }
 }
 

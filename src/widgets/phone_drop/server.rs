@@ -177,8 +177,10 @@ impl PhoneDropDaemon {
             None
         };
 
+        cleanup_stale_chunk_dirs(&cfg.effective_receive_dir());
+        let fw_ok = has_inbound_firewall_rule(bound_port);
         logger::event(&format!(
-            "[phone-drop] persistent daemon listening on 0.0.0.0:{bound_port} (lan={:?}, tailscale={:?}, dir={})",
+            "[phone-drop] persistent daemon listening on 0.0.0.0:{bound_port} (lan={:?}, tailscale={:?}, firewall_tcp_{bound_port}={fw_ok}, dir={})",
             detect_lan_ip(),
             detect_tailscale_ip(),
             cfg.effective_receive_dir().display()
@@ -300,6 +302,23 @@ pub(super) fn read_request_body_capped(stream: &mut TcpStream, content_len: u64,
     Ok(buf)
 }
 
+pub(super) fn read_http_chunked_body_capped(stream: &mut TcpStream, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut reader = HttpChunkedReader::new(stream);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("incomplete chunked body: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > max_bytes {
+            return Err(format!("chunked payload too large (>{max_bytes})"));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
 #[derive(Clone)]
 pub(super) struct ResponseEncCtx {
     pub key: [u8; 32],
@@ -320,7 +339,23 @@ pub(super) fn read_request_body_maybe_enc(
     req_aad: Option<&[u8]>,
     enc_key: &[u8; 32],
 ) -> Result<Vec<u8>, String> {
-    let raw = read_request_body_capped(stream, content_len, max_bytes)?;
+    read_request_body_maybe_enc_ex(stream, content_len, false, max_bytes, req_enc, req_aad, enc_key)
+}
+
+pub(super) fn read_request_body_maybe_enc_ex(
+    stream: &mut TcpStream,
+    content_len: u64,
+    is_chunked: bool,
+    max_bytes: usize,
+    req_enc: Option<&ParsedEncHeaders>,
+    req_aad: Option<&[u8]>,
+    enc_key: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let raw = if is_chunked {
+        read_http_chunked_body_capped(stream, max_bytes)?
+    } else {
+        read_request_body_capped(stream, content_len, max_bytes)?
+    };
     if let Some(enc) = req_enc {
         if raw.is_empty() {
             Ok(raw)
@@ -392,11 +427,16 @@ pub(super) fn handle_daemon_tcp_client(
         let mut content_type = String::new();
         let mut auth_bearer = String::new();
         let mut hdr_file_name = String::new();
+        let mut hdr_file_size: Option<u64> = None;
         let mut hdr_phone_name = String::new();
         let mut hdr_battery_pct: Option<u8> = None;
         let mut hdr_charging: Option<bool> = None;
         let mut hdr_continuity_target = String::new();
         let mut hdr_clip_type = String::new();
+        let mut hdr_upload_id = String::new();
+        let mut hdr_chunk_index: Option<usize> = None;
+        let mut hdr_total_chunks: Option<usize> = None;
+        let mut hdr_chunk_sha256 = String::new();
         let mut expect_100 = false;
         let mut is_chunked = false;
         let mut keep_alive = false;
@@ -414,6 +454,7 @@ pub(super) fn handle_daemon_tcp_client(
                         }
                     }
                     "x-file-name" => hdr_file_name = percent_decode(val),
+                    "x-file-size" => hdr_file_size = val.parse::<u64>().ok(),
                     "x-phone-name" => hdr_phone_name = percent_decode(val),
                     "x-battery-pct" => hdr_battery_pct = val.parse::<u8>().ok().filter(|&b| b <= 100),
                     "x-battery-charging" => {
@@ -421,6 +462,10 @@ pub(super) fn handle_daemon_tcp_client(
                     }
                     "x-continuity-target" => hdr_continuity_target = val.to_ascii_lowercase(),
                     "x-clipboard-type" => hdr_clip_type = val.to_ascii_lowercase(),
+                    "x-upload-id" => hdr_upload_id = val.to_string(),
+                    "x-chunk-index" => hdr_chunk_index = val.parse::<usize>().ok(),
+                    "x-total-chunks" => hdr_total_chunks = val.parse::<usize>().ok(),
+                    "x-chunk-sha256" => hdr_chunk_sha256 = val.to_string(),
                     "expect" => expect_100 = val.eq_ignore_ascii_case("100-continue"),
                     "transfer-encoding" => {
                         is_chunked = val.to_ascii_lowercase().contains("chunked");
@@ -472,6 +517,15 @@ pub(super) fn handle_daemon_tcp_client(
             } else {
                 set_peer_aes_gcm_supported(true);
             }
+        } else if let Some(ts_secs) = parse_header_timestamp(&hdr_str) {
+            if (current_unix_secs() - ts_secs).abs() > REPLAY_WINDOW_SECS {
+                let _ = write_json_response(
+                    &mut stream,
+                    403,
+                    r#"{"ok":false,"error":"timestamp_out_of_window"}"#,
+                );
+                return;
+            }
         }
         let enc_key = derive_aes256_key_from_token(&rt_snap.pair_token);
         let resp_enc_ctx = req_enc.as_ref().map(|parsed| ResponseEncCtx {
@@ -482,9 +536,11 @@ pub(super) fn handle_daemon_tcp_client(
         });
         let resp_enc: Option<&ResponseEncCtx> = resp_enc_ctx.as_ref();
 
-        let is_streaming_route = (method == "POST" && path_only == "/upload")
+        let is_streaming_route = (method == "POST"
+            && (path_only == "/upload" || path_only == "/upload/chunk"))
             || (method == "GET"
                 && (path_only == "/remote/file"
+                    || path_only == "/pc-files/download"
                     || path_only == "/remote/screen"
                     || path_only == "/api/screen/stream"
                     || path_only == "/remote/audio/stream"));
@@ -625,11 +681,13 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if !constant_time_eq(&auth_bearer, &rt_snap.pair_token) {
         logger::warn(&format!("[phone-drop] rejected unauthorized request {method} {path_only} from {peer_ip}"));
         let _ = write_json_response(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#);
         return;
     }
+
 
     if method == "GET" && path_only == "/ping" {
         let resp = serde_json::json!({
@@ -649,7 +707,9 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "POST" && path_only == "/upload" {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
         if expect_100 {
             let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
             let _ = stream.flush();
@@ -725,7 +785,7 @@ pub(super) fn handle_daemon_tcp_client(
                 file_idx: 0,
                 total_files: 1,
                 bytes_done: 0,
-                total_bytes: content_len,
+                total_bytes: hdr_file_size.unwrap_or(content_len),
                 via_route: via_route.into(),
                 error: None,
                 updated_tick_ms: now_tick_u64(),
@@ -733,11 +793,17 @@ pub(super) fn handle_daemon_tcp_client(
         );
 
         let stream_res = if req_stream_enc {
-            stream_chunked_aes_gcm_body_to_file(&mut stream, &dst_path, &enc_key, &progress, hwnd_raw)
-        } else if !is_chunked && req_enc.is_some() && content_len <= 64 * 1024 * 1024 {
-            match read_request_body_maybe_enc(
+            if is_chunked {
+                let mut dechunked = HttpChunkedReader::new(&mut stream);
+                stream_chunked_aes_gcm_body_to_file(&mut dechunked, &dst_path, &enc_key, &progress, hwnd_raw)
+            } else {
+                stream_chunked_aes_gcm_body_to_file(&mut stream, &dst_path, &enc_key, &progress, hwnd_raw)
+            }
+        } else if req_enc.is_some() && content_len <= 64 * 1024 * 1024 {
+            match read_request_body_maybe_enc_ex(
                 &mut stream,
                 content_len,
+                is_chunked,
                 64 * 1024 * 1024,
                 req_enc.as_ref(),
                 req_aad.as_deref(),
@@ -844,6 +910,305 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+    if method == "POST" && path_only == "/upload/chunk" {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+        let upload_id = query_param(query, "upload_id")
+            .unwrap_or_else(|| hdr_upload_id.trim().to_string());
+        let chunk_index = query_param(query, "chunk_index")
+            .and_then(|s| s.parse::<usize>().ok())
+            .or(hdr_chunk_index);
+        let total_chunks = query_param(query, "total_chunks")
+            .and_then(|s| s.parse::<usize>().ok())
+            .or(hdr_total_chunks);
+        let filename_raw = query_param(query, "filename")
+            .or_else(|| query_param(query, "name"))
+            .unwrap_or_else(|| {
+                if !hdr_file_name.trim().is_empty() {
+                    hdr_file_name.clone()
+                } else {
+                    "phone_upload.bin".to_string()
+                }
+            });
+        let clean_name = sanitize_upload_name(&filename_raw);
+        let expected_sha = query_param(query, "sha256")
+            .unwrap_or_else(|| hdr_chunk_sha256.trim().to_string());
+        let total_file_bytes = query_param(query, "total_size")
+            .and_then(|s| s.parse::<u64>().ok())
+            .or(hdr_file_size)
+            .unwrap_or(0);
+
+        let (Some(c_idx), Some(c_tot)) = (chunk_index, total_chunks) else {
+            let _ = write_json_response_enc(
+                &mut stream,
+                400,
+                r#"{"ok":false,"error":"missing chunk_index or total_chunks"}"#,
+                resp_enc,
+            );
+            return;
+        };
+        if sanitize_upload_id(&upload_id).is_err() || c_tot == 0 || c_idx >= c_tot {
+            let _ = write_json_response_enc(
+                &mut stream,
+                400,
+                r#"{"ok":false,"error":"invalid upload_id or chunk bounds"}"#,
+                resp_enc,
+            );
+            return;
+        }
+        if expect_100 {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = stream.flush();
+        }
+
+        const MAX_CHUNK_BODY: usize = 8 * 1024 * 1024 + 65_536;
+        let chunk_plain_res: Result<Vec<u8>, String> = if req_stream_enc {
+            let mut plain = Vec::new();
+            let mut http_chunked;
+            let reader: &mut dyn Read = if is_chunked {
+                http_chunked = HttpChunkedReader::new(&mut stream);
+                &mut http_chunked
+            } else {
+                &mut stream
+            };
+            let mut read_err: Option<String> = None;
+            loop {
+                match read_chunked_aes_gcm_frame(reader, &enc_key) {
+                    Ok(Some(p)) => {
+                        if plain.len() + p.len() > MAX_CHUNK_BODY {
+                            read_err = Some("chunk payload too large".into());
+                            break;
+                        }
+                        plain.extend_from_slice(&p);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        read_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            match read_err {
+                Some(e) => Err(e),
+                None => Ok(plain),
+            }
+        } else {
+            read_request_body_maybe_enc_ex(
+                &mut stream,
+                content_len,
+                is_chunked,
+                MAX_CHUNK_BODY,
+                req_enc.as_ref(),
+                req_aad.as_deref(),
+                &enc_key,
+            )
+        };
+
+        let plain_bytes = match chunk_plain_res {
+            Ok(b) => b,
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                let _ = write_json_response_enc(&mut stream, 400, &err, resp_enc);
+                return;
+            }
+        };
+
+        match store_upload_chunk(
+            &rt_snap.receive_dir,
+            &upload_id,
+            c_idx,
+            c_tot,
+            Some(&expected_sha),
+            &plain_bytes,
+        ) {
+            Ok(actual_sha) => {
+                let ts_ip = rt_snap
+                    .paired_device
+                    .as_ref()
+                    .map(|d| d.phone_tailscale_ip.as_str())
+                    .unwrap_or("");
+                let via_route = match classify_peer_route(peer_ip, ts_ip) {
+                    PhoneConnectionRoute::Tailscale => "Tailscale",
+                    _ => "Local Wi-Fi",
+                };
+                let phone_name = if !hdr_phone_name.trim().is_empty() {
+                    hdr_phone_name
+                } else {
+                    rt_snap
+                        .paired_device
+                        .as_ref()
+                        .map(|d| d.phone_name.clone())
+                        .unwrap_or_else(|| "Phone".into())
+                };
+                let approx_done = ((c_idx + 1) as u64)
+                    .saturating_mul(plain_bytes.len().max(1) as u64)
+                    .min(total_file_bytes.max(1));
+                update_progress(
+                    &progress,
+                    hwnd_raw,
+                    PhoneTransferProgress {
+                        active: true,
+                        finished: false,
+                        success: false,
+                        sending: false,
+                        file_name: clean_name,
+                        phone_name,
+                        file_idx: 0,
+                        total_files: 1,
+                        bytes_done: approx_done,
+                        total_bytes: total_file_bytes,
+                        via_route: via_route.into(),
+                        error: None,
+                        updated_tick_ms: now_tick_u64(),
+                    },
+                );
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "upload_id": upload_id,
+                    "chunk_index": c_idx,
+                    "received_bytes": plain_bytes.len(),
+                    "sha256": actual_sha,
+                })
+                .to_string();
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                let _ = write_json_response_enc(&mut stream, 400, &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path_only == "/upload/complete" {
+        let Ok(body) = read_request_body_maybe_enc_ex(
+            &mut stream,
+            content_len,
+            is_chunked,
+            64 * 1024,
+            req_enc.as_ref(),
+            req_aad.as_deref(),
+            &enc_key,
+        ) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid complete payload"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let upload_id = v.get("upload_id").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let total_chunks = v.get("total_chunks").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        let filename_raw = v.get("filename").and_then(|x| x.as_str()).unwrap_or("phone_upload.bin");
+        let clean_name = sanitize_upload_name(filename_raw);
+        let expected_sha = v.get("sha256").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let phone_name = v
+            .get("phone_name")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| rt_snap.paired_device.as_ref().map(|d| d.phone_name.clone()))
+            .unwrap_or_else(|| "Phone".into());
+        let continuity_target = v
+            .get("continuity_target")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let ts_ip = rt_snap
+            .paired_device
+            .as_ref()
+            .map(|d| d.phone_tailscale_ip.as_str())
+            .unwrap_or("");
+        let via_route = match classify_peer_route(peer_ip, ts_ip) {
+            PhoneConnectionRoute::Tailscale => "Tailscale",
+            _ => "Local Wi-Fi",
+        };
+
+        match assemble_upload_chunks(
+            &rt_snap.receive_dir,
+            &upload_id,
+            total_chunks,
+            &clean_name,
+            Some(&expected_sha),
+        ) {
+            Ok((dst_path, written, actual_sha)) => {
+                let saved_name = dst_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&clean_name)
+                    .to_string();
+                update_progress(
+                    &progress,
+                    hwnd_raw,
+                    PhoneTransferProgress {
+                        active: false,
+                        finished: true,
+                        success: true,
+                        sending: false,
+                        file_name: saved_name.clone(),
+                        phone_name: phone_name.clone(),
+                        file_idx: 0,
+                        total_files: 1,
+                        bytes_done: written,
+                        total_bytes: written,
+                        via_route: via_route.into(),
+                        error: None,
+                        updated_tick_ms: now_tick_u64(),
+                    },
+                );
+                if continuity_target == "ai" || continuity_target == "shelf" {
+                    push_continuity_event(
+                        &continuity_mailbox,
+                        hwnd_raw,
+                        ContinuityEvent::ContinuityPhoto {
+                            path: dst_path.clone(),
+                            file_name: saved_name.clone(),
+                            phone_name: phone_name.clone(),
+                            via_route: via_route.into(),
+                            target_ai: continuity_target == "ai",
+                        },
+                    );
+                } else {
+                    if let Ok(mut g) = drop_mailbox.lock() {
+                        g.push(ReceivedPhoneFile {
+                            path: dst_path.clone(),
+                            file_name: saved_name.clone(),
+                            phone_name: phone_name.clone(),
+                            size_bytes: written,
+                            via_route: via_route.into(),
+                        });
+                    }
+                    post_window_msg(hwnd_raw, WM_APP_PHONE_DROP_FILE);
+                }
+                logger::event(&format!(
+                    "[phone-drop] assembled chunked upload '{}' ({} bytes, {total_chunks} chunks via {via_route}) from '{}' -> {}",
+                    saved_name,
+                    written,
+                    phone_name,
+                    dst_path.display()
+                ));
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "saved_as": saved_name,
+                    "bytes": written,
+                    "via": via_route,
+                    "sha256": actual_sha,
+                })
+                .to_string();
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(missing) => {
+                let err = if missing.as_slice() == [usize::MAX] {
+                    r#"{"ok":false,"error":"file_sha256_mismatch"}"#.to_string()
+                } else if !missing.is_empty() {
+                    serde_json::json!({"ok": false, "error": "missing_chunks", "missing": missing}).to_string()
+                } else {
+                    r#"{"ok":false,"error":"assemble_failed"}"#.to_string()
+                };
+                let _ = write_json_response_enc(&mut stream, 400, &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+
     let default_phone_name = rt_snap
         .paired_device
         .as_ref()
@@ -930,6 +1295,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "POST" && path_only == "/open-url" {
         let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid url payload"}"#, resp_enc);
@@ -960,8 +1326,9 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "POST" && path_only == "/phone-notification" {
-        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 2 * 1024 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid notification payload"}"#, resp_enc);
             return;
         };
@@ -978,6 +1345,80 @@ pub(super) fn handle_daemon_tcp_client(
         let is_call = v.get("is_call").and_then(|x| x.as_bool()).unwrap_or(false);
         let can_reply = v.get("can_reply").and_then(|x| x.as_bool()).unwrap_or(false);
         let reply_key = v.get("reply_key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let sbn_key = v.get("sbn_key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let group_key = v.get("group_key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let is_voice_note = v.get("is_voice_note").and_then(|x| x.as_bool()).unwrap_or(false);
+        let voice_note_secs = v
+            .get("voice_note_secs")
+            .and_then(|x| x.as_u64())
+            .map(|n| n.min(u16::MAX as u64) as u16);
+
+        let messages: Vec<NotifThreadMsg> = v
+            .get("messages")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(8)
+                    .filter_map(|item| {
+                        let text = item.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
+                        if text.is_empty() {
+                            return None;
+                        }
+                        Some(NotifThreadMsg {
+                            sender: item.get("sender").and_then(|s| s.as_str()).unwrap_or("").trim().to_string(),
+                            text: text.to_string(),
+                            ts_ms: item.get("ts").and_then(|t| t.as_u64()).unwrap_or(0),
+                            is_self: false,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let save_notif_media_b64 = |b64: &str, prefix: &str, ext: &str| -> Option<PathBuf> {
+            let raw = crate::util::base64::decode(b64)?;
+            if raw.is_empty() || raw.len() > 1_500_000 {
+                return None;
+            }
+            let dir = crate::logger::log_dir().join("notif_media_cache");
+            let _ = fs::create_dir_all(&dir);
+            if let Ok(rd) = fs::read_dir(&dir) {
+                let mut existing: Vec<(std::time::SystemTime, PathBuf)> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let mod_t = e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+                        Some((mod_t, p))
+                    })
+                    .collect();
+                if existing.len() >= 24 {
+                    existing.sort_by_key(|(t, _)| *t);
+                    for (_, old_p) in existing.iter().take(existing.len() - 20) {
+                        let _ = fs::remove_file(old_p);
+                    }
+                }
+            }
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            let dst = dir.join(format!("{prefix}_{stamp}.{ext}"));
+            fs::write(&dst, &raw).ok()?;
+            Some(dst)
+        };
+
+        let image_path = v
+            .get("image_b64")
+            .and_then(|x| x.as_str())
+            .and_then(|b64| save_notif_media_b64(b64, "img", "jpg"));
+        let audio_ext = match v.get("audio_mime").and_then(|x| x.as_str()).unwrap_or("") {
+            m if m.contains("mp4") || m.contains("m4a") || m.contains("aac") => "m4a",
+            m if m.contains("mpeg") || m.contains("mp3") => "mp3",
+            m if m.contains("wav") => "wav",
+            _ => "ogg",
+        };
+        let audio_path = v
+            .get("audio_b64")
+            .and_then(|x| x.as_str())
+            .and_then(|b64| save_notif_media_b64(b64, "voice", audio_ext));
+
         push_continuity_event(
             &continuity_mailbox,
             hwnd_raw,
@@ -989,12 +1430,20 @@ pub(super) fn handle_daemon_tcp_client(
                 is_call,
                 can_reply,
                 reply_key,
+                sbn_key,
+                group_key,
+                messages,
+                image_path,
+                audio_path,
+                is_voice_note,
+                voice_note_secs,
                 via_route: via_route_str,
             },
         );
         let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true}"#, resp_enc);
         return;
     }
+
 
     if method == "GET" && path_only == "/remote/status" {
         let snap = remote_status.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1035,6 +1484,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "GET" && path_only == "/remote/files" {
         let root_name = query_param(query, "root").unwrap_or_else(|| "downloads".into());
         let rel_path = query_param(query, "path").unwrap_or_default();
@@ -1057,7 +1507,8 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
-    if method == "GET" && path_only == "/remote/file" {
+
+    if method == "GET" && (path_only == "/remote/file" || path_only == "/pc-files/download") {
         let root_name = query_param(query, "root").unwrap_or_else(|| "downloads".into());
         let rel_path = query_param(query, "path").unwrap_or_default();
         if rel_path.trim().is_empty() {
@@ -1076,6 +1527,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "GET" && path_only == "/remote/sessions" {
         let sessions = remote_status
             .lock()
@@ -1089,6 +1541,7 @@ pub(super) fn handle_daemon_tcp_client(
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
         return;
     }
+
 
     if method == "GET" && path_only == "/remote/screenshot" {
         let mon_idx = query_param(query, "monitor")
@@ -1112,6 +1565,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "GET" && path_only == "/remote/monitors" {
         let mons = crate::widgets::screen_stream::enumerate_monitors();
         let resp = serde_json::json!({
@@ -1122,6 +1576,7 @@ pub(super) fn handle_daemon_tcp_client(
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
         return;
     }
+
 
     if method == "GET" && path_only == "/remote/screen/health" {
         let (ok, backend, mons) = crate::widgets::screen_stream::probe_dxgi_health();
@@ -1136,6 +1591,7 @@ pub(super) fn handle_daemon_tcp_client(
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
         return;
     }
+
 
     if method == "GET" && (path_only == "/remote/screen" || path_only == "/api/screen/stream") {
         let mon_idx = query_param(&query, "monitor")
@@ -1161,6 +1617,7 @@ pub(super) fn handle_daemon_tcp_client(
         );
         return;
     }
+
 
     if method == "POST"
         && (path_only == "/remote/action"
@@ -1326,6 +1783,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "GET" && path_only == "/remote/app-volumes" {
         let apps = crate::widgets::audio_power::enumerate_app_audio_sessions();
         let resp = serde_json::json!({
@@ -1336,6 +1794,7 @@ pub(super) fn handle_daemon_tcp_client(
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
         return;
     }
+
 
     if method == "POST" && path_only == "/remote/app-volume" {
         let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
@@ -1373,6 +1832,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "GET" && path_only == "/remote/audio-outputs" {
         let outputs = crate::widgets::audio_power::enumerate_audio_outputs();
         let resp = serde_json::json!({
@@ -1383,6 +1843,7 @@ pub(super) fn handle_daemon_tcp_client(
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
         return;
     }
+
 
     if method == "POST" && path_only == "/remote/audio-output" {
         let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
@@ -1412,6 +1873,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "GET" && path_only == "/remote/focus/status" {
         let focus = remote_status
             .lock()
@@ -1425,6 +1887,7 @@ pub(super) fn handle_daemon_tcp_client(
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
         return;
     }
+
 
     if method == "POST" && path_only == "/remote/focus/action" {
         let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 32 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
@@ -1441,6 +1904,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "GET" && path_only == "/remote/clipboard-history" {
         let items = remote_status
             .lock()
@@ -1455,6 +1919,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "GET" && path_only == "/remote/album-art" {
         let (bytes, mime) = remote_status
             .lock()
@@ -1468,6 +1933,7 @@ pub(super) fn handle_daemon_tcp_client(
         }
         return;
     }
+
 
     if method == "GET" && path_only == "/remote/file-thumb" {
         let root_name = query_param(query, "root").unwrap_or_else(|| "downloads".into());
@@ -1498,6 +1964,7 @@ pub(super) fn handle_daemon_tcp_client(
         return;
     }
 
+
     if method == "GET" && path_only == "/remote/audio/stream" {
         let codec = query_param(query, "codec")
             .unwrap_or_default()
@@ -1506,6 +1973,7 @@ pub(super) fn handle_daemon_tcp_client(
         stream_loopback_audio(&mut stream, Arc::clone(&stop), stream_enc_key, use_adpcm_48k);
         return;
     }
+
 
     if method == "POST" && path_only == "/remote/webcam-frame" {
         let Ok(body) = read_request_body_maybe_enc(
@@ -1529,6 +1997,7 @@ pub(super) fn handle_daemon_tcp_client(
         let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true}"#, resp_enc);
         return;
     }
+
 
     let _ = write_json_response_enc(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#, resp_enc);
     break;
@@ -1818,6 +2287,7 @@ pub(super) fn handle_http_client(
     if !found_end {
         return;
     }
+
 
     let hdr_str = String::from_utf8_lossy(&hdr_buf);
     let mut lines = hdr_str.lines();

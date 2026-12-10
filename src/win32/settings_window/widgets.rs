@@ -112,31 +112,6 @@ pub(super) unsafe fn draw_slider_row(
     }
 }
 
-pub(super) unsafe fn draw_radio_row(
-    dc: &ID2D1DeviceContext,
-    r: &SettingsRenderer,
-    g: &mut SettingsBridge,
-    x: f32,
-    y: f32,
-    w: f32,
-    label: &str,
-    selected: bool,
-    act: SettingsAction,
-    divider: bool,
-) {
-    let cx = x + 26.0;
-    let cy = y + 23.0;
-    if let Ok(br) = dc.CreateSolidColorBrush(&if selected { rgba(10, 132, 255, 1.0) } else { rgba(130, 136, 154, 0.6) }, None) {
-        dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 8.0, radiusY: 8.0 }, &br, 1.5, None);
-        if selected {
-            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 4.5, radiusY: 4.5 }, &br);
-        }
-    }
-    draw_text_aligned(dc, &r.f_body, label, rect(x + 44.0, y, x + w - 16.0, y + 46.0), rgba(244, 244, 248, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    g.hit_boxes.push(HitBox { x, y, w, h: 46.0, action: act, slider: None });
-    if divider { draw_row_divider(dc, x, y + 46.0, w); }
-}
-
 pub(super) unsafe fn draw_stepper_row(
     dc: &ID2D1DeviceContext,
     r: &SettingsRenderer,
@@ -283,6 +258,10 @@ pub(super) unsafe fn draw_sidebar_glyph(dc: &ID2D1DeviceContext, sec: SettingsSe
         }
         SettingsSection::ShelfClipboard | SettingsSection::HudPopups => {
             dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 5.0, cy - 4.5, cx + 5.0, cy + 4.5), radiusX: 2.0, radiusY: 2.0 }, &w);
+        }
+        SettingsSection::Recorder => {
+            dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 5.0, radiusY: 5.0 }, &w, 1.6, None);
+            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 2.3, radiusY: 2.3 }, &w);
         }
         SettingsSection::PhoneDrop => {
             dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 3.6, cy - 5.4, cx + 3.6, cy + 5.4), radiusX: 1.5, radiusY: 1.5 }, &w, 1.5, None);

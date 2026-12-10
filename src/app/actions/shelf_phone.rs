@@ -509,7 +509,20 @@ impl AppState {
                 }
             }
             UiAction::PhoneNotifDismiss => {
-                self.phone_notif_banner = None;
+                if let Some(banner) = self.phone_notif_banner.take() {
+                    if !banner.sbn_key.is_empty() {
+                        if let Some(dev) = self.config.phone_drop.paired_device.clone() {
+                            let tok = self.config.phone_drop.pair_token.clone();
+                            if !tok.is_empty() {
+                                crate::widgets::phone_drop::spawn_dismiss_phone_notification(
+                                    dev,
+                                    tok,
+                                    banner.sbn_key,
+                                );
+                            }
+                        }
+                    }
+                }
                 self.phone_notif_reply_open = false;
                 self.notif_reply_text.clear();
                 if self.focused_field == FocusedField::NotificationReply {
@@ -1044,6 +1057,20 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::NotifInboxDismiss(id) => {
+                if let Some(item) = self.notif_inbox.iter().find(|n| n.id == id).cloned() {
+                    if item.source == StoredNotificationSource::Phone && !item.sbn_key.is_empty() {
+                        if let Some(dev) = self.config.phone_drop.paired_device.clone() {
+                            let tok = self.config.phone_drop.pair_token.clone();
+                            if !tok.is_empty() {
+                                crate::widgets::phone_drop::spawn_dismiss_phone_notification(
+                                    dev,
+                                    tok,
+                                    item.sbn_key,
+                                );
+                            }
+                        }
+                    }
+                }
                 self.notif_inbox.retain(|n| n.id != id);
                 if self.inbox_reply_id == Some(id) {
                     self.inbox_reply_id = None;
@@ -1065,6 +1092,44 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            UiAction::NotifInboxFocusReply(id) => {
+                if self.inbox_reply_id != Some(id) {
+                    self.inbox_reply_id = Some(id);
+                    self.inbox_reply_text.clear();
+                }
+                self.focused_field = FocusedField::NotificationReply;
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::NotifInboxPreviewImage(id) => {
+                if let Some(path) = self
+                    .notif_inbox
+                    .iter()
+                    .find(|n| n.id == id)
+                    .and_then(|n| n.image_path.clone())
+                {
+                    self.notif_inbox_open = false;
+                    self.lightbox_source_rect = None;
+                    self.lightbox_target = Some(LightboxTarget::PhonePhoto(path));
+                    self.lightbox_t.snap(0.0);
+                    self.lightbox_t.set_target(1.0);
+                    self.dirty = true;
+                }
+            }
+            UiAction::NotifInboxToggleVoice(id) => {
+                if let Some(item) = self.notif_inbox.iter().find(|n| n.id == id).cloned() {
+                    if let Some(path) = item.audio_path {
+                        if self.media_preview.path.as_ref() == Some(&path) {
+                            self.media_preview.toggle_play_pause();
+                        } else {
+                            self.media_preview.open(hwnd, &path, false);
+                        }
+                        self.dirty = true;
+                    } else {
+                        self.set_status("Voice note audio sandboxed on phone — reply below");
+                    }
+                }
+            }
             UiAction::NotifInboxSendReply(id) => {
                 let reply = self.inbox_reply_text.trim().to_string();
                 if reply.is_empty() {
@@ -1079,12 +1144,22 @@ impl AppState {
                                         dev,
                                         tok,
                                         item.reply_key,
-                                        reply,
+                                        reply.clone(),
                                         self.phone_reply_mailbox.clone(),
                                     );
                                     if let Some(m) = self.notif_inbox.iter_mut().find(|n| n.id == id) {
                                         m.replied = true;
                                         m.is_read = true;
+                                        m.messages.push(crate::widgets::phone_drop::NotifThreadMsg {
+                                            sender: "You".to_string(),
+                                            text: reply,
+                                            ts_ms: get_tick_ms(),
+                                            is_self: true,
+                                        });
+                                        if m.messages.len() > 8 {
+                                            let start = m.messages.len() - 8;
+                                            m.messages = m.messages.split_off(start);
+                                        }
                                     }
                                     self.inbox_reply_id = None;
                                     self.inbox_reply_text.clear();
@@ -1099,6 +1174,7 @@ impl AppState {
                             let hwnd_raw = hwnd.0 as usize;
                             let app_name = item.app_name.clone();
                             let title = item.title.clone();
+                            let reply_for_thread = reply.clone();
                             std::thread::Builder::new()
                                 .name("NensWinReply".into())
                                 .spawn(move || {
@@ -1113,6 +1189,16 @@ impl AppState {
                             if let Some(m) = self.notif_inbox.iter_mut().find(|n| n.id == id) {
                                 m.replied = true;
                                 m.is_read = true;
+                                m.messages.push(crate::widgets::phone_drop::NotifThreadMsg {
+                                    sender: "You".to_string(),
+                                    text: reply_for_thread,
+                                    ts_ms: get_tick_ms(),
+                                    is_self: true,
+                                });
+                                if m.messages.len() > 8 {
+                                    let start = m.messages.len() - 8;
+                                    m.messages = m.messages.split_off(start);
+                                }
                             }
                             self.inbox_reply_id = None;
                             self.inbox_reply_text.clear();

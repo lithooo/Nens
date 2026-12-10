@@ -3,44 +3,50 @@ use super::*;
 pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
     let Some(r) = g.renderer.take() else { return };
     g.hit_boxes.clear();
+    g.page_drag_slots.clear();
 
     let dc = r.dc.clone();
     let w = (r.w_px as f32 / r.dpi_scale).max(400.0);
     let h = (r.h_px as f32 / r.dpi_scale).max(320.0);
     crate::i18n::set_active_language(g.config.language);
-    let sidebar_w = 216.0;
+    let sidebar_w = 226.0;
 
     dc.BeginDraw();
     // Pure #000000 OLED Studio background
     dc.Clear(Some(&rgba(0, 0, 0, 1.0)));
 
-    // Left frameless OLED Sidebar
+    // Left frameless OLED Sidebar with crisp colored rounded icon badges
     fill_rounded(&dc, rect(0.0, 0.0, sidebar_w, h), 0.0, rgba(10, 10, 13, 1.0));
-    if let Ok(div) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.05), None) {
+    if let Ok(div) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.06), None) {
         dc.DrawLine(Vector2::new(sidebar_w, 0.0), Vector2::new(sidebar_w, h), &div, 1.0, None);
     }
 
     draw_text_aligned(&dc, &r.f_h2, "Nens", rect(20.0, 18.0, sidebar_w - 16.0, 42.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     draw_text_aligned(&dc, &r.f_small, "Control Studio", rect(20.0, 40.0, sidebar_w - 16.0, 58.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
 
+    let (cur_x, cur_y) = g.cursor_dip;
     let mut sy = 72.0;
     for sec in SettingsSection::ALL {
-        let row_r = rect(12.0, sy, sidebar_w - 12.0, sy + 34.0);
+        let row_r = rect(12.0, sy, sidebar_w - 12.0, sy + 35.0);
         let active = g.section == sec;
+        let hovered = cur_x >= row_r.left && cur_x <= row_r.right && cur_y >= row_r.top && cur_y <= row_r.bottom;
         if active {
-            fill_rounded(&dc, row_r, 10.0, rgba(30, 32, 40, 1.0));
+            fill_rounded(&dc, row_r, 10.0, rgba(28, 30, 38, 1.0));
+            stroke_rounded(&dc, row_r, 10.0, rgba(255, 255, 255, 0.08), 1.0);
+        } else if hovered {
+            fill_rounded(&dc, row_r, 10.0, rgba(255, 255, 255, 0.045));
         }
-        // Colorful iOS rounded squircle icon badge
-        let icon_r = rect(20.0, sy + 6.0, 42.0, sy + 28.0);
-        fill_rounded(&dc, icon_r, 6.0, sec.badge_color());
-        draw_sidebar_glyph(&dc, sec, 31.0, sy + 17.0);
+        // Colored rounded squircle icon badge (24x24)
+        let icon_r = rect(20.0, sy + 5.5, 44.0, sy + 29.5);
+        fill_rounded(&dc, icon_r, 7.0, sec.badge_color());
+        draw_sidebar_glyph(&dc, sec, 32.0, sy + 17.5);
 
         draw_text_aligned(
             &dc,
             if active { &r.f_bold } else { &r.f_body },
             sec.title(),
-            rect(50.0, sy, sidebar_w - 18.0, sy + 34.0),
-            if active { rgba(255, 255, 255, 1.0) } else { rgba(212, 214, 224, 0.86) },
+            rect(54.0, sy, sidebar_w - 18.0, sy + 35.0),
+            if active { rgba(255, 255, 255, 1.0) } else { rgba(212, 214, 224, 0.88) },
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
@@ -48,17 +54,17 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
             x: 12.0,
             y: sy,
             w: sidebar_w - 24.0,
-            h: 34.0,
+            h: 35.0,
             action: SettingsAction::SelectSection(sec),
             slider: None,
         });
-        sy += 37.0;
+        sy += 38.0;
     }
 
-    // Right Content Pane + Live Top Search Settings Bar across all 12 tabs
+    // Right Content Pane + Live Top Search Settings Bar across all 13 tabs
     let px = sidebar_w + 24.0;
     let pw = (w - px - 24.0).max(260.0);
-    draw_text_aligned(&dc, &r.f_h1, g.section.title(), rect(px, 20.0, px + 230.0, 50.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    draw_text_aligned(&dc, &r.f_h1, g.section.title(), rect(px, 20.0, px + 260.0, 50.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
 
     let sr_w = 248.0f32.min((pw - 220.0).max(150.0));
     let sr_x = px + pw - sr_w;
@@ -97,30 +103,60 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
     }
 
     let body_top = 60.0;
-    let footer_y = h - 56.0;
+    let body_bot = h - 14.0;
 
-    // Footer bar separator & action buttons
-    if let Ok(div) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.07), None) {
-        dc.DrawLine(Vector2::new(sidebar_w, footer_y), Vector2::new(w, footer_y), &div, 1.0, None);
-    }
-    draw_text_aligned(&dc, &r.f_small, &g.status_msg, rect(px, footer_y + 12.0, px + pw - 220.0, h - 10.0), rgba(152, 162, 180, 0.95), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-
-    let save_r = rect(w - 222.0, footer_y + 12.0, w - 104.0, h - 12.0);
-    fill_rounded(&dc, save_r, 9.0, rgba(10, 132, 255, 0.92));
-    draw_text_aligned(&dc, &r.f_bold, "Save & Apply", save_r, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    g.hit_boxes.push(HitBox { x: save_r.left, y: save_r.top, w: 118.0, h: h - 24.0 - footer_y, action: SettingsAction::SaveAndApply, slider: None });
-
-    let close_r = rect(w - 94.0, footer_y + 12.0, w - 24.0, h - 12.0);
-    fill_rounded(&dc, close_r, 9.0, rgba(255, 255, 255, 0.09));
-    draw_text_aligned(&dc, &r.f_body, "Close", close_r, rgba(244, 244, 245, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    g.hit_boxes.push(HitBox { x: close_r.left, y: close_r.top, w: 70.0, h: h - 24.0 - footer_y, action: SettingsAction::CloseWindow, slider: None });
-
-    // Section Body (clipped) with dynamic scroll height
-    let view_h = (footer_y - 4.0 - body_top).max(120.0);
-    dc.PushAxisAlignedClip(&rect(px - 2.0, body_top, px + pw + 8.0, footer_y - 4.0), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    // Section Body (clipped) with dynamic scroll height — no heavy footer bar (instant auto-save)
+    let view_h = (body_bot - body_top).max(120.0);
+    dc.PushAxisAlignedClip(&rect(px - 2.0, body_top, px + pw + 8.0, body_bot), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     let cy = body_top - g.scroll_y;
     let end_y = draw_active_section(&dc, &r, g, px, cy, pw - 4.0);
     dc.PopAxisAlignedClip();
+
+    // Floating Gemini Model Dropdown Popover (drawn above clipped body when open)
+    if g.ai_model_dropdown_open && g.section == SettingsSection::Ai {
+        if let Some(trig_r) = g.ai_model_dropdown_rect {
+            let models = g.config.effective_models();
+            let row_h = 30.0_f32;
+            let visible_rows = models.len().clamp(1, 7) as f32;
+            let dd_h = visible_rows * row_h + 10.0;
+            let space_below = body_bot - (trig_r.bottom + 4.0);
+            let dd_top = if space_below >= dd_h || space_below >= 120.0 {
+                trig_r.bottom + 4.0
+            } else {
+                (trig_r.top - dd_h - 4.0).max(body_top)
+            };
+            let dd_bot = (dd_top + dd_h).min(body_bot);
+            let dd_r = rect(trig_r.left, dd_top, trig_r.right, dd_bot);
+            g.ai_model_dropdown_rect = Some(dd_r);
+
+            fill_rounded(&dc, dd_r, 12.0, rgba(16, 17, 22, 0.98));
+            stroke_rounded(&dc, dd_r, 12.0, rgba(255, 255, 255, 0.14), 1.0);
+            let inner_dd = rect(dd_r.left + 4.0, dd_r.top + 5.0, dd_r.right - 4.0, dd_r.bottom - 5.0);
+            dc.PushAxisAlignedClip(&inner_dd, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let max_scroll = (models.len() as f32 * row_h - (inner_dd.bottom - inner_dd.top)).max(0.0);
+            g.ai_model_dropdown_scroll = g.ai_model_dropdown_scroll.clamp(0.0, max_scroll);
+            for (idx, m) in models.into_iter().enumerate() {
+                let ry = inner_dd.top + idx as f32 * row_h - g.ai_model_dropdown_scroll;
+                let rr = rect(inner_dd.left + 2.0, ry, inner_dd.right - 2.0, ry + row_h - 2.0);
+                if rr.bottom < inner_dd.top || rr.top > inner_dd.bottom {
+                    continue;
+                }
+                let sel = g.config.ai_model == m;
+                let hov = cur_x >= rr.left && cur_x <= rr.right && cur_y >= rr.top && cur_y <= rr.bottom;
+                if sel {
+                    fill_rounded(&dc, rr, 7.0, rgba(99, 102, 241, 0.85));
+                } else if hov {
+                    fill_rounded(&dc, rr, 7.0, rgba(255, 255, 255, 0.08));
+                }
+                let lbl = if sel { format!("✓  {m}") } else { m.clone() };
+                draw_text_aligned(&dc, &r.f_small, &lbl, rect(rr.left + 10.0, rr.top, rr.right - 10.0, rr.bottom), rgba(248, 250, 252, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                if rr.top >= inner_dd.top - 4.0 && rr.bottom <= inner_dd.bottom + 4.0 {
+                    g.hit_boxes.push(HitBox { x: rr.left, y: rr.top.max(inner_dd.top), w: rr.right - rr.left, h: (rr.bottom - rr.top).max(16.0), action: SettingsAction::SetModelName(m), slider: None });
+                }
+            }
+            dc.PopAxisAlignedClip();
+        }
+    }
 
     if !g.search_query.trim().is_empty() {
         let matches = search_settings_matches(&g.search_query);
@@ -182,28 +218,39 @@ pub(super) unsafe fn draw_active_section(
 ) -> f32 {
     match g.section {
         SettingsSection::General => {
-            y = draw_card_header(dc, r, x, y, "Language / اللغة");
-            draw_card_box(dc, rect(x, y, x + w, y + 54.0));
-            let lang_w = (w - 30.0) * 0.5;
+            // Compact right-aligned Segmented Control for Language (English | العربية)
+            draw_card_box(dc, rect(x, y, x + w, y + 50.0));
+            draw_text_aligned(
+                dc,
+                &r.f_body,
+                "Interface Language",
+                rect(x + 16.0, y, x + w - 210.0, y + 50.0),
+                rgba(244, 244, 248, 0.96),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let seg_w = 176.0_f32;
+            let seg_x = x + w - seg_w - 14.0;
+            let seg_track = rect(seg_x, y + 9.0, seg_x + seg_w, y + 41.0);
+            fill_rounded(dc, seg_track, 10.0, rgba(26, 27, 34, 1.0));
+            stroke_rounded(dc, seg_track, 10.0, rgba(255, 255, 255, 0.08), 1.0);
+            let item_w = (seg_w - 4.0) * 0.5;
             for (idx, (lbl, target_lang)) in [("English", AppLanguage::En), ("العربية", AppLanguage::Ar)]
                 .into_iter()
                 .enumerate()
             {
-                let bx = x + 12.0 + idx as f32 * (lang_w + 6.0);
-                let br = rect(bx, y + 10.0, bx + lang_w, y + 44.0);
+                let bx = seg_track.left + 2.0 + idx as f32 * item_w;
+                let br = rect(bx, seg_track.top + 2.0, bx + item_w, seg_track.bottom - 2.0);
                 let sel = g.config.language == target_lang;
-                fill_rounded(
-                    dc,
-                    br,
-                    8.0,
-                    if sel { rgba(10, 132, 255, 0.88) } else { rgba(255, 255, 255, 0.06) },
-                );
+                if sel {
+                    fill_rounded(dc, br, 8.0, rgba(10, 132, 255, 0.90));
+                }
                 draw_text_bi(
                     dc,
-                    &r.f_bold,
+                    if sel { &r.f_bold } else { &r.f_small },
                     lbl,
                     br,
-                    rgba(255, 255, 255, 1.0),
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.72 }),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     true,
                     target_lang == AppLanguage::Ar,
@@ -211,13 +258,13 @@ pub(super) unsafe fn draw_active_section(
                 g.hit_boxes.push(HitBox {
                     x: br.left,
                     y: br.top,
-                    w: lang_w,
-                    h: 34.0,
+                    w: item_w,
+                    h: 28.0,
                     action: SettingsAction::SetLanguage(target_lang),
                     slider: None,
                 });
             }
-            y += 66.0;
+            y += 62.0;
 
             y = draw_card_header(dc, r, x, y, "Startup, Behavior & Quick Actions");
             let card_r = rect(x, y, x + w, y + 340.0);
@@ -249,7 +296,7 @@ pub(super) unsafe fn draw_active_section(
             draw_card_box(dc, rect(x, y, x + w, y + 384.0));
             draw_toggle_row(
                 dc, r, g, x, y, w,
-                "Subtle Apple-Style UI Micro-Sounds (Expand, Tab Switch, Phone Sync)",
+                "Subtle Fluid UI Micro-Sounds (Expand, Tab Switch, Phone Sync)",
                 g.config.ui_micro_sounds_enabled,
                 SettingsAction::ToggleUiMicroSounds,
                 true,
@@ -271,63 +318,88 @@ pub(super) unsafe fn draw_active_section(
             y += 400.0;
         }
         SettingsSection::DisplayAutoHide => {
-            y = draw_card_header(dc, r, x, y, "Notch Shape Mode & Live Silhouette Preview");
-            let anim_t = crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32 / 1000.0;
-            draw_card_box(dc, rect(x, y, x + w, y + 172.0));
-            // Inline Live Screen Bezel Shape Preview
-            let prev_r = rect(x + 14.0, y + 10.0, x + w - 14.0, y + 74.0);
-            fill_rounded(dc, prev_r, 12.0, rgba(24, 26, 34, 1.0));
-            let is_island = g.config.shape_mode == NotchShapeMode::DynamicIsland;
-            let pulse = 1.0 + 0.04 * (anim_t * 2.2).sin();
-            let nw = 152.0 * g.config.notch_width_scale.clamp(0.85, 1.25) * pulse;
-            let nh = 26.0;
-            let ncx = (prev_r.left + prev_r.right) * 0.5;
-            let n_top = if is_island { prev_r.top + 10.0 } else { prev_r.top };
-            let cr = 13.0 * g.config.corner_roundness.clamp(0.65, 1.35);
-            if is_island {
-                fill_rounded(dc, rect(ncx - nw * 0.5 - 4.0, n_top + 4.0, ncx + nw * 0.5 + 4.0, n_top + nh + 8.0), cr, rgba(0, 0, 0, 0.55));
-            }
-            fill_rounded(dc, rect(ncx - nw * 0.5, n_top, ncx + nw * 0.5, n_top + nh), cr, rgba(0, 0, 0, 1.0));
-            draw_text_aligned(
-                dc,
-                &r.f_small,
-                if is_island { "Floating Dynamic Island" } else { "Attached MacBook Notch" },
-                rect(ncx - nw * 0.5, n_top, ncx + nw * 0.5, n_top + nh),
-                rgba(226, 232, 240, 0.92),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
+            y = draw_card_header(dc, r, x, y, "Target Display & Monitor Arrangement");
+            let diag_h = 136.0_f32;
+            let mon_card_h = diag_h + 98.0;
+            draw_card_box(dc, rect(x, y, x + w, y + mon_card_h));
+            let stage_r = rect(x + 12.0, y + 12.0, x + w - 12.0, y + diag_h - 6.0);
+            fill_rounded(dc, stage_r, 12.0, rgba(12, 13, 17, 1.0));
+            stroke_rounded(dc, stage_r, 12.0, rgba(255, 255, 255, 0.06), 1.0);
 
-            draw_radio_row(
-                dc, r, g, x, y + 80.0, w,
-                "MacBook Notch (Attached cleanly to top screen bezel)",
-                g.config.shape_mode == NotchShapeMode::MacBookNotch,
-                SettingsAction::SetShapeMode(NotchShapeMode::MacBookNotch),
-                true,
-            );
-            draw_radio_row(
-                dc, r, g, x, y + 126.0, w,
-                "Floating Dynamic Island (Detached ~8px + soft 3D floating shadow + free drag)",
-                g.config.shape_mode == NotchShapeMode::DynamicIsland,
-                SettingsAction::SetShapeMode(NotchShapeMode::DynamicIsland),
-                false,
-            );
-            y += 188.0;
-
-            y = draw_card_header(dc, r, x, y, "Target Display & Monitor Tracking");
-            let mon_h = (g.monitors.len().max(1) as f32) * 44.0 + 98.0;
-            draw_card_box(dc, rect(x, y, x + w, y + mon_h));
             let mons = g.monitors.clone();
+            let count = mons.len().max(1);
+            let gap = 14.0_f32;
+            let avail_w = (stage_r.right - stage_r.left - 32.0 - gap * (count as f32 - 1.0)).max(80.0);
+            let box_w = (avail_w / count as f32).clamp(96.0, 210.0);
+            let box_h = 84.0_f32;
+            let total_w = box_w * count as f32 + gap * (count as f32 - 1.0);
+            let start_mx = (stage_r.left + stage_r.right - total_w) * 0.5;
+            let top_my = stage_r.top + 14.0;
+
             for (i, m) in mons.iter().enumerate() {
-                let ry = y + 2.0 + i as f32 * 44.0;
+                let mx = start_mx + i as f32 * (box_w + gap);
+                let mr = rect(mx, top_my, mx + box_w, top_my + box_h);
+                let sel = g.config.monitor_index == i;
+                fill_rounded(
+                    dc,
+                    mr,
+                    10.0,
+                    if sel { rgba(14, 165, 233, 0.14) } else { rgba(24, 25, 32, 1.0) },
+                );
+                stroke_rounded(
+                    dc,
+                    mr,
+                    10.0,
+                    if sel { rgba(56, 189, 248, 0.90) } else { rgba(255, 255, 255, 0.12) },
+                    if sel { 1.8 } else { 1.0 },
+                );
+                // Miniature Notch inside active monitor diagram
+                if sel {
+                    let nw = (box_w * 0.34).max(28.0);
+                    let mcx = (mr.left + mr.right) * 0.5;
+                    fill_rounded(dc, rect(mcx - nw * 0.5, mr.top + 2.0, mcx + nw * 0.5, mr.top + 9.0), 4.0, rgba(0, 0, 0, 1.0));
+                }
+                // Monitor stand glyph
+                let mcx = (mr.left + mr.right) * 0.5;
+                fill_rounded(dc, rect(mcx - 14.0, mr.bottom + 3.0, mcx + 14.0, mr.bottom + 6.0), 1.5, rgba(255, 255, 255, if sel { 0.42 } else { 0.18 }));
+
                 let mw = m.rect.right - m.rect.left;
                 let mh = m.rect.bottom - m.rect.top;
-                let tag = if m.is_primary { "Primary" } else { "External" };
-                let lbl = format!("Display {}  •  {tag} ({mw} × {mh})", i + 1);
-                let sel = g.config.monitor_index == i;
-                draw_radio_row(dc, r, g, x, ry, w, &lbl, sel, SettingsAction::SelectDisplay(i), true);
+                draw_text_aligned(
+                    dc,
+                    &r.f_h1,
+                    &format!("{}", i + 1),
+                    rect(mr.left, mr.top + 14.0, mr.right, mr.top + 46.0),
+                    if sel { rgba(125, 211, 252, 1.0) } else { rgba(244, 244, 248, 0.90) },
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                let res_lbl = if m.is_primary {
+                    format!("{mw} × {mh} · Primary")
+                } else {
+                    format!("{mw} × {mh}")
+                };
+                draw_text_aligned(
+                    dc,
+                    &r.f_small,
+                    &res_lbl,
+                    rect(mr.left + 4.0, mr.top + 50.0, mr.right - 4.0, mr.bottom - 6.0),
+                    rgba(176, 184, 202, 0.94),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: mr.left,
+                    y: mr.top,
+                    w: box_w,
+                    h: box_h + 8.0,
+                    action: SettingsAction::SelectDisplay(i),
+                    slider: None,
+                });
             }
-            let fol_y = y + 2.0 + mons.len() as f32 * 44.0;
+
+            let fol_y = y + diag_h;
+            draw_row_divider(dc, x, fol_y, w);
             draw_toggle_row(
                 dc,
                 r,
@@ -352,7 +424,7 @@ pub(super) unsafe fn draw_active_section(
                 SettingsAction::ToggleMonitorDroplet,
                 false,
             );
-            y += mon_h + 16.0;
+            y += mon_card_h + 16.0;
 
             y = draw_card_header(dc, r, x, y, "Unified Expanded Notch Size (Consistent Across All Tabs)");
             draw_card_box(dc, rect(x, y, x + w, y + 150.0));
@@ -563,6 +635,47 @@ pub(super) unsafe fn draw_active_section(
         }
         SettingsSection::Appearance => {
             let anim_s = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;
+
+            // Side-by-side Classic vs Floating Notch Shape Preview Cards
+            y = draw_card_header(dc, r, x, y, "Notch Shape");
+            let shape_h = 124.0_f32;
+            let card_w = (w - 12.0) * 0.5;
+            for (idx, (mode, title_lbl, sub_lbl)) in [
+                (NotchShapeMode::MacBookNotch, "Classic", "Attached to top screen bezel"),
+                (NotchShapeMode::DynamicIsland, "Floating", "Detached island w/ soft shadow"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cx0 = x + idx as f32 * (card_w + 12.0);
+                let cr = rect(cx0, y, cx0 + card_w, y + shape_h);
+                let sel = g.config.shape_mode == mode;
+                fill_rounded(dc, cr, 14.0, if sel { rgba(22, 24, 34, 1.0) } else { rgba(16, 16, 20, 1.0) });
+                stroke_rounded(
+                    dc,
+                    cr,
+                    14.0,
+                    if sel { rgba(139, 92, 246, 0.90) } else { rgba(255, 255, 255, 0.08) },
+                    if sel { 1.8 } else { 1.0 },
+                );
+                // Miniature desktop bezel illustration
+                let bezel = rect(cx0 + 16.0, y + 12.0, cx0 + card_w - 16.0, y + 66.0);
+                fill_rounded(dc, bezel, 8.0, rgba(28, 30, 40, 1.0));
+                let ncx = (bezel.left + bezel.right) * 0.5;
+                let nw = 96.0_f32;
+                let nh = 19.0_f32;
+                let is_float = mode == NotchShapeMode::DynamicIsland;
+                let nt = if is_float { bezel.top + 8.0 } else { bezel.top };
+                if is_float {
+                    fill_rounded(dc, rect(ncx - nw * 0.5 - 3.0, nt + 3.0, ncx + nw * 0.5 + 3.0, nt + nh + 6.0), 9.5, rgba(0, 0, 0, 0.45));
+                }
+                fill_rounded(dc, rect(ncx - nw * 0.5, nt, ncx + nw * 0.5, nt + nh), if is_float { 9.5 } else { 8.0 }, rgba(0, 0, 0, 1.0));
+                draw_text_aligned(dc, &r.f_bold, title_lbl, rect(cx0 + 14.0, y + 72.0, cx0 + card_w - 14.0, y + 94.0), rgba(248, 250, 252, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                draw_text_aligned(dc, &r.f_small, sub_lbl, rect(cx0 + 14.0, y + 94.0, cx0 + card_w - 14.0, y + 114.0), rgba(162, 168, 186, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                g.hit_boxes.push(HitBox { x: cr.left, y: cr.top, w: card_w, h: shape_h, action: SettingsAction::SetShapeMode(mode), slider: None });
+            }
+            y += shape_h + 16.0;
+
             y = draw_card_header(dc, r, x, y, "OLED Classic Solid Black Theme");
             draw_card_box(dc, rect(x, y, x + w, y + 54.0));
             let swatch_r = rect(x + 14.0, y + 11.0, x + 56.0, y + 43.0);
@@ -591,14 +704,14 @@ pub(super) unsafe fn draw_active_section(
                 y,
                 &format!("Mascot Eye Expressions · Live Preview ({enabled_count}/12 Enabled — Click to Toggle)"),
             );
-            let cols = 3usize;
-            let rows = 4usize;
+            let cols = 4usize;
+            let rows = 3usize;
             let gap_x = 8.0_f32;
             let gap_y = 8.0_f32;
             let pad_x = 10.0_f32;
             let pad_y = 10.0_f32;
             let tile_w = (w - pad_x * 2.0 - gap_x * (cols as f32 - 1.0)) / cols as f32;
-            let tile_h = 74.0_f32;
+            let tile_h = 66.0_f32;
             let gal_h = pad_y * 2.0 + rows as f32 * tile_h + (rows as f32 - 1.0) * gap_y;
             draw_card_box(dc, rect(x, y, x + w, y + gal_h));
             for (idx, expr) in MascotExpression::ALL.into_iter().enumerate() {
@@ -630,9 +743,9 @@ pub(super) unsafe fn draw_active_section(
                     1.0,
                 );
                 // Live Animated Mini Black Pill
-                let pill_r = rect(tx + 24.0, ty + 8.0, tx + tile_w - 24.0, ty + 44.0);
-                fill_rounded(dc, pill_r, 17.0, rgba(0, 0, 0, if enabled { 1.0 } else { 0.55 }));
-                stroke_rounded(dc, pill_r, 17.0, rgba(255, 255, 255, 0.14), 0.9);
+                let pill_r = rect(tx + 14.0, ty + 7.0, tx + tile_w - 14.0, ty + 39.0);
+                fill_rounded(dc, pill_r, 15.0, rgba(0, 0, 0, if enabled { 1.0 } else { 0.55 }));
+                stroke_rounded(dc, pill_r, 15.0, rgba(255, 255, 255, 0.14), 0.9);
                 let ph = anim_s * 2.4 + idx as f32 * 0.55;
                 let (gx, gy, blink, sleep, wink, squint, perk) = match expr {
                     MascotExpression::SoftBlink => {
@@ -687,9 +800,9 @@ pub(super) unsafe fn draw_active_section(
                     r.round_stroke.as_ref(),
                     dc,
                     tx + tile_w * 0.5,
-                    ty + 26.0,
+                    ty + 23.0,
                     if enabled { 1.0 } else { 0.42 },
-                    0.82,
+                    0.74,
                     g.config.mascot_eye_tint,
                     expr,
                     ph,
@@ -703,7 +816,7 @@ pub(super) unsafe fn draw_active_section(
                     perk,
                 );
                 // Label + Checkbox Badge
-                let cb = rect(tx + 9.0, ty + 51.0, tx + 24.0, ty + 66.0);
+                let cb = rect(tx + 8.0, ty + 45.0, tx + 21.0, ty + 58.0);
                 fill_rounded(
                     dc,
                     cb,
@@ -717,7 +830,7 @@ pub(super) unsafe fn draw_active_section(
                     dc,
                     &r.f_small,
                     expr.label(),
-                    rect(tx + 29.0, ty + 48.0, tx + tile_w - 6.0, ty + 70.0),
+                    rect(tx + 25.0, ty + 42.0, tx + tile_w - 6.0, ty + 62.0),
                     rgba(244, 244, 248, if enabled { 0.95 } else { 0.46 }),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     true,
@@ -1112,62 +1225,74 @@ pub(super) unsafe fn draw_active_section(
             y += 208.0;
         }
         SettingsSection::Pages => {
-            y = draw_card_header(dc, r, x, y, "Modular Pages & Hover Icon Dock Order");
             let pages_snap = g.config.pages.clone();
-            let row_h = 56.0;
-            let card_h = pages_snap.len() as f32 * row_h + 52.0;
-            draw_card_box(dc, rect(x, y, x + w, y + card_h));
+            let enabled_pages: Vec<_> = pages_snap.iter().filter(|p| p.enabled).cloned().collect();
+            let hidden_pages: Vec<_> = pages_snap.iter().filter(|p| !p.enabled).cloned().collect();
+            let row_h = 54.0_f32;
 
-            for (idx, pc) in pages_snap.iter().enumerate() {
-                let ry = y + idx as f32 * row_h;
-                draw_text_aligned(
-                    dc,
-                    &r.f_bold,
-                    pc.id.label(),
-                    rect(x + 16.0, ry + 6.0, x + w - 165.0, ry + 26.0),
-                    rgba(244, 244, 248, if pc.enabled { 1.0 } else { 0.45 }),
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    true,
-                );
-                draw_text_aligned(
-                    dc,
-                    &r.f_small,
-                    pc.id.description(),
-                    rect(x + 16.0, ry + 27.0, x + w - 165.0, ry + 48.0),
-                    rgba(155, 162, 182, if pc.enabled { 0.92 } else { 0.45 }),
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    true,
-                );
+            y = draw_card_header(dc, r, x, y, "IN YOUR NOTCH · Drag to Reorder");
+            let en_h = (enabled_pages.len().max(1) as f32) * row_h + 4.0;
+            draw_card_box(dc, rect(x, y, x + w, y + en_h));
 
-                // Reorder Up / Down buttons
-                let up_r = rect(x + w - 148.0, ry + 14.0, x + w - 116.0, ry + 42.0);
-                let dn_r = rect(x + w - 110.0, ry + 14.0, x + w - 78.0, ry + 42.0);
-                fill_rounded(dc, up_r, 7.0, rgba(255, 255, 255, if idx > 0 { 0.10 } else { 0.03 }));
-                fill_rounded(dc, dn_r, 7.0, rgba(255, 255, 255, if idx + 1 < pages_snap.len() { 0.10 } else { 0.03 }));
-                draw_text_aligned(dc, &r.f_small, "▲", up_r, rgba(255, 255, 255, if idx > 0 { 0.9 } else { 0.25 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                draw_text_aligned(dc, &r.f_small, "▼", dn_r, rgba(255, 255, 255, if idx + 1 < pages_snap.len() { 0.9 } else { 0.25 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                if idx > 0 {
-                    g.hit_boxes.push(HitBox { x: up_r.left, y: up_r.top, w: 32.0, h: 28.0, action: SettingsAction::MovePageOrder(idx, -1), slider: None });
+            let drag_state = g.dragging_page;
+            for (slot_idx, pc) in enabled_pages.iter().enumerate() {
+                let ry = y + slot_idx as f32 * row_h;
+                g.page_drag_slots.push((slot_idx, pc.id, ry, ry + row_h));
+                let is_dragged = drag_state.is_some_and(|(dp, _, _)| dp == pc.id);
+                if is_dragged {
+                    fill_rounded(dc, rect(x + 4.0, ry + 2.0, x + w - 4.0, ry + row_h - 2.0), 10.0, rgba(56, 189, 248, 0.14));
                 }
-                if idx + 1 < pages_snap.len() {
-                    g.hit_boxes.push(HitBox { x: dn_r.left, y: dn_r.top, w: 32.0, h: 28.0, action: SettingsAction::MovePageOrder(idx, 1), slider: None });
+                if let Some((_, _, target_slot)) = drag_state {
+                    if target_slot == slot_idx {
+                        fill_rounded(dc, rect(x + 12.0, ry + 1.0, x + w - 12.0, ry + 3.0), 1.0, rgba(56, 189, 248, 0.95));
+                    }
                 }
+                // Drag grip + Number badge
+                draw_text_aligned(dc, &r.f_small, "⋮⋮", rect(x + 8.0, ry, x + 28.0, ry + row_h), rgba(150, 158, 178, 0.85), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                let num_r = rect(x + 30.0, ry + 15.0, x + 52.0, ry + 37.0);
+                fill_rounded(dc, num_r, 6.0, rgba(34, 197, 94, 0.18));
+                draw_text_aligned(dc, &r.f_small, &format!("{}", slot_idx + 1), num_r, rgba(134, 239, 172, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
 
-                // Enable/Disable switch
+                draw_text_aligned(dc, &r.f_bold, pc.id.label(), rect(x + 62.0, ry + 6.0, x + w - 74.0, ry + 26.0), rgba(244, 244, 248, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                draw_text_aligned(dc, &r.f_small, pc.id.description(), rect(x + 62.0, ry + 27.0, x + w - 74.0, ry + 48.0), rgba(155, 162, 182, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+
+                g.hit_boxes.push(HitBox { x: x + 6.0, y: ry + 4.0, w: w - 78.0, h: row_h - 8.0, action: SettingsAction::StartDragPage(pc.id, slot_idx), slider: None });
+
                 let sw_x = x + w - 58.0;
-                let sw_y = ry + 16.0;
-                let sw_r = rect(sw_x, sw_y, sw_x + 42.0, sw_y + 24.0);
-                fill_rounded(dc, sw_r, 12.0, if pc.enabled { rgba(52, 199, 89, 1.0) } else { rgba(58, 61, 74, 1.0) });
-                let knob_x = if pc.enabled { sw_x + 20.0 } else { sw_x + 2.0 };
-                fill_rounded(dc, rect(knob_x, sw_y + 2.0, knob_x + 20.0, sw_y + 22.0), 10.0, rgba(255, 255, 255, 1.0));
-                g.hit_boxes.push(HitBox { x: sw_x - 6.0, y: ry + 4.0, w: 62.0, h: row_h - 8.0, action: SettingsAction::TogglePageEnabled(pc.id), slider: None });
+                let sw_y = ry + 15.0;
+                fill_rounded(dc, rect(sw_x, sw_y, sw_x + 42.0, sw_y + 24.0), 12.0, rgba(52, 199, 89, 1.0));
+                fill_rounded(dc, rect(sw_x + 20.0, sw_y + 2.0, sw_x + 40.0, sw_y + 22.0), 10.0, rgba(255, 255, 255, 1.0));
+                g.hit_boxes.push(HitBox { x: sw_x - 6.0, y: ry + 4.0, w: 60.0, h: row_h - 8.0, action: SettingsAction::TogglePageEnabled(pc.id), slider: None });
 
-                draw_row_divider(dc, x, ry + row_h, w);
+                if slot_idx + 1 < enabled_pages.len() {
+                    draw_row_divider(dc, x, ry + row_h, w);
+                }
+            }
+            y += en_h + 16.0;
+
+            if !hidden_pages.is_empty() {
+                y = draw_card_header(dc, r, x, y, "HIDDEN");
+                let hid_h = hidden_pages.len() as f32 * row_h + 4.0;
+                draw_card_box(dc, rect(x, y, x + w, y + hid_h));
+                for (hi, pc) in hidden_pages.iter().enumerate() {
+                    let ry = y + hi as f32 * row_h;
+                    draw_text_aligned(dc, &r.f_bold, pc.id.label(), rect(x + 18.0, ry + 6.0, x + w - 74.0, ry + 26.0), rgba(244, 244, 248, 0.50), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                    draw_text_aligned(dc, &r.f_small, pc.id.description(), rect(x + 18.0, ry + 27.0, x + w - 74.0, ry + 48.0), rgba(155, 162, 182, 0.45), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                    let sw_x = x + w - 58.0;
+                    let sw_y = ry + 15.0;
+                    fill_rounded(dc, rect(sw_x, sw_y, sw_x + 42.0, sw_y + 24.0), 12.0, rgba(58, 61, 74, 1.0));
+                    fill_rounded(dc, rect(sw_x + 2.0, sw_y + 2.0, sw_x + 22.0, sw_y + 22.0), 10.0, rgba(255, 255, 255, 1.0));
+                    g.hit_boxes.push(HitBox { x: sw_x - 6.0, y: ry + 4.0, w: 60.0, h: row_h - 8.0, action: SettingsAction::TogglePageEnabled(pc.id), slider: None });
+                    if hi + 1 < hidden_pages.len() {
+                        draw_row_divider(dc, x, ry + row_h, w);
+                    }
+                }
+                y += hid_h + 14.0;
             }
 
-            let rst_y = y + pages_snap.len() as f32 * row_h;
-            draw_button_row(dc, r, g, x, rst_y + 3.0, w, "Restore Default Page Order & Enable All", "Reset Pages", SettingsAction::ResetPageOrder, false);
-            y += card_h + 16.0;
+            draw_card_box(dc, rect(x, y, x + w, y + 48.0));
+            draw_button_row(dc, r, g, x, y, w, "Restore Default Page Order & Enable All", "Reset Pages", SettingsAction::ResetPageOrder, false);
+            y += 64.0;
         }
         SettingsSection::MusicLyrics => {
             y = draw_card_header(dc, r, x, y, "Media Player & Audio Visualizer");
@@ -1412,38 +1537,35 @@ pub(super) unsafe fn draw_active_section(
             draw_toggle_row(dc, r, g, x, y + 60.0, w, "Reveal Plaintext Key in Editor", g.show_key, SettingsAction::ToggleShowKey, false);
             y += 130.0;
 
-            // Live Paginated Models Grid (NO 6-item cap) + Custom Model Input
+            // Compact Gemini Model Dropdown Selector + Custom Model ID
             let models = g.config.effective_models();
             let hdr_y = y;
-            let hdr_title = format!("Live Gemini Models ({} Discovered, Newest First)", models.len());
+            let hdr_title = format!("Active Gemini Model ({} Available)", models.len());
             y = draw_card_header(dc, r, x, y, &hdr_title);
             let ref_r = rect(x + w - 134.0, hdr_y - 2.0, x + w, hdr_y + 20.0);
-            fill_rounded(dc, ref_r, 6.0, rgba(94, 92, 230, 0.28));
+            fill_rounded(dc, ref_r, 6.0, rgba(99, 102, 241, 0.28));
             let ref_lbl = if g.models_busy { "Refreshing..." } else { "↻ Refresh All Models" };
             draw_text_aligned(dc, &r.f_small, ref_lbl, ref_r, rgba(224, 224, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
             g.hit_boxes.push(HitBox { x: ref_r.left, y: ref_r.top, w: 134.0, h: 22.0, action: SettingsAction::RefreshModels, slider: None });
 
-            let m_rows = ((models.len() + 1) / 2).max(1);
-            let m_grid_h = m_rows as f32 * 34.0 + 16.0;
-            let custom_row_h = 54.0;
-            let card_h = m_grid_h + custom_row_h;
+            let card_h = 104.0_f32;
             draw_card_box(dc, rect(x, y, x + w, y + card_h));
 
-            let mw = (w - 30.0) / 2.0;
-            for (idx, m) in models.into_iter().enumerate() {
-                let row = idx / 2;
-                let col = idx % 2;
-                let bx = x + 12.0 + col as f32 * (mw + 6.0);
-                let by = y + 10.0 + row as f32 * 34.0;
-                let br = rect(bx, by, bx + mw, by + 28.0);
-                let sel = g.config.ai_model == m;
-                fill_rounded(dc, br, 8.0, if sel { rgba(94, 92, 230, 0.88) } else { rgba(255, 255, 255, 0.06) });
-                let lbl = if sel { format!("✓ {m}") } else { m.clone() };
-                draw_text_aligned(dc, &r.f_small, &lbl, rect(br.left + 8.0, br.top, br.right - 8.0, br.bottom), rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                g.hit_boxes.push(HitBox { x: br.left, y: br.top, w: mw, h: 28.0, action: SettingsAction::SetModelName(m), slider: None });
-            }
+            let trig_r = rect(x + 14.0, y + 10.0, x + w - 14.0, y + 44.0);
+            fill_rounded(dc, trig_r, 9.0, rgba(24, 26, 34, 1.0));
+            stroke_rounded(
+                dc,
+                trig_r,
+                9.0,
+                if g.ai_model_dropdown_open { rgba(99, 102, 241, 0.90) } else { rgba(255, 255, 255, 0.12) },
+                1.1,
+            );
+            draw_text_aligned(dc, &r.f_bold, &g.config.ai_model, rect(trig_r.left + 12.0, trig_r.top, trig_r.right - 34.0, trig_r.bottom), rgba(248, 250, 252, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            draw_text_aligned(dc, &r.f_small, if g.ai_model_dropdown_open { "⌃" } else { "⌄" }, rect(trig_r.right - 30.0, trig_r.top, trig_r.right - 6.0, trig_r.bottom), rgba(165, 180, 252, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            g.ai_model_dropdown_rect = Some(trig_r);
+            g.hit_boxes.push(HitBox { x: trig_r.left, y: trig_r.top, w: trig_r.right - trig_r.left, h: 34.0, action: SettingsAction::ToggleAiModelDropdown, slider: None });
 
-            let cm_y = y + m_grid_h + 6.0;
+            let cm_y = y + 58.0;
             draw_row_divider(dc, x, cm_y - 6.0, w);
             draw_text_aligned(dc, &r.f_small, "Custom Model ID:", rect(x + 14.0, cm_y, x + 136.0, cm_y + 34.0), rgba(185, 192, 210, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             let cm_focused = g.focused == EditField::CustomModel;
@@ -1453,7 +1575,7 @@ pub(super) unsafe fn draw_active_section(
             let cm_disp = if cm_focused {
                 format!("{}|", g.custom_model_buf)
             } else if g.custom_model_buf.is_empty() {
-                "Type any custom model id (e.g. gemini-4-neon)...".into()
+                "Type any custom model id (e.g. gemini-3.5-flash-lite)...".into()
             } else {
                 g.custom_model_buf.clone()
             };
@@ -1614,21 +1736,23 @@ pub(super) unsafe fn draw_active_section(
             g.hit_boxes.push(HitBox { x: app_r.left, y: app_r.top, w: 74.0, h: 32.0, action: SettingsAction::ApplyShelfCleanCustom, slider: None });
             draw_text_aligned(dc, &r.f_small, "Custom example: 45m, 2h, or raw minutes (e.g. 90). Hover any Shelf item to Pin/Unpin.", rect(x + 16.0, y + 80.0, x + w - 16.0, y + 106.0), rgba(155, 162, 180, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             y += 130.0;
-
+        }
+        SettingsSection::Recorder => {
             y = draw_card_header(dc, r, x, y, "Screen & Video Recorder Studio Defaults");
-            draw_card_box(dc, rect(x, y, x + w, y + 528.0));
+            draw_card_box(dc, rect(x, y, x + w, y + 576.0));
             draw_button_row(dc, r, g, x, y, w, "Default Capture Target", g.config.recorder.target.label(), SettingsAction::CycleRecTarget, true);
             draw_button_row(dc, r, g, x, y + 48.0, w, "Output Resolution (HALFTONE Scaled)", g.config.recorder.resolution.detail_label(), SettingsAction::CycleRecResolution, true);
             draw_button_row(dc, r, g, x, y + 96.0, w, "Frame Rate (FPS)", &format!("{} FPS", g.config.recorder.fps.value()), SettingsAction::CycleRecFps, true);
             draw_button_row(dc, r, g, x, y + 144.0, w, "Video Format", g.config.recorder.format.label(), SettingsAction::CycleRecFormat, true);
             draw_button_row(dc, r, g, x, y + 192.0, w, "Bitrate / Quality Preset", g.config.recorder.quality.label(), SettingsAction::CycleRecQuality, true);
-            draw_toggle_row(dc, r, g, x, y + 240.0, w, "Show Mouse Cursor in Capture", g.config.recorder.show_cursor, SettingsAction::ToggleRecCursor, true);
-            draw_toggle_row(dc, r, g, x, y + 288.0, w, "Record System Audio (WASAPI Loopback)", g.config.recorder.record_system_audio, SettingsAction::ToggleRecSysAudio, true);
-            draw_toggle_row(dc, r, g, x, y + 336.0, w, "Record Microphone Audio (Mixed with System Audio)", g.config.recorder.record_mic_audio, SettingsAction::ToggleRecMicAudio, true);
-            draw_toggle_row(dc, r, g, x, y + 384.0, w, "Exclude Notch Window From Capture (WDA_EXCLUDEFROMCAPTURE)", g.config.recorder.exclude_notch, SettingsAction::ToggleRecExcludeNotch, true);
-            draw_toggle_row(dc, r, g, x, y + 432.0, w, "3-Second Countdown (3 · 2 · 1) Before Recording", g.config.recorder.countdown_enabled, SettingsAction::ToggleRecCountdown, true);
-            draw_toggle_row(dc, r, g, x, y + 480.0, w, "Automatically Drop Finished Recording to Shelf", g.config.recorder.auto_add_shelf, SettingsAction::ToggleRecAutoShelf, false);
-            y += 542.0;
+            draw_button_row(dc, r, g, x, y + 240.0, w, "Max Recording Duration (MP4 Default: Unlimited)", g.config.recorder.max_duration_label(), SettingsAction::CycleRecMaxDuration, true);
+            draw_toggle_row(dc, r, g, x, y + 288.0, w, "Show Mouse Cursor in Capture", g.config.recorder.show_cursor, SettingsAction::ToggleRecCursor, true);
+            draw_toggle_row(dc, r, g, x, y + 336.0, w, "Record System Audio (WASAPI Loopback)", g.config.recorder.record_system_audio, SettingsAction::ToggleRecSysAudio, true);
+            draw_toggle_row(dc, r, g, x, y + 384.0, w, "Record Microphone Audio (Mixed with System Audio)", g.config.recorder.record_mic_audio, SettingsAction::ToggleRecMicAudio, true);
+            draw_toggle_row(dc, r, g, x, y + 432.0, w, "Exclude Notch Window From Capture (WDA_EXCLUDEFROMCAPTURE)", g.config.recorder.exclude_notch, SettingsAction::ToggleRecExcludeNotch, true);
+            draw_toggle_row(dc, r, g, x, y + 480.0, w, "3-Second Countdown (3 · 2 · 1) Before Recording", g.config.recorder.countdown_enabled, SettingsAction::ToggleRecCountdown, true);
+            draw_toggle_row(dc, r, g, x, y + 528.0, w, "Automatically Drop Finished Recording to Shelf", g.config.recorder.auto_add_shelf, SettingsAction::ToggleRecAutoShelf, false);
+            y += 590.0;
         }
         SettingsSection::PhoneDrop => {
             let (live_route, live_bat, live_chg) = PHONE_STATUS_SNAPSHOT
@@ -2048,7 +2172,7 @@ pub(super) unsafe fn draw_active_section(
             draw_toggle_row(dc, r, g, x, y + 144.0, w, "Keyboard Language / Input Layout (AR / EN)", g.config.hud.keyboard_layout, SettingsAction::ToggleHudKeyboard, true);
             draw_toggle_row(dc, r, g, x, y + 192.0, w, "Caps Lock State Indicator", g.config.hud.caps_lock, SettingsAction::ToggleHudCaps, true);
             draw_toggle_row(dc, r, g, x, y + 240.0, w, "Smart Device Connection Pills (USB / Bluetooth / Charger)", g.config.hud.device_connections, SettingsAction::ToggleHudDeviceConnections, true);
-            draw_toggle_row(dc, r, g, x, y + 288.0, w, "iOS Privacy Indicator Dots (Green Camera / Orange Mic)", g.config.privacy_indicators_enabled, SettingsAction::TogglePrivacyIndicators, true);
+            draw_toggle_row(dc, r, g, x, y + 288.0, w, "Privacy Indicator Dots (Green Camera / Orange Mic)", g.config.privacy_indicators_enabled, SettingsAction::TogglePrivacyIndicators, true);
             draw_toggle_row(dc, r, g, x, y + 336.0, w, "Process-Only CPU & RAM Monitor (Nens)", g.config.show_system_monitor, SettingsAction::ToggleSystemMonitor, true);
             draw_toggle_row(dc, r, g, x, y + 384.0, w, "Show Live Network Speed (↓ / ↑) Beside Process Stats", g.config.show_network_in_monitor, SettingsAction::ToggleNetworkInMonitor, true);
             draw_toggle_row(dc, r, g, x, y + 432.0, w, "App-Only Telemetry Pill (Nens RAM · CPU · GPU)", g.config.show_telemetry_pill, SettingsAction::ToggleTelemetryPill, true);
@@ -2068,12 +2192,13 @@ pub(super) unsafe fn draw_active_section(
             y += 110.0;
 
             y = draw_card_header(dc, r, x, y, "Diagnostic Log, Archive & Issue Reporting");
-            draw_card_box(dc, rect(x, y, x + w, y + 192.0));
+            draw_card_box(dc, rect(x, y, x + w, y + 240.0));
             draw_info_row(dc, r, x, y, w, "Log File", &logger::log_file_path().display().to_string(), true);
-            draw_button_row(dc, r, g, x, y + 48.0, w, "View Full Log File or Refresh Tail", "Open Log File", SettingsAction::OpenDiagnosticLog, true);
-            draw_button_row(dc, r, g, x, y + 96.0, w, "Bundle Redacted Log, Config & GPU/Monitor Info", "Export Diagnostics ZIP", SettingsAction::ExportDiagnosticsZip, true);
-            draw_button_row(dc, r, g, x, y + 144.0, w, "Export ZIP + Open Pre-Filled GitHub Issue Form", "Report Issue on GitHub", SettingsAction::ReportGithubIssue, false);
-            y += 206.0;
+            draw_button_row(dc, r, g, x, y + 48.0, w, "Export Secret-Redacted .txt Log (Network, Crypto, FFmpeg, Recorder, AI) & Open Folder", "Export Full Diagnostic Log", SettingsAction::ExportFullDiagnosticLogTxt, true);
+            draw_button_row(dc, r, g, x, y + 96.0, w, "View Full Log File or Refresh Tail", "Open Log File", SettingsAction::OpenDiagnosticLog, true);
+            draw_button_row(dc, r, g, x, y + 144.0, w, "Bundle Redacted Log, Config & GPU/Monitor Info", "Export Diagnostics ZIP", SettingsAction::ExportDiagnosticsZip, true);
+            draw_button_row(dc, r, g, x, y + 192.0, w, "Export ZIP + Open Pre-Filled GitHub Issue Form", "Report Issue on GitHub", SettingsAction::ReportGithubIssue, false);
+            y += 254.0;
 
             let ref_r = rect(x + w - 88.0, y - 4.0, x + w, y + 18.0);
             draw_text_aligned(dc, &r.f_small, "Recent Events:", rect(x, y - 4.0, x + 200.0, y + 18.0), rgba(165, 172, 190, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);

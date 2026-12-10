@@ -236,6 +236,13 @@ pub struct StoredNotification {
     pub can_reply: bool,
     pub reply_key: String,
     pub is_call: bool,
+    pub image_path: Option<PathBuf>,
+    pub voice_note_secs: Option<u16>,
+    pub sbn_key: String,
+    pub group_key: String,
+    pub messages: Vec<crate::widgets::phone_drop::NotifThreadMsg>,
+    pub audio_path: Option<PathBuf>,
+    pub is_voice_note: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -309,6 +316,7 @@ pub struct PhoneNotifBanner {
     pub is_call: bool,
     pub can_reply: bool,
     pub reply_key: String,
+    pub sbn_key: String,
     pub expires_ms: u64,
 }
 
@@ -636,7 +644,10 @@ pub enum UiAction {
     NotifInboxClearAll,
     NotifInboxDismiss(u64),
     NotifInboxOpenReply(u64),
+    NotifInboxFocusReply(u64),
     NotifInboxSendReply(u64),
+    NotifInboxPreviewImage(u64),
+    NotifInboxToggleVoice(u64),
     FocusMixerScroll(i32),
     SetShelfFileFilter(ShelfFileFilter),
     ToggleAudioOutputPopover,
@@ -877,7 +888,10 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::NotifInboxClearAll => 2963,
         UiAction::NotifInboxDismiss(id) => 3200 + ((*id as u32) % 40),
         UiAction::NotifInboxOpenReply(id) => 3240 + ((*id as u32) % 40),
+        UiAction::NotifInboxFocusReply(id) => 3405 + ((*id as u32) % 40),
         UiAction::NotifInboxSendReply(id) => 3280 + ((*id as u32) % 40),
+        UiAction::NotifInboxPreviewImage(id) => 3325 + ((*id as u32) % 40),
+        UiAction::NotifInboxToggleVoice(id) => 3365 + ((*id as u32) % 40),
         UiAction::FocusMixerScroll(dir) => if *dir < 0 { 2964 } else { 2965 },
         UiAction::SetShelfFileFilter(f) => 2966 + (*f as u32 % 8),
         UiAction::ToggleAudioOutputPopover => 3320,
@@ -1431,7 +1445,7 @@ impl AppState {
             pill_h: Spring::from_freq_damping(2.0, 17.0, 0.72),
             expand_t: Spring::from_freq_damping(0.0, 17.0, 0.76),
             visibility_t: Spring::from_freq_damping(0.0, 17.0, 0.72),
-            page_pos: Spring::from_freq_damping(0.0, 17.0, 0.76),
+            page_pos: Spring::from_freq_damping(0.0, 18.0, 1.0),
             lyrics_morph_t: Spring::from_freq_damping(initial_lyrics, 16.5, 0.78),
             ear_r: Spring::from_freq_damping(2.0, 17.0, 0.74),
             bottom_r: Spring::from_freq_damping(14.0, 17.0, 0.74),
@@ -1875,16 +1889,134 @@ impl AppState {
         reply_key: String,
         is_call: bool,
     ) {
+        self.push_rich_inbox_notification(
+            source,
+            app_name,
+            title,
+            body,
+            can_reply,
+            reply_key,
+            is_call,
+            String::new(),
+            String::new(),
+            Vec::new(),
+            None,
+            None,
+            false,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_rich_inbox_notification(
+        &mut self,
+        source: StoredNotificationSource,
+        app_name: String,
+        title: String,
+        body: String,
+        can_reply: bool,
+        reply_key: String,
+        is_call: bool,
+        sbn_key: String,
+        group_key: String,
+        mut messages: Vec<crate::widgets::phone_drop::NotifThreadMsg>,
+        image_path: Option<PathBuf>,
+        audio_path: Option<PathBuf>,
+        is_voice_note: bool,
+        voice_note_secs: Option<u16>,
+    ) {
         let now = get_tick_ms();
         let dup = self.notif_inbox.front().is_some_and(|f| {
             f.source == source
                 && f.app_name == app_name
                 && f.title == title
                 && f.body == body
+                && f.messages.len() == messages.len()
+                && image_path.is_none()
+                && audio_path.is_none()
                 && now.saturating_sub(f.received_at_ms) < 5_000
         });
         if dup {
             return;
+        }
+
+        // If a card with the same non-empty conversation group_key (or sbn_key) already exists,
+        // merge and promote it to the top instead of spawning duplicate cards.
+        let match_idx = if !group_key.is_empty() {
+            self.notif_inbox
+                .iter()
+                .position(|n| n.source == source && n.group_key == group_key)
+        } else if !sbn_key.is_empty() {
+            self.notif_inbox
+                .iter()
+                .position(|n| n.source == source && n.sbn_key == sbn_key)
+        } else {
+            None
+        };
+
+        if let Some(idx) = match_idx {
+            if let Some(mut existing) = self.notif_inbox.remove(idx) {
+                if !app_name.is_empty() {
+                    existing.app_name = app_name;
+                }
+                if !title.is_empty() {
+                    existing.title = title;
+                }
+                if !body.is_empty() {
+                    existing.body = body.clone();
+                }
+                existing.received_at_ms = now;
+                existing.is_read = self.notif_inbox_open;
+                existing.can_reply = existing.can_reply || can_reply || source == StoredNotificationSource::Windows;
+                if !reply_key.is_empty() {
+                    existing.reply_key = reply_key;
+                }
+                if !sbn_key.is_empty() {
+                    existing.sbn_key = sbn_key;
+                }
+                existing.is_call = is_call;
+                if let Some(img) = image_path {
+                    existing.image_path = Some(img);
+                }
+                if let Some(aud) = audio_path {
+                    existing.audio_path = Some(aud);
+                }
+                if is_voice_note {
+                    existing.is_voice_note = true;
+                }
+                if voice_note_secs.is_some() {
+                    existing.voice_note_secs = voice_note_secs;
+                }
+                if !messages.is_empty() {
+                    if messages.len() > 8 {
+                        let start = messages.len() - 8;
+                        messages = messages.split_off(start);
+                    }
+                    existing.messages = messages;
+                } else if !body.is_empty() {
+                    let tail_same = existing.messages.last().is_some_and(|m| m.text == body);
+                    if !tail_same {
+                        existing.messages.push(crate::widgets::phone_drop::NotifThreadMsg {
+                            sender: existing.title.clone(),
+                            text: body,
+                            ts_ms: now,
+                            is_self: false,
+                        });
+                        if existing.messages.len() > 8 {
+                            let start = existing.messages.len() - 8;
+                            existing.messages = existing.messages.split_off(start);
+                        }
+                    }
+                }
+                self.notif_inbox.push_front(existing);
+                self.dirty = true;
+                return;
+            }
+        }
+
+        if messages.len() > 8 {
+            let start = messages.len() - 8;
+            messages = messages.split_off(start);
         }
         let id = self.next_notif_inbox_id;
         self.next_notif_inbox_id += 1;
@@ -1901,6 +2033,13 @@ impl AppState {
             can_reply: can_reply || source == StoredNotificationSource::Windows,
             reply_key,
             is_call,
+            image_path,
+            voice_note_secs,
+            sbn_key,
+            group_key,
+            messages,
+            audio_path,
+            is_voice_note,
         });
         while self.notif_inbox.len() > 25 {
             self.notif_inbox.pop_back();
@@ -2483,7 +2622,7 @@ impl AppState {
         tune(&mut self.pill_h, 290.0, 26.0);
         tune(&mut self.expand_t, 280.0, 25.0);
         tune(&mut self.visibility_t, 240.0, 24.0);
-        tune(&mut self.page_pos, 270.0, 26.0);
+        tune(&mut self.page_pos, 324.0, 36.0);
         tune(&mut self.lyrics_morph_t, 260.0, 25.0);
         tune(&mut self.ear_r, 290.0, 26.0);
         tune(&mut self.bottom_r, 290.0, 26.0);

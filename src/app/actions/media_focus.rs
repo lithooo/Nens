@@ -264,7 +264,11 @@ impl AppState {
                 if page_changed {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
                 }
-                if page != CarouselPage::Ai {
+                let keep_focus = (page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
+                    || (page == CarouselPage::Focus
+                        && self.focused_field == FocusedField::FocusCustomDuration)
+                    || (page == CarouselPage::Shelf && self.focused_field == FocusedField::ClipSearch);
+                if !keep_focus {
                     self.focused_field = FocusedField::None;
                 }
                 if page == CarouselPage::Music {
@@ -287,7 +291,11 @@ impl AppState {
                 self.active_page = page;
                 self.ai_show_history_menu = false;
                 self.ai_show_model_menu = false;
-                if page != CarouselPage::Ai {
+                let keep_focus = (page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
+                    || (page == CarouselPage::Focus
+                        && self.focused_field == FocusedField::FocusCustomDuration)
+                    || (page == CarouselPage::Shelf && self.focused_field == FocusedField::ClipSearch);
+                if !keep_focus {
                     self.focused_field = FocusedField::None;
                 }
                 if page == CarouselPage::Music {
@@ -315,7 +323,11 @@ impl AppState {
                 self.active_page = page;
                 self.ai_show_history_menu = false;
                 self.ai_show_model_menu = false;
-                if page != CarouselPage::Ai {
+                let keep_focus = (page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
+                    || (page == CarouselPage::Focus
+                        && self.focused_field == FocusedField::FocusCustomDuration)
+                    || (page == CarouselPage::Shelf && self.focused_field == FocusedField::ClipSearch);
+                if !keep_focus {
                     self.focused_field = FocusedField::None;
                 }
                 if page == CarouselPage::Music {
@@ -549,7 +561,7 @@ impl AppState {
             }
             UiAction::FocusTimerToggle => {
                 if self.focus_timer_rem_secs <= 0.5 {
-                    self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                    self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
                 }
                 self.focus_timer_running = !self.focus_timer_running;
                 self.focus_side_paused = false;
@@ -560,7 +572,7 @@ impl AppState {
                 self.focus_is_break = false;
                 self.focus_timer_running = false;
                 self.focus_side_paused = false;
-                self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -568,6 +580,10 @@ impl AppState {
                 if self.focus_timer_mode != mode {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
                     self.focus_timer_mode = mode;
+                    if self.focused_field == FocusedField::FocusCustomDuration {
+                        self.focused_field = FocusedField::None;
+                        self.focus_custom_input.clear();
+                    }
                     self.seg_focus_mode_t.set_target(match mode {
                         FocusTimerMode::Pomodoro => 0.0,
                         FocusTimerMode::Timer => 1.0,
@@ -576,6 +592,42 @@ impl AppState {
                     self.recompute_targets();
                     self.dirty = true;
                 }
+            }
+            UiAction::FocusCustomDurationFocus => {
+                if self.focus_timer_mode != FocusTimerMode::Stopwatch {
+                    self.focused_field = FocusedField::FocusCustomDuration;
+                    *wants_focus = true;
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusCustomDurationApply => {
+                if let Some(secs) = parse_custom_duration_mm_ss(&self.focus_custom_input) {
+                    let lbl = format!("{:02}:{:02}", secs / 60, secs % 60);
+                    match self.focus_timer_mode {
+                        FocusTimerMode::Pomodoro => {
+                            self.focus_is_break = false;
+                            self.focus_timer_total_secs = secs;
+                            self.focus_timer_rem_secs = secs as f32;
+                            self.focus_timer_running = false;
+                            self.focus_side_paused = false;
+                            self.set_status(format!("Pomodoro set to {lbl}"));
+                        }
+                        FocusTimerMode::Timer => {
+                            self.quick_timer_total_secs = secs;
+                            self.quick_timer_rem_secs = secs as f32;
+                            self.quick_timer_running = false;
+                            self.quick_timer_side_paused = false;
+                            self.set_status(format!("Timer set to {lbl}"));
+                        }
+                        FocusTimerMode::Stopwatch => {}
+                    }
+                    self.focus_custom_input.clear();
+                    self.focused_field = FocusedField::None;
+                    self.recompute_targets();
+                } else {
+                    self.set_status("Enter MM:SS (e.g. 00:30 or 07:30)");
+                }
+                self.dirty = true;
             }
             UiAction::QuickTimerPreset(mins) => {
                 let secs = mins.clamp(1, 180) * 60;
@@ -587,9 +639,19 @@ impl AppState {
                 self.recompute_targets();
                 self.dirty = true;
             }
+            UiAction::QuickTimerPresetSecs(raw_secs) => {
+                let secs = raw_secs.clamp(CUSTOM_TIMER_MIN_SECS, CUSTOM_TIMER_MAX_SECS);
+                self.quick_timer_total_secs = secs;
+                self.quick_timer_rem_secs = secs as f32;
+                self.quick_timer_running = false;
+                self.quick_timer_side_paused = false;
+                self.set_status(format!("Timer set to {:02}:{:02}", secs / 60, secs % 60));
+                self.recompute_targets();
+                self.dirty = true;
+            }
             UiAction::QuickTimerNudge(delta_secs) => {
                 let base = self.quick_timer_rem_secs.round() as i32;
-                let next = (base + delta_secs).clamp(60, 180 * 60) as u32;
+                let next = (base + delta_secs).clamp(1, 180 * 60) as u32;
                 self.quick_timer_rem_secs = next as f32;
                 if !self.quick_timer_running {
                     self.quick_timer_total_secs = next;
@@ -598,7 +660,7 @@ impl AppState {
             }
             UiAction::QuickTimerToggle => {
                 if self.quick_timer_rem_secs <= 0.5 {
-                    self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                    self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
                 }
                 self.quick_timer_running = !self.quick_timer_running;
                 self.quick_timer_side_paused = false;
@@ -608,7 +670,7 @@ impl AppState {
             UiAction::QuickTimerReset => {
                 self.quick_timer_running = false;
                 self.quick_timer_side_paused = false;
-                self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -643,7 +705,7 @@ impl AppState {
                                 self.set_status("Focus timer paused");
                             } else {
                                 if self.focus_timer_rem_secs <= 0.5 {
-                                    self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                                    self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
                                 }
                                 self.focus_timer_running = true;
                                 self.focus_side_paused = false;
@@ -657,7 +719,7 @@ impl AppState {
                                 self.set_status("Quick Timer paused");
                             } else {
                                 if self.quick_timer_rem_secs <= 0.5 {
-                                    self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                                    self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
                                 }
                                 self.quick_timer_running = true;
                                 self.quick_timer_side_paused = false;
@@ -687,13 +749,13 @@ impl AppState {
                             self.focus_is_break = false;
                             self.focus_timer_running = false;
                             self.focus_side_paused = false;
-                            self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                            self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
                             self.set_status("Focus timer stopped");
                         }
                         FocusTimerMode::Timer => {
                             self.quick_timer_running = false;
                             self.quick_timer_side_paused = false;
-                            self.quick_timer_rem_secs = self.quick_timer_total_secs.max(60) as f32;
+                            self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
                             self.set_status("Quick Timer stopped");
                         }
                         FocusTimerMode::Stopwatch => {

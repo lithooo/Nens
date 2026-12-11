@@ -568,7 +568,10 @@ impl AppState {
         if resolved != CarouselPage::Shelf {
             self.close_lightbox();
         }
-        if resolved != CarouselPage::Ai {
+        if resolved != CarouselPage::Ai
+            && !(resolved == CarouselPage::Focus
+                && self.focused_field == FocusedField::FocusCustomDuration)
+        {
             self.focused_field = FocusedField::None;
         }
         if resolved == CarouselPage::Music {
@@ -1026,9 +1029,9 @@ impl AppState {
                         (1.0, 348.0 * s * ws, 44.0 * s, 11.0 * s, 18.0 * s * cr, 0.0)
                     } else if has_notif {
                         if self.notif_reply_open {
-                            (1.0, 396.0 * s * ws, 78.0 * s, 12.0 * s, 20.0 * s * cr, 0.0)
+                            (1.0, 420.0 * s * ws, 94.0 * s, 12.0 * s, 22.0 * s * cr, 0.0)
                         } else {
-                            (1.0, 344.0 * s * ws, 44.0 * s, 11.0 * s, 18.0 * s * cr, 0.0)
+                            (1.0, 392.0 * s * ws, 54.0 * s, 12.0 * s, 20.0 * s * cr, 0.0)
                         }
                     } else if hud_active {
                         let hud_w = match self.hud_kind {
@@ -1053,18 +1056,19 @@ impl AppState {
                             Some(HudKind::PhoneTransfer) => 418.0,
                             Some(HudKind::PhoneContinuity) => {
                                 if self.phone_notif_reply_open {
-                                    408.0
+                                    424.0
                                 } else {
-                                    396.0
+                                    412.0
                                 }
                             }
                             _ => 296.0,
                         };
                         let hud_h = match self.hud_kind {
-                            Some(HudKind::PhoneContinuity) if self.phone_notif_reply_open => 82.0,
+                            Some(HudKind::PhoneContinuity) if self.phone_notif_reply_open => 94.0,
                             Some(HudKind::PhoneTransfer) => 50.0,
                             Some(HudKind::DeviceEvent) => 48.0,
-                            Some(HudKind::PhoneContinuity) | Some(HudKind::TrackChange) => 46.0,
+                            Some(HudKind::PhoneContinuity) => 54.0,
+                            Some(HudKind::TrackChange) => 46.0,
                             _ => 42.0,
                         };
                         (1.0, hud_w * s * ws, hud_h * s, 11.0 * s, 18.0 * s * cr, 0.0)
@@ -1245,13 +1249,23 @@ impl AppState {
             .set_target(if self.drag_hover { 1.0 } else { 0.0 });
         let is_eyes_isolated = self.lifecycle == NotchLifecycle::EyesPeek
             || (self.lifecycle == NotchLifecycle::Hidden && self.eyes_peek_isolated);
-        let ambient_mul = self.config.ambient_glow_strength.clamp(0.0, 1.5);
-        self.ambient_alpha.set_target(if !is_eyes_isolated && ambient_mul > 0.01 && self.media.has_session {
-            let base = if self.media.is_playing { 1.0 } else { 0.45 };
-            (base * ambient_mul).min(1.5)
-        } else {
-            0.0
-        });
+        let overlay_active = is_eyes_isolated
+            || self.webcam_overlay_open
+            || self.notif_inbox_open
+            || self.onboarding_active
+            || self.lightbox_target.is_some();
+        let base_alpha = if self.media.is_playing { 1.0 } else { 0.45 };
+        self.ambient_alpha.set_target(
+            crate::render::ui::effective_media_ambient_glow(
+                self.lifecycle,
+                self.active_page,
+                self.config.media_ambient_glow,
+                self.config.ambient_glow_strength,
+                self.media.has_session,
+                base_alpha,
+                overlay_active,
+            ),
+        );
     }
 
     pub fn should_animate(&self) -> bool {
@@ -1627,7 +1641,7 @@ impl AppState {
             if self.focus_timer_rem_secs <= 0.0 {
                 self.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
                 if !self.focus_is_break {
-                    let completed_secs = self.focus_timer_total_secs.max(60);
+                    let completed_secs = self.focus_timer_total_secs.max(1);
                     self.record_completed_focus_session(completed_secs);
                     if self.config.focus_auto_cycle {
                         self.focus_is_break = true;
@@ -1645,7 +1659,7 @@ impl AppState {
                     }
                 } else {
                     self.focus_is_break = false;
-                    self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                    self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
                     if self.config.focus_auto_cycle {
                         self.focus_timer_running = true;
                         self.set_status("Break done · Next Focus cycle started");
@@ -1995,9 +2009,9 @@ impl AppState {
                 && self.battery.percent > 0
                 && self.battery.percent < 15;
             let pomodoro_focus_active = self.focus_timer_running && !self.focus_is_break;
-            let local_hour = unsafe {
+            let local_hour = self.local_hour_override.unwrap_or_else(|| unsafe {
                 windows::Win32::System::SystemInformation::GetLocalTime().wHour
-            };
+            });
             self.mascot_context_override = if ctx_enabled {
                 classify_mascot_context(drag_near, battery_low, pomodoro_focus_active, local_hour)
             } else {

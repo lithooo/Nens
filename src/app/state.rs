@@ -387,6 +387,50 @@ pub enum FocusedField {
     NotificationReply,
     ClipSearch,
     OnboardingApiKey,
+    FocusCustomDuration,
+}
+
+pub const CUSTOM_TIMER_MIN_SECS: u32 = 1;
+pub const CUSTOM_TIMER_MAX_SECS: u32 = 180 * 60;
+
+/// Parses and clamps a custom Timer/Pomodoro duration (`"MM:SS"`, `":SS"`, `"SSs"`,
+/// `"MMm"`, or bare minutes `"MM"`) into `Some(seconds)` within
+/// `[CUSTOM_TIMER_MIN_SECS, CUSTOM_TIMER_MAX_SECS]`. Returns `None` for empty,
+/// malformed, negative, or zero durations.
+#[must_use]
+pub fn parse_custom_duration_mm_ss(input: &str) -> Option<u32> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let total_secs: u64 = if let Some((m_str, s_str)) = s.split_once(':') {
+        if s_str.contains(':') {
+            return None;
+        }
+        let mins: u64 = if m_str.trim().is_empty() {
+            0
+        } else {
+            m_str.trim().parse().ok()?
+        };
+        let secs: u64 = s_str.trim().parse().ok()?;
+        mins.saturating_mul(60).saturating_add(secs)
+    } else if let Some(num) = s.strip_suffix(['s', 'S']) {
+        num.trim().parse().ok()?
+    } else if let Some(num) = s.strip_suffix(['m', 'M']) {
+        let mins: u64 = num.trim().parse().ok()?;
+        mins.saturating_mul(60)
+    } else {
+        let mins: u64 = s.parse().ok()?;
+        mins.saturating_mul(60)
+    };
+    if total_secs == 0 {
+        return None;
+    }
+    Some(
+        total_secs
+            .min(CUSTOM_TIMER_MAX_SECS as u64)
+            .max(CUSTOM_TIMER_MIN_SECS as u64) as u32,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -482,7 +526,10 @@ pub enum UiAction {
     FocusTimerToggle,
     FocusTimerReset,
     FocusSetMode(FocusTimerMode),
+    FocusCustomDurationFocus,
+    FocusCustomDurationApply,
     QuickTimerPreset(u32),
+    QuickTimerPresetSecs(u32),
     QuickTimerNudge(i32),
     QuickTimerToggle,
     QuickTimerReset,
@@ -732,7 +779,10 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::FocusTimerToggle => 2860,
         UiAction::FocusTimerReset => 2861,
         UiAction::FocusSetMode(m) => 2862 + (*m as u32),
+        UiAction::FocusCustomDurationFocus => 2882,
+        UiAction::FocusCustomDurationApply => 2883,
         UiAction::QuickTimerPreset(m) => 2865 + (*m % 10),
+        UiAction::QuickTimerPresetSecs(s) => 2884 + (*s % 10),
         UiAction::QuickTimerNudge(d) => if *d < 0 { 2875 } else { 2876 },
         UiAction::QuickTimerToggle => 2877,
         UiAction::QuickTimerReset => 2878,
@@ -1005,6 +1055,7 @@ pub struct AppState {
     pub stopwatch_running: bool,
     pub stopwatch_side_paused: bool,
     pub stopwatch_laps: Vec<f32>,
+    pub focus_custom_input: String,
     pub translation_pill: TranslationPillState,
     pub tele_cpu_anim: f32,
     pub tele_ram_anim: f32,
@@ -1015,6 +1066,7 @@ pub struct AppState {
     pub mascot_idle_sleeping: bool,
     pub mascot_context_override: MascotContextOverride,
     pub mascot_demo_sleep_until_ms: u64,
+    pub local_hour_override: Option<u16>,
     pub odometers: HashMap<u64, OdometerStringState>,
     pub lyrics_scroll: Spring,
     pub lyric_line_t: Spring,
@@ -1471,6 +1523,7 @@ impl AppState {
             stopwatch_running: false,
             stopwatch_side_paused: false,
             stopwatch_laps: Vec::with_capacity(8),
+            focus_custom_input: String::new(),
             translation_pill: TranslationPillState::default(),
             tele_cpu_anim: 0.0,
             tele_ram_anim: 0.0,
@@ -1481,6 +1534,7 @@ impl AppState {
             mascot_idle_sleeping: false,
             mascot_context_override: MascotContextOverride::None,
             mascot_demo_sleep_until_ms: 0,
+            local_hour_override: None,
             odometers: HashMap::new(),
             lyrics_scroll: Spring::new(0.0, 185.0, 24.0),
             lyric_line_t: Spring::new(1.0, 220.0, 24.0),
@@ -2414,7 +2468,7 @@ impl AppState {
         if enable {
             self.focus_is_break = false;
             if self.focus_timer_rem_secs <= 0.5 {
-                self.focus_timer_rem_secs = self.focus_timer_total_secs.max(60) as f32;
+                self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
             }
             self.focus_timer_running = true;
             if !self.focus_sounds.is_playing() {
@@ -2578,11 +2632,25 @@ impl AppState {
             self.ambient_r.set_target(r as f32);
             self.ambient_g.set_target(g as f32);
             self.ambient_b.set_target(b as f32);
-            self.ambient_alpha.set_target(if self.media.has_session {
-                if self.media.is_playing { 1.0 } else { 0.45 }
-            } else {
-                0.0
-            });
+            let is_eyes_isolated = self.lifecycle == NotchLifecycle::EyesPeek
+                || (self.lifecycle == NotchLifecycle::Hidden && self.eyes_peek_isolated);
+            let overlay_active = is_eyes_isolated
+                || self.webcam_overlay_open
+                || self.notif_inbox_open
+                || self.onboarding_active
+                || self.lightbox_target.is_some();
+            let base_alpha = if self.media.is_playing { 1.0 } else { 0.45 };
+            self.ambient_alpha.set_target(
+                crate::render::ui::effective_media_ambient_glow(
+                    self.lifecycle,
+                    self.active_page,
+                    self.config.media_ambient_glow,
+                    self.config.ambient_glow_strength,
+                    self.media.has_session,
+                    base_alpha,
+                    overlay_active,
+                ),
+            );
         } else {
             self.ambient_alpha.set_target(0.0);
         }

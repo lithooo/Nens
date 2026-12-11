@@ -1235,6 +1235,18 @@ pub(super) unsafe fn try_handle_input_msg(
                             }
                             c.app.dirty = true;
                         }
+                    } else if c.app.focused_field == FocusedField::FocusCustomDuration {
+                        if let Some(txt) = clipboard::read_text(c.hwnd) {
+                            for ch in txt.trim().chars() {
+                                if c.app.focus_custom_input.len() >= 10 {
+                                    break;
+                                }
+                                if ch.is_ascii_digit() || matches!(ch, ':' | 's' | 'S' | 'm' | 'M') {
+                                    c.app.focus_custom_input.push(ch);
+                                }
+                            }
+                            c.app.dirty = true;
+                        }
                     }
                     return;
                 }
@@ -1255,6 +1267,11 @@ pub(super) unsafe fn try_handle_input_msg(
                         if c.app.focused_field == FocusedField::ClipSearch {
                             c.app.clip_search_query.clear();
                             c.app.clip_scroll_x = 0.0;
+                            c.app.focused_field = FocusedField::None;
+                            c.focus_for_typing(false);
+                            c.app.dirty = true;
+                        } else if c.app.focused_field == FocusedField::FocusCustomDuration {
+                            c.app.focus_custom_input.clear();
                             c.app.focused_field = FocusedField::None;
                             c.focus_for_typing(false);
                             c.app.dirty = true;
@@ -1374,6 +1391,9 @@ pub(super) unsafe fn try_handle_input_msg(
                             c.app.clip_search_query.pop();
                             c.app.clip_scroll_x = 0.0;
                             c.app.dirty = true;
+                        } else if c.app.focused_field == FocusedField::FocusCustomDuration {
+                            c.app.focus_custom_input.pop();
+                            c.app.dirty = true;
                         } else if c.app.focused_field == FocusedField::NotificationReply {
                             if c.app.inbox_reply_id.is_some() {
                                 c.app.inbox_reply_text.pop();
@@ -1390,6 +1410,11 @@ pub(super) unsafe fn try_handle_input_msg(
                             c.app.focused_field = FocusedField::None;
                             c.focus_for_typing(false);
                             c.app.dirty = true;
+                        } else if c.app.focused_field == FocusedField::FocusCustomDuration {
+                            c.handle_action(UiAction::FocusCustomDurationApply);
+                            if c.app.focused_field == FocusedField::None {
+                                c.focus_for_typing(false);
+                            }
                         } else if c.app.focused_field == FocusedField::NotificationReply {
                             if let Some(inbox_id) = c.app.inbox_reply_id {
                                 c.handle_action(UiAction::NotifInboxSendReply(inbox_id));
@@ -1444,6 +1469,13 @@ pub(super) unsafe fn try_handle_input_msg(
                     } else if !ch.is_control() && c.app.focused_field == FocusedField::OnboardingApiKey {
                         if c.app.onboarding_api_input.len() < 160 {
                             c.app.onboarding_api_input.push(ch);
+                            c.app.dirty = true;
+                        }
+                    } else if !ch.is_control() && c.app.focused_field == FocusedField::FocusCustomDuration {
+                        if c.app.focus_custom_input.len() < 10
+                            && (ch.is_ascii_digit() || matches!(ch, ':' | 's' | 'S' | 'm' | 'M'))
+                        {
+                            c.app.focus_custom_input.push(ch);
                             c.app.dirty = true;
                         }
                     }

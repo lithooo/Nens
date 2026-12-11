@@ -207,6 +207,8 @@ struct StudioBridge {
     progress_anim: Spring,
     odo_digits: Vec<(u8, Spring)>,
     last_odo_text: String,
+    ctrl_slide_y: Spring,
+    ctrl_fade: Spring,
     preview_gen: u64,
     after_gen: u64,
     preview_loading: bool,
@@ -259,6 +261,8 @@ fn bridge() -> &'static Arc<Mutex<StudioBridge>> {
             progress_anim: Spring::from_freq_damping(0.0, 18.0, 0.85),
             odo_digits: Vec::new(),
             last_odo_text: String::new(),
+            ctrl_slide_y: Spring::from_freq_damping(0.0, 26.0, 0.94),
+            ctrl_fade: Spring::from_freq_damping(1.0, 22.0, 0.96),
             preview_gen: 0,
             after_gen: 0,
             preview_loading: false,
@@ -638,6 +642,8 @@ unsafe extern "system" fn studio_wnd_proc(
                 g.tool_hl_y.step(dt);
                 g.tool_hl_w.step(dt);
                 g.tool_hl_h.step(dt);
+                g.ctrl_slide_y.step(dt);
+                g.ctrl_fade.step(dt);
                 g.progress_anim.target = if g.busy || g.ffmpeg_installing {
                     g.progress.clamp(0.04, 1.0)
                 } else {
@@ -667,6 +673,8 @@ unsafe extern "system" fn studio_wnd_proc(
                     || !g.tool_hl_x.is_settled()
                     || !g.tool_hl_y.is_settled()
                     || !g.tool_hl_w.is_settled()
+                    || !g.ctrl_slide_y.is_settled()
+                    || !g.ctrl_fade.is_settled()
                     || !g.progress_anim.is_settled()
                 {
                     active_anim = true;
@@ -1116,6 +1124,12 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
 
                 match other {
                     StudioAct::SelectTool(t) => {
+                        if g.opts.tool != t {
+                            g.ctrl_slide_y.snap(7.0);
+                            g.ctrl_slide_y.target = 0.0;
+                            g.ctrl_fade.snap(0.28);
+                            g.ctrl_fade.target = 1.0;
+                        }
                         g.opts.tool = t;
                         if t != TransformTool::Compress {
                             g.opts.max_target_mb = None;
@@ -1301,6 +1315,140 @@ fn pick_multiple_files(owner: HWND) -> Vec<PathBuf> {
 }
 
 /// Deterministic, strictly non-overlapping right-aligned tabular glyph spans for `f_mono` odometer readouts.
+/// Declares which right-hand Settings pane controls are relevant for a given [`TransformTool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransformSettingsVisibility {
+    pub show_quality: bool,
+    pub show_resize_scale: bool,
+    pub show_rotate_ops: bool,
+    pub show_bg_tolerance: bool,
+    pub show_rename_prefix: bool,
+    pub show_pdf_page_range: bool,
+    pub show_pdf_rotate_deg: bool,
+    pub show_pdf_img_format: bool,
+    pub show_trim_range: bool,
+    pub show_image_formats: bool,
+    pub show_video_format: bool,
+    pub show_video_resolution: bool,
+    pub show_audio_format: bool,
+    pub show_audio_bitrate: bool,
+    pub show_save_target: bool,
+    pub show_presets: bool,
+}
+
+impl TransformSettingsVisibility {
+    const NONE: Self = Self {
+        show_quality: false,
+        show_resize_scale: false,
+        show_rotate_ops: false,
+        show_bg_tolerance: false,
+        show_rename_prefix: false,
+        show_pdf_page_range: false,
+        show_pdf_rotate_deg: false,
+        show_pdf_img_format: false,
+        show_trim_range: false,
+        show_image_formats: false,
+        show_video_format: false,
+        show_video_resolution: false,
+        show_audio_format: false,
+        show_audio_bitrate: false,
+        show_save_target: false,
+        show_presets: false,
+    };
+}
+
+/// Returns strictly context-aware control visibility for the selected Transform Studio tool.
+pub const fn settings_visibility_for_tool(tool: TransformTool) -> TransformSettingsVisibility {
+    let mut vis = TransformSettingsVisibility::NONE;
+    match tool {
+        TransformTool::Compress | TransformTool::Convert => {
+            vis.show_quality = true;
+            vis.show_image_formats = true;
+            vis.show_save_target = true;
+            vis.show_presets = true;
+        }
+        TransformTool::Resize => {
+            vis.show_resize_scale = true;
+            vis.show_image_formats = true;
+            vis.show_save_target = true;
+            vis.show_presets = true;
+        }
+        TransformTool::Rotate => {
+            vis.show_rotate_ops = true;
+            vis.show_image_formats = true;
+            vis.show_save_target = true;
+            vis.show_presets = true;
+        }
+        TransformTool::RemoveBg => {
+            vis.show_bg_tolerance = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::StripMeta | TransformTool::CombinePdf | TransformTool::PdfMerge | TransformTool::VideoMute | TransformTool::Unzip | TransformTool::Zip => {
+            vis.show_save_target = true;
+        }
+        TransformTool::PdfCompress | TransformTool::VideoCompress => {
+            vis.show_quality = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::PdfSplit => {
+            vis.show_pdf_page_range = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::PdfToImages => {
+            vis.show_pdf_img_format = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::PdfRotate => {
+            vis.show_pdf_rotate_deg = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::VideoConvert => {
+            vis.show_video_format = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::VideoExtractAudio | TransformTool::AudioConvert => {
+            vis.show_audio_format = true;
+            vis.show_audio_bitrate = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::VideoResize => {
+            vis.show_video_resolution = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::VideoTrim | TransformTool::AudioTrim => {
+            vis.show_trim_range = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::AudioCompress => {
+            vis.show_audio_bitrate = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::Rename => {
+            vis.show_rename_prefix = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::SendToPhone | TransformTool::AddToShelf => {}
+    }
+    vis
+}
+
+fn tool_context_summary(tool: TransformTool) -> &'static str {
+    match tool {
+        TransformTool::StripMeta => "Strips EXIF, GPS & camera metadata · Keeps original format",
+        TransformTool::CombinePdf => "Combines selected images into one multi-page PDF",
+        TransformTool::PdfMerge => "Merges selected PDF documents in order",
+        TransformTool::VideoMute => "Removes audio stream losslessly without re-encoding video",
+        TransformTool::Unzip => "Extracts archive contents to selected destination",
+        TransformTool::Zip => "Packages selected items into a compressed .zip archive",
+        TransformTool::SendToPhone => "Transfers selected items directly to paired Android phone",
+        TransformTool::AddToShelf => "Drops selected items straight into your Nens Shelf",
+        TransformTool::RemoveBg => "Exports transparent PNG using local edge matting",
+        TransformTool::VideoTrim => "Lossless stream copy when FFmpeg is installed",
+        TransformTool::AudioTrim => "Fast local trim without cloud upload",
+        _ => "Zero cloud upload · 100% local",
+    }
+}
+
 pub(crate) fn compute_odometer_layout(txt: &str, right_x: f32) -> (f32, Vec<(char, f32, f32)>) {
     let mut cells: Vec<(char, f32)> = Vec::with_capacity(txt.chars().count());
     let mut total_w = 0.0f32;
@@ -1878,212 +2026,276 @@ unsafe fn render_studio(g: &mut StudioBridge) {
         }
     }
 
-    // --- RIGHT PANE: Contextual Controls + Format + Save To + Presets + Odometer ---
-    let rx0 = ctrl_pane.left + 12.0;
-    let rx1 = ctrl_pane.right - 12.0;
-    let mut cy = ctrl_pane.top + 12.0;
+    // --- RIGHT PANE: Strictly Context-Aware Controls + Save To + Odometer ---
+    let vis = settings_visibility_for_tool(g.opts.tool);
+    let c_fade = fade * g.ctrl_fade.value.clamp(0.0, 1.0);
+    let slide_dy = g.ctrl_slide_y.value.clamp(-12.0, 12.0);
+    let rx0 = ctrl_pane.left + 14.0;
+    let rx1 = ctrl_pane.right - 14.0;
+    let odo_y = ctrl_pane.bottom - 34.0;
 
-    r.br_text.SetColor(&rgba(165, 180, 252, 0.92 * fade));
-    draw_text_brush(&dc, &r.f_bold, &format!("{} Settings", g.opts.tool.label()), rect(rx0, cy, rx1, cy + 20.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
-    cy += 26.0;
+    dc.PushAxisAlignedClip(
+        &ctrl_pane,
+        windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    );
+    let mut cy = ctrl_pane.top + 13.0 + slide_dy;
 
-    match g.opts.tool {
-        TransformTool::Compress | TransformTool::StripMeta | TransformTool::PdfCompress | TransformTool::VideoCompress => {
-            r.br_text.SetColor(&rgba(161, 161, 175, 0.9));
-            draw_text_brush(&dc, &r.f_small, "Quality", rect(rx0, cy, rx0 + 62.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
-            let m_r = rect(rx0 + 68.0, cy, rx0 + 100.0, cy + 26.0);
-            let p_r = rect(rx1 - 32.0, cy, rx1, cy + 26.0);
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, m_r, 8.0, rgba(32, 32, 38, 1.0));
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, p_r, 8.0, rgba(32, 32, 38, 1.0));
-            r.br_text.SetColor(&rgba(255, 255, 255, 0.92));
-            draw_text_brush(&dc, &r.f_bold, "−", m_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_mono, &format!("{}%", g.opts.quality), rect(rx0 + 104.0, cy, rx1 - 36.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_bold, "+", p_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.hits.push(HitBox { r: m_r, act: StudioAct::AdjustQuality(-8) });
-            g.hits.push(HitBox { r: p_r, act: StudioAct::AdjustQuality(8) });
+    r.br_text.SetColor(&rgba(186, 198, 255, 0.96 * c_fade));
+    draw_text_brush(
+        &dc,
+        &r.f_bold,
+        &format!("{} Settings", g.opts.tool.label()),
+        rect(rx0, cy, rx1 - 74.0, cy + 20.0),
+        &r.br_text,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    );
+    let local_pill = rect(rx1 - 68.0, cy + 1.0, rx1, cy + 19.0);
+    fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, local_pill, 7.0, rgba(26, 26, 30, c_fade));
+    r.br_text.SetColor(&rgba(165, 180, 252, 0.88 * c_fade));
+    draw_text_brush(&dc, &r.f_small, "Local", local_pill, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    cy += 28.0;
+
+    let chip_bg = |hovered: bool| -> D2D1_COLOR_F {
+        if hovered {
+            rgba(38, 38, 46, c_fade)
+        } else {
+            rgba(26, 26, 30, c_fade)
         }
-        TransformTool::Resize => {
-            r.br_text.SetColor(&rgba(161, 161, 175, 0.9));
-            draw_text_brush(&dc, &r.f_small, "Scale", rect(rx0, cy, rx0 + 62.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
-            let m_r = rect(rx0 + 68.0, cy, rx0 + 100.0, cy + 26.0);
-            let p_r = rect(rx1 - 32.0, cy, rx1, cy + 26.0);
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, m_r, 8.0, rgba(32, 32, 38, 1.0));
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, p_r, 8.0, rgba(32, 32, 38, 1.0));
-            r.br_text.SetColor(&rgba(255, 255, 255, 0.92));
-            draw_text_brush(&dc, &r.f_bold, "−", m_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_mono, &format!("{}%", g.opts.resize_pct), rect(rx0 + 104.0, cy, rx1 - 36.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_bold, "+", p_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.hits.push(HitBox { r: m_r, act: StudioAct::AdjustResizePct(-10) });
-            g.hits.push(HitBox { r: p_r, act: StudioAct::AdjustResizePct(10) });
+    };
+
+    if vis.show_quality {
+        r.br_text.SetColor(&rgba(203, 213, 225, 0.92 * c_fade));
+        draw_text_brush(&dc, &r.f_small, "Quality", rect(rx0, cy, rx0 + 64.0, cy + 28.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let m_r = rect(rx0 + 68.0, cy, rx0 + 100.0, cy + 28.0);
+        let p_r = rect(rx1 - 32.0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, m_r, 8.0, chip_bg(hit(g.hover_pt, m_r)));
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, p_r, 8.0, chip_bg(hit(g.hover_pt, p_r)));
+        r.br_text.SetColor(&rgba(248, 250, 252, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_bold, "−", m_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_mono, &format!("{}%", g.opts.quality), rect(rx0 + 104.0, cy, rx1 - 36.0, cy + 28.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_bold, "+", p_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: m_r, act: StudioAct::AdjustQuality(-8) });
+        g.hits.push(HitBox { r: p_r, act: StudioAct::AdjustQuality(8) });
+        cy += 36.0;
+    } else if vis.show_resize_scale {
+        r.br_text.SetColor(&rgba(203, 213, 225, 0.92 * c_fade));
+        draw_text_brush(&dc, &r.f_small, "Scale", rect(rx0, cy, rx0 + 64.0, cy + 28.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let m_r = rect(rx0 + 68.0, cy, rx0 + 100.0, cy + 28.0);
+        let p_r = rect(rx1 - 32.0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, m_r, 8.0, chip_bg(hit(g.hover_pt, m_r)));
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, p_r, 8.0, chip_bg(hit(g.hover_pt, p_r)));
+        r.br_text.SetColor(&rgba(248, 250, 252, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_bold, "−", m_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_mono, &format!("{}%", g.opts.resize_pct), rect(rx0 + 104.0, cy, rx1 - 36.0, cy + 28.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_bold, "+", p_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: m_r, act: StudioAct::AdjustResizePct(-10) });
+        g.hits.push(HitBox { r: p_r, act: StudioAct::AdjustResizePct(10) });
+        cy += 36.0;
+    } else if vis.show_rotate_ops {
+        let bw = ((rx1 - rx0) - 18.0) / 4.0;
+        let mut x = rx0;
+        for op in RotateOp::ALL {
+            let b = rect(x, cy, x + bw, cy + 28.0);
+            let active = g.opts.rotate_op == op;
+            let bg = if active {
+                rgba(99, 102, 241, 0.92 * c_fade)
+            } else {
+                chip_bg(hit(g.hover_pt, b))
+            };
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, bg);
+            r.br_text.SetColor(&rgba(255, 255, 255, 0.96 * c_fade));
+            draw_text_brush(&dc, &r.f_small, op.label(), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g.hits.push(HitBox { r: b, act: StudioAct::SelectRotate(op) });
+            x += bw + 6.0;
         }
-        TransformTool::Rotate => {
-            let bw = ((rx1 - rx0) - 18.0) / 4.0;
-            let mut x = rx0;
-            for op in RotateOp::ALL {
-                let b = rect(x, cy, x + bw, cy + 26.0);
-                fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, if g.opts.rotate_op == op { rgba(99, 102, 241, 0.9) } else { rgba(30, 30, 36, 1.0) });
-                r.br_text.SetColor(&rgba(255, 255, 255, 0.95));
-                draw_text_brush(&dc, &r.f_small, op.label(), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-                g.hits.push(HitBox { r: b, act: StudioAct::SelectRotate(op) });
-                x += bw + 6.0;
-            }
+        cy += 36.0;
+    } else if vis.show_bg_tolerance {
+        r.br_text.SetColor(&rgba(203, 213, 225, 0.92 * c_fade));
+        draw_text_brush(&dc, &r.f_small, "Tolerance", rect(rx0, cy, rx0 + 68.0, cy + 28.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let m_r = rect(rx0 + 72.0, cy, rx0 + 104.0, cy + 28.0);
+        let p_r = rect(rx1 - 32.0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, m_r, 8.0, chip_bg(hit(g.hover_pt, m_r)));
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, p_r, 8.0, chip_bg(hit(g.hover_pt, p_r)));
+        r.br_text.SetColor(&rgba(248, 250, 252, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_bold, "−", m_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_mono, &format!("{}", g.opts.bg_tolerance), rect(rx0 + 108.0, cy, rx1 - 36.0, cy + 28.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_bold, "+", p_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: m_r, act: StudioAct::AdjustBgTolerance(-6) });
+        g.hits.push(HitBox { r: p_r, act: StudioAct::AdjustBgTolerance(6) });
+        cy += 34.0;
+        r.br_text.SetColor(&rgba(161, 168, 186, 0.88 * c_fade));
+        draw_text_brush(&dc, &r.f_small, tool_context_summary(g.opts.tool), rect(rx0, cy, rx1, cy + 20.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        cy += 28.0;
+    } else if vis.show_rename_prefix {
+        let b = rect(rx0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, chip_bg(hit(g.hover_pt, b)));
+        r.br_text.SetColor(&rgba(244, 244, 248, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_small, &format!("Prefix: '{}'  (click to cycle)", g.opts.rename_prefix), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: b, act: StudioAct::CycleRenamePrefix });
+        cy += 36.0;
+    } else if vis.show_pdf_page_range {
+        let b = rect(rx0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, chip_bg(hit(g.hover_pt, b)));
+        r.br_text.SetColor(&rgba(244, 244, 248, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_small, &format!("Page Range: {}", g.opts.page_range), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: b, act: StudioAct::CyclePageRange });
+        cy += 36.0;
+    } else if vis.show_pdf_rotate_deg {
+        let b = rect(rx0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, chip_bg(hit(g.hover_pt, b)));
+        r.br_text.SetColor(&rgba(244, 244, 248, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_small, &format!("Rotate: {}° CW", g.opts.pdf_rotate_deg), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: b, act: StudioAct::CyclePdfRotateDeg });
+        cy += 36.0;
+    } else if vis.show_pdf_img_format {
+        let b = rect(rx0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, chip_bg(hit(g.hover_pt, b)));
+        r.br_text.SetColor(&rgba(244, 244, 248, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_small, &format!("Page Output: {}", g.opts.pdf_img_format.label()), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: b, act: StudioAct::TogglePdfImgFormat });
+        cy += 36.0;
+    } else if vis.show_trim_range {
+        let half = ((rx1 - rx0) - 8.0) * 0.5;
+        let s_m = rect(rx0, cy, rx0 + 24.0, cy + 28.0);
+        let s_p = rect(rx0 + half - 24.0, cy, rx0 + half, cy + 28.0);
+        let e_x0 = rx0 + half + 8.0;
+        let e_m = rect(e_x0, cy, e_x0 + 24.0, cy + 28.0);
+        let e_p = rect(rx1 - 24.0, cy, rx1, cy + 28.0);
+        for &b in &[s_m, s_p, e_m, e_p] {
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 7.0, chip_bg(hit(g.hover_pt, b)));
         }
-        TransformTool::RemoveBg => {
-            r.br_text.SetColor(&rgba(161, 161, 175, 0.9));
-            draw_text_brush(&dc, &r.f_small, "Tolerance", rect(rx0, cy, rx0 + 68.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
-            let m_r = rect(rx0 + 72.0, cy, rx0 + 104.0, cy + 26.0);
-            let p_r = rect(rx1 - 32.0, cy, rx1, cy + 26.0);
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, m_r, 8.0, rgba(32, 32, 38, 1.0));
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, p_r, 8.0, rgba(32, 32, 38, 1.0));
-            r.br_text.SetColor(&rgba(255, 255, 255, 0.92));
-            draw_text_brush(&dc, &r.f_bold, "−", m_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_mono, &format!("{}", g.opts.bg_tolerance), rect(rx0 + 108.0, cy, rx1 - 36.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_bold, "+", p_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.hits.push(HitBox { r: m_r, act: StudioAct::AdjustBgTolerance(-6) });
-            g.hits.push(HitBox { r: p_r, act: StudioAct::AdjustBgTolerance(6) });
-        }
-        TransformTool::Rename => {
-            let b = rect(rx0, cy, rx1, cy + 26.0);
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, rgba(30, 30, 36, 1.0));
-            r.br_text.SetColor(&rgba(240, 240, 248, 0.92));
-            draw_text_brush(&dc, &r.f_small, &format!("Prefix: '{}'", g.opts.rename_prefix), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.hits.push(HitBox { r: b, act: StudioAct::CycleRenamePrefix });
-        }
-        TransformTool::PdfSplit => {
-            let b = rect(rx0, cy, rx1, cy + 26.0);
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, rgba(30, 30, 36, 1.0));
-            r.br_text.SetColor(&rgba(240, 240, 248, 0.95));
-            draw_text_brush(&dc, &r.f_small, &format!("Page Range: {}", g.opts.page_range), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.hits.push(HitBox { r: b, act: StudioAct::CyclePageRange });
-        }
-        TransformTool::PdfRotate => {
-            let b = rect(rx0, cy, rx1, cy + 26.0);
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, rgba(30, 30, 36, 1.0));
-            r.br_text.SetColor(&rgba(240, 240, 248, 0.95));
-            draw_text_brush(&dc, &r.f_small, &format!("Rotate: {}° CW", g.opts.pdf_rotate_deg), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.hits.push(HitBox { r: b, act: StudioAct::CyclePdfRotateDeg });
-        }
-        TransformTool::PdfToImages => {
-            let b = rect(rx0, cy, rx1, cy + 26.0);
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, rgba(30, 30, 36, 1.0));
-            r.br_text.SetColor(&rgba(240, 240, 248, 0.95));
-            draw_text_brush(&dc, &r.f_small, &format!("Page Output: {}", g.opts.pdf_img_format.label()), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.hits.push(HitBox { r: b, act: StudioAct::TogglePdfImgFormat });
-        }
-        TransformTool::VideoTrim | TransformTool::AudioTrim => {
-            let half = ((rx1 - rx0) - 8.0) * 0.5;
-            let s_m = rect(rx0, cy, rx0 + 24.0, cy + 26.0);
-            let s_p = rect(rx0 + half - 24.0, cy, rx0 + half, cy + 26.0);
-            let e_x0 = rx0 + half + 8.0;
-            let e_m = rect(e_x0, cy, e_x0 + 24.0, cy + 26.0);
-            let e_p = rect(rx1 - 24.0, cy, rx1, cy + 26.0);
-            for &b in &[s_m, s_p, e_m, e_p] {
-                fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 7.0, rgba(32, 32, 38, 1.0));
-            }
-            r.br_text.SetColor(&rgba(255, 255, 255, 0.94));
-            draw_text_brush(&dc, &r.f_bold, "−", s_m, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_mono, &format!("Start {}s", g.opts.trim_start_sec), rect(s_m.right + 2.0, cy, s_p.left - 2.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_bold, "+", s_p, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_bold, "−", e_m, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_mono, &format!("End {}s", g.opts.trim_end_sec), rect(e_m.right + 2.0, cy, e_p.left - 2.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_bold, "+", e_p, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.hits.push(HitBox { r: s_m, act: StudioAct::AdjustTrimStart(-2) });
-            g.hits.push(HitBox { r: s_p, act: StudioAct::AdjustTrimStart(2) });
-            g.hits.push(HitBox { r: e_m, act: StudioAct::AdjustTrimEnd(-2) });
-            g.hits.push(HitBox { r: e_p, act: StudioAct::AdjustTrimEnd(2) });
-        }
-        _ => {
-            r.br_text.SetColor(&rgba(148, 163, 184, 0.86));
-            draw_text_brush(&dc, &r.f_small, "Zero cloud upload · 100% local", rect(rx0, cy, rx1, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
-        }
+        r.br_text.SetColor(&rgba(248, 250, 252, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_bold, "−", s_m, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_mono, &format!("Start {}s", g.opts.trim_start_sec), rect(s_m.right + 2.0, cy, s_p.left - 2.0, cy + 28.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_bold, "+", s_p, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_bold, "−", e_m, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_mono, &format!("End {}s", g.opts.trim_end_sec), rect(e_m.right + 2.0, cy, e_p.left - 2.0, cy + 28.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text_brush(&dc, &r.f_bold, "+", e_p, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: s_m, act: StudioAct::AdjustTrimStart(-2) });
+        g.hits.push(HitBox { r: s_p, act: StudioAct::AdjustTrimStart(2) });
+        g.hits.push(HitBox { r: e_m, act: StudioAct::AdjustTrimEnd(-2) });
+        g.hits.push(HitBox { r: e_p, act: StudioAct::AdjustTrimEnd(2) });
+        cy += 34.0;
+        r.br_text.SetColor(&rgba(161, 168, 186, 0.88 * c_fade));
+        draw_text_brush(&dc, &r.f_small, tool_context_summary(g.opts.tool), rect(rx0, cy, rx1, cy + 20.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        cy += 28.0;
+    } else if !vis.show_video_format && !vis.show_video_resolution && !vis.show_audio_format && !vis.show_audio_bitrate {
+        let info_r = rect(rx0, cy, rx1, cy + 32.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, info_r, 9.0, rgba(24, 24, 28, c_fade));
+        r.br_text.SetColor(&rgba(186, 196, 214, 0.92 * c_fade));
+        draw_text_brush(
+            &dc,
+            &r.f_small,
+            tool_context_summary(g.opts.tool),
+            rect(info_r.left + 10.0, info_r.top, info_r.right - 10.0, info_r.bottom),
+            &r.br_text,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        cy += 40.0;
     }
 
-    // Format / Category Controls Row
-    cy += 36.0;
-    match cat {
-        FileCategory::Image => {
-            let fw = ((rx1 - rx0) - 20.0) / 5.0;
-            let mut x = rx0;
-            for fmt in ConvertFormat::ALL.iter().take(5) {
-                let fr = rect(x, cy, x + fw, cy + 24.0);
-                let active = g.opts.format == *fmt;
-                fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, fr, 7.0, if active { rgba(99, 102, 241, 0.88) } else { rgba(30, 30, 36, 1.0) });
-                r.br_text.SetColor(&rgba(255, 255, 255, 0.94));
-                draw_text_brush(&dc, &r.f_small, fmt.label(), fr, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-                g.hits.push(HitBox { r: fr, act: StudioAct::SelectFormat(*fmt) });
-                x += fw + 5.0;
-            }
+    if vis.show_image_formats {
+        let fw = ((rx1 - rx0) - 20.0) / 5.0;
+        let mut x = rx0;
+        for fmt in ConvertFormat::ALL.iter().take(5) {
+            let fr = rect(x, cy, x + fw, cy + 26.0);
+            let active = g.opts.format == *fmt;
+            let bg = if active {
+                rgba(99, 102, 241, 0.90 * c_fade)
+            } else {
+                chip_bg(hit(g.hover_pt, fr))
+            };
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, fr, 7.0, bg);
+            r.br_text.SetColor(&rgba(255, 255, 255, 0.96 * c_fade));
+            draw_text_brush(&dc, &r.f_small, fmt.label(), fr, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g.hits.push(HitBox { r: fr, act: StudioAct::SelectFormat(*fmt) });
+            x += fw + 5.0;
         }
-        FileCategory::Video => {
-            let cw3 = ((rx1 - rx0) - 10.0) / 3.0;
-            let v_r = rect(rx0, cy, rx0 + cw3, cy + 24.0);
-            let res_r = rect(v_r.right + 5.0, cy, v_r.right + 5.0 + cw3, cy + 24.0);
-            let af_r = rect(res_r.right + 5.0, cy, rx1, cy + 24.0);
-            for &b in &[v_r, res_r, af_r] {
-                fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 7.0, rgba(30, 30, 36, 1.0));
-            }
-            r.br_text.SetColor(&rgba(240, 240, 248, 0.94));
-            draw_text_brush(&dc, &r.f_small, g.opts.video_format.label(), v_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_small, g.opts.video_res.label(), res_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_small, g.opts.audio_format.label(), af_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.hits.push(HitBox { r: v_r, act: StudioAct::ToggleVideoFormat });
-            g.hits.push(HitBox { r: res_r, act: StudioAct::CycleVideoRes });
-            g.hits.push(HitBox { r: af_r, act: StudioAct::ToggleAudioFormat });
-        }
-        FileCategory::Audio => {
+        cy += 34.0;
+    }
+
+    if vis.show_video_format {
+        let b = rect(rx0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, chip_bg(hit(g.hover_pt, b)));
+        r.br_text.SetColor(&rgba(244, 244, 248, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_small, &format!("Output Format: {}", g.opts.video_format.label()), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: b, act: StudioAct::ToggleVideoFormat });
+        cy += 36.0;
+    }
+
+    if vis.show_video_resolution {
+        let b = rect(rx0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, b, 8.0, chip_bg(hit(g.hover_pt, b)));
+        r.br_text.SetColor(&rgba(244, 244, 248, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_small, &format!("Target Resolution: {}", g.opts.video_res.label()), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: b, act: StudioAct::CycleVideoRes });
+        cy += 36.0;
+    }
+
+    if vis.show_audio_format || vis.show_audio_bitrate {
+        if vis.show_audio_format && vis.show_audio_bitrate {
             let hw = ((rx1 - rx0) - 6.0) * 0.5;
-            let af_r = rect(rx0, cy, rx0 + hw, cy + 24.0);
-            let br_r = rect(af_r.right + 6.0, cy, rx1, cy + 24.0);
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, af_r, 7.0, rgba(30, 30, 36, 1.0));
-            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, br_r, 7.0, rgba(30, 30, 36, 1.0));
-            r.br_text.SetColor(&rgba(240, 240, 248, 0.94));
-            draw_text_brush(&dc, &r.f_small, &format!("Fmt: {}", g.opts.audio_format.label()), af_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text_brush(&dc, &r.f_small, &format!("{} kbps", g.opts.audio_bitrate_kbps), br_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let af_r = rect(rx0, cy, rx0 + hw, cy + 28.0);
+            let br_r = rect(af_r.right + 6.0, cy, rx1, cy + 28.0);
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, af_r, 8.0, chip_bg(hit(g.hover_pt, af_r)));
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, br_r, 8.0, chip_bg(hit(g.hover_pt, br_r)));
+            r.br_text.SetColor(&rgba(244, 244, 248, 0.96 * c_fade));
+            draw_text_brush(&dc, &r.f_small, &format!("Format: {}", g.opts.audio_format.label()), af_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let br_lbl = if g.opts.audio_format == AudioTargetFormat::Wav {
+                "PCM Lossless".to_string()
+            } else {
+                format!("{} kbps", g.opts.audio_bitrate_kbps)
+            };
+            draw_text_brush(&dc, &r.f_small, &br_lbl, br_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
             g.hits.push(HitBox { r: af_r, act: StudioAct::ToggleAudioFormat });
+            if g.opts.audio_format != AudioTargetFormat::Wav {
+                g.hits.push(HitBox { r: br_r, act: StudioAct::CycleAudioBitrate });
+            }
+        } else if vis.show_audio_bitrate {
+            let br_r = rect(rx0, cy, rx1, cy + 28.0);
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, br_r, 8.0, chip_bg(hit(g.hover_pt, br_r)));
+            r.br_text.SetColor(&rgba(244, 244, 248, 0.96 * c_fade));
+            draw_text_brush(&dc, &r.f_small, &format!("Audio Bitrate: {} kbps", g.opts.audio_bitrate_kbps), br_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
             g.hits.push(HitBox { r: br_r, act: StudioAct::CycleAudioBitrate });
         }
-        FileCategory::Pdf => {
-            r.br_text.SetColor(&rgba(148, 163, 184, 0.88));
-            draw_text_brush(&dc, &r.f_small, "Native Windows.Data.Pdf + WIC engine", rect(rx0, cy, rx1, cy + 24.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
-        }
-        _ => {
-            r.br_text.SetColor(&rgba(148, 163, 184, 0.88));
-            draw_text_brush(&dc, &r.f_small, "Instant archive, rename, Shelf & Phone transfer", rect(rx0, cy, rx1, cy + 24.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
-        }
+        cy += 36.0;
     }
 
-    // Save Target row
-    cy += 34.0;
-    let save_r = rect(rx0, cy, rx1, cy + 26.0);
-    fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, save_r, 8.0, rgba(28, 28, 34, 1.0));
-    r.br_text.SetColor(&rgba(226, 232, 240, 0.95));
-    draw_text_brush(&dc, &r.f_small, &format!("Save to: {}", g.opts.save_target.label()), save_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-    g.hits.push(HitBox { r: save_r, act: StudioAct::CycleSaveTarget });
-
-    // Presets grid row
-    cy += 36.0;
-    let pre_limit_x = rx1 - 92.0;
-    let mut px = rx0;
-    for (idx, pr) in g.presets.iter().enumerate().take(2) {
-        let pw = (pr.name.len() as f32 * 6.8 + 18.0).clamp(64.0, 108.0);
-        if px + pw > pre_limit_x {
-            break;
-        }
-        let br = rect(px, cy, px + pw, cy + 24.0);
-        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, br, 8.0, rgba(28, 28, 34, fade));
-        r.br_text.SetColor(&rgba(226, 232, 240, 0.92 * fade));
-        draw_text_brush(&dc, &r.f_small, &pr.name, br, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-        g.hits.push(HitBox { r: br, act: StudioAct::ApplyPreset(idx) });
-        px += pw + 6.0;
+    if vis.show_save_target {
+        let save_r = rect(rx0, cy, rx1, cy + 28.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, save_r, 8.0, chip_bg(hit(g.hover_pt, save_r)));
+        r.br_text.SetColor(&rgba(226, 232, 240, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_small, &format!("Save to: {}", g.opts.save_target.label()), save_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: save_r, act: StudioAct::CycleSaveTarget });
+        cy += 36.0;
     }
-    let save_pr_r = rect(rx1 - 88.0, cy, rx1, cy + 24.0);
-    fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, save_pr_r, 8.0, rgba(30, 32, 42, fade));
-    r.br_text.SetColor(&rgba(165, 180, 252, 0.95 * fade));
-    draw_text_brush(&dc, &r.f_small, "+ Preset", save_pr_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-    g.hits.push(HitBox { r: save_pr_r, act: StudioAct::SaveNewPreset });
+
+    if vis.show_presets && cy + 26.0 < odo_y - 4.0 {
+        let pre_limit_x = rx1 - 92.0;
+        let mut px = rx0;
+        for (idx, pr) in g.presets.iter().enumerate().take(2) {
+            let pw = (pr.name.len() as f32 * 6.8 + 18.0).clamp(64.0, 108.0);
+            if px + pw > pre_limit_x {
+                break;
+            }
+            let br = rect(px, cy, px + pw, cy + 26.0);
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, br, 8.0, chip_bg(hit(g.hover_pt, br)));
+            r.br_text.SetColor(&rgba(226, 232, 240, 0.94 * c_fade));
+            draw_text_brush(&dc, &r.f_small, &pr.name, br, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g.hits.push(HitBox { r: br, act: StudioAct::ApplyPreset(idx) });
+            px += pw + 6.0;
+        }
+        let save_pr_r = rect(rx1 - 88.0, cy, rx1, cy + 26.0);
+        let sp_hov = hit(g.hover_pt, save_pr_r);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, save_pr_r, 8.0, if sp_hov { rgba(40, 44, 60, c_fade) } else { rgba(30, 32, 42, c_fade) });
+        r.br_text.SetColor(&rgba(165, 180, 252, 0.96 * c_fade));
+        draw_text_brush(&dc, &r.f_small, "+ Preset", save_pr_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        g.hits.push(HitBox { r: save_pr_r, act: StudioAct::SaveNewPreset });
+    }
+
+    dc.PopAxisAlignedClip();
 
     // Live Odometer Size Readout (tabular monospace non-overlapping layout at bottom of right pane)
-    let odo_y = ctrl_pane.bottom - 34.0;
     let (orig_b, est_b) = estimate_output_size(&g.files, &g.opts);
     let est_str = if orig_b == 0 {
         "Drop files for size".into()

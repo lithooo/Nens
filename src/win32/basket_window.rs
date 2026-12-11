@@ -117,7 +117,11 @@ struct BasketBridge {
     hovered_tile: Option<BasketTileIntent>,
     drag_pt: (f32, f32),
     tile_hover: [Spring; 4],
+    tile_enter: [Spring; 4],
     scale_t: Spring,
+    sheen_x: Spring,
+    sheen_y: Spring,
+    sheen_intensity: Spring,
     closing: bool,
     opened_ms: u64,
     lbtn_released_ms: Option<u64>,
@@ -146,12 +150,21 @@ fn bridge() -> &'static Arc<Mutex<BasketBridge>> {
             hovered_tile: None,
             drag_pt: (BASKET_W * 0.5, BASKET_H * 0.5),
             tile_hover: [
-                Spring::from_freq_damping(0.0, 22.0, 0.72),
-                Spring::from_freq_damping(0.0, 22.0, 0.72),
-                Spring::from_freq_damping(0.0, 22.0, 0.72),
-                Spring::from_freq_damping(0.0, 22.0, 0.72),
+                Spring::from_freq_damping(0.0, 24.0, 0.88),
+                Spring::from_freq_damping(0.0, 24.0, 0.88),
+                Spring::from_freq_damping(0.0, 24.0, 0.88),
+                Spring::from_freq_damping(0.0, 24.0, 0.88),
             ],
-            scale_t: Spring::from_freq_damping(0.88, 26.0, 0.78),
+            tile_enter: [
+                Spring::from_freq_damping(0.0, 30.0, 0.94),
+                Spring::from_freq_damping(0.0, 27.0, 0.94),
+                Spring::from_freq_damping(0.0, 25.0, 0.94),
+                Spring::from_freq_damping(0.0, 23.0, 0.94),
+            ],
+            scale_t: Spring::from_freq_damping(0.90, 28.0, 0.92),
+            sheen_x: Spring::from_freq_damping(BASKET_W * 0.5, 18.0, 0.92),
+            sheen_y: Spring::from_freq_damping(BASKET_H * 0.3, 18.0, 0.92),
+            sheen_intensity: Spring::from_freq_damping(0.0, 14.0, 0.94),
             closing: false,
             opened_ms: 0,
             lbtn_released_ms: None,
@@ -234,17 +247,25 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
         g.notch_hwnd = notch_hwnd.0 as usize;
         g.phone_label = phone_sub;
         g.hovered_tile = None;
-        for s in &mut g.tile_hover {
-            s.snap(0.0);
-            s.target = 0.0;
+        for i in 0..4 {
+            g.tile_hover[i].snap(0.0);
+            g.tile_hover[i].target = 0.0;
+            g.tile_enter[i].snap(6.0 + i as f32 * 1.5);
+            g.tile_enter[i].target = 0.0;
         }
         g.closing = false;
         g.drag_seen = false;
         g.lbtn_released_ms = None;
         g.prev_lbtn_down = true;
         g.opened_ms = crate::app::get_tick_ms();
-        g.scale_t.snap(0.88);
+        g.scale_t.snap(0.90);
         g.scale_t.target = 1.0;
+        g.sheen_x.snap(BASKET_W * 0.5);
+        g.sheen_x.target = BASKET_W * 0.5;
+        g.sheen_y.snap(BASKET_H * 0.2);
+        g.sheen_y.target = BASKET_H * 0.35;
+        g.sheen_intensity.snap(0.0);
+        g.sheen_intensity.target = 0.45;
 
         let existing = HWND(g.hwnd as _);
         if g.hwnd != 0 && !existing.is_invalid() {
@@ -394,15 +415,19 @@ unsafe extern "system" fn basket_wnd_proc(
             if let Ok(mut g) = bridge().lock() {
                 let dt = (g.timer_interval_ms.max(BASKET_ANIM_INTERVAL_MS) as f32 / 1000.0).min(0.05);
                 g.scale_t.step(dt);
+                g.sheen_x.step(dt);
+                g.sheen_y.step(dt);
+                g.sheen_intensity.step(dt);
                 let active_idx = g.hovered_tile.map(|it| match it {
                     BasketTileIntent::ShelfDrop => 0,
                     BasketTileIntent::TransformStudio => 1,
                     BasketTileIntent::SendToPhone => 2,
                     BasketTileIntent::AskAi => 3,
                 });
-                for (i, sp) in g.tile_hover.iter_mut().enumerate() {
-                    sp.target = if active_idx == Some(i) { 1.0 } else { 0.0 };
-                    sp.step(dt);
+                for i in 0..4 {
+                    g.tile_hover[i].target = if active_idx == Some(i) { 1.0 } else { 0.0 };
+                    g.tile_hover[i].step(dt);
+                    g.tile_enter[i].step(dt);
                 }
 
                 let lbtn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
@@ -442,7 +467,11 @@ unsafe extern "system" fn basket_wnd_proc(
                 } else {
                     let settled = !g.closing
                         && g.scale_t.is_settled()
-                        && g.tile_hover.iter().all(|s| s.is_settled());
+                        && g.sheen_x.is_settled()
+                        && g.sheen_y.is_settled()
+                        && g.sheen_intensity.is_settled()
+                        && g.tile_hover.iter().all(|s| s.is_settled())
+                        && g.tile_enter.iter().all(|s| s.is_settled());
                     if settled {
                         set_basket_timer_rate(hwnd, &mut g, BASKET_WATCHDOG_MS);
                     } else {
@@ -479,6 +508,9 @@ unsafe extern "system" fn basket_wnd_proc(
                 g.closing = false;
                 g.scale_t.target = 1.0;
                 g.drag_pt = (lx, ly);
+                g.sheen_x.target = lx.clamp(0.0, BASKET_W);
+                g.sheen_y.target = ly.clamp(0.0, BASKET_H);
+                g.sheen_intensity.target = 1.0;
                 let tile_changed = g.hovered_tile != next_tile;
                 g.hovered_tile = next_tile;
                 if tile_changed || moved {
@@ -491,6 +523,7 @@ unsafe extern "system" fn basket_wnd_proc(
         WM_APP_DRAG_LEAVE => {
             if let Ok(mut g) = bridge().lock() {
                 g.hovered_tile = None;
+                g.sheen_intensity.target = 0.30;
                 ensure_basket_timer(hwnd, &mut g);
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -559,7 +592,81 @@ unsafe fn render_basket(g: &mut BasketBridge) {
         * Matrix3x2::translation(cx_win, cy_win);
     dc.SetTransform(&scale_tx);
 
-    // Pure Obsidian OLED Floating Bubble (zero outer border / rim boxes)
+    // Pure #000000 OLED Floating Bubble with subtle cursor-reactive outer rim sheen
+    let sheen_i = g.sheen_intensity.value.clamp(0.0, 1.0);
+    let active_accent = match g.hovered_tile {
+        Some(BasketTileIntent::ShelfDrop) => rgba(56, 189, 248, 1.0),
+        Some(BasketTileIntent::TransformStudio) => rgba(129, 140, 248, 1.0),
+        Some(BasketTileIntent::SendToPhone) => rgba(52, 211, 153, 1.0),
+        Some(BasketTileIntent::AskAi) => rgba(192, 132, 252, 1.0),
+        None => rgba(210, 224, 255, 1.0),
+    };
+    if let Ok(outer_rim) = create_squircle_rect_path(
+        &r.d2d_factory,
+        0.75,
+        0.75,
+        BASKET_W - 0.75,
+        BASKET_H - 0.75,
+        BASKET_RADIUS,
+    ) {
+        let rim_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: D2D1_COLOR_F {
+                    r: 0.72 + active_accent.r * 0.28,
+                    g: 0.72 + active_accent.g * 0.28,
+                    b: 0.76 + active_accent.b * 0.24,
+                    a: (0.14 + 0.20 * sheen_i) * fade,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.55,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: (0.07 + 0.06 * sheen_i) * fade,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.055 * fade,
+                },
+            },
+        ];
+        if let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(
+            dc,
+            &rim_stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        ) {
+            let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: Vector2 {
+                    X: g.sheen_x.value.clamp(0.0, BASKET_W),
+                    Y: g.sheen_y.value.clamp(0.0, BASKET_H),
+                },
+                gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+                radiusX: 132.0,
+                radiusY: 96.0,
+            };
+            if let Ok(sheen_br) = dc.CreateRadialGradientBrush(&rprops, None, &col) {
+                dc.DrawGeometry(&outer_rim, &sheen_br, 1.15, None);
+            }
+        }
+    }
+    r.br_sub.SetColor(&rgba(255, 255, 255, (0.08 + 0.06 * sheen_i) * fade));
+    dc.DrawLine(
+        Vector2 { X: 36.0, Y: 1.0 },
+        Vector2 { X: BASKET_W - 36.0, Y: 1.0 },
+        &r.br_sub,
+        0.9,
+        None,
+    );
+
     r.br_tile_rest.SetOpacity(fade);
 
     let hdr_r = D2D_RECT_F { left: 14.0, top: 7.0, right: BASKET_W - 14.0, bottom: 25.0 };
@@ -581,6 +688,7 @@ unsafe fn render_basket(g: &mut BasketBridge) {
 
     for (idx, (intent, title, sub, accent, cx, cy)) in tiles.iter().enumerate() {
         let hv = g.tile_hover[idx].value.clamp(0.0, 1.15);
+        let enter_dy = g.tile_enter[idx].value.clamp(0.0, 10.0);
         let tr = D2D_RECT_F {
             left: pad + cx * (tw + gap),
             top: top_y + cy * (th + gap),
@@ -589,16 +697,23 @@ unsafe fn render_basket(g: &mut BasketBridge) {
         };
         let t_cx = (tr.left + tr.right) * 0.5;
         let t_cy = (tr.top + tr.bottom) * 0.5;
-        // Soft magnetic pull toward cursor + smooth 1.04 spring lift on hover
+        // Soft magnetic pull toward cursor + smooth 1.036 spring lift on hover + staggered entrance
         let mag_x = ((g.drag_pt.0 - t_cx) * 0.035).clamp(-2.2, 2.2) * hv;
         let mag_y = ((g.drag_pt.1 - t_cy) * 0.035).clamp(-2.2, 2.2) * hv;
-        let tile_sc = 1.0 + 0.04 * hv;
+        let tile_sc = 1.0 + 0.036 * hv;
         let tile_tx = Matrix3x2::translation(-t_cx, -t_cy)
             * Matrix3x2::scale(tile_sc, tile_sc)
-            * Matrix3x2::translation(t_cx + mag_x, t_cy + mag_y);
+            * Matrix3x2::translation(t_cx + mag_x, t_cy + mag_y + enter_dy);
         dc.SetTransform(&(tile_tx * scale_tx));
 
-        // Borderless soft tile surface + radial accent glow on hover (zero heavy outline boxes)
+        // Borderless #121214 / #1A1A1D squircle tile + cursor-reactive radial accent glow on hover
+        let tile_r_col = rgba(
+            (18.0 + 8.0 * hv) as u8,
+            (18.0 + 8.0 * hv) as u8,
+            (20.0 + 9.0 * hv) as u8,
+            (0.94 + 0.06 * hv) * fade,
+        );
+        r.br_tile_rest.SetColor(&tile_r_col);
         if let Ok(p) = create_squircle_rect_path(&r.d2d_factory, tr.left, tr.top, tr.right, tr.bottom, 15.0) {
             dc.FillGeometry(&p, &r.br_tile_rest, None);
             if hv > 0.02 {
@@ -648,7 +763,7 @@ unsafe fn render_basket(g: &mut BasketBridge) {
         r.br_sub.SetColor(&ic_col);
         {
             let ibr = &r.br_sub;
-            let iy = tr.top + 14.0;
+            let iy = tr.top + 14.0 - 1.4 * hv;
             let ss = r.round_stroke.as_ref();
             match intent {
                 BasketTileIntent::ShelfDrop => {

@@ -17,7 +17,7 @@ use crate::widgets::phone_drop::clipboard_fingerprint_sha256;
 
 pub const WM_APP_UPDATE_CHECK_DONE: u32 = 0x8000 + 65;
 pub const WM_APP_UPDATE_PROGRESS: u32 = 0x8000 + 78;
-pub const RUNNING_APP_VERSION: &str = "0.82.0";
+pub const RUNNING_APP_VERSION: &str = "0.83.0";
 
 #[derive(Debug, Clone)]
 pub struct AvailableUpdate {
@@ -615,8 +615,8 @@ mod tests {
         assert_eq!(upd.version_tag, "v0.69.0");
         assert_eq!(upd.download_url, "https://example.com/69.zip");
         assert!(parse_latest_newer_release(sample, "0.69.0").is_none());
-        assert!(!is_newer_version("v0.82.0", RUNNING_APP_VERSION));
-        assert!(is_newer_version("v0.82.1", RUNNING_APP_VERSION));
+        assert!(!is_newer_version("v0.83.0", RUNNING_APP_VERSION));
+        assert!(is_newer_version("v0.83.1", RUNNING_APP_VERSION));
     }
 
     #[test]

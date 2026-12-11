@@ -706,6 +706,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.mascot_context_aware_enabled = true;
         let mut app = AppState::new(cfg, String::new(), test_monitors(), 1.0);
+        app.local_hour_override = Some(14);
 
         app.lifecycle = NotchLifecycle::Collapsed;
         app.pc_idle_ms = 305_000;

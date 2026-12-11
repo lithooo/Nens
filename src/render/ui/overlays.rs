@@ -956,21 +956,23 @@ struct InboxGroup<'a> {
     items: Vec<&'a crate::app::StoredNotification>,
 }
 
-fn notif_accent_rgb(app_name: &str, is_call: bool, acc_r: f32, acc_g: f32, acc_b: f32) -> D2D1_COLOR_F {
+fn notif_accent_rgb_u8(app_name: &str, is_call: bool) -> (u8, u8, u8) {
     if is_call {
-        return rgba(52, 211, 153, 1.0);
+        return (52, 211, 153);
     }
     let l = app_name.to_ascii_lowercase();
     if l.contains("whatsapp") || l.contains("line") {
-        rgba(37, 211, 102, 1.0)
+        (37, 211, 102)
     } else if l.contains("telegram") || l.contains("signal") || l.contains("messages") {
-        rgba(56, 189, 248, 1.0)
-    } else if l.contains("discord") || l.contains("slack") {
-        rgba(129, 140, 248, 1.0)
-    } else if l.contains("instagram") || l.contains("mail") || l.contains("gmail") {
-        rgba(244, 63, 94, 1.0)
+        (56, 189, 248)
+    } else if l.contains("discord") || l.contains("slack") || l.contains("teams") {
+        (129, 140, 248)
+    } else if l.contains("instagram") || l.contains("mail") || l.contains("gmail") || l.contains("outlook") {
+        (244, 63, 94)
+    } else if l.contains("spotify") {
+        (29, 185, 84)
     } else {
-        rgba_f(acc_r, acc_g, acc_b, 1.0)
+        (148, 163, 184)
     }
 }
 
@@ -1000,8 +1002,9 @@ fn group_inbox_notifications<'a>(
     groups
 }
 
-/// Spring-animated sleek OLED Notification Inbox Drawer with conversation grouping,
-/// inline thumbnail / voice-note visual slots, inline reply, and minimal borderless cards.
+/// Spring-animated pure OLED Notification Inbox Drawer with crisp app avatars, larger
+/// high-contrast typography, proper per-line Arabic RTL & English LTR layout, zero
+/// timestamp squishing, and a polished inline Quick Reply bar.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_notif_inbox_drawer(
     gpu: &mut GpuRenderer,
@@ -1024,7 +1027,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
     }
     let a = t * fade;
     let slide_y = lerp(10.0, 0.0, t);
-    let dr = rect(left + 12.0, 38.0, left + pw - 12.0, (ph - 24.0).max(152.0));
+    let dr = rect(left + 12.0, 38.0, left + pw - 12.0, (ph - 22.0).max(152.0));
     let base_tx = notch_base_tx(app, cx, sc);
     let drawer_tx = Matrix3x2::translation(0.0, slide_y) * base_tx;
     dc.SetTransform(&drawer_tx);
@@ -1034,8 +1037,8 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
         app.notif_inbox_bounds_dip = None;
     }
 
-    // Pure Obsidian OLED sheet — zero cluttered outer border box
-    fill_rounded(dc, dr, 18.0, rgba(10, 10, 13, 0.98 * a));
+    // Pure #000000 OLED drawer backdrop — zero album-art tint, zero cluttered border box
+    fill_rounded(dc, dr, 18.0, rgba(0, 0, 0, 0.99 * a));
     if let Ok(spec) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.07 * a), None) {
         dc.DrawLine(Vector2::new(dr.left + 20.0, dr.top + 0.5), Vector2::new(dr.right - 20.0, dr.top + 0.5), &spec, 1.0, None);
     }
@@ -1044,44 +1047,46 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
     let unread_cnt = items.iter().filter(|n| !n.is_read).count();
     draw_text_aligned(
         dc,
-        &gpu.styles.bold,
+        &gpu.styles.title,
         "Notifications",
-        rect(dr.left + 14.0, dr.top + 8.0, dr.left + 132.0, dr.top + 30.0),
-        rgba(248, 250, 252, 0.96 * a),
+        rect(dr.left + 14.0, dr.top + 8.0, dr.left + 150.0, dr.top + 34.0),
+        rgba(248, 250, 252, 0.98 * a),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
     if unread_cnt > 0 {
-        let ur = rect(dr.left + 114.0, dr.top + 11.0, dr.left + 138.0, dr.top + 27.0);
-        fill_rounded(dc, ur, 8.0, rgba_f(acc_r, acc_g, acc_b, 0.24 * a));
+        let ur = rect(dr.left + 142.0, dr.top + 12.0, dr.left + 168.0, dr.top + 30.0);
+        fill_rounded(dc, ur, 9.0, rgba(26, 26, 29, a));
         draw_text_aligned(dc, &gpu.styles.caption, &unread_cnt.to_string(), ur, rgba(248, 250, 252, 0.96 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
     }
 
-    let read_r = rect(dr.right - 146.0, dr.top + 9.0, dr.right - 84.0, dr.top + 28.0);
-    let clr_r = rect(dr.right - 80.0, dr.top + 9.0, dr.right - 34.0, dr.top + 28.0);
-    let cls_r = rect(dr.right - 28.0, dr.top + 9.0, dr.right - 8.0, dr.top + 28.0);
-    draw_text_aligned(dc, &gpu.styles.caption, "Read All", read_r, rgba(165, 180, 252, 0.88 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    draw_text_aligned(dc, &gpu.styles.caption, "Clear", clr_r, rgba(248, 113, 113, 0.88 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    fill_rounded(dc, cls_r, 9.5, rgba(255, 255, 255, 0.08 * a));
-    draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(226, 232, 240, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    let cls_r = rect(dr.right - 34.0, dr.top + 10.0, dr.right - 10.0, dr.top + 32.0);
+    let clr_r = rect(cls_r.left - 56.0, dr.top + 10.0, cls_r.left - 6.0, dr.top + 32.0);
+    let read_r = rect(clr_r.left - 68.0, dr.top + 10.0, clr_r.left - 6.0, dr.top + 32.0);
+    fill_rounded(dc, read_r, 10.0, rgba(18, 18, 20, a));
+    fill_rounded(dc, clr_r, 10.0, rgba(18, 18, 20, a));
+    fill_rounded(dc, cls_r, 11.0, rgba(26, 26, 29, a));
+    draw_text_aligned(dc, &gpu.styles.caption, "Read All", read_r, rgba(203, 213, 225, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    draw_text_aligned(dc, &gpu.styles.caption, "Clear", clr_r, rgba(248, 113, 113, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(248, 250, 252, 0.96 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
 
     if t > 0.55 {
         push_hit(app, cx, sc, dr.left, dr.top, dr.right - dr.left, dr.bottom - dr.top, UiAction::NotifInboxMarkAllRead);
-        push_hit(app, cx, sc, read_r.left, read_r.top, 62.0, 20.0, UiAction::NotifInboxMarkAllRead);
-        push_hit(app, cx, sc, clr_r.left, clr_r.top, 46.0, 20.0, UiAction::NotifInboxClearAll);
-        push_hit(app, cx, sc, cls_r.left, cls_r.top, 20.0, 20.0, UiAction::ToggleNotifInbox);
+        push_hit(app, cx, sc, read_r.left, read_r.top, read_r.right - read_r.left, 22.0, UiAction::NotifInboxMarkAllRead);
+        push_hit(app, cx, sc, clr_r.left, clr_r.top, clr_r.right - clr_r.left, 22.0, UiAction::NotifInboxClearAll);
+        push_hit(app, cx, sc, cls_r.left, cls_r.top, 24.0, 22.0, UiAction::ToggleNotifInbox);
     }
 
-    let vp = rect(dr.left + 8.0, dr.top + 34.0, dr.right - 8.0, dr.bottom - 30.0);
+    let vp = rect(dr.left + 8.0, dr.top + 40.0, dr.right - 8.0, dr.bottom - 30.0);
     let vp_h = (vp.bottom - vp.top).max(40.0);
     if items.is_empty() {
         app.notif_inbox_max_scroll = 0.0;
         draw_text_aligned(
             dc,
-            &gpu.styles.small,
+            &gpu.styles.body,
             "All caught up — Phone & Windows alerts appear here",
             vp,
-            rgba(148, 163, 184, 0.72 * a),
+            rgba(161, 161, 175, 0.78 * a),
             DWRITE_TEXT_ALIGNMENT_CENTER,
             false,
         );
@@ -1094,29 +1099,33 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
     let row_heights: Vec<f32> = groups
         .iter()
         .map(|grp| {
-            let msg_lines = if !grp.lead.messages.is_empty() {
-                grp.lead.messages.len().min(3)
+            let body_h = if !grp.lead.messages.is_empty() {
+                (grp.lead.messages.len().min(3) as f32) * 20.0
             } else if grp.items.len() > 1 {
-                2
+                40.0
+            } else if grp.lead.body.chars().count() > 48 {
+                38.0
             } else {
-                1
+                22.0
             };
-            let msg_h = if msg_lines == 1 { 18.0 } else { msg_lines as f32 * 16.0 };
             let has_voice = grp.lead.is_voice_note
                 || grp.lead.voice_note_secs.is_some()
                 || grp.lead.audio_path.is_some();
-            let voice_extra = if has_voice { 22.0 } else { 0.0 };
-            let mut h: f32 = (26.0 + msg_h + voice_extra + 6.0).max(50.0);
+            let voice_extra = if has_voice { 30.0 } else { 0.0 };
+            let reply_extra = if grp.items.iter().any(|n| app.inbox_reply_id == Some(n.id)) {
+                40.0
+            } else {
+                0.0
+            };
+            let mut h: f32 = (38.0 + body_h + voice_extra + reply_extra + 10.0).max(66.0);
             if grp.lead.image_path.is_some() {
-                h = h.max(60.0);
-            }
-            if grp.items.iter().any(|n| app.inbox_reply_id == Some(n.id)) {
-                h += 32.0;
+                h = h.max(82.0);
             }
             h
         })
         .collect();
-    let total_h: f32 = row_heights.iter().map(|h| h + 6.0).sum();
+    let card_gap = 8.0_f32;
+    let total_h: f32 = row_heights.iter().map(|h| h + card_gap).sum();
     app.notif_inbox_max_scroll = (total_h - vp_h).max(0.0);
     app.notif_inbox_scroll = app.notif_inbox_scroll.clamp(0.0, app.notif_inbox_max_scroll);
 
@@ -1127,84 +1136,99 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
         let rh = row_heights[idx];
         if cy + rh >= vp.top && cy <= vp.bottom {
             let rr = rect(vp.left + 2.0, cy, vp.right - 2.0, cy + rh);
-            // Clean borderless OLED surface card
-            fill_rounded(dc, rr, 14.0, rgba(18, 18, 22, 0.94 * a));
+            // Borderless #121214 OLED squircle card
+            fill_rounded(dc, rr, 16.0, rgba(18, 18, 20, 0.98 * a));
 
-            // App accent dot + sender header
-            let dot_col = notif_accent_rgb(&it.app_name, it.is_call, acc_r, acc_g, acc_b);
-            fill_rounded(dc, rect(rr.left + 12.0, rr.top + 12.0, rr.left + 19.0, rr.top + 19.0), 3.5, D2D1_COLOR_F { a, ..dot_col });
+            // Crisp 32x32 App Icon / Avatar badge
+            let brand_rgb = notif_accent_rgb_u8(&it.app_name, it.is_call);
+            let av_r = rect(rr.left + 12.0, rr.top + 12.0, rr.left + 44.0, rr.top + 44.0);
+            draw_notif_app_avatar(gpu, dc, &it.app_name, it.is_call, brand_rgb, av_r, a);
 
-            let hdr_txt = if it.title.is_empty() {
-                it.app_name.clone()
-            } else {
-                format!("{} · {}", it.title, it.app_name)
-            };
-            let hdr_right = if grp.items.len() > 1 { rr.right - 166.0 } else { rr.right - 134.0 };
-            draw_text_aligned(
-                dc,
-                &gpu.styles.small,
-                &hdr_txt,
-                rect(rr.left + 26.0, rr.top + 6.0, hdr_right, rr.top + 24.0),
-                rgba(248, 250, 252, 0.96 * a),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
-            );
-            if grp.items.len() > 1 {
-                let cnt_r = rect(rr.right - 162.0, rr.top + 8.0, rr.right - 136.0, rr.top + 23.0);
-                fill_rounded(dc, cnt_r, 7.0, rgba(255, 255, 255, 0.08 * a));
-                draw_text_aligned(dc, &gpu.styles.caption, &format!("×{}", grp.items.len()), cnt_r, rgba(203, 213, 225, 0.90 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            // Top Row Right Controls (Dismiss ×, Reply/Sent pill, Timestamp, Group Count) — zero overlap
+            let d_r = rect(rr.right - 30.0, rr.top + 10.0, rr.right - 10.0, rr.top + 30.0);
+            fill_rounded(dc, d_r, 10.0, rgba(26, 26, 29, 0.90 * a));
+            draw_text_aligned(dc, &gpu.styles.small, "×", d_r, rgba(186, 194, 210, 0.92 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if t > 0.55 {
+                push_hit(app, cx, sc, d_r.left, d_r.top, 20.0, 20.0, UiAction::NotifInboxDismiss(it.id));
+            }
+
+            let mut meta_right = d_r.left - 8.0;
+            if it.replied {
+                let rep_badge = rect(meta_right - 52.0, rr.top + 10.0, meta_right, rr.top + 30.0);
+                draw_text_aligned(dc, &gpu.styles.caption, "Sent ✓", rep_badge, rgba(110, 231, 183, 0.96 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                meta_right = rep_badge.left - 8.0;
+            } else if it.can_reply {
+                let rep_r = rect(meta_right - 50.0, rr.top + 10.0, meta_right, rr.top + 30.0);
+                fill_rounded(dc, rep_r, 10.0, rgba(26, 26, 29, a));
+                draw_text_aligned(dc, &gpu.styles.caption, "Reply", rep_r, rgba(248, 250, 252, 0.96 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                if t > 0.55 {
+                    push_hit(app, cx, sc, rep_r.left, rep_r.top, 50.0, 20.0, UiAction::NotifInboxOpenReply(it.id));
+                }
+                meta_right = rep_r.left - 8.0;
             }
 
             let age = format_rel_age(now_ms, it.received_at_ms);
+            let age_w = (age.chars().count() as f32 * 6.5 + 8.0).clamp(38.0, 66.0);
+            let age_r = rect(meta_right - age_w, rr.top + 10.0, meta_right, rr.top + 30.0);
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,
                 &age,
-                rect(rr.right - 132.0, rr.top + 6.0, rr.right - 76.0, rr.top + 24.0),
-                rgba(148, 163, 184, 0.78 * a),
+                age_r,
+                rgba(161, 161, 175, 0.88 * a),
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 true,
             );
+            meta_right = age_r.left - 8.0;
 
-            if it.replied {
-                let rep_badge = rect(rr.right - 72.0, rr.top + 7.0, rr.right - 26.0, rr.top + 23.0);
-                draw_text_aligned(dc, &gpu.styles.caption, "Sent ✓", rep_badge, rgba(110, 231, 183, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-            } else if it.can_reply {
-                let rep_r = rect(rr.right - 72.0, rr.top + 7.0, rr.right - 26.0, rr.top + 23.0);
-                fill_rounded(dc, rep_r, 8.0, rgba(255, 255, 255, 0.08 * a));
-                draw_text_aligned(dc, &gpu.styles.caption, "Reply", rep_r, rgba(226, 232, 240, 0.95 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                if t > 0.55 {
-                    push_hit(app, cx, sc, rep_r.left, rep_r.top, 46.0, 16.0, UiAction::NotifInboxOpenReply(it.id));
-                }
+            if grp.items.len() > 1 {
+                let cnt_r = rect(meta_right - 28.0, rr.top + 11.0, meta_right, rr.top + 29.0);
+                fill_rounded(dc, cnt_r, 9.0, rgba(26, 26, 29, a));
+                draw_text_aligned(dc, &gpu.styles.caption, &format!("×{}", grp.items.len()), cnt_r, rgba(226, 232, 240, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                meta_right = cnt_r.left - 8.0;
             }
 
-            let d_r = rect(rr.right - 22.0, rr.top + 7.0, rr.right - 6.0, rr.top + 23.0);
-            draw_text_aligned(dc, &gpu.styles.small, "×", d_r, rgba(148, 163, 184, 0.85 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-            if t > 0.55 {
-                push_hit(app, cx, sc, d_r.left, d_r.top, 16.0, 16.0, UiAction::NotifInboxDismiss(it.id));
-            }
+            // Sender / App Title — bounded strictly left of `meta_right - 6.0` with BiDi RTL/LTR support
+            let hdr_txt = if it.title.is_empty() {
+                it.app_name.clone()
+            } else if it.app_name.is_empty() {
+                it.title.clone()
+            } else {
+                format!("{} · {}", it.title, it.app_name)
+            };
+            let content_left = av_r.right + 12.0;
+            let hdr_r = rect(content_left, rr.top + 10.0, (meta_right - 6.0).max(content_left + 40.0), rr.top + 31.0);
+            draw_text_content_bidi(
+                dc,
+                &gpu.styles.bold,
+                &hdr_txt,
+                hdr_r,
+                rgba(248, 250, 252, 0.98 * a),
+                true,
+            );
 
-            // Rich visual slot: optional inline image thumbnail (click-to-expand Quick Look)
-            let mut body_right = rr.right - 12.0;
+            // Optional inline image thumbnail (click-to-expand Quick Look)
+            let mut body_right = rr.right - 14.0;
             if let Some(ref img_p) = it.image_path {
-                let th_r = rect(rr.right - 48.0, rr.top + 24.0, rr.right - 12.0, rr.top + 56.0);
-                body_right = th_r.left - 8.0;
+                let th_r = rect(rr.right - 56.0, rr.top + 36.0, rr.right - 14.0, rr.top + 78.0);
+                body_right = th_r.left - 10.0;
                 if let Some(bmp) = gpu.get_or_load_lightbox_file_image(img_p) {
-                    draw_rounded_bitmap(dc, &bmp, th_r, 8.0, a);
+                    draw_rounded_bitmap(dc, &bmp, th_r, 10.0, a);
                 } else {
-                    fill_rounded(dc, th_r, 8.0, rgba(28, 28, 34, a));
+                    fill_rounded(dc, th_r, 10.0, rgba(26, 26, 29, a));
                 }
                 if t > 0.55 {
-                    push_hit(app, cx, sc, th_r.left, th_r.top, 36.0, 32.0, UiAction::NotifInboxPreviewImage(it.id));
+                    push_hit(app, cx, sc, th_r.left, th_r.top, 42.0, 42.0, UiAction::NotifInboxPreviewImage(it.id));
                 }
             }
 
-            // Message thread / body (chronological MessagingStyle lines or grouped chunk)
+            // Message thread / body (High-contrast `styles.small`, proper Arabic RTL & English LTR)
+            let body_top = rr.top + 35.0;
             let msg_h = if !it.messages.is_empty() {
                 let start = it.messages.len().saturating_sub(3);
                 let tail = &it.messages[start..];
                 for (mi, msg) in tail.iter().enumerate() {
-                    let y0 = rr.top + 25.0 + mi as f32 * 16.0;
+                    let y0 = body_top + mi as f32 * 20.0;
                     let line_txt = if !msg.sender.is_empty()
                         && (msg.is_self || tail.len() > 1 || msg.sender != it.title)
                     {
@@ -1213,76 +1237,84 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                         msg.text.clone()
                     };
                     let col = if msg.is_self {
-                        rgba(125, 211, 252, 0.94 * a)
+                        rgba(125, 211, 252, 0.96 * a)
                     } else if mi + 1 == tail.len() {
-                        rgba(226, 232, 240, 0.92 * a)
+                        rgba(244, 244, 248, 0.94 * a)
                     } else {
-                        rgba(148, 163, 184, 0.78 * a)
+                        rgba(186, 194, 210, 0.84 * a)
                     };
-                    draw_text_aligned(
+                    draw_text_content_bidi(
                         dc,
-                        &gpu.styles.caption,
+                        &gpu.styles.small,
                         &line_txt,
-                        rect(rr.left + 26.0, y0, body_right, y0 + 16.0),
+                        rect(content_left, y0, body_right, y0 + 20.0),
                         col,
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
                         true,
                     );
                 }
-                if tail.len() == 1 { 18.0 } else { tail.len() as f32 * 16.0 }
+                tail.len() as f32 * 20.0
             } else if grp.items.len() > 1 {
                 let line1 = grp.items[0].body.as_str();
                 let line2 = grp.items[1].body.as_str();
-                draw_text_aligned(dc, &gpu.styles.caption, line1, rect(rr.left + 26.0, rr.top + 25.0, body_right, rr.top + 41.0), rgba(203, 213, 225, 0.90 * a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                draw_text_aligned(dc, &gpu.styles.caption, line2, rect(rr.left + 26.0, rr.top + 41.0, body_right, rr.top + 57.0), rgba(148, 163, 184, 0.76 * a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                32.0
+                draw_text_content_bidi(dc, &gpu.styles.small, line1, rect(content_left, body_top, body_right, body_top + 20.0), rgba(244, 244, 248, 0.94 * a), true);
+                draw_text_content_bidi(dc, &gpu.styles.small, line2, rect(content_left, body_top + 20.0, body_right, body_top + 40.0), rgba(186, 194, 210, 0.84 * a), true);
+                40.0
             } else {
-                draw_text_aligned(dc, &gpu.styles.caption, &it.body, rect(rr.left + 26.0, rr.top + 25.0, body_right, rr.top + 43.0), rgba(186, 194, 210, 0.86 * a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                18.0
+                let is_long = it.body.chars().count() > 48;
+                let h_b = if is_long { 38.0 } else { 22.0 };
+                draw_text_content_bidi(
+                    dc,
+                    &gpu.styles.small,
+                    &it.body,
+                    rect(content_left, body_top, body_right, body_top + h_b),
+                    rgba(228, 228, 236, 0.92 * a),
+                    !is_long,
+                );
+                h_b
             };
 
             // Rich visual slot: interactive inline voice-note player + waveform
             if it.is_voice_note || it.voice_note_secs.is_some() || it.audio_path.is_some() {
-                let vy = rr.top + 26.0 + msg_h + 1.0;
+                let vy = body_top + msg_h + 4.0;
                 let has_audio = it.audio_path.is_some();
                 let is_playing = it
                     .audio_path
                     .as_ref()
                     .is_some_and(|ap| app.media_preview.path.as_ref() == Some(ap) && app.media_preview.playing);
-                let pill_w = if has_audio { 138.0 } else { 148.0 };
-                let vr = rect(rr.left + 26.0, vy, (rr.left + 26.0 + pill_w).min(body_right), vy + 18.0);
+                let pill_w = if has_audio { 148.0 } else { 156.0 };
+                let vr = rect(content_left, vy, (content_left + pill_w).min(body_right), vy + 22.0);
                 fill_rounded(
                     dc,
                     vr,
-                    9.0,
+                    11.0,
                     if is_playing {
                         rgba_f(acc_r, acc_g, acc_b, 0.22 * a)
-                    } else if has_audio {
-                        rgba(255, 255, 255, 0.09 * a)
                     } else {
-                        rgba(255, 255, 255, 0.05 * a)
+                        rgba(26, 26, 29, a)
                     },
                 );
-                let icon_col = if has_audio {
-                    rgba_f(acc_r, acc_g, acc_b, 0.96 * a)
+                let icon_col = if is_playing {
+                    rgba(110, 231, 183, 0.98 * a)
+                } else if has_audio {
+                    rgba(248, 250, 252, 0.96 * a)
                 } else {
-                    rgba(148, 163, 184, 0.80 * a)
+                    rgba(161, 161, 175, 0.86 * a)
                 };
                 if is_playing {
-                    draw_vector_pause(dc, vr.left + 11.0, vy + 9.0, icon_col);
+                    draw_vector_pause(dc, vr.left + 12.0, vy + 11.0, icon_col);
                 } else {
-                    draw_vector_play(dc, vr.left + 11.0, vy + 9.0, icon_col);
+                    draw_vector_play(dc, vr.left + 12.0, vy + 11.0, icon_col);
                 }
-                for (bi, bh) in [4.0f32, 9.0, 6.0, 10.0, 5.0].iter().enumerate() {
-                    let bx = vr.left + 23.0 + bi as f32 * 5.0;
+                for (bi, bh) in [5.0f32, 10.0, 7.0, 11.0, 6.0].iter().enumerate() {
+                    let bx = vr.left + 25.0 + bi as f32 * 5.5;
                     fill_rounded(
                         dc,
-                        rect(bx, vy + 9.0 - bh * 0.5, bx + 2.5, vy + 9.0 + bh * 0.5),
+                        rect(bx, vy + 11.0 - bh * 0.5, bx + 2.5, vy + 11.0 + bh * 0.5),
                         1.2,
                         if is_playing {
-                            rgba_f(acc_r, acc_g, acc_b, 0.90 * a)
+                            rgba(110, 231, 183, 0.92 * a)
                         } else {
-                            rgba(203, 213, 225, 0.78 * a)
+                            rgba(226, 232, 240, 0.80 * a)
                         },
                     );
                 }
@@ -1295,8 +1327,8 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                     dc,
                     &gpu.styles.caption,
                     &dur_lbl,
-                    rect(vr.left + 50.0, vy, vr.right - 7.0, vy + 18.0),
-                    rgba(186, 194, 210, 0.90 * a),
+                    rect(vr.left + 54.0, vy, vr.right - 8.0, vy + 22.0),
+                    rgba(203, 213, 225, 0.92 * a),
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                     true,
                 );
@@ -1308,43 +1340,56 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                         vr.left,
                         vr.top,
                         vr.right - vr.left,
-                        18.0,
+                        22.0,
                         UiAction::NotifInboxToggleVoice(it.id),
                     );
                 }
             }
 
             if app.inbox_reply_id == Some(it.id) {
-                let ry = rr.bottom - 32.0;
-                let box_r = rect(rr.left + 12.0, ry, rr.right - 72.0, ry + 24.0);
-                fill_rounded(dc, box_r, 9.0, rgba(12, 12, 16, a));
+                let ry = rr.bottom - 38.0;
+                let send_r = rect(rr.right - 76.0, ry, rr.right - 12.0, ry + 28.0);
+                let box_r = rect(rr.left + 12.0, ry, send_r.left - 8.0, ry + 28.0);
+                fill_rounded(dc, box_r, 11.0, rgba(26, 26, 29, a));
                 let caret = if (now_ms / 480) % 2 == 0 && app.focused_field == FocusedField::NotificationReply { "|" } else { "" };
                 let txt = if app.inbox_reply_text.is_empty() {
                     format!("Type quick reply & press Enter...{caret}")
                 } else {
                     format!("{}{}", app.inbox_reply_text, caret)
                 };
-                draw_text_aligned(
+                draw_text_content_bidi(
                     dc,
-                    &gpu.styles.caption,
+                    &gpu.styles.small,
                     &txt,
-                    rect(box_r.left + 8.0, box_r.top, box_r.right - 8.0, box_r.bottom),
-                    if app.inbox_reply_text.is_empty() { rgba(113, 113, 128, a) } else { rgba(248, 250, 252, a) },
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    rect(box_r.left + 10.0, box_r.top, box_r.right - 10.0, box_r.bottom),
+                    if app.inbox_reply_text.is_empty() { rgba(161, 161, 175, 0.72 * a) } else { rgba(248, 250, 252, 0.98 * a) },
                     true,
                 );
                 if t > 0.55 {
-                    push_hit(app, cx, sc, box_r.left, box_r.top, (box_r.right - box_r.left).max(40.0), 24.0, UiAction::NotifInboxFocusReply(it.id));
+                    push_hit(app, cx, sc, box_r.left, box_r.top, (box_r.right - box_r.left).max(40.0), 28.0, UiAction::NotifInboxFocusReply(it.id));
                 }
-                let send_r = rect(rr.right - 66.0, ry, rr.right - 10.0, ry + 24.0);
-                fill_rounded(dc, send_r, 9.0, rgba_f(acc_r, acc_g, acc_b, 0.88 * a));
-                draw_text_aligned(dc, &gpu.styles.caption, "Send", send_r, rgba(255, 255, 255, a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                let has_txt = !app.inbox_reply_text.trim().is_empty();
+                fill_rounded(
+                    dc,
+                    send_r,
+                    11.0,
+                    if has_txt { rgba(248, 250, 252, 0.96 * a) } else { rgba(26, 26, 29, a) },
+                );
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.bold,
+                    "Send",
+                    send_r,
+                    if has_txt { rgba(10, 10, 12, a) } else { rgba(226, 232, 240, 0.80 * a) },
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
                 if t > 0.55 {
-                    push_hit(app, cx, sc, send_r.left, send_r.top, 56.0, 24.0, UiAction::NotifInboxSendReply(it.id));
+                    push_hit(app, cx, sc, send_r.left, send_r.top, 64.0, 28.0, UiAction::NotifInboxSendReply(it.id));
                 }
             }
         }
-        cy += rh + 6.0;
+        cy += rh + card_gap;
     }
     if app.notif_inbox_max_scroll > 1.0 {
         draw_vertical_edge_fades(
@@ -1354,7 +1399,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             vp.right - vp.left,
             vp_h,
             12.0,
-            (10, 10, 13),
+            (0, 0, 0),
             a,
             app.notif_inbox_scroll > 2.0,
             app.notif_inbox_scroll < app.notif_inbox_max_scroll - 2.0,

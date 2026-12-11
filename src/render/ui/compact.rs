@@ -140,109 +140,170 @@ pub(super) unsafe fn draw_compact_content(
         }
     }
 
-    // Live Windows Toast Notification Pill (Minimal OLED + Accent Dot + Inline Reply)
+    // Live Windows Toast Notification Pill (Pure OLED + Crisp App Avatar + BiDi RTL/LTR + Inline Reply)
     if app.has_active_notification(now) {
         if let Some(notif) = app.active_notification.clone() {
-            let row_h = if app.notif_reply_open { 40.0 } else { ph };
-            let (br_r, br_g, br_b) = notif_app_brand_rgb(&notif.app_name);
-            paint_radial_glow(
+            let row_h = if app.notif_reply_open { 52.0 } else { ph };
+            let brand_rgb = notif_app_brand_rgb(&notif.app_name);
+            let av_sz = 28.0_f32;
+            let av_x = left + 14.0;
+            let av_y = (row_h - av_sz) * 0.5;
+            draw_notif_app_avatar(
+                gpu,
                 dc,
-                left + 22.0,
-                row_h * 0.5,
-                28.0,
-                22.0,
-                rgba(br_r, br_g, br_b, 0.22 * fade),
-            );
-            let dot_cx = left + 20.0;
-            let dot_cy = row_h * 0.5;
-            fill_rounded(dc, rect(dot_cx - 3.5, dot_cy - 3.5, dot_cx + 3.5, dot_cy + 3.5), 3.5, rgba(br_r, br_g, br_b, fade));
-
-            let line = if notif.body.is_empty() {
-                format!("{} · {}", notif.app_name, notif.title)
-            } else {
-                format!("{}: {}", notif.title, notif.body)
-            };
-            let btn_zone_w = if app.notif_reply_open { 36.0 } else { 96.0 };
-            draw_text_aligned(
-                dc,
-                &gpu.styles.small,
-                &line,
-                rect(left + 32.0, 0.0, left + pw - btn_zone_w, row_h),
-                rgba(248, 250, 252, 0.96 * fade),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
+                &notif.app_name,
+                false,
+                brand_rgb,
+                rect(av_x, av_y, av_x + av_sz, av_y + av_sz),
+                fade,
             );
 
-            // Minimal borderless quick action controls: Reply, Vector Mute-Bell, Subtle Dismiss
-            let by = row_h * 0.5 - 9.0;
-            if !app.notif_reply_open {
-                let rx = left + pw - 92.0;
-                let (rh, _) = app.control_anim(action_control_id(&UiAction::NotificationStartReply));
-                fill_rounded(dc, rect(rx, by, rx + 36.0, by + 18.0), 9.0, rgba(255, 255, 255, lerp(0.08, 0.18, rh) * fade));
-                draw_text_aligned(dc, &gpu.styles.caption, "Reply", rect(rx, by, rx + 36.0, by + 18.0), rgba(248, 250, 252, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                push_hit(app, cx, sc, rx, by, 36.0, 18.0, UiAction::NotificationStartReply);
-
-                let mx = left + pw - 52.0;
-                let m_act = UiAction::NotificationMuteApp(notif.app_name.clone());
-                let (mh, _) = app.control_anim(action_control_id(&m_act));
-                if mh > 0.04 {
-                    fill_rounded(dc, rect(mx, by, mx + 22.0, by + 18.0), 9.0, rgba(255, 255, 255, 0.14 * mh * fade));
-                }
-                let mb_cx = mx + 11.0;
-                let mb_cy = by + 9.0;
-                draw_vector_bell(dc, mb_cx, mb_cy, rgba(203, 213, 225, lerp(0.66, 0.95, mh) * fade));
-                if let Ok(sb) = dc.CreateSolidColorBrush(&rgba(248, 113, 113, lerp(0.70, 0.95, mh) * fade), None) {
-                    dc.DrawLine(Vector2::new(mb_cx - 5.0, mb_cy + 4.5), Vector2::new(mb_cx + 5.0, mb_cy - 4.5), &sb, 1.35, None);
-                }
-                push_hit(app, cx, sc, mx, by, 22.0, 18.0, m_act);
-            }
-
-            let bx = left + pw - 26.0;
+            // Right-aligned action controls (Reply, Mute App, Dismiss) with generous breathing room
+            let btn_y = (row_h - 22.0) * 0.5;
+            let bx = left + pw - 32.0;
             let dis_act = if notif.id != 0 {
                 UiAction::NotificationDismissOs(notif.id)
             } else {
                 UiAction::NotificationDismiss
             };
             let (dh, _) = app.control_anim(action_control_id(&dis_act));
-            if dh > 0.04 {
-                fill_rounded(dc, rect(bx, by, bx + 18.0, by + 18.0), 9.0, rgba(255, 255, 255, 0.14 * dh * fade));
-            }
+            fill_rounded(
+                dc,
+                rect(bx, btn_y, bx + 22.0, btn_y + 22.0),
+                11.0,
+                rgba(26, 26, 29, lerp(0.85, 1.0, dh) * fade),
+            );
             draw_text_aligned(
                 dc,
                 &gpu.styles.small,
                 "×",
-                rect(bx, by, bx + 18.0, by + 18.0),
-                rgba(203, 213, 225, lerp(0.72, 0.98, dh) * fade),
+                rect(bx, btn_y, bx + 22.0, btn_y + 22.0),
+                rgba(226, 232, 240, lerp(0.76, 0.98, dh) * fade),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 true,
             );
-            push_hit(app, cx, sc, bx, by, 18.0, 18.0, dis_act);
+            push_hit(app, cx, sc, bx, btn_y, 22.0, 22.0, dis_act);
 
-            // Row 2: Clean borderless Quick Reply Field + Send Pill
-            if app.notif_reply_open && ph > 56.0 {
-                let ir = rect(left + 12.0, 42.0, left + pw - 68.0, ph - 10.0);
-                fill_rounded(dc, ir, 10.0, rgba(20, 20, 24, 0.96 * fade));
+            let mut text_right = bx - 8.0;
+            if !app.notif_reply_open {
+                let mx = bx - 28.0;
+                let m_act = UiAction::NotificationMuteApp(notif.app_name.clone());
+                let (mh, _) = app.control_anim(action_control_id(&m_act));
+                fill_rounded(
+                    dc,
+                    rect(mx, btn_y, mx + 22.0, btn_y + 22.0),
+                    11.0,
+                    rgba(26, 26, 29, lerp(0.75, 1.0, mh) * fade),
+                );
+                let mb_cx = mx + 11.0;
+                let mb_cy = btn_y + 11.0;
+                draw_vector_bell(dc, mb_cx, mb_cy, rgba(203, 213, 225, lerp(0.70, 0.96, mh) * fade));
+                if let Ok(sb) = dc.CreateSolidColorBrush(&rgba(248, 113, 113, lerp(0.75, 0.96, mh) * fade), None) {
+                    dc.DrawLine(Vector2::new(mb_cx - 4.5, mb_cy + 4.5), Vector2::new(mb_cx + 4.5, mb_cy - 4.5), &sb, 1.35, None);
+                }
+                push_hit(app, cx, sc, mx, btn_y, 22.0, 22.0, m_act);
+
+                let rx = mx - 48.0;
+                let (rh, _) = app.control_anim(action_control_id(&UiAction::NotificationStartReply));
+                fill_rounded(
+                    dc,
+                    rect(rx, btn_y, rx + 42.0, btn_y + 22.0),
+                    11.0,
+                    rgba(26, 26, 29, lerp(0.88, 1.0, rh) * fade),
+                );
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    "Reply",
+                    rect(rx, btn_y, rx + 42.0, btn_y + 22.0),
+                    rgba(248, 250, 252, 0.96 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                push_hit(app, cx, sc, rx, btn_y, 42.0, 22.0, UiAction::NotificationStartReply);
+                text_right = rx - 10.0;
+            }
+
+            let text_left = av_x + av_sz + 10.0;
+            let hdr_str = if notif.title.is_empty() {
+                notif.app_name.clone()
+            } else if notif.app_name.is_empty() {
+                notif.title.clone()
+            } else {
+                format!("{} · {}", notif.title, notif.app_name)
+            };
+            if notif.body.is_empty() {
+                draw_text_content_bidi(
+                    dc,
+                    &gpu.styles.bold,
+                    &hdr_str,
+                    rect(text_left, 4.0, text_right, row_h - 4.0),
+                    rgba(248, 250, 252, 0.98 * fade),
+                    true,
+                );
+            } else {
+                draw_text_content_bidi(
+                    dc,
+                    &gpu.styles.bold,
+                    &hdr_str,
+                    rect(text_left, 5.0, text_right, row_h * 0.50),
+                    rgba(248, 250, 252, 0.98 * fade),
+                    true,
+                );
+                draw_text_content_bidi(
+                    dc,
+                    &gpu.styles.small,
+                    &notif.body,
+                    rect(text_left, row_h * 0.48, text_right, row_h - 5.0),
+                    rgba(226, 232, 240, 0.88 * fade),
+                    true,
+                );
+            }
+
+            // Row 2: Polished Inline Quick Reply Bar
+            if app.notif_reply_open && ph > 64.0 {
+                let bar_top = row_h + 4.0;
+                let bar_bot = ph - 8.0;
+                let send_r = rect(left + pw - 74.0, bar_top, left + pw - 12.0, bar_bot);
+                let ir = rect(left + 14.0, bar_top, send_r.left - 8.0, bar_bot);
+                fill_rounded(dc, ir, 11.0, rgba(18, 18, 20, 0.98 * fade));
                 let caret = if (now / 480) % 2 == 0 && app.focused_field == FocusedField::NotificationReply { "|" } else { "" };
                 let (txt, tcol) = if app.notif_reply_text.is_empty() {
-                    (format!("Type quick reply... (Enter){caret}"), rgba(148, 163, 184, 0.65 * fade))
+                    (format!("Reply to {}...{caret}", if notif.title.is_empty() { &notif.app_name } else { &notif.title }), rgba(161, 161, 175, 0.72 * fade))
                 } else {
-                    (format!("{}{}", app.notif_reply_text, caret), rgba(248, 250, 252, 0.96 * fade))
+                    (format!("{}{}", app.notif_reply_text, caret), rgba(248, 250, 252, 0.98 * fade))
                 };
-                draw_text_aligned(
+                draw_text_content_bidi(
                     dc,
                     &gpu.styles.small,
                     &txt,
-                    rect(ir.left + 8.0, ir.top, ir.right - 6.0, ir.bottom),
+                    rect(ir.left + 10.0, ir.top, ir.right - 10.0, ir.bottom),
                     tcol,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
                     true,
                 );
-                push_hit(app, cx, sc, ir.left, ir.top, (ir.right - ir.left).max(40.0), (ir.bottom - ir.top).max(20.0), UiAction::NotificationStartReply);
-                let sr = rect(left + pw - 62.0, 42.0, left + pw - 10.0, ph - 10.0);
+                push_hit(app, cx, sc, ir.left, ir.top, (ir.right - ir.left).max(40.0), (ir.bottom - ir.top).max(22.0), UiAction::NotificationStartReply);
                 let (sh, _) = app.control_anim(action_control_id(&UiAction::NotificationSendReply));
-                fill_rounded(dc, sr, 10.0, rgba_f(acc_r, acc_g, acc_b, lerp(0.80, 0.98, sh) * fade));
-                draw_text_aligned(dc, &gpu.styles.bold, "Send", sr, rgba(255, 255, 255, fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                push_hit(app, cx, sc, sr.left, sr.top, sr.right - sr.left, sr.bottom - sr.top, UiAction::NotificationSendReply);
+                let has_txt = !app.notif_reply_text.trim().is_empty();
+                fill_rounded(
+                    dc,
+                    send_r,
+                    11.0,
+                    if has_txt {
+                        rgba(248, 250, 252, lerp(0.90, 1.0, sh) * fade)
+                    } else {
+                        rgba(26, 26, 29, lerp(0.90, 1.0, sh) * fade)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.bold,
+                    "Send",
+                    send_r,
+                    if has_txt { rgba(10, 10, 12, fade) } else { rgba(226, 232, 240, 0.80 * fade) },
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                push_hit(app, cx, sc, send_r.left, send_r.top, send_r.right - send_r.left, send_r.bottom - send_r.top, UiAction::NotificationSendReply);
             }
             return;
         }
@@ -2126,96 +2187,115 @@ pub(super) unsafe fn draw_compact_hud(
             let now = crate::app::get_tick_ms();
             if let Some(b) = app.phone_notif_banner.clone() {
                 if now < b.expires_ms {
-                    let row1_h = if app.phone_notif_reply_open { 40.0 } else { ph };
-                    let (br_r, br_g, br_b) = if b.is_call {
+                    let row1_h = if app.phone_notif_reply_open { 52.0 } else { ph };
+                    let brand_rgb = if b.is_call {
                         (52, 211, 153)
                     } else {
                         notif_app_brand_rgb(&b.app_name)
                     };
-                    paint_radial_glow(
+                    let av_sz = 28.0_f32;
+                    let av_x = left + 14.0;
+                    let av_y = (row1_h - av_sz) * 0.5;
+                    draw_notif_app_avatar(
+                        gpu,
                         dc,
-                        left + 22.0,
-                        row1_h * 0.5,
-                        28.0,
-                        22.0,
-                        rgba(br_r, br_g, br_b, 0.22 * fade),
+                        &b.app_name,
+                        b.is_call,
+                        brand_rgb,
+                        rect(av_x, av_y, av_x + av_sz, av_y + av_sz),
+                        fade,
                     );
-                    let dot_cx = left + 20.0;
-                    let dot_cy = row1_h * 0.5;
-                    fill_rounded(
-                        dc,
-                        rect(dot_cx - 3.5, dot_cy - 3.5, dot_cx + 3.5, dot_cy + 3.5),
-                        3.5,
-                        rgba(br_r, br_g, br_b, fade),
-                    );
-                    let msg = if b.is_call {
-                        if b.title.is_empty() {
-                            format!("Incoming Call ({})", b.app_name)
-                        } else {
-                            format!("Incoming Call · {}", b.title)
-                        }
-                    } else if b.body.is_empty() {
-                        format!("{} · {}", b.app_name, b.title)
-                    } else if b.title.is_empty() {
-                        format!("{}: {}", b.app_name, b.body)
-                    } else {
-                        format!("{} · {}: {}", b.app_name, b.title, b.body)
-                    };
 
-                    let close_r = rect(left + pw - 28.0, row1_h * 0.5 - 9.0, left + pw - 10.0, row1_h * 0.5 + 9.0);
-                    let mut right_edge = close_r.left - 6.0;
+                    let btn_y = (row1_h - 22.0) * 0.5;
+                    let close_r = rect(left + pw - 32.0, btn_y, left + pw - 10.0, btn_y + 22.0);
+                    let mut right_edge = close_r.left - 8.0;
                     if b.can_reply && !b.is_call && !app.phone_notif_reply_open {
-                        let rep_r = rect(right_edge - 44.0, row1_h * 0.5 - 9.0, right_edge, row1_h * 0.5 + 9.0);
+                        let rep_r = rect(right_edge - 46.0, btn_y, right_edge, btn_y + 22.0);
                         let (rh, _) = app.control_anim(action_control_id(&UiAction::PhoneNotifStartReply));
-                        fill_rounded(dc, rep_r, 9.0, rgba(255, 255, 255, lerp(0.08, 0.18, rh) * fade));
-                        draw_text_aligned(dc, &gpu.styles.caption, "Reply", rep_r, rgba(248, 250, 252, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                        push_hit(app, cx, sc, rep_r.left, rep_r.top, 44.0, 18.0, UiAction::PhoneNotifStartReply);
-                        right_edge = rep_r.left - 8.0;
+                        fill_rounded(dc, rep_r, 11.0, rgba(26, 26, 29, lerp(0.88, 1.0, rh) * fade));
+                        draw_text_aligned(dc, &gpu.styles.caption, "Reply", rep_r, rgba(248, 250, 252, 0.96 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                        push_hit(app, cx, sc, rep_r.left, rep_r.top, 46.0, 22.0, UiAction::PhoneNotifStartReply);
+                        right_edge = rep_r.left - 10.0;
                     }
 
                     let (dh, _) = app.control_anim(action_control_id(&UiAction::PhoneNotifDismiss));
-                    if dh > 0.04 {
-                        fill_rounded(dc, close_r, 9.0, rgba(255, 255, 255, 0.14 * dh * fade));
-                    }
-                    draw_text_aligned(dc, &gpu.styles.small, "×", close_r, rgba(203, 213, 225, lerp(0.72, 0.98, dh) * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                    push_hit(app, cx, sc, close_r.left, close_r.top, 18.0, 18.0, UiAction::PhoneNotifDismiss);
+                    fill_rounded(dc, close_r, 11.0, rgba(26, 26, 29, lerp(0.85, 1.0, dh) * fade));
+                    draw_text_aligned(dc, &gpu.styles.small, "×", close_r, rgba(226, 232, 240, lerp(0.76, 0.98, dh) * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    push_hit(app, cx, sc, close_r.left, close_r.top, 22.0, 22.0, UiAction::PhoneNotifDismiss);
 
                     let from_name = friendly_phone_display_name(&b.phone_name);
-                    let msg_l = dot_cx + 12.0;
-                    draw_text_aligned(
+                    let msg_l = av_x + av_sz + 10.0;
+                    let top_hdr = if b.is_call {
+                        if b.title.is_empty() {
+                            format!("Incoming Call · {}", b.app_name)
+                        } else {
+                            format!("Incoming Call · {}", b.title)
+                        }
+                    } else if b.title.is_empty() {
+                        format!("{} · {}", b.app_name, from_name)
+                    } else {
+                        format!("{} · {}", b.title, b.app_name)
+                    };
+                    let sub_line = if b.body.is_empty() {
+                        from_name.to_string()
+                    } else {
+                        b.body.clone()
+                    };
+                    draw_text_content_bidi(
                         dc,
-                        &gpu.styles.small,
-                        &msg,
-                        rect(msg_l, 3.0, right_edge, row1_h * 0.58),
-                        rgba(248, 250, 252, 0.97 * fade),
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        &gpu.styles.bold,
+                        &top_hdr,
+                        rect(msg_l, 5.0, right_edge, row1_h * 0.50),
+                        rgba(248, 250, 252, 0.98 * fade),
                         true,
                     );
-                    draw_text_aligned(
+                    draw_text_content_bidi(
                         dc,
-                        &gpu.styles.caption,
-                        &from_name,
-                        rect(msg_l, row1_h * 0.50, right_edge, row1_h - 3.0),
-                        rgba(148, 163, 184, 0.85 * fade),
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        &gpu.styles.small,
+                        &sub_line,
+                        rect(msg_l, row1_h * 0.48, right_edge, row1_h - 5.0),
+                        rgba(226, 232, 240, 0.88 * fade),
                         true,
                     );
 
-                    if app.phone_notif_reply_open {
-                        let send_r = rect(left + pw - 62.0, row1_h + 6.0, left + pw - 12.0, ph - 8.0);
-                        let inp_r = rect(left + 14.0, row1_h + 6.0, send_r.left - 6.0, ph - 8.0);
-                        fill_rounded(dc, inp_r, 10.0, rgba(20, 20, 24, 0.96 * fade));
+                    if app.phone_notif_reply_open && ph > 64.0 {
+                        let bar_top = row1_h + 4.0;
+                        let bar_bot = ph - 8.0;
+                        let send_r = rect(left + pw - 74.0, bar_top, left + pw - 12.0, bar_bot);
+                        let inp_r = rect(left + 14.0, bar_top, send_r.left - 8.0, bar_bot);
+                        fill_rounded(dc, inp_r, 11.0, rgba(18, 18, 20, 0.98 * fade));
                         let caret = if (now / 480) % 2 == 0 && app.focused_field == FocusedField::NotificationReply { "|" } else { "" };
                         let (disp, col) = if app.notif_reply_text.is_empty() {
-                            (format!("Reply to {}...", if b.title.is_empty() { &b.app_name } else { &b.title }), rgba(148, 163, 184, 0.65 * fade))
+                            (format!("Reply to {}...{caret}", if b.title.is_empty() { &b.app_name } else { &b.title }), rgba(161, 161, 175, 0.72 * fade))
                         } else {
-                            (format!("{}{}", app.notif_reply_text, caret), rgba(248, 250, 252, 0.97 * fade))
+                            (format!("{}{}", app.notif_reply_text, caret), rgba(248, 250, 252, 0.98 * fade))
                         };
-                        draw_text_aligned(dc, &gpu.styles.small, &disp, rect(inp_r.left + 10.0, inp_r.top, inp_r.right - 10.0, inp_r.bottom), col, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                        push_hit(app, cx, sc, inp_r.left, inp_r.top, (inp_r.right - inp_r.left).max(40.0), (inp_r.bottom - inp_r.top).max(20.0), UiAction::PhoneNotifStartReply);
-                        fill_rounded(dc, send_r, 10.0, rgba_f(acc_r, acc_g, acc_b, 0.88 * fade));
-                        draw_text_aligned(dc, &gpu.styles.bold, "Send", send_r, rgba(255, 255, 255, fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                        push_hit(app, cx, sc, send_r.left, send_r.top, 50.0, send_r.bottom - send_r.top, UiAction::PhoneNotifSendReply);
+                        draw_text_content_bidi(
+                            dc,
+                            &gpu.styles.small,
+                            &disp,
+                            rect(inp_r.left + 10.0, inp_r.top, inp_r.right - 10.0, inp_r.bottom),
+                            col,
+                            true,
+                        );
+                        push_hit(app, cx, sc, inp_r.left, inp_r.top, (inp_r.right - inp_r.left).max(40.0), (inp_r.bottom - inp_r.top).max(22.0), UiAction::PhoneNotifStartReply);
+                        let has_txt = !app.notif_reply_text.trim().is_empty();
+                        fill_rounded(
+                            dc,
+                            send_r,
+                            11.0,
+                            if has_txt { rgba(248, 250, 252, 0.96 * fade) } else { rgba(26, 26, 29, 0.96 * fade) },
+                        );
+                        draw_text_aligned(
+                            dc,
+                            &gpu.styles.bold,
+                            "Send",
+                            send_r,
+                            if has_txt { rgba(10, 10, 12, fade) } else { rgba(226, 232, 240, 0.80 * fade) },
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                        push_hit(app, cx, sc, send_r.left, send_r.top, send_r.right - send_r.left, send_r.bottom - send_r.top, UiAction::PhoneNotifSendReply);
                     }
                     return;
                 }

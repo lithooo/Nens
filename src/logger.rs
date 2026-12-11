@@ -27,13 +27,22 @@ enum LogCmd {
 static LOG_TX: OnceLock<SyncSender<LogCmd>> = OnceLock::new();
 
 pub fn log_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("MyNotch");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    #[cfg(test)]
+    {
+        let dir = std::env::temp_dir().join("MyNotch_UnitTests");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+    #[cfg(not(test))]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join("MyNotch");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
 }
 
 pub fn log_file_path() -> PathBuf {

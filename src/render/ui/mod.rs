@@ -157,13 +157,8 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
             }));
             if app.config.top_edge_hint && !app.fullscreen_hidden {
                 let cx = cx_hidden;
-                let (acc_r, acc_g, acc_b) = harmonized_accent(app);
                 let hint_op = app.config.top_edge_hint_opacity.clamp(0.05, 1.0);
-                let hint_col = if app.ambient_alpha.value > 0.08 {
-                    rgba_f(acc_r, acc_g, acc_b, (hint_op * 1.15).min(1.0))
-                } else {
-                    rgba(255, 255, 255, hint_op)
-                };
+                let hint_col = rgba(255, 255, 255, hint_op);
                 fill_rounded(
                     &dc,
                     rect(
@@ -335,12 +330,25 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
 
     let (acc_r, acc_g, acc_b) = harmonized_accent(app);
     let amb_strength = app.config.ambient_glow_strength.clamp(0.0, 1.5);
-    let eff_amb = if is_eyes_isolated {
+    let overlay_active = is_eyes_isolated
+        || app.webcam_overlay_open
+        || app.notif_inbox_open
+        || app.onboarding_active
+        || app.lightbox_target.is_some();
+    let allow_media_glow = is_media_ambient_allowed(
+        app.lifecycle,
+        app.active_page,
+        app.config.media_ambient_glow,
+        overlay_active,
+    );
+    let eff_amb = if !allow_media_glow {
         0.0
     } else if matches!(app.config.accent_override, AccentColorMode::Custom(_)) {
-        amb_strength.max(0.35 * if ex > 0.2 { 1.0 } else { 0.45 })
+        amb_strength.max(0.35)
+    } else if app.media.has_session && amb_strength > 0.01 {
+        app.ambient_alpha.value.clamp(0.0, 1.5)
     } else {
-        app.ambient_alpha.value
+        0.0
     };
     let rim_int = app.config.specular_rim_intensity.clamp(0.0, 2.0);
 
@@ -397,32 +405,19 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
         dc.PushLayer(&outer_layer, None);
         std::mem::ManuallyDrop::drop(&mut outer_layer.geometricMask);
 
-        // 2. Dreamy Liquid-Blurred Beat-Reactive Media Background (Album Adaptive, Wallpaper, Presets, or Custom)
+        // 2. Dreamy Liquid-Blurred Beat-Reactive Media Background (strictly Media tab + toggle gated)
         let custom_media_bg = !matches!(app.config.media_bg_mode, MediaBgMode::AlbumArtAdaptive);
-        let liquid_w = if !is_eyes_isolated
+        let liquid_w = if allow_media_glow
             && app.config.album_liquid_bg_enabled
             && (app.media.has_session || custom_media_bg)
         {
-            let col_w = if app.media.has_session
-                && matches!(
-                    app.active_pill_key,
-                    PillContentKey::MediaTrack(_) | PillContentKey::FloatingLyrics
-                ) {
-                1.0
-            } else {
-                0.0
-            };
-            let exp_w = if app.webcam_overlay_open {
-                0.0
-            } else {
-                let pages = app.enabled_pages();
-                pages
-                    .iter()
-                    .position(|p| *p == CarouselPage::Music)
-                    .map(|slot| (1.0 - wrapped_page_delta_n(slot, app.page_pos.value, pages.len().max(1)).abs()).clamp(0.0, 1.0))
-                    .unwrap_or(0.0)
-            };
-            lerp(col_w, exp_w, ex) * vis * (1.0 - ds * 1.4).max(0.0)
+            let pages = app.enabled_pages();
+            let exp_w = pages
+                .iter()
+                .position(|p| *p == CarouselPage::Music)
+                .map(|slot| (1.0 - wrapped_page_delta_n(slot, app.page_pos.value, pages.len().max(1)).abs()).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            exp_w * ex * vis * (1.0 - ds * 1.4).max(0.0)
         } else {
             0.0
         };
@@ -452,16 +447,12 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
             );
         }
 
-        let show_rec_glow = app.rec_state.active
-            && (ex <= 0.18 || app.active_page == CarouselPage::Record);
         let show_live_glow = app.live_state.active
-            && (ex <= 0.18
-                || (app.active_page == CarouselPage::Ai && app.ai_mode == AiMode::Live));
-        if is_eyes_isolated {
-            // Standalone EyesPeek stays crisp black with zero alert/media bleed
-        } else if show_rec_glow {
-            let pulse = 0.14 + 0.06 * (app.spinner_radians * 0.7).sin();
-            paint_radial_glow(&dc, center_x, island_y + ph * 0.45, pw * 0.46, ph * 0.9, rgba(244, 63, 94, pulse));
+            && ex > 0.18
+            && app.active_page == CarouselPage::Ai
+            && app.ai_mode == AiMode::Live;
+        if is_eyes_isolated || app.lifecycle != NotchLifecycle::Expanded {
+            // Closed idle/recording/notification pills & EyesPeek stay pure #000000 OLED black
         } else if show_live_glow {
             let amp = app.live_state.voice_amp.clamp(0.0, 1.0);
             let pulse = 0.12 + 0.16 * amp;
@@ -471,7 +462,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
                 rgba(52, 211, 153, pulse)
             };
             paint_radial_glow(&dc, center_x, island_y + ph * 0.45, pw * 0.50, ph * 0.95, live_col);
-        } else if app.ai_busy || app.voice_visual.active {
+        } else if (app.ai_busy || app.voice_visual.active) && app.active_page == CarouselPage::Ai {
             paint_radial_glow(
                 &dc,
                 center_x,
@@ -484,10 +475,6 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
                     rgba(148, 163, 248, 0.14)
                 },
             );
-        } else if app.has_prayer_reminder(now) {
-            paint_radial_glow(&dc, center_x, island_y + ph * 0.5, pw * 0.5, ph, rgba(16, 185, 129, 0.22));
-        } else if app.has_active_notification(now) {
-            paint_radial_glow(&dc, center_x, island_y + ph * 0.5, pw * 0.5, ph, rgba(96, 165, 250, 0.20));
         } else if app.drag_hover {
             paint_radial_glow(&dc, center_x, island_y + ph * 0.5, pw * 0.5, ph, rgba(56, 189, 248, 0.20));
         }
@@ -788,7 +775,50 @@ fn resolve_theme_spec(_app: &AppState) -> ThemeVisualSpec {
     }
 }
 
-/// Derives a refined monochrome/pearl-tinted accent harmonized with custom swatch, Media BG mode, theme preset, or album art.
+/// Returns `true` only when Media-tab reactive album-art ambient glow is permitted:
+/// Notch is expanded on the Media tab (`CarouselPage::Music`), no overlay blocks it,
+/// and `media_ambient_glow` is enabled in config.
+#[must_use]
+pub fn is_media_ambient_allowed(
+    lifecycle: NotchLifecycle,
+    active_page: CarouselPage,
+    media_ambient_glow: bool,
+    overlay_active: bool,
+) -> bool {
+    media_ambient_glow
+        && !overlay_active
+        && lifecycle == NotchLifecycle::Expanded
+        && active_page == CarouselPage::Music
+}
+
+/// Computes the effective reactive album-art ambient glow multiplier.
+///
+/// Always returns `0.0` for all non-Media tabs (Focus, Recorder, Ask AI, Shelf,
+/// Prayer, Mirror), Notifications/overlays, closed idle/recording pills, Mascot
+/// Eyes peek states, or when `media_ambient_glow` is disabled.
+#[must_use]
+pub fn effective_media_ambient_glow(
+    lifecycle: NotchLifecycle,
+    active_page: CarouselPage,
+    media_ambient_glow: bool,
+    ambient_glow_strength: f32,
+    has_media_session: bool,
+    base_ambient_alpha: f32,
+    overlay_active: bool,
+) -> f32 {
+    if !is_media_ambient_allowed(lifecycle, active_page, media_ambient_glow, overlay_active)
+        || !has_media_session
+    {
+        return 0.0;
+    }
+    let strength = ambient_glow_strength.clamp(0.0, 1.5);
+    if strength <= 0.01 {
+        return 0.0;
+    }
+    (base_ambient_alpha.clamp(0.0, 1.5) * strength).clamp(0.0, 1.5)
+}
+
+/// Derives a refined monochrome/pearl-tinted accent harmonized with custom swatch, or Media-tab album art when on the Media tab.
 fn harmonized_accent(app: &AppState) -> (f32, f32, f32) {
     if let AccentColorMode::Custom([cr, cg, cb]) = app.config.accent_override {
         return (
@@ -796,6 +826,19 @@ fn harmonized_accent(app: &AppState) -> (f32, f32, f32) {
             (cg as f32 / 255.0).clamp(0.0, 1.0),
             (cb as f32 / 255.0).clamp(0.0, 1.0),
         );
+    }
+
+    let overlay_active = app.webcam_overlay_open
+        || app.notif_inbox_open
+        || app.onboarding_active
+        || app.lightbox_target.is_some();
+    if !is_media_ambient_allowed(
+        app.lifecycle,
+        app.active_page,
+        app.config.media_ambient_glow,
+        overlay_active,
+    ) {
+        return (0.86_f32, 0.89_f32, 0.96_f32);
     }
 
     match app.config.media_bg_mode {

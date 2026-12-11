@@ -45,12 +45,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow,
-    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, SWP_NOMOVE, SWP_NOSIZE,
-    SW_RESTORE, SW_SHOWNORMAL, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic,
+    IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, SIZE_MINIMIZED, SWP_NOMOVE,
+    SWP_NOSIZE, SW_RESTORE, SW_SHOWNORMAL, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
+    WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_VISIBLE,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -66,6 +67,7 @@ use crate::render::ui::{
     draw_floating_lyrics_styled, draw_mascot_eyes_expr, draw_media_bg_backdrop_custom,
     draw_text_aligned, draw_text_bi, fill_rounded, rect, resolve_media_bg_palette, stroke_rounded,
 };
+use crate::util::spring::Spring;
 use crate::widgets::ui_sounds::{play_ui_sound, UiSoundKind};
 use crate::util::clipboard;
 use crate::widgets::phone_drop::{
@@ -359,6 +361,7 @@ pub(super) enum SettingsAction {
     ExportDiagnosticsZip,
     ReportGithubIssue,
     SetShapeMode(NotchShapeMode),
+    ToggleMediaAmbientGlow,
     ToggleAlbumLiquidBg,
     ToggleGooeyLiquidMerge,
     ToggleBeatReactiveGlow,
@@ -453,6 +456,9 @@ pub(super) struct SettingsBridge {
     pub(super) renderer: Option<SettingsRenderer>,
     pub(super) pending_update: Option<PendingSettingsUpdate>,
     pub(super) anim_start_ms: u64,
+    pub(super) motion_preview_spring: Spring,
+    pub(super) motion_preview_cycle_ms: u64,
+    pub(super) motion_preview_target_high: bool,
 }
 
 static BRIDGE: OnceLock<Arc<Mutex<SettingsBridge>>> = OnceLock::new();
@@ -518,20 +524,56 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             renderer: None,
             pending_update: None,
             anim_start_ms: crate::app::get_tick_ms(),
+            motion_preview_spring: Spring::from_freq_damping(0.0, 20.0, 0.68),
+            motion_preview_cycle_ms: crate::app::get_tick_ms(),
+            motion_preview_target_high: true,
         }))
     })
 }
 
+impl SettingsBridge {
+    pub(super) fn sync_motion_preview_tuning(&mut self) {
+        let speed = self.config.spring_speed_scale.clamp(0.5, 2.0);
+        match self.config.motion_preset {
+            MotionPreset::FluidIos => self.motion_preview_spring.tune_freq_damping(20.0 * speed, 0.66),
+            MotionPreset::Snappy => self.motion_preview_spring.tune_freq_damping(30.0 * speed, 0.88),
+            MotionPreset::Silky => self.motion_preview_spring.tune_freq_damping(12.5 * speed, 0.94),
+            MotionPreset::ReducedMotion => {
+                self.motion_preview_spring.tune_freq_damping(60.0, 1.0);
+                self.motion_preview_spring.snap(self.motion_preview_spring.target);
+            }
+        }
+    }
+
+    pub(super) fn trigger_motion_preview(&mut self) {
+        self.sync_motion_preview_tuning();
+        self.motion_preview_target_high = true;
+        self.motion_preview_cycle_ms = crate::app::get_tick_ms();
+        if self.config.motion_preset == MotionPreset::ReducedMotion {
+            self.motion_preview_spring.snap(1.0);
+        } else {
+            self.motion_preview_spring.snap(0.0);
+            self.motion_preview_spring.target = 1.0;
+        }
+    }
+}
+
 pub(super) fn sync_preview_timer(hwnd: HWND, sec: SettingsSection) {
     unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
+            return;
+        }
         if matches!(
             sec,
             SettingsSection::Appearance
                 | SettingsSection::MusicLyrics
                 | SettingsSection::DisplayAutoHide
                 | SettingsSection::HudPopups
+                | SettingsSection::Recorder
+                | SettingsSection::ShelfClipboard
         ) {
-            let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 33, None);
+            let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 20, None);
         } else {
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
         }
@@ -637,6 +679,7 @@ pub fn open_or_focus(
             g.focused = EditField::None;
             g.recording = RecordTarget::None;
             g.scroll_y = 0.0;
+            g.sync_motion_preview_tuning();
             g.status_msg = format!("Config: {}", config::config_file_path().display());
             if section == SettingsSection::Diagnostics {
                 g.log_tail_lines = read_log_tail(10);
@@ -763,21 +806,51 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_SETTINGS_PREVIEW {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
+                    return LRESULT(0);
+                }
+                if let Ok(mut g) = get_bridge().lock() {
+                    if g.section == SettingsSection::Appearance {
+                        let now = crate::app::get_tick_ms();
+                        if now.saturating_sub(g.motion_preview_cycle_ms) >= 1450 {
+                            g.motion_preview_cycle_ms = now;
+                            g.motion_preview_target_high = !g.motion_preview_target_high;
+                            let tgt = if g.motion_preview_target_high { 1.0 } else { 0.0 };
+                            if g.config.motion_preset == MotionPreset::ReducedMotion {
+                                g.motion_preview_spring.snap(tgt);
+                            } else {
+                                g.motion_preview_spring.target = tgt;
+                            }
+                        } else {
+                            g.motion_preview_spring.step(0.020);
+                        }
+                    }
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
         WM_SIZE | WM_DPICHANGED => {
+            if msg == WM_SIZE && wparam.0 == SIZE_MINIMIZED as usize {
+                let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
+                return LRESULT(0);
+            }
             let dpi = GetDpiForWindow(hwnd);
             let sc = if dpi > 0 { (dpi as f32 / 96.0).clamp(1.0, 2.5) } else { 1.0 };
             let mut cr = RECT::default();
             let _ = GetClientRect(hwnd, &mut cr);
             let cw = (cr.right - cr.left).max(16) as u32;
             let ch = (cr.bottom - cr.top).max(16) as u32;
+            let mut sec_opt = None;
             if let Ok(mut g) = get_bridge().lock() {
                 if let Some(r) = &mut g.renderer {
                     r.resize(cw, ch, sc);
                 }
+                sec_opt = Some(g.section);
+            }
+            if let Some(sec) = sec_opt {
+                sync_preview_timer(hwnd, sec);
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)

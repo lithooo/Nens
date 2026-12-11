@@ -2345,6 +2345,115 @@ pub unsafe fn draw_text_bi(
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
+/// Draws user/notification text with automatic per-string Arabic RTL or English LTR direction.
+///
+/// DirectWrite `DWRITE_TEXT_ALIGNMENT_LEADING` aligns to the right edge when
+/// `DWRITE_READING_DIRECTION_RIGHT_TO_LEFT` is active and to the left edge for LTR.
+/// Never applies UI localization translation to user-provided notification content.
+pub(super) unsafe fn draw_text_content_bidi(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    single_line: bool,
+) {
+    let rtl = contains_arabic_rtl(text);
+    let _ = fmt.SetReadingDirection(if rtl {
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+    } else {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    });
+    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    let _ = fmt.SetParagraphAlignment(if single_line {
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    } else {
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+    });
+    let _ = fmt.SetWordWrapping(if single_line {
+        DWRITE_WORD_WRAPPING_NO_WRAP
+    } else {
+        DWRITE_WORD_WRAPPING_WRAP
+    });
+    let w: Vec<u16> = text.encode_utf16().collect();
+    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+        dc.DrawText(
+            &w,
+            fmt,
+            &dst,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+}
+
+/// Draws a crisp squircle app icon/avatar badge for notification toasts and inbox cards.
+pub(super) unsafe fn draw_notif_app_avatar(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app_name: &str,
+    is_call: bool,
+    brand_rgb: (u8, u8, u8),
+    r: D2D_RECT_F,
+    alpha: f32,
+) {
+    let w = (r.right - r.left).max(16.0);
+    let h = (r.bottom - r.top).max(16.0);
+    let rad = (w.min(h) * 0.32).clamp(6.0, 11.0);
+    let (br, bg, bb) = if is_call { (52, 211, 153) } else { brand_rgb };
+    fill_rounded(dc, r, rad, rgba(br, bg, bb, 0.22 * alpha));
+
+    let fg = rgba(
+        (br as f32 * 0.62 + 255.0 * 0.38).round() as u8,
+        (bg as f32 * 0.62 + 255.0 * 0.38).round() as u8,
+        (bb as f32 * 0.62 + 255.0 * 0.38).round() as u8,
+        0.98 * alpha,
+    );
+    let cx = (r.left + r.right) * 0.5;
+    let cy = (r.top + r.bottom) * 0.5;
+    let low = app_name.trim().to_ascii_lowercase();
+
+    if is_call {
+        if let Ok(pbr) = dc.CreateSolidColorBrush(&fg, None) {
+            dc.DrawLine(Vector2::new(cx - 4.5, cy - 4.0), Vector2::new(cx - 2.0, cy - 1.5), &pbr, 1.8, None);
+            dc.DrawLine(Vector2::new(cx - 2.0, cy - 1.5), Vector2::new(cx + 1.5, cy + 2.0), &pbr, 2.0, None);
+            dc.DrawLine(Vector2::new(cx + 1.5, cy + 2.0), Vector2::new(cx + 4.0, cy + 4.5), &pbr, 1.8, None);
+        }
+    } else if low.contains("mail") || low.contains("gmail") || low.contains("outlook") {
+        let er = rect(cx - 6.0, cy - 4.2, cx + 6.0, cy + 4.2);
+        stroke_rounded(dc, er, 1.8, fg, 1.4);
+        if let Ok(ebr) = dc.CreateSolidColorBrush(&fg, None) {
+            dc.DrawLine(Vector2::new(er.left + 1.0, er.top + 1.0), Vector2::new(cx, cy + 0.6), &ebr, 1.3, None);
+            dc.DrawLine(Vector2::new(er.right - 1.0, er.top + 1.0), Vector2::new(cx, cy + 0.6), &ebr, 1.3, None);
+        }
+    } else {
+        let initial = app_name
+            .trim()
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .unwrap_or('N')
+            .to_ascii_uppercase()
+            .to_string();
+        let _ = gpu.styles.bold.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+        let _ = gpu.styles.bold.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = gpu.styles.bold.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = gpu.styles.bold.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let w_u16: Vec<u16> = initial.encode_utf16().collect();
+        if let Ok(tbr) = dc.CreateSolidColorBrush(&fg, None) {
+            dc.DrawText(
+                &w_u16,
+                &gpu.styles.bold,
+                &r,
+                &tbr,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
 /// Ports Android `RemoteScreen.kt` Rec.709 luminance clamping to `[0.0..=1.0]` RGB so dark
 /// album covers stay legible and blinding neon/white covers never wash out white text contrast.
 pub(super) fn clamp_ambient_rgb_luminance(rgb: [f32; 3]) -> (f32, f32, f32) {

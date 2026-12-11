@@ -1032,21 +1032,31 @@ mod tests {
         assert_eq!(st_rs, 200);
         assert!(body_rs.contains("\"action\":\"restart\"") || body_rs.contains("\"ok\":true"));
 
-        let cur_br = crate::widgets::hud_monitors::query_display_brightness();
-        if let Some(level) = cur_br {
-            let payload = format!(r#"{{"action":"brightness","brightness":{level}}}"#);
-            let (st_br, body_br, _) = send_http_to_phone_hybrid(
-                &dev,
-                &cfg.pair_token,
-                "POST",
-                "/remote/brightness",
-                "application/json",
-                "",
-                payload.as_bytes(),
-            )
-            .unwrap();
-            assert_eq!(st_br, 200);
-            assert!(body_br.contains("\"ok\":true"));
+        let target_br = crate::widgets::hud_monitors::query_display_brightness().unwrap_or(80);
+        let payload = format!(r#"{{"action":"brightness","brightness":{target_br}}}"#);
+        let (st_br, body_br, _) = send_http_to_phone_hybrid(
+            &dev,
+            &cfg.pair_token,
+            "POST",
+            "/remote/brightness",
+            "application/json",
+            "",
+            payload.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(st_br, 200);
+        let br_json: serde_json::Value =
+            serde_json::from_str(&body_br).expect("valid brightness JSON response");
+        if br_json["ok"].as_bool() == Some(true) {
+            assert_eq!(br_json["supported"].as_bool(), Some(true));
+            assert!(br_json["brightness_pct"].as_u64().is_some());
+        } else {
+            // Physical LCD/DDC writes may be unsupported or denied in headless CI/sandbox.
+            assert_eq!(br_json["ok"].as_bool(), Some(false));
+            assert_eq!(br_json["supported"].as_bool(), Some(false));
+            assert!(br_json["error"]
+                .as_str()
+                .is_some_and(|msg| !msg.trim().is_empty()));
         }
 
         daemon.stop_now();

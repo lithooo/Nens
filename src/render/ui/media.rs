@@ -114,24 +114,29 @@ pub(super) unsafe fn draw_page_music(
     let art_y = art_base_y + (art_base_sz - art_sz) * 0.5;
     let art_r = rect(art_x, art_y, art_x + art_sz, art_y + art_sz);
 
-    let beat_env = if app.config.beat_reactive_glow_enabled && app.media.is_playing {
+    let beat_env = if app.config.media_ambient_glow
+        && app.config.beat_reactive_glow_enabled
+        && app.media.is_playing
+    {
         app.beat_glow_env.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let rhythm = if app.media.is_playing {
-        0.24 + 0.06 * (app.phase_radians * 0.8).sin() as f32 + beat_env * 0.24
-    } else {
-        0.07
-    };
-    paint_radial_glow(
-        dc,
-        art_x + art_sz * 0.5,
-        art_y + art_sz * 0.5,
-        art_sz * (0.78 + beat_env * 0.22),
-        art_sz * (0.78 + beat_env * 0.22),
-        rgba_f(acc_r, acc_g, acc_b, rhythm * fade),
-    );
+    if app.config.media_ambient_glow {
+        let rhythm = if app.media.is_playing {
+            0.24 + 0.06 * (app.phase_radians * 0.8).sin() as f32 + beat_env * 0.24
+        } else {
+            0.07
+        };
+        paint_radial_glow(
+            dc,
+            art_x + art_sz * 0.5,
+            art_y + art_sz * 0.5,
+            art_sz * (0.78 + beat_env * 0.22),
+            art_sz * (0.78 + beat_env * 0.22),
+            rgba_f(acc_r, acc_g, acc_b, rhythm * fade),
+        );
+    }
 
     let art_dim = if app.media.is_playing { fade } else { fade * 0.84 };
     let art_rad = lerp(14.0, 10.0, lm);

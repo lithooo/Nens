@@ -491,6 +491,10 @@ fn default_true() -> bool {
     true
 }
 
+pub fn default_media_ambient_glow() -> bool {
+    true
+}
+
 fn default_one() -> f32 {
     1.0
 }
@@ -1554,6 +1558,8 @@ pub struct AppConfig {
     pub remember_last_tab: bool,
     #[serde(default = "default_one")]
     pub ambient_glow_strength: f32,
+    #[serde(default = "default_media_ambient_glow")]
+    pub media_ambient_glow: bool,
     #[serde(default = "default_corner_roundness")]
     pub corner_roundness: f32,
     #[serde(default)]
@@ -1768,6 +1774,7 @@ impl Default for AppConfig {
             top_edge_hint: true,
             remember_last_tab: true,
             ambient_glow_strength: 1.0,
+            media_ambient_glow: default_media_ambient_glow(),
             corner_roundness: default_corner_roundness(),
             accent_override: AccentColorMode::AutoAlbumArt,
             lyrics_mode: false,

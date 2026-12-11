@@ -2191,6 +2191,25 @@ pub fn spawn_instant_translate(hwnd: HWND, text: String, api_key: String) {
 mod tests {
     use super::*;
 
+    static GEMINI_MODEL_HEALTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_and_reset_model_health() -> std::sync::MutexGuard<'static, ()> {
+        let guard = GEMINI_MODEL_HEALTH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = MODEL_HEALTH.get() {
+            if let Ok(mut g) = map.lock() {
+                g.clear();
+            }
+        }
+        if let Some(sticky) = STICKY_WORKING_MODEL.get() {
+            if let Ok(mut sg) = sticky.lock() {
+                *sg = None;
+            }
+        }
+        guard
+    }
+
     #[test]
     fn builds_multimodal_payload_with_search_and_persona() {
         let prior = vec![AiTurn {
@@ -2277,6 +2296,7 @@ mod tests {
 
     #[test]
     fn sorts_models_newest_first_excluding_image_and_tts() {
+        let _guard = lock_and_reset_model_health();
         let models_json = r#"{"models":[
             {"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]},
             {"name":"models/gemini-2.5-flash-image","supportedGenerationMethods":["generateContent"]},
@@ -2327,6 +2347,7 @@ mod tests {
 
     #[test]
     fn model_cooldown_skips_rate_limited_model_and_clears_on_explicit_select() {
+        let _guard = lock_and_reset_model_health();
         let primary = "gemini-test-rate-limited-v9";
         let fallback = "gemini-3.5-flash-lite";
         invalidate_model_cooldown(primary);
@@ -2368,6 +2389,7 @@ mod tests {
 
     #[test]
     fn model_health_badges_track_quota_429_and_repeated_503() {
+        let _guard = lock_and_reset_model_health();
         let m429 = "gemini-test-quota429";
         let m503 = "gemini-test-busy503";
         invalidate_model_cooldown(m429);

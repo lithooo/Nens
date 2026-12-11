@@ -280,6 +280,7 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::SetMotionPreset(mp) => {
                 g.config.motion_preset = mp;
+                g.trigger_motion_preview();
                 should_save_immediate = true;
             }
             SettingsAction::ToggleTopEdgeHint => {
@@ -418,6 +419,7 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                     }
                     SliderKind::SpringSpeedScale => {
                         g.config.spring_speed_scale = 0.50 + r * (2.00 - 0.50);
+                        g.sync_motion_preview_tuning();
                     }
                     SliderKind::MagneticPullStrength => {
                         g.config.magnetic_edge_pull_strength = r * 2.50;
@@ -1049,6 +1051,10 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.shape_mode = mode;
                 should_save_immediate = true;
             }
+            SettingsAction::ToggleMediaAmbientGlow => {
+                g.config.media_ambient_glow = !g.config.media_ambient_glow;
+                should_save_immediate = true;
+            }
             SettingsAction::ToggleAlbumLiquidBg => {
                 g.config.album_liquid_bg_enabled = !g.config.album_liquid_bg_enabled;
                 should_save_immediate = true;
@@ -1292,7 +1298,7 @@ pub(super) fn search_settings_matches(query: &str) -> Vec<(&'static str, &'stati
         ("Replay 3-Step Onboarding Wizard", "onboarding setup wizard welcome intro", SettingsSection::General),
         ("Backup & Restore Config JSON", "backup export import json micro sounds", SettingsSection::General),
         ("Notch Shape Mode & Monitors", "notch dynamic island monitor display follow auto hide delay", SettingsSection::DisplayAutoHide),
-        ("Accent Colors, Fonts & Beat Glow", "color theme font scale album liquid beat glow animations", SettingsSection::Appearance),
+        ("Accent Colors, Fonts & Media Ambient Glow", "color theme font scale album liquid beat glow media ambient animations", SettingsSection::Appearance),
         ("Reorder or Hide Notch Pages", "pages tabs order music shelf ai prayer focus record mirror", SettingsSection::Pages),
         ("Lyrics Mode, Font Scale & Music", "lyrics floating style media music volume mixer app", SettingsSection::MusicLyrics),
         ("Gemini API Key, Model & Personas", "gemini ai api key model persona web search", SettingsSection::Ai),

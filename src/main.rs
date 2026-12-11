@@ -10,6 +10,8 @@ mod render;
 mod util;
 mod widgets;
 mod win32;
+#[cfg(test)]
+mod wave2_tests;
 
 use std::time::{Duration, Instant};
 

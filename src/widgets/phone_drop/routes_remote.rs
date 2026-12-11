@@ -623,8 +623,34 @@ struct ThumbCacheKey {
 
 static FILE_THUMB_CACHE: OnceLock<Mutex<Vec<(ThumbCacheKey, Vec<u8>)>>> = OnceLock::new();
 
+pub(super) const FILE_THUMB_MIN_DIM: u32 = 64;
+pub(super) const FILE_THUMB_MAX_DIM: u32 = 1280;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileThumbKind {
+    Image,
+    Video,
+    Pdf,
+    Other,
+}
+
+pub(super) fn clamp_file_thumb_dim(max_dim: u32) -> u32 {
+    max_dim.clamp(FILE_THUMB_MIN_DIM, FILE_THUMB_MAX_DIM)
+}
+
+pub(super) fn classify_file_thumb_ext(ext: &str) -> FileThumbKind {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ico" | "tif" | "tiff" => {
+            FileThumbKind::Image
+        }
+        "mp4" | "mov" | "mkv" | "webm" | "m4v" | "avi" | "wmv" => FileThumbKind::Video,
+        "pdf" => FileThumbKind::Pdf,
+        _ => FileThumbKind::Other,
+    }
+}
+
 pub(super) fn extract_file_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
-    let dim = max_dim.clamp(64, 512);
+    let dim = clamp_file_thumb_dim(max_dim);
     let meta = fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
     let modified_sec = meta
         .modified()
@@ -646,35 +672,32 @@ pub(super) fn extract_file_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<V
         }
     }
 
-    let bytes = unsafe {
-        let hr = windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_MULTITHREADED,
-        );
-        let did_com = hr.is_ok();
-        struct ComGuard(bool);
-        impl Drop for ComGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { windows::Win32::System::Com::CoUninitialize() };
-                }
-            }
-        }
-        let _cg = ComGuard(did_com);
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ico" | "tif" | "tiff"
-        ) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let kind = classify_file_thumb_ext(ext);
+
+    let bytes = match kind {
+        FileThumbKind::Image => unsafe {
+            let _cg = ComMtaGuard::enter();
             extract_wic_thumbnail_jpeg(path, dim)
                 .or_else(|_| extract_shell_thumbnail_jpeg(path, dim))?
-        } else {
+        },
+        FileThumbKind::Video => extract_video_thumbnail_jpeg(path, dim)
+            .or_else(|_| unsafe {
+                let _cg = ComMtaGuard::enter();
+                extract_shell_thumbnail_jpeg(path, dim)
+            })?,
+        FileThumbKind::Pdf => extract_pdf_thumbnail_jpeg(path, dim)
+            .or_else(|_| unsafe {
+                let _cg = ComMtaGuard::enter();
+                extract_shell_thumbnail_jpeg(path, dim)
+            })?,
+        FileThumbKind::Other => unsafe {
+            let _cg = ComMtaGuard::enter();
             extract_shell_thumbnail_jpeg(path, dim)?
-        }
+        },
     };
 
     if let Ok(mut g) = cache.lock() {
@@ -684,6 +707,112 @@ pub(super) fn extract_file_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<V
         g.push((key, bytes.clone()));
     }
     Ok(bytes)
+}
+
+struct ComMtaGuard(bool);
+
+impl ComMtaGuard {
+    unsafe fn enter() -> Self {
+        let hr = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+unsafe fn wic_encode_bgra_jpeg(w: u32, h: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w == 0 || h == 0 || bgra.len() < expected {
+        return Err("Invalid BGRA frame buffer".into());
+    }
+    let stride = (w * 3 + 3) & !3;
+    let mut bgr24 = vec![0u8; (stride * h) as usize];
+    let wu = w as usize;
+    for y in 0..h as usize {
+        let src_row = &bgra[y * wu * 4..(y + 1) * wu * 4];
+        let dst_row = &mut bgr24[y * stride as usize..y * stride as usize + wu * 3];
+        for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+            dst_px[0] = src_px[0];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[2];
+        }
+    }
+    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        .map_err(|e| format!("WIC factory: {e}"))?;
+    wic_encode_jpeg(&wic, w, h, stride, &bgr24)
+}
+
+fn extract_video_thumbnail_jpeg(path: &Path, dim: u32) -> Result<Vec<u8>, String> {
+    if let Some(prev) = crate::widgets::transform_studio::probe_and_decode_preview_mta(path, 0.5, dim) {
+        let encoded = unsafe {
+            let _cg = ComMtaGuard::enter();
+            wic_encode_bgra_jpeg(prev.width, prev.height, &prev.bgra)
+        };
+        if encoded.is_ok() {
+            return encoded;
+        }
+    }
+    if let Some(ff) = crate::widgets::transform_studio::find_ffmpeg_binary() {
+        if let Ok(jpg) = extract_video_thumbnail_ffmpeg(&ff, path, dim) {
+            return Ok(jpg);
+        }
+    }
+    Err("Video thumbnail decode unavailable".into())
+}
+
+fn extract_video_thumbnail_ffmpeg(ffmpeg: &Path, path: &Path, dim: u32) -> Result<Vec<u8>, String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let vf = format!("scale='min({dim},iw)':'min({dim},ih)':force_original_aspect_ratio=decrease");
+    let path_str = path.to_string_lossy();
+    for seek in [Some("0.5"), None] {
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(["-y", "-loglevel", "error"]);
+        if let Some(ss) = seek {
+            cmd.args(["-ss", ss]);
+        }
+        cmd.arg("-i")
+            .arg(path_str.as_ref())
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &vf,
+                "-q:v",
+                "4",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() && out.stdout.len() >= 4 && out.stdout[0] == 0xFF && out.stdout[1] == 0xD8 {
+                return Ok(out.stdout);
+            }
+        }
+    }
+    Err("FFmpeg frame extract failed".into())
+}
+
+fn extract_pdf_thumbnail_jpeg(path: &Path, dim: u32) -> Result<Vec<u8>, String> {
+    let prev = crate::widgets::transform_studio::probe_and_decode_preview_mta(path, 0.0, dim)
+        .ok_or_else(|| "WinRT PDF page 1 render unavailable".to_string())?;
+    unsafe {
+        let _cg = ComMtaGuard::enter();
+        wic_encode_bgra_jpeg(prev.width, prev.height, &prev.bgra)
+    }
 }
 
 unsafe fn wic_encode_jpeg(
@@ -1307,6 +1436,61 @@ mod tests {
         let decoded_sil = decode_adpcm_stereo_frame(&silence).expect("valid silence frame");
         assert_eq!(decoded_sil.len(), ADPCM_FRAME_SAMPLES * 2);
         assert!(decoded_sil.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn file_thumb_size_clamping_and_extension_dispatch() {
+        // Size clamping supports fast high-res 1280px previews and floors at 64px.
+        assert_eq!(clamp_file_thumb_dim(0), 64);
+        assert_eq!(clamp_file_thumb_dim(32), 64);
+        assert_eq!(clamp_file_thumb_dim(160), 160);
+        assert_eq!(clamp_file_thumb_dim(512), 512);
+        assert_eq!(clamp_file_thumb_dim(1280), 1280);
+        assert_eq!(clamp_file_thumb_dim(4096), 1280);
+
+        // Video, PDF, Image, and Other extension dispatch (case-insensitive & dot-tolerant).
+        for ext in ["mp4", ".MP4", "mov", "MOV", "mkv", "webm", "m4v", "avi", "wmv"] {
+            assert_eq!(classify_file_thumb_ext(ext), FileThumbKind::Video, "ext={ext}");
+        }
+        for ext in ["pdf", ".PDF", "Pdf"] {
+            assert_eq!(classify_file_thumb_ext(ext), FileThumbKind::Pdf, "ext={ext}");
+        }
+        for ext in ["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico", "tif", "tiff"] {
+            assert_eq!(classify_file_thumb_ext(ext), FileThumbKind::Image, "ext={ext}");
+        }
+        for ext in ["", "txt", "zip", "docx", "exe"] {
+            assert_eq!(classify_file_thumb_ext(ext), FileThumbKind::Other, "ext={ext}");
+        }
+
+        // Verify real 1280px image thumbnail generation and WinRT PDF page-1 thumbnail generation.
+        let tmp_dir = std::env::temp_dir().join(format!("nens_thumb_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let img_path = tmp_dir.join("sample.png");
+        let mut bgra = vec![0u8; 1600 * 900 * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 0xF8;
+            px[1] = 0xBD;
+            px[2] = 0x38;
+            px[3] = 0xFF;
+        }
+        let png = crate::win32::ocr::bgra_to_png_bytes(1600, 900, &bgra).expect("encode test png");
+        fs::write(&img_path, png).unwrap();
+        let jpg_1280 = extract_file_thumbnail_jpeg(&img_path, 1280).expect("1280px image thumb");
+        assert!(jpg_1280.starts_with(&[0xFF, 0xD8]), "expected JPEG header");
+        let (dw, dh) = crate::util::clipboard::probe_image_dimensions(&jpg_1280).expect("probe thumb dims");
+        assert_eq!(dw, 1280);
+        assert_eq!(dh, 720);
+
+        let pdf_path = tmp_dir.join("sample.pdf");
+        let page_jpg = extract_file_thumbnail_jpeg(&img_path, 400).expect("page jpeg");
+        let pdf_bytes = crate::widgets::transform_studio::build_multi_image_pdf(&[(400, 225, page_jpg)]);
+        fs::write(&pdf_path, pdf_bytes).unwrap();
+        let pdf_thumb = extract_file_thumbnail_jpeg(&pdf_path, 320).expect("pdf page 1 thumb");
+        assert!(pdf_thumb.starts_with(&[0xFF, 0xD8]), "expected JPEG header for PDF thumb");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
 

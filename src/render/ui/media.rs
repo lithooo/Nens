@@ -494,8 +494,10 @@ pub(super) unsafe fn draw_page_music(
             app.app_mixer_bounds_dip = Some(scale_bounds_dip(app.notch_top_y_dip, cx, sc, dr.left, dr.top, dr.right, dr.bottom));
         }
 
-        fill_rounded(dc, dr, 16.0, rgba(14, 14, 18, 0.97 * m_a));
-        stroke_rounded(dc, dr, 16.0, rgba(255, 255, 255, 0.10 * m_a), 1.0);
+        fill_rounded(dc, dr, 16.0, rgba(0, 0, 0, 0.99 * m_a));
+        if let Ok(spec) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.07 * m_a), None) {
+            dc.DrawLine(Vector2::new(dr.left + 20.0, dr.top + 0.5), Vector2::new(dr.right - 20.0, dr.top + 0.5), &spec, 1.0, None);
+        }
 
         draw_text_aligned(
             dc,
@@ -507,11 +509,11 @@ pub(super) unsafe fn draw_page_music(
             true,
         );
         let ref_r = rect(dr.right - 88.0, dr.top + 8.0, dr.right - 36.0, dr.top + 28.0);
-        fill_rounded(dc, ref_r, 9.0, rgba(26, 26, 30, m_a));
+        fill_rounded(dc, ref_r, 9.0, rgba(26, 26, 29, m_a));
         draw_text_aligned(dc, &gpu.styles.caption, "Refresh", ref_r, rgba(165, 180, 252, 0.95 * m_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
         let cls_r = rect(dr.right - 30.0, dr.top + 8.0, dr.right - 10.0, dr.top + 28.0);
-        fill_rounded(dc, cls_r, 9.0, rgba(30, 30, 34, m_a));
-        draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(226, 232, 240, 0.94 * m_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        fill_rounded(dc, cls_r, 9.0, rgba(26, 26, 29, m_a));
+        draw_vector_close_x(dc, (cls_r.left + cls_r.right) * 0.5, (cls_r.top + cls_r.bottom) * 0.5, rgba(226, 232, 240, 0.94 * m_a));
         if interactive && mix_t > 0.55 {
             push_hit(app, cx, sc, dr.left, dr.top, dr.right - dr.left, dr.bottom - dr.top, UiAction::RefreshAppVolumes);
             push_hit(app, cx, sc, ref_r.left, ref_r.top, 52.0, 20.0, UiAction::RefreshAppVolumes);
@@ -546,7 +548,7 @@ pub(super) unsafe fn draw_page_music(
                     continue;
                 }
                 let row_r = rect(dr.left + 12.0, ry, dr.right - 12.0, ry + row_h);
-                fill_rounded(dc, row_r, 11.0, rgba(22, 22, 26, 0.92 * m_a));
+                fill_rounded(dc, row_r, 11.0, rgba(18, 18, 20, 0.96 * m_a));
                 draw_text_aligned(
                     dc,
                     &gpu.styles.small,
@@ -620,7 +622,7 @@ pub(super) unsafe fn draw_page_music(
                     list_vp.right - list_vp.left,
                     vp_h,
                     12.0,
-                    (14, 14, 18),
+                    (0, 0, 0),
                     m_a,
                     app.app_mixer_scroll > 2.0,
                     app.app_mixer_scroll < app.app_mixer_max_scroll - 2.0,
@@ -654,8 +656,7 @@ pub(super) unsafe fn draw_page_music(
             * Matrix3x2::translation(0.0, o_slide)
             * base_tx;
         dc.SetTransform(&pop_tx);
-        fill_rounded(dc, pop_r, 15.0, rgba(16, 16, 20, 0.98 * o_a));
-        stroke_rounded(dc, pop_r, 15.0, rgba(255, 255, 255, 0.11 * o_a), 1.0);
+        fill_rounded(dc, pop_r, 15.0, rgba(18, 18, 20, 0.98 * o_a));
 
         draw_text_aligned(
             dc,
@@ -667,8 +668,8 @@ pub(super) unsafe fn draw_page_music(
             true,
         );
         let cls_r = rect(pop_r.right - 28.0, pop_r.top + 8.0, pop_r.right - 8.0, pop_r.top + 26.0);
-        fill_rounded(dc, cls_r, 8.0, rgba(28, 28, 34, o_a));
-        draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(226, 232, 240, 0.9 * o_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        fill_rounded(dc, cls_r, 8.0, rgba(26, 26, 29, o_a));
+        draw_vector_close_x(dc, (cls_r.left + cls_r.right) * 0.5, (cls_r.top + cls_r.bottom) * 0.5, rgba(226, 232, 240, 0.92 * o_a));
         if interactive && out_t > 0.55 {
             push_hit(app, cx, sc, pop_r.left, pop_r.top, pop_r.right - pop_r.left, pop_r.bottom - pop_r.top, UiAction::RefreshAudioOutputs);
             push_hit(app, cx, sc, cls_r.left, cls_r.top, 20.0, 18.0, UiAction::ToggleAudioOutputPopover);
@@ -695,7 +696,7 @@ pub(super) unsafe fn draw_page_music(
                     if dev.is_default {
                         rgba_f(acc_r, acc_g, acc_b, 0.24 * o_a)
                     } else {
-                        rgba(24, 24, 30, 0.90 * o_a)
+                        rgba(26, 26, 29, 0.94 * o_a)
                     },
                 );
                 if dev.is_default {

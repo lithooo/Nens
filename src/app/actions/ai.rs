@@ -98,6 +98,17 @@ impl AppState {
         let web_search = self.config.ai_web_search;
         let sys_inst = self.active_persona_instruction();
 
+        let active_model_label = match self.config.ai_provider {
+            crate::config::AiProvider::GeminiCloud => self.config.ai_model.clone(),
+            crate::config::AiProvider::OllamaLocal | crate::config::AiProvider::LmStudioLocal => {
+                let m = self.config.local_ai_model.trim();
+                if m.is_empty() {
+                    self.config.ai_provider.label().to_string()
+                } else {
+                    m.to_string()
+                }
+            }
+        };
         self.ai_history.push_back(AiTurn {
             prompt: if prompt.trim().is_empty() && aud.is_some() {
                 format!("[Voice {:.1}s]", aud.as_ref().map(|a| a.duration_secs).unwrap_or(0.0))
@@ -110,7 +121,7 @@ impl AppState {
             has_image,
             has_voice: aud.is_some(),
             response: Some(Ok(String::new())),
-            model_used: self.config.ai_model.clone(),
+            model_used: active_model_label.clone(),
             fallback_from: None,
             web_grounded: web_search,
             latency_ms: None,
@@ -139,9 +150,16 @@ impl AppState {
         self.notch_resize_preview_preset = None;
         self.dirty = true;
 
+        let local_base = self.config.effective_local_ai_base_url();
+        crate::widgets::gemini::set_active_ai_provider_config(
+            self.config.ai_provider,
+            local_base.clone(),
+            self.config.local_ai_model.clone(),
+        );
         logger::event(&format!(
-            "Dispatching Gemini streaming request #{req_id}: model={}, web={}, persona={}, prompt_len={}, attachments={}, has_voice={}",
-            self.config.ai_model,
+            "Dispatching AI streaming request #{req_id}: provider={:?}, model={}, web={}, persona={}, prompt_len={}, attachments={}, has_voice={}",
+            self.config.ai_provider,
+            active_model_label,
             web_search,
             self.config.ai_active_persona,
             prompt.len(),
@@ -578,7 +596,18 @@ impl AppState {
             UiAction::AiSelectModel(m) => {
                 crate::widgets::gemini::invalidate_model_cooldown(&m);
                 match self.ai_mode {
-                    AiMode::Chat => self.config.ai_model = m.clone(),
+                    AiMode::Chat => match self.config.ai_provider {
+                        crate::config::AiProvider::GeminiCloud => self.config.ai_model = m.clone(),
+                        crate::config::AiProvider::OllamaLocal
+                        | crate::config::AiProvider::LmStudioLocal => {
+                            self.config.local_ai_model = m.clone();
+                            crate::widgets::gemini::set_active_ai_provider_config(
+                                self.config.ai_provider,
+                                self.config.effective_local_ai_base_url(),
+                                self.config.local_ai_model.clone(),
+                            );
+                        }
+                    },
                     AiMode::Live => self.config.ai_live_model = m.clone(),
                 }
                 self.ai_show_model_menu = false;
@@ -590,7 +619,18 @@ impl AppState {
             UiAction::AiRefreshModels => {
                 if !self.ai_models_busy {
                     self.ai_models_busy = true;
-                    self.set_status("Fetching all live Gemini models...");
+                    let local_base = self.config.effective_local_ai_base_url();
+                    crate::widgets::gemini::set_active_ai_provider_config(
+                        self.config.ai_provider,
+                        local_base.clone(),
+                        self.config.local_ai_model.clone(),
+                    );
+                    let status_msg = match self.config.ai_provider {
+                        crate::config::AiProvider::GeminiCloud => "Fetching all live Gemini models...",
+                        crate::config::AiProvider::OllamaLocal => "Discovering local Ollama models...",
+                        crate::config::AiProvider::LmStudioLocal => "Discovering local LM Studio models...",
+                    };
+                    self.set_status(status_msg);
                     spawn_fetch_models(
                         hwnd.0 as usize,
                         self.ai_models_mailbox.clone(),

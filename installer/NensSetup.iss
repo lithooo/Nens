@@ -1,9 +1,9 @@
 ; Inno Setup 6 script for Nens (Windows Dynamic Island & Phone Continuity)
 ; Build locally or in CI:
-;   iscc /DMyAppVersion=0.83.1 installer\NensSetup.iss
+;   iscc /DMyAppVersion=0.84.0 installer\NensSetup.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.83.1"
+  #define MyAppVersion "0.84.0"
 #endif
 
 #ifndef MyOutputDir

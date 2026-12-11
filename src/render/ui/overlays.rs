@@ -286,8 +286,8 @@ pub(super) unsafe fn draw_clipboard_lightbox(
     let vis_a = fade * lb;
     let (acc_r, acc_g, acc_b) = harmonized_accent(app);
 
-    // Dim entire expanded notch backdrop cleanly
-    fill_rounded(dc, rect(left, 0.0, left + pw, ph), 22.0, rgba(6, 8, 13, 0.84 * vis_a));
+    // Pure #000000 OLED lightbox dim backdrop
+    fill_rounded(dc, rect(left, 0.0, left + pw, ph), 22.0, rgba(0, 0, 0, 0.88 * vis_a));
     if active {
         push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::LightboxClose);
     }
@@ -678,8 +678,8 @@ pub(super) unsafe fn draw_detached_translation_pill(
     let l = pill_cx - w * 0.5;
     let r = rect(l, y, l + w, y + h);
     paint_radial_glow(dc, pill_cx, y + h * 0.5, w * 0.54, h * 0.72, rgba(0, 0, 0, 0.64 * alpha));
-    fill_rounded(dc, r, 16.0, rgba(4, 4, 6, 0.97 * alpha));
-    stroke_rounded(dc, r, 16.0, rgba(255, 255, 255, 0.14 * alpha), 1.0);
+    fill_rounded(dc, r, 16.0, rgba(0, 0, 0, 0.98 * alpha));
+    stroke_rounded(dc, r, 16.0, rgba(255, 255, 255, 0.12 * alpha), 1.0);
 
     // Top row: Direction badge + source preview + 1-click Copy Translation + Dismiss X
     let dir_r = rect(l + 10.0, y + 7.0, l + 78.0, y + 23.0);
@@ -718,8 +718,8 @@ pub(super) unsafe fn draw_detached_translation_pill(
         );
     }
 
-    fill_rounded(dc, close_r, 8.0, rgba(255, 255, 255, 0.08 * alpha));
-    draw_text_aligned(dc, &gpu.styles.small, "×", close_r, rgba(255, 255, 255, 0.78 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    fill_rounded(dc, close_r, 8.0, rgba(26, 26, 29, 0.92 * alpha));
+    draw_vector_close_x(dc, (close_r.left + close_r.right) * 0.5, (close_r.top + close_r.bottom) * 0.5, rgba(226, 232, 240, 0.86 * alpha));
     push_hit(
         app,
         cx,
@@ -812,8 +812,8 @@ pub(super) unsafe fn draw_detached_toast_pill(
     let w = (msg.chars().count() as f32 * 6.4 + 28.0).clamp(112.0, 390.0);
     let r = rect(cx - w * 0.5, y, cx + w * 0.5, y + 24.0);
     paint_radial_glow(dc, cx, y + 12.0, w * 0.52, 16.0, rgba(0, 0, 0, 0.55 * alpha));
-    fill_rounded(dc, r, 12.0, rgba(4, 4, 6, 0.96 * alpha));
-    stroke_rounded(dc, r, 12.0, rgba(255, 255, 255, 0.16 * alpha), 1.0);
+    fill_rounded(dc, r, 12.0, rgba(0, 0, 0, 0.98 * alpha));
+    stroke_rounded(dc, r, 12.0, rgba(255, 255, 255, 0.14 * alpha), 1.0);
     draw_text_aligned(
         dc,
         &gpu.styles.caption,
@@ -884,7 +884,7 @@ pub(super) unsafe fn draw_detached_update_pill(
         )
     };
     paint_radial_glow(dc, cx, y + h * 0.5, w * 0.52, 16.0, glow_c);
-    fill_rounded(dc, r, 12.5, rgba(4, 4, 6, 0.97 * alpha));
+    fill_rounded(dc, r, 12.5, rgba(0, 0, 0, 0.98 * alpha));
     stroke_rounded(dc, r, 12.5, border_c, 1.0);
 
     if in_progress {
@@ -917,14 +917,11 @@ pub(super) unsafe fn draw_detached_update_pill(
 
     if !in_progress {
         let cls_r = rect(left + w - 24.0, y + 3.0, left + w - 4.0, y + h - 3.0);
-        draw_text_aligned(
+        draw_vector_close_x(
             dc,
-            &gpu.styles.small,
-            "×",
-            cls_r,
-            rgba(148, 163, 184, 0.85 * alpha),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
+            (cls_r.left + cls_r.right) * 0.5,
+            (cls_r.top + cls_r.bottom) * 0.5,
+            rgba(148, 163, 184, 0.88 * alpha),
         );
         push_hit(app, cx, 1.0, cls_r.left, hit_top, 22.0, h, UiAction::DismissUpdatePill);
     }

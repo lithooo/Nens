@@ -62,7 +62,7 @@ use crate::widgets::process_monitor::ProcessMonitorState;
 use crate::widgets::screen_recorder::{RecordJobOptions, ScreenRecorder, ScreenRecorderState};
 use crate::widgets::shelf::ShelfStore;
 use crate::widgets::tts::{TtsEngine, TtsPlaybackState};
-use crate::widgets::ui_sounds::{play_ui_sound, UiSoundKind};
+use crate::widgets::ui_sounds::{play_ui_sound_profile, UiSoundKind};
 use crate::widgets::webcam::{WebcamFrameState, WebcamMirror};
 use crate::win32::fullscreen::MonitorRect;
 use crate::win32::hooks::{
@@ -77,7 +77,7 @@ mod odometer;
 mod side_islands;
 mod state;
 
-pub use frame::WheelZone;
+pub use frame::{resolve_closed_notch_scroll, ClosedNotchWheelOutcome, WheelZone};
 pub use odometer::*;
 pub use side_islands::*;
 pub use state::*;
@@ -877,5 +877,58 @@ mod tests {
         let (w_cmp, h_cmp) = app.expanded_dims_for_page(CarouselPage::Music);
         assert!((w_cmp - 570.0).abs() < 0.1);
         assert!((h_cmp - 288.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn closed_notch_scroll_dispatches_all_modes_and_respects_bounds() {
+        use crate::config::ClosedNotchScrollAction;
+        assert_eq!(
+            resolve_closed_notch_scroll(ClosedNotchScrollAction::Volume, 1.0, false),
+            ClosedNotchWheelOutcome::None
+        );
+        assert_eq!(
+            resolve_closed_notch_scroll(ClosedNotchScrollAction::Disabled, 1.0, true),
+            ClosedNotchWheelOutcome::None
+        );
+        assert_eq!(
+            resolve_closed_notch_scroll(ClosedNotchScrollAction::Volume, 1.0, true),
+            ClosedNotchWheelOutcome::AdjustVolume { delta_ratio: 0.04 }
+        );
+        assert_eq!(
+            resolve_closed_notch_scroll(ClosedNotchScrollAction::Brightness, -1.0, true),
+            ClosedNotchWheelOutcome::AdjustBrightness { delta_pct: -5 }
+        );
+        assert_eq!(
+            resolve_closed_notch_scroll(ClosedNotchScrollAction::MediaTrack, 1.0, true),
+            ClosedNotchWheelOutcome::MediaNext
+        );
+        assert_eq!(
+            resolve_closed_notch_scroll(ClosedNotchScrollAction::MediaTrack, -1.0, true),
+            ClosedNotchWheelOutcome::MediaPrev
+        );
+        assert_eq!(
+            resolve_closed_notch_scroll(ClosedNotchScrollAction::SwitchTab, 1.0, true),
+            ClosedNotchWheelOutcome::SwitchTabPrev
+        );
+        assert_eq!(
+            resolve_closed_notch_scroll(ClosedNotchScrollAction::SwitchTab, -1.0, true),
+            ClosedNotchWheelOutcome::SwitchTabNext
+        );
+    }
+
+    #[test]
+    fn mascot_context_wave4_covers_transfer_joy_and_notification_peek() {
+        assert_eq!(
+            classify_mascot_context_wave4(false, true, true, true, true, 14),
+            MascotContextOverride::TransferJoy
+        );
+        assert_eq!(
+            classify_mascot_context_wave4(false, false, false, false, true, 14),
+            MascotContextOverride::NotificationPeek
+        );
+        assert_eq!(
+            classify_mascot_context_wave4(false, false, false, false, false, 23),
+            MascotContextOverride::LateNightSleepy
+        );
     }
 }

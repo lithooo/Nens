@@ -17,14 +17,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_CONTENT_TYPE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{
     ai_history_file_path, is_conversational_model_id, is_deprecated_model, is_live_model_id,
-    OcrLanguageMode,
+    AiProvider, OcrLanguageMode,
 };
 use crate::logger;
 use crate::util::base64;
@@ -55,6 +56,60 @@ unsafe impl Send for SharedHttpSession {}
 unsafe impl Sync for SharedHttpSession {}
 
 static SHARED_WINHTTP_SESSION: OnceLock<SharedHttpSession> = OnceLock::new();
+static LOCAL_WINHTTP_SESSION: OnceLock<SharedHttpSession> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub struct RuntimeAiProviderConfig {
+    pub provider: AiProvider,
+    pub base_url: String,
+    pub local_model: String,
+}
+
+impl Default for RuntimeAiProviderConfig {
+    fn default() -> Self {
+        Self {
+            provider: AiProvider::GeminiCloud,
+            base_url: String::new(),
+            local_model: String::new(),
+        }
+    }
+}
+
+static ACTIVE_AI_PROVIDER_CFG: OnceLock<Mutex<RuntimeAiProviderConfig>> = OnceLock::new();
+
+fn active_provider_cell() -> &'static Mutex<RuntimeAiProviderConfig> {
+    ACTIVE_AI_PROVIDER_CFG.get_or_init(|| {
+        #[cfg(not(test))]
+        {
+            let (cfg, _) = crate::config::load_config_and_key();
+            Mutex::new(RuntimeAiProviderConfig {
+                provider: cfg.ai_provider,
+                base_url: cfg.effective_local_ai_base_url(),
+                local_model: cfg.local_ai_model,
+            })
+        }
+        #[cfg(test)]
+        {
+            Mutex::new(RuntimeAiProviderConfig::default())
+        }
+    })
+}
+
+pub fn set_active_ai_provider_config(provider: AiProvider, base_url: String, local_model: String) {
+    let slot = active_provider_cell();
+    if let Ok(mut g) = slot.lock() {
+        g.provider = provider;
+        g.base_url = base_url;
+        g.local_model = local_model;
+    }
+}
+
+pub fn active_ai_provider_config() -> RuntimeAiProviderConfig {
+    active_provider_cell()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 /// Returns a process-wide persistent WinHTTP session handle so AI & TTS share Keep-Alive sockets and TLS state.
 pub(crate) fn shared_winhttp_session() -> Option<*mut core::ffi::c_void> {
@@ -63,6 +118,26 @@ pub(crate) fn shared_winhttp_session() -> Option<*mut core::ffi::c_void> {
         let h = WinHttpOpen(
             PCWSTR(agent.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        SharedHttpSession(h)
+    });
+    if sess.0.is_null() {
+        None
+    } else {
+        Some(sess.0)
+    }
+}
+
+/// Returns a direct no-proxy WinHTTP session handle for 100% offline localhost AI servers (Ollama / LM Studio).
+pub(crate) fn local_winhttp_session() -> Option<*mut core::ffi::c_void> {
+    let sess = LOCAL_WINHTTP_SESSION.get_or_init(|| unsafe {
+        let agent = to_wide("MyNotchLocal/1.0");
+        let h = WinHttpOpen(
+            PCWSTR(agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
@@ -851,6 +926,439 @@ pub fn parse_sse_data_line(json_payload: &str) -> Result<Option<String>, String>
     parse_sse_data_line_rich(json_payload).map(|i| i.text_delta)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAiEndpoint {
+    pub is_https: bool,
+    pub host: String,
+    pub port: u16,
+    pub base_path: String,
+}
+
+/// Parses a local or custom AI base URL (e.g. `http://127.0.0.1:11434` or `http://127.0.0.1:1234/v1`).
+pub fn parse_ai_base_url(raw_url: &str, provider: AiProvider) -> Result<ParsedAiEndpoint, String> {
+    let trimmed = raw_url.trim();
+    let effective = if trimmed.is_empty() {
+        provider.default_base_url()
+    } else {
+        trimmed
+    };
+    if effective.is_empty() {
+        return Err("No base URL configured for AI provider".into());
+    }
+
+    let low = effective.to_ascii_lowercase();
+    let (is_https, rest) = if low.starts_with("https://") {
+        (true, &effective[8..])
+    } else if low.starts_with("http://") {
+        (false, &effective[7..])
+    } else {
+        (provider == AiProvider::GeminiCloud, effective)
+    };
+
+    let (host_port, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+
+    let (host, port) = if let Some(rest_v6) = host_port.strip_prefix('[') {
+        let end_br = rest_v6
+            .find(']')
+            .ok_or_else(|| "Invalid IPv6 host in AI base URL".to_string())?;
+        let h = &rest_v6[..end_br];
+        let after = &rest_v6[end_br + 1..];
+        let p = if let Some(p_str) = after.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port in AI base URL: '{p_str}'"))?
+        } else if is_https {
+            443
+        } else {
+            80
+        };
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let p = p_str
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port in AI base URL: '{p_str}'"))?;
+        (h.trim().to_string(), p)
+    } else {
+        (host_port.trim().to_string(), if is_https { 443 } else { 80 })
+    };
+
+    if host.is_empty() {
+        return Err("AI base URL host cannot be empty".into());
+    }
+
+    let base_path = raw_path.trim_end_matches('/').to_string();
+    Ok(ParsedAiEndpoint {
+        is_https,
+        host,
+        port,
+        base_path,
+    })
+}
+
+/// Joins an endpoint base path (e.g. `"/v1"`) with an API route (`"/v1/chat/completions"`) without duplicating `"/v1"`.
+pub fn join_ai_endpoint_path(base_path: &str, suffix: &str) -> String {
+    let bp = base_path.trim_end_matches('/');
+    let suf = if suffix.starts_with('/') {
+        suffix.to_string()
+    } else {
+        format!("/{suffix}")
+    };
+    if bp.is_empty() {
+        return suf;
+    }
+    if suf == bp || suf.starts_with(&format!("{bp}/")) {
+        suf
+    } else {
+        format!("{bp}{suf}")
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LocalStreamLine {
+    pub text_delta: Option<String>,
+    pub done: bool,
+    pub input_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+}
+
+fn assemble_local_user_prompt(prompt: &str, attachments: &[UniversalAttachment]) -> (String, Vec<String>) {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut image_b64s: Vec<String> = Vec::new();
+
+    for att in attachments {
+        match att.kind {
+            AttachmentKind::TextCode => {
+                text_parts.push(format!(
+                    "--- Attached Content: {} ---\n{}",
+                    att.label, att.text_content
+                ));
+            }
+            AttachmentKind::Image => {
+                if !att.bytes.is_empty() {
+                    image_b64s.push(base64::encode(&att.bytes));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        text_parts.push("Analyze the attached content and respond clearly.".to_string());
+    } else {
+        text_parts.push(trimmed.to_string());
+    }
+    (text_parts.join("\n\n"), image_b64s)
+}
+
+/// Builds an Ollama `/api/chat` JSON payload (supports system instructions, history, images, and streaming NDJSON).
+pub fn build_ollama_chat_body(
+    model: &str,
+    prior_turns: &[AiTurn],
+    prompt: &str,
+    attachments: &[UniversalAttachment],
+    system_instruction: &str,
+    stream: bool,
+) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    if !system_instruction.trim().is_empty() {
+        messages.push(json!({
+            "role": "system",
+            "content": system_instruction.trim()
+        }));
+    }
+    let start = prior_turns.len().saturating_sub(4);
+    for t in &prior_turns[start..] {
+        if let Some(Ok(ans)) = &t.response {
+            if !t.prompt.trim().is_empty() && !ans.trim().is_empty() {
+                messages.push(json!({
+                    "role": "user",
+                    "content": t.prompt.trim()
+                }));
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": ans.trim()
+                }));
+            }
+        }
+    }
+
+    let (user_text, image_b64s) = assemble_local_user_prompt(prompt, attachments);
+    let mut user_msg = json!({
+        "role": "user",
+        "content": user_text
+    });
+    if !image_b64s.is_empty() {
+        user_msg["images"] = json!(image_b64s);
+    }
+    messages.push(user_msg);
+
+    json!({
+        "model": model.trim(),
+        "messages": messages,
+        "stream": stream
+    })
+}
+
+/// Parses a single Ollama `/api/chat` NDJSON response line.
+pub fn parse_ollama_ndjson_line(line: &str) -> Result<LocalStreamLine, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(LocalStreamLine::default());
+    }
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Invalid Ollama JSON chunk: {e}"))?;
+    if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
+        return Err(format!("Ollama error: {err}"));
+    }
+    let mut info = LocalStreamLine::default();
+    if let Some(content) = val
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+    {
+        if !content.is_empty() {
+            info.text_delta = Some(content.to_string());
+        }
+    } else if let Some(resp) = val.get("response").and_then(|r| r.as_str()) {
+        if !resp.is_empty() {
+            info.text_delta = Some(resp.to_string());
+        }
+    }
+    info.done = val.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
+    info.input_tokens = val
+        .get("prompt_eval_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    info.output_tokens = val
+        .get("eval_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    Ok(info)
+}
+
+/// Parses Ollama `GET /api/tags` JSON into available model names.
+pub fn parse_ollama_tags_response(raw_json: &str) -> Result<Vec<String>, String> {
+    let val: Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Invalid Ollama /api/tags JSON: {e}"))?;
+    if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
+        return Err(format!("Ollama error: {err}"));
+    }
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("model"))
+                .and_then(|s| s.as_str())
+            {
+                let clean = name.trim();
+                if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                    out.push(clean.to_string());
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("No Ollama models found. Run 'ollama pull llama3.2' first.".into());
+    }
+    Ok(out)
+}
+
+/// Builds an OpenAI-compatible (LM Studio) `/v1/chat/completions` JSON payload.
+pub fn build_openai_chat_body(
+    model: &str,
+    prior_turns: &[AiTurn],
+    prompt: &str,
+    attachments: &[UniversalAttachment],
+    system_instruction: &str,
+    stream: bool,
+) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    if !system_instruction.trim().is_empty() {
+        messages.push(json!({
+            "role": "system",
+            "content": system_instruction.trim()
+        }));
+    }
+    let start = prior_turns.len().saturating_sub(4);
+    for t in &prior_turns[start..] {
+        if let Some(Ok(ans)) = &t.response {
+            if !t.prompt.trim().is_empty() && !ans.trim().is_empty() {
+                messages.push(json!({
+                    "role": "user",
+                    "content": t.prompt.trim()
+                }));
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": ans.trim()
+                }));
+            }
+        }
+    }
+
+    let (user_text, _) = assemble_local_user_prompt(prompt, attachments);
+    let image_atts: Vec<&UniversalAttachment> = attachments
+        .iter()
+        .filter(|a| a.kind == AttachmentKind::Image && !a.bytes.is_empty())
+        .collect();
+    if image_atts.is_empty() {
+        messages.push(json!({
+            "role": "user",
+            "content": user_text
+        }));
+    } else {
+        let mut content_arr: Vec<Value> = vec![json!({
+            "type": "text",
+            "text": user_text
+        })];
+        for img in image_atts {
+            content_arr.push(json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:{};base64,{}", img.mime_type, base64::encode(&img.bytes))
+                }
+            }));
+        }
+        messages.push(json!({
+            "role": "user",
+            "content": content_arr
+        }));
+    }
+
+    json!({
+        "model": model.trim(),
+        "messages": messages,
+        "temperature": 0.7,
+        "stream": stream
+    })
+}
+
+/// Parses a single OpenAI / LM Studio SSE `data: ...` JSON payload.
+pub fn parse_openai_sse_data_line(json_payload: &str) -> Result<LocalStreamLine, String> {
+    let trimmed = json_payload.trim();
+    if trimmed.is_empty() {
+        return Ok(LocalStreamLine::default());
+    }
+    if trimmed == "[DONE]" {
+        return Ok(LocalStreamLine {
+            done: true,
+            ..Default::default()
+        });
+    }
+    let val: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => return Ok(LocalStreamLine::default()),
+    };
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| err.as_str())
+            .unwrap_or("Local AI server error");
+        return Err(format!("Local AI error: {msg}"));
+    }
+    let mut info = LocalStreamLine::default();
+    if let Some(usage) = val.get("usage") {
+        info.input_tokens = usage.get("prompt_tokens").and_then(|v| v.as_u64()).map(|n| n as u32);
+        info.output_tokens = usage
+            .get("completion_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+    }
+    if let Some(choices) = val.get("choices").and_then(|c| c.as_array()) {
+        let mut text = String::new();
+        for ch in choices {
+            if let Some(delta) = ch
+                .get("delta")
+                .and_then(|d| d.get("content"))
+                .and_then(|s| s.as_str())
+            {
+                text.push_str(delta);
+            } else if let Some(msg) = ch
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|s| s.as_str())
+            {
+                text.push_str(msg);
+            }
+            if ch
+                .get("finish_reason")
+                .and_then(|f| f.as_str())
+                .is_some()
+            {
+                info.done = true;
+            }
+        }
+        if !text.is_empty() {
+            info.text_delta = Some(text);
+        }
+    }
+    Ok(info)
+}
+
+/// Parses OpenAI / LM Studio `GET /v1/models` JSON into available model IDs.
+pub fn parse_openai_models_response(raw_json: &str) -> Result<Vec<String>, String> {
+    let val: Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Invalid /v1/models JSON: {e}"))?;
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("Failed listing local models");
+        return Err(format!("LM Studio error: {msg}"));
+    }
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                let clean = id.trim();
+                if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                    out.push(clean.to_string());
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("No loaded models found in LM Studio. Load a model in LM Studio first.".into());
+    }
+    Ok(out)
+}
+
+pub fn format_local_ai_error(
+    provider: AiProvider,
+    base_url: &str,
+    status: u32,
+    raw_body: &str,
+) -> String {
+    if !raw_body.trim().is_empty() {
+        if let Ok(val) = serde_json::from_str::<Value>(raw_body) {
+            if let Some(msg) = val
+                .get("error")
+                .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+            {
+                return format!("{} error (HTTP {status}): {msg}", provider.label());
+            }
+        }
+    }
+    match status {
+        0 => match provider {
+            AiProvider::OllamaLocal => format!(
+                "Could not reach Ollama at {base_url}. Make sure Ollama is running locally."
+            ),
+            AiProvider::LmStudioLocal => format!(
+                "Could not reach LM Studio at {base_url}. Enable the Local Server in LM Studio."
+            ),
+            AiProvider::GeminiCloud => "Network timeout or connection failure.".into(),
+        },
+        404 => format!("Local model or endpoint not found at {base_url} (HTTP 404)."),
+        _ => format!("{} request failed (HTTP {status}).", provider.label()),
+    }
+}
+
 /// Computes version-aware descending sort key so newest & most capable models appear at the top:
 /// Gemini 4 (`neon`, `carbon`, `hydrogen`, `argon`) -> `gemini-3.8-flash` -> `3.6` -> `3.5` -> `3.1` -> `2.5` -> `2.0`.
 fn gemini_model_sort_key(id: &str) -> (std::cmp::Reverse<u32>, std::cmp::Reverse<u32>, u8, u8, String) {
@@ -1133,6 +1641,253 @@ fn url_encode_simple(s: &str) -> String {
     out
 }
 
+/// Queries local Ollama (`GET /api/tags`) or LM Studio (`GET /v1/models`) models via native WinHTTP (100% offline).
+pub fn fetch_local_models_http(provider: AiProvider, raw_base_url: &str) -> Result<Vec<String>, String> {
+    if provider == AiProvider::GeminiCloud {
+        return Err("fetch_local_models_http called for GeminiCloud".into());
+    }
+    let ep = parse_ai_base_url(raw_base_url, provider)?;
+    let suffix = match provider {
+        AiProvider::OllamaLocal => "/api/tags",
+        AiProvider::LmStudioLocal => "/v1/models",
+        AiProvider::GeminiCloud => unreachable!(),
+    };
+    let path = join_ai_endpoint_path(&ep.base_path, suffix);
+    let (_status, _ct, bytes) = winhttp_request_bytes_endpoint(
+        "GET",
+        ep.is_https,
+        &ep.host,
+        ep.port,
+        &path,
+        "",
+        &[],
+        8_000,
+        None,
+    )
+    .map_err(|_| format_local_ai_error(provider, raw_base_url, 0, ""))?;
+    let raw = String::from_utf8(bytes).map_err(|e| format!("UTF-8 decode failed: {e}"))?;
+    match provider {
+        AiProvider::OllamaLocal => parse_ollama_tags_response(&raw),
+        AiProvider::LmStudioLocal => parse_openai_models_response(&raw),
+        AiProvider::GeminiCloud => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_local_ai_stream_http(
+    hwnd_raw: usize,
+    stream_mailbox: &AiStreamMailbox,
+    request_id: u64,
+    provider: AiProvider,
+    base_url: &str,
+    model: &str,
+    prior_turns: &[AiTurn],
+    prompt: &str,
+    attachments: &[UniversalAttachment],
+    system_instruction: &str,
+) -> (Result<String, String>, String, Option<String>, Option<u32>, Option<u32>, Vec<(String, String)>) {
+    let clean_model = if model.trim().is_empty() {
+        match provider {
+            AiProvider::OllamaLocal => "llama3.2:latest".to_string(),
+            AiProvider::LmStudioLocal => "local-model".to_string(),
+            AiProvider::GeminiCloud => "gemini-3.5-flash-lite".to_string(),
+        }
+    } else {
+        model.trim().to_string()
+    };
+    let ep = match parse_ai_base_url(base_url, provider) {
+        Ok(e) => e,
+        Err(e) => return (Err(e), clean_model, None, None, None, Vec::new()),
+    };
+
+    let (suffix, accept_hdr, body_val) = match provider {
+        AiProvider::OllamaLocal => (
+            "/api/chat",
+            "Accept: application/x-ndjson, application/json\r\n",
+            build_ollama_chat_body(
+                &clean_model,
+                prior_turns,
+                prompt,
+                attachments,
+                system_instruction,
+                true,
+            ),
+        ),
+        AiProvider::LmStudioLocal => (
+            "/v1/chat/completions",
+            "Accept: text/event-stream\r\n",
+            build_openai_chat_body(
+                &clean_model,
+                prior_turns,
+                prompt,
+                attachments,
+                system_instruction,
+                true,
+            ),
+        ),
+        AiProvider::GeminiCloud => {
+            return (
+                Err("Invalid provider dispatch".into()),
+                clean_model,
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
+        }
+    };
+
+    let path = join_ai_endpoint_path(&ep.base_path, suffix);
+    let body_bytes = match serde_json::to_vec(&body_val) {
+        Ok(b) => b,
+        Err(e) => return (Err(e.to_string()), clean_model, None, None, None, Vec::new()),
+    };
+    let headers_str = format!("Content-Type: application/json\r\n{accept_hdr}");
+
+    let mut full_text = String::new();
+    let mut line_buf = String::new();
+    let mut raw_error_buf = String::new();
+    let mut in_tok: Option<u32> = None;
+    let mut out_tok: Option<u32> = None;
+    let mut stream_err: Option<String> = None;
+
+    let push_delta = |delta: String, full_text: &mut String| {
+        full_text.push_str(&delta);
+        if let Ok(mut g) = stream_mailbox.lock() {
+            g.push(AiStreamChunk {
+                request_id,
+                delta,
+            });
+        }
+        unsafe {
+            let hwnd = HWND(hwnd_raw as _);
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_APP_AI_CHUNK,
+                WPARAM(request_id as usize),
+                LPARAM(0),
+            );
+        }
+    };
+
+    let process_line = |raw_line: &str,
+                        full_text: &mut String,
+                        in_tok: &mut Option<u32>,
+                        out_tok: &mut Option<u32>,
+                        stream_err: &mut Option<String>| {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let parsed = match provider {
+            AiProvider::OllamaLocal => parse_ollama_ndjson_line(trimmed),
+            AiProvider::LmStudioLocal => {
+                if let Some(data) = trimmed.strip_prefix("data:") {
+                    parse_openai_sse_data_line(data)
+                } else if trimmed.starts_with('{') {
+                    parse_openai_sse_data_line(trimmed)
+                } else {
+                    Ok(LocalStreamLine::default())
+                }
+            }
+            AiProvider::GeminiCloud => Ok(LocalStreamLine::default()),
+        };
+        match parsed {
+            Ok(info) => {
+                if info.input_tokens.is_some() {
+                    *in_tok = info.input_tokens;
+                }
+                if info.output_tokens.is_some() {
+                    *out_tok = info.output_tokens;
+                }
+                if let Some(delta) = info.text_delta {
+                    push_delta(delta, full_text);
+                }
+            }
+            Err(e) => {
+                if full_text.is_empty() && stream_err.is_none() {
+                    *stream_err = Some(e);
+                }
+            }
+        }
+    };
+
+    let status = match winhttp_stream_post_endpoint(
+        ep.is_https,
+        &ep.host,
+        ep.port,
+        &path,
+        &headers_str,
+        &body_bytes,
+        |chunk_str| {
+            if full_text.is_empty() && raw_error_buf.len() < 4096 {
+                let take = (4096 - raw_error_buf.len()).min(chunk_str.len());
+                raw_error_buf.push_str(&chunk_str[..take]);
+            }
+            line_buf.push_str(chunk_str);
+            while let Some(nl) = line_buf.find('\n') {
+                let mut line = line_buf[..nl].to_string();
+                line_buf.drain(..=nl);
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+                process_line(
+                    &line,
+                    &mut full_text,
+                    &mut in_tok,
+                    &mut out_tok,
+                    &mut stream_err,
+                );
+            }
+        },
+    ) {
+        Ok(s) => s,
+        Err(_) => {
+            return (
+                Err(format_local_ai_error(provider, base_url, 0, "")),
+                clean_model,
+                None,
+                None,
+                None,
+                Vec::new(),
+            )
+        }
+    };
+
+    if !line_buf.trim().is_empty() {
+        process_line(
+            &line_buf,
+            &mut full_text,
+            &mut in_tok,
+            &mut out_tok,
+            &mut stream_err,
+        );
+    }
+
+    if let Some(err) = stream_err {
+        return (Err(err), clean_model, None, in_tok, out_tok, Vec::new());
+    }
+    if !full_text.trim().is_empty() {
+        return (
+            Ok(full_text.trim().to_string()),
+            clean_model,
+            None,
+            in_tok,
+            out_tok,
+            Vec::new(),
+        );
+    }
+
+    (
+        Err(format_local_ai_error(provider, base_url, status, &raw_error_buf)),
+        clean_model,
+        None,
+        in_tok,
+        out_tok,
+        Vec::new(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_gemini_request(
     hwnd_raw: usize,
@@ -1150,24 +1905,93 @@ pub fn spawn_gemini_request(
     auto_fallback: bool,
     available_models: Vec<String>,
 ) {
+    let runtime = active_ai_provider_config();
+    spawn_ai_request_for_provider(
+        hwnd_raw,
+        mailbox,
+        stream_mailbox,
+        request_id,
+        runtime.provider,
+        runtime.base_url,
+        runtime.local_model,
+        api_key,
+        model,
+        prior_turns,
+        prompt,
+        attachments,
+        audio,
+        web_search,
+        system_instruction,
+        auto_fallback,
+        available_models,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_ai_request_for_provider(
+    hwnd_raw: usize,
+    mailbox: AiMailbox,
+    stream_mailbox: AiStreamMailbox,
+    request_id: u64,
+    provider: AiProvider,
+    local_base_url: String,
+    local_model: String,
+    api_key: String,
+    model: String,
+    prior_turns: Vec<AiTurn>,
+    prompt: String,
+    attachments: Vec<UniversalAttachment>,
+    audio: Option<AudioAttachment>,
+    web_search: bool,
+    system_instruction: String,
+    auto_fallback: bool,
+    available_models: Vec<String>,
+) {
     std::thread::spawn(move || {
         let start = Instant::now();
         let (result, used_model, fallback_from, input_tokens, output_tokens, sources) =
-            execute_gemini_stream_http(
-                hwnd_raw,
-                &stream_mailbox,
-                request_id,
-                &api_key,
-                &model,
-                &prior_turns,
-                &prompt,
-                &attachments,
-                audio.as_ref(),
-                web_search,
-                &system_instruction,
-                auto_fallback,
-                &available_models,
-            );
+            if provider == AiProvider::GeminiCloud {
+                execute_gemini_stream_http(
+                    hwnd_raw,
+                    &stream_mailbox,
+                    request_id,
+                    &api_key,
+                    &model,
+                    &prior_turns,
+                    &prompt,
+                    &attachments,
+                    audio.as_ref(),
+                    web_search,
+                    &system_instruction,
+                    auto_fallback,
+                    &available_models,
+                )
+            } else {
+                let eff_url = if local_base_url.trim().is_empty() {
+                    provider.default_base_url().to_string()
+                } else {
+                    local_base_url
+                };
+                let eff_model = if !local_model.trim().is_empty() {
+                    local_model
+                } else if !model.trim().is_empty() && !model.starts_with("gemini-") {
+                    model
+                } else {
+                    String::new()
+                };
+                execute_local_ai_stream_http(
+                    hwnd_raw,
+                    &stream_mailbox,
+                    request_id,
+                    provider,
+                    &eff_url,
+                    &eff_model,
+                    &prior_turns,
+                    &prompt,
+                    &attachments,
+                    &system_instruction,
+                )
+            };
         let latency_ms = start.elapsed().as_millis() as u64;
         if let Ok(mut guard) = mailbox.lock() {
             guard.push(AiCompletion {
@@ -1175,7 +1999,7 @@ pub fn spawn_gemini_request(
                 result,
                 model_used: used_model,
                 fallback_from,
-                web_grounded: web_search,
+                web_grounded: provider == AiProvider::GeminiCloud && web_search,
                 latency_ms,
                 input_tokens,
                 output_tokens,
@@ -1190,11 +2014,35 @@ pub fn spawn_gemini_request(
 }
 
 pub fn spawn_fetch_models(hwnd_raw: usize, mailbox: AiModelsMailbox, api_key: String) {
+    let runtime = active_ai_provider_config();
+    spawn_fetch_models_for_provider(
+        hwnd_raw,
+        mailbox,
+        runtime.provider,
+        api_key,
+        runtime.base_url,
+    );
+}
+
+pub fn spawn_fetch_models_for_provider(
+    hwnd_raw: usize,
+    mailbox: AiModelsMailbox,
+    provider: AiProvider,
+    api_key: String,
+    local_base_url: String,
+) {
     std::thread::spawn(move || {
-        let result = if api_key.trim().is_empty() {
-            Err("No Gemini API key configured. Add your API key first to query live models.".into())
-        } else {
-            fetch_all_models_http(&api_key)
+        let result = match provider {
+            AiProvider::GeminiCloud => {
+                if api_key.trim().is_empty() {
+                    Err("No Gemini API key configured. Add your API key first to query live models.".into())
+                } else {
+                    fetch_all_models_http(&api_key)
+                }
+            }
+            AiProvider::OllamaLocal | AiProvider::LmStudioLocal => {
+                fetch_local_models_http(provider, &local_base_url)
+            }
         };
         if let Ok(mut guard) = mailbox.lock() {
             guard.push(result);
@@ -1680,20 +2528,43 @@ pub(crate) fn winhttp_request_bytes_with_stop(
     recv_timeout_ms: i32,
     stop: Option<&AtomicBool>,
 ) -> Result<(u32, String, Vec<u8>), String> {
+    winhttp_request_bytes_endpoint(verb, true, host, 443, path, headers, body, recv_timeout_ms, stop)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn winhttp_request_bytes_endpoint(
+    verb: &str,
+    is_https: bool,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    recv_timeout_ms: i32,
+    stop: Option<&AtomicBool>,
+) -> Result<(u32, String, Vec<u8>), String> {
     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return Err("Cancelled".into());
     }
     unsafe {
-        let Some(h_session) = shared_winhttp_session() else {
-            return Err("WinHttpOpen failed".into());
-        };
+        let h_session = if is_https {
+            shared_winhttp_session()
+        } else {
+            local_winhttp_session()
+        }
+        .ok_or_else(|| "WinHttpOpen failed".to_string())?;
         let host_w = to_wide(host);
-        let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), 443, 0);
+        let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), port, 0);
         if h_connect.is_null() {
             return Err("WinHttpConnect failed".into());
         }
         let verb_w = to_wide(verb);
         let path_w = to_wide(path);
+        let flags = if is_https {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
         let h_request = WinHttpOpenRequest(
             h_connect,
             PCWSTR(verb_w.as_ptr()),
@@ -1701,7 +2572,7 @@ pub(crate) fn winhttp_request_bytes_with_stop(
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
+            flags,
         );
         if h_request.is_null() {
             let _ = WinHttpCloseHandle(h_connect);
@@ -1797,21 +2668,41 @@ fn winhttp_stream_post<F: FnMut(&str)>(
     path: &str,
     headers: &str,
     body: &[u8],
+    on_chunk: F,
+) -> Result<u32, String> {
+    winhttp_stream_post_endpoint(true, host, 443, path, headers, body, on_chunk)
+}
+
+fn winhttp_stream_post_endpoint<F: FnMut(&str)>(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &str,
+    body: &[u8],
     mut on_chunk: F,
 ) -> Result<u32, String> {
     unsafe {
-        let Some(h_session) = shared_winhttp_session() else {
-            return Err("WinHttpOpen failed".into());
-        };
+        let h_session = if is_https {
+            shared_winhttp_session()
+        } else {
+            local_winhttp_session()
+        }
+        .ok_or_else(|| "WinHttpOpen failed".to_string())?;
 
         let host_w = to_wide(host);
-        let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), 443, 0);
+        let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), port, 0);
         if h_connect.is_null() {
             return Err("WinHttpConnect failed".into());
         }
 
         let verb_w = to_wide("POST");
         let path_w = to_wide(path);
+        let flags = if is_https {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
         let h_request = WinHttpOpenRequest(
             h_connect,
             PCWSTR(verb_w.as_ptr()),
@@ -1819,15 +2710,19 @@ fn winhttp_stream_post<F: FnMut(&str)>(
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
+            flags,
         );
         if h_request.is_null() {
             let _ = WinHttpCloseHandle(h_connect);
             return Err("WinHttpOpenRequest failed".into());
         }
 
-        // Tight <= 6s connect & first-byte timeout so stalled models fall back fast without ~39s hangs.
-        let _ = WinHttpSetTimeouts(h_request, 3_000, 5_000, 6_000, 6_000);
+        // Tight <= 6s connect & first-byte timeout for cloud fallback; longer warmup window for local LLMs.
+        if is_https {
+            let _ = WinHttpSetTimeouts(h_request, 3_000, 5_000, 6_000, 6_000);
+        } else {
+            let _ = WinHttpSetTimeouts(h_request, 3_000, 5_000, 15_000, 45_000);
+        }
 
         let headers_w: Vec<u16> = headers.encode_utf16().collect();
         let ok = WinHttpSendRequest(
@@ -2425,5 +3320,75 @@ mod tests {
         assert!(winhttp_optional_body(&[]).is_none());
         let payload = b"{\"ok\":true}";
         assert!(winhttp_optional_body(payload).is_some());
+    }
+
+    #[test]
+    fn local_ai_base_url_and_endpoint_joining_work() {
+        let ollama = parse_ai_base_url("", AiProvider::OllamaLocal).unwrap();
+        assert!(!ollama.is_https);
+        assert_eq!(ollama.host, "127.0.0.1");
+        assert_eq!(ollama.port, 11434);
+        assert_eq!(ollama.base_path, "");
+        assert_eq!(join_ai_endpoint_path(&ollama.base_path, "/api/tags"), "/api/tags");
+
+        let lms = parse_ai_base_url("http://127.0.0.1:1234/v1/", AiProvider::LmStudioLocal).unwrap();
+        assert!(!lms.is_https);
+        assert_eq!(lms.host, "127.0.0.1");
+        assert_eq!(lms.port, 1234);
+        assert_eq!(lms.base_path, "/v1");
+        assert_eq!(join_ai_endpoint_path(&lms.base_path, "/v1/models"), "/v1/models");
+        assert_eq!(
+            join_ai_endpoint_path(&lms.base_path, "/v1/chat/completions"),
+            "/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn ollama_and_lmstudio_request_and_stream_parsers_work() {
+        let ollama_body = build_ollama_chat_body(
+            "llama3.2:latest",
+            &[],
+            "Hello local",
+            &[],
+            "Be brief.",
+            true,
+        );
+        assert_eq!(ollama_body["model"], "llama3.2:latest");
+        assert_eq!(ollama_body["stream"], true);
+        assert_eq!(ollama_body["messages"][0]["role"], "system");
+        assert_eq!(ollama_body["messages"][1]["content"], "Hello local");
+
+        let ol_chunk = r#"{"message":{"role":"assistant","content":"Hi "},"done":false}"#;
+        let ol_parsed = parse_ollama_ndjson_line(ol_chunk).unwrap();
+        assert_eq!(ol_parsed.text_delta.as_deref(), Some("Hi "));
+        assert!(!ol_parsed.done);
+
+        let ol_done = r#"{"done":true,"prompt_eval_count":14,"eval_count":28}"#;
+        let ol_done_p = parse_ollama_ndjson_line(ol_done).unwrap();
+        assert!(ol_done_p.done);
+        assert_eq!(ol_done_p.input_tokens, Some(14));
+        assert_eq!(ol_done_p.output_tokens, Some(28));
+
+        let tags_json = r#"{"models":[{"name":"llama3.2:latest"},{"name":"qwen2.5:7b"}]}"#;
+        assert_eq!(
+            parse_ollama_tags_response(tags_json).unwrap(),
+            vec!["llama3.2:latest", "qwen2.5:7b"]
+        );
+
+        let lms_body = build_openai_chat_body("qwen2.5-7b", &[], "Ping", &[], "", true);
+        assert_eq!(lms_body["model"], "qwen2.5-7b");
+        assert_eq!(lms_body["messages"][0]["content"], "Ping");
+
+        let sse = r#"{"choices":[{"delta":{"content":"Pong"},"finish_reason":null}]}"#;
+        let sse_p = parse_openai_sse_data_line(sse).unwrap();
+        assert_eq!(sse_p.text_delta.as_deref(), Some("Pong"));
+        assert!(!sse_p.done);
+        assert!(parse_openai_sse_data_line("[DONE]").unwrap().done);
+
+        let models_json = r#"{"data":[{"id":"qwen2.5-7b-instruct"},{"id":"mistral-7b"}]}"#;
+        assert_eq!(
+            parse_openai_models_response(models_json).unwrap(),
+            vec!["qwen2.5-7b-instruct", "mistral-7b"]
+        );
     }
 }

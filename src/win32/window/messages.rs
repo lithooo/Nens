@@ -154,9 +154,11 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         if c.app.config.prayer.chime_enabled {
                             play_prayer_chime();
                         }
-                        c.app.wake_collapsed();
-                        c.app.recompute_targets();
-                        c.sync_window_geometry();
+                        if !c.app.fullscreen_hidden {
+                            c.app.wake_collapsed();
+                            c.app.recompute_targets();
+                            c.sync_window_geometry();
+                        }
                     } else if let Some(snap) = &c.app.prayer.snapshot {
                         let cur_min = snap.seconds_remaining / 60;
                         let visible_prayer = (c.app.lifecycle == NotchLifecycle::Expanded
@@ -207,6 +209,15 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     if c.app.config.shelf_auto_clean_mins > 0 && (now / 1000) % 60 == 0 {
                         let removed = c.app.shelf.prune_expired(
                             c.app.config.shelf_auto_clean_mins,
+                            crate::widgets::shelf::current_epoch_secs(),
+                        );
+                        if removed > 0 {
+                            c.app.dirty = true;
+                        }
+                    }
+                    if c.app.config.downloads_auto_shelf_ttl_mins > 0 && (now / 1000) % 60 == 0 {
+                        let removed = c.app.shelf.prune_expired_downloads(
+                            c.app.config.downloads_auto_shelf_ttl_mins,
                             crate::widgets::shelf::current_epoch_secs(),
                         );
                         if removed > 0 {
@@ -462,43 +473,64 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     match res {
                         Ok(list) => {
                             let n = list.len();
-                            c.app.config.cached_ai_models = list;
-                            let live_list = discovered_live_models();
-                            if !live_list.is_empty() {
-                                c.app.config.cached_live_models = live_list;
+                            if matches!(c.app.config.ai_provider, crate::config::AiProvider::GeminiCloud) {
+                                c.app.config.cached_ai_models = list;
+                                let live_list = discovered_live_models();
+                                if !live_list.is_empty() {
+                                    c.app.config.cached_live_models = live_list;
+                                    if !c
+                                        .app
+                                        .config
+                                        .cached_live_models
+                                        .iter()
+                                        .any(|m| m == &c.app.config.ai_live_model)
+                                    {
+                                        c.app.config.ai_live_model =
+                                            c.app.config.cached_live_models[0].clone();
+                                    }
+                                }
                                 if !c
                                     .app
                                     .config
-                                    .cached_live_models
+                                    .cached_ai_models
                                     .iter()
-                                    .any(|m| m == &c.app.config.ai_live_model)
+                                    .any(|m| m == &c.app.config.ai_model)
+                                    || crate::config::is_deprecated_model(&c.app.config.ai_model)
                                 {
-                                    c.app.config.ai_live_model =
-                                        c.app.config.cached_live_models[0].clone();
+                                    let pref = crate::widgets::gemini::pick_preferred_default_model(
+                                        &c.app.config.cached_ai_models,
+                                    );
+                                    if !pref.is_empty() {
+                                        c.app.config.ai_model = pref;
+                                    }
                                 }
-                            }
-                            if !c
-                                .app
-                                .config
-                                .cached_ai_models
-                                .iter()
-                                .any(|m| m == &c.app.config.ai_model)
-                                || crate::config::is_deprecated_model(&c.app.config.ai_model)
-                            {
-                                let pref = crate::widgets::gemini::pick_preferred_default_model(
-                                    &c.app.config.cached_ai_models,
+                                let _ = crate::config::save_config(&c.app.config);
+                                logger::event(&format!(
+                                    "Refreshed {n} live Gemini models via API (active={})",
+                                    c.app.config.ai_model
+                                ));
+                                c.app.set_status(format!("Discovered {n} Gemini models"));
+                                settings_window::notify_models_refreshed(&c.app.config);
+                            } else {
+                                if c.app.config.local_ai_model.trim().is_empty() {
+                                    if let Some(first) = list.first() {
+                                        c.app.config.local_ai_model = first.clone();
+                                    }
+                                }
+                                crate::widgets::gemini::set_active_ai_provider_config(
+                                    c.app.config.ai_provider,
+                                    c.app.config.effective_local_ai_base_url(),
+                                    c.app.config.local_ai_model.clone(),
                                 );
-                                if !pref.is_empty() {
-                                    c.app.config.ai_model = pref;
-                                }
+                                let _ = crate::config::save_config(&c.app.config);
+                                logger::event(&format!(
+                                    "Refreshed {n} local {:?} models (active={})",
+                                    c.app.config.ai_provider,
+                                    c.app.config.local_ai_model
+                                ));
+                                c.app.set_status(format!("Discovered {n} local models"));
+                                settings_window::notify_models_refreshed(&c.app.config);
                             }
-                            let _ = crate::config::save_config(&c.app.config);
-                            logger::event(&format!(
-                                "Refreshed {n} live Gemini models via API (active={})",
-                                c.app.config.ai_model
-                            ));
-                            c.app.set_status(format!("Discovered {n} Gemini models"));
-                            settings_window::notify_models_refreshed(&c.app.config);
                         }
                         Err(err) => {
                             logger::warn(&format!("Gemini ListModels failed: {err}"));
@@ -650,6 +682,11 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.config.ocr_vision_fallback,
                         c.app.api_key.clone(),
                     );
+                    crate::widgets::gemini::set_active_ai_provider_config(
+                        c.app.config.ai_provider,
+                        c.app.config.effective_local_ai_base_url(),
+                        c.app.config.local_ai_model.clone(),
+                    );
                     if c.app.config.ai_hotkey != prev_hk {
                         let _ = register_ai_hotkey(c.hwnd, c.app.config.ai_hotkey);
                     }
@@ -761,6 +798,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.config.phone_drop.virtual_cam_enabled,
                         c.app.config.phone_drop.virtual_cam_port,
                     );
+                    if let Some(ref w) = c.downloads_watcher {
+                        w.set_enabled(c.app.config.downloads_auto_shelf_enabled);
+                    }
                     c.app.set_status("Settings updated");
                     c.app.recompute_targets();
                     c.sync_window_geometry();
@@ -827,6 +867,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         && c.app.config.notifications_in_notch_enabled
                         && !c.app.fullscreen_hidden
                     {
+                        c.app.mascot_notif_peek_until_ms = get_tick_ms() + 3_200;
                         c.app.active_notification = Some(n);
                         c.app.notif_expires_ms = get_tick_ms() + 4500;
                         c.app.notif_reply_open = false;
@@ -1082,6 +1123,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.set_status(format!("Phone transfer failed: {e}"));
                     }
                 } else if snap.finished && snap.success && snap.sending {
+                    c.app.mascot_transfer_joy_until_ms = get_tick_ms() + 2_600;
                     c.app.set_status(snap.pill_text());
                 }
                 c.app.dirty = true;
@@ -1117,10 +1159,12 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.app.seg_shelf_t.snap(0.0);
                     let now = get_tick_ms();
                     c.app.phone_recv_banner = Some((last.clone(), now + 7000));
-                    c.app.fullscreen_hidden = false;
+                    c.app.mascot_transfer_joy_until_ms = now + 2_600;
                     c.app.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
-                    let _ = ShowWindow(c.hwnd, SW_SHOWNA);
-                    c.app.show_hud(HudKind::PhoneTransfer, 7000);
+                    if !c.app.fullscreen_hidden {
+                        let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                        c.app.show_hud(HudKind::PhoneTransfer, 7000);
+                    }
                     c.app.set_status(format!(
                         "Received {} ({}) from {} ({})",
                         last.file_name,
@@ -1237,7 +1281,8 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                         c.app.attach_universal(att);
                                         c.app.expand_page(CarouselPage::Ai);
                                         c.app.focused_field = crate::app::FocusedField::AiPrompt;
-                                        c.app.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
+                                        c.app.mascot_transfer_joy_until_ms = get_tick_ms() + 2_600;
+                                c.app.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
                                         c.app.set_status(format!("Camera photo from {phone_name} attached to AI"));
                                     }
                                     Err(e) => c.app.set_status(e),
@@ -1257,6 +1302,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                     },
                                     now + 7000,
                                 ));
+                                c.app.mascot_transfer_joy_until_ms = get_tick_ms() + 2_600;
                                 c.app.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
                                 c.app.set_status(format!("Photo from {phone_name} added to Shelf"));
                                 if !c.app.fullscreen_hidden {
@@ -1303,6 +1349,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                 && c.app.config.phone_drop.phone_notifications_in_notch
                                 && !c.app.fullscreen_hidden
                             {
+                                c.app.mascot_notif_peek_until_ms = now + 3_200;
                                 logger::event(&format!("[continuity] phone notif from '{phone_name}' ({app_name}, call={is_call}, reply={can_reply}, via={via_route})"));
                                 let dur = if is_call { 10_000 } else { 6_500 };
                                 c.app.phone_notif_reply_open = false;
@@ -1488,6 +1535,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                 if let Some(att) = clipboard::load_image_file(&path) {
                                     let _ = clipboard::write_image(c.hwnd, &att);
                                 }
+                                c.app.mascot_transfer_joy_until_ms = get_tick_ms() + 2_600;
                                 c.app.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
                                 c.app.set_status(format!("Saved & copied {fname}"));
                             }
@@ -1598,6 +1646,33 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                 }
                 c.sync_window_geometry();
                 c.app.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_APP_DOWNLOADS_SHELF_ADDED => {
+            with_ctx(|c| {
+                if !c.app.config.downloads_auto_shelf_enabled {
+                    if let Ok(mut g) = c.downloads_mailbox.lock() {
+                        g.clear();
+                    }
+                    return;
+                }
+                let paths: Vec<std::path::PathBuf> = c
+                    .downloads_mailbox
+                    .lock()
+                    .map(|mut g| g.drain(..).collect())
+                    .unwrap_or_default();
+                if !paths.is_empty() {
+                    let added = c.app.shelf.add_download_paths(paths);
+                    if added > 0 {
+                        c.app.mascot_transfer_joy_until_ms = get_tick_ms() + 2_600;
+                        if !c.app.fullscreen_hidden {
+                            c.app.set_status(format!("Auto-shelfed {added} download(s)"));
+                            c.sync_window_geometry();
+                        }
+                        c.app.dirty = true;
+                    }
+                }
             });
             LRESULT(0)
         }

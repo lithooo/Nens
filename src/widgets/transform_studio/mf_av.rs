@@ -259,6 +259,25 @@ unsafe fn open_source_reader(src: &Path, want_vid: bool, want_aud: bool) -> Resu
     })
 }
 
+pub(super) fn probe_video_duration_and_audio_mta(src: &Path) -> Option<(f64, bool)> {
+    unsafe {
+        let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        let res = (|| -> Option<(f64, bool)> {
+            let s = open_source_reader(src, true, true).ok()?;
+            let dur = (s.duration_hns.max(0) as f64) / 10_000_000.0;
+            Some((dur, s.aud_idx.is_some()))
+        })();
+        if mf_ok {
+            let _ = MFShutdown();
+        }
+        if co_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
 pub(super) fn probe_and_decode_video_frame_mta(
     src: &Path,
     seek_secs: f64,

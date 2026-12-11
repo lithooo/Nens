@@ -190,36 +190,41 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             if is_cd {
                 let cx_b = left + w - 20.0 * sc;
                 let r_b = rect(cx_b - btn_sz * 0.5, btn_y, cx_b + btn_sz * 0.5, btn_y + btn_sz);
-                fill_rounded(dc, r_b, btn_sz * 0.5, rgba(255, 255, 255, 0.10 * a));
-                draw_text_aligned(
-                    dc,
-                    &gpu.styles.caption,
-                    "✕",
-                    r_b,
-                    rgba(255, 255, 255, 0.92 * a),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
-                );
+                let cid = action_control_id(&UiAction::RecorderCancelCountdown);
+                let (bh, bp) = app.control_anim(cid);
+                let b_sc = button_tactile_scale_bounce(app, cid, bh, bp);
+                dc.SetTransform(&scale_around_point(cx_b, btn_y + btn_sz * 0.5, b_sc));
+                fill_rounded(dc, r_b, btn_sz * 0.5, rgba(26, 26, 29, lerp(0.88, 1.0, bh) * a));
+                draw_vector_close_x(dc, cx_b, btn_y + btn_sz * 0.5, rgba(248, 250, 252, 0.94 * a));
+                dc.SetTransform(&Matrix3x2::identity());
                 push_side_hit(app, r_b.left, r_b.top, btn_sz, btn_sz, UiAction::RecorderCancelCountdown);
             } else {
                 let stop_x = left + w - 10.0 * sc - btn_sz;
                 let pause_x = stop_x - 6.0 * sc - btn_sz;
                 let r_pause = rect(pause_x, btn_y, pause_x + btn_sz, btn_y + btn_sz);
-                fill_rounded(dc, r_pause, btn_sz * 0.5, rgba(255, 255, 255, 0.11 * a));
-                let p_sym = if app.rec_state.paused { "▶" } else { "⏸" };
-                draw_text_aligned(
-                    dc,
-                    &gpu.styles.caption,
-                    p_sym,
-                    r_pause,
-                    rgba(248, 250, 252, 0.94 * a),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
-                );
+                let pid = action_control_id(&UiAction::RecorderTogglePause);
+                let (ph, pp) = app.control_anim(pid);
+                let p_sc = button_tactile_scale_bounce(app, pid, ph, pp);
+                let p_cx = pause_x + btn_sz * 0.5;
+                let p_cy = btn_y + btn_sz * 0.5;
+                dc.SetTransform(&scale_around_point(p_cx, p_cy, p_sc));
+                fill_rounded(dc, r_pause, btn_sz * 0.5, rgba(26, 26, 29, lerp(0.88, 1.0, ph) * a));
+                if app.rec_state.paused {
+                    draw_vector_play(dc, p_cx, p_cy, rgba(248, 250, 252, 0.96 * a));
+                } else {
+                    draw_vector_pause(dc, p_cx, p_cy, rgba(248, 250, 252, 0.96 * a));
+                }
+                dc.SetTransform(&Matrix3x2::identity());
                 push_side_hit(app, r_pause.left, r_pause.top, btn_sz, btn_sz, UiAction::RecorderTogglePause);
 
                 let r_stop = rect(stop_x, btn_y, stop_x + btn_sz, btn_y + btn_sz);
-                fill_rounded(dc, r_stop, btn_sz * 0.5, rgba(244, 63, 94, 0.22 * a));
+                let sid = action_control_id(&UiAction::RecorderStop);
+                let (sh, sp) = app.control_anim(sid);
+                let s_sc = button_tactile_scale_bounce(app, sid, sh, sp);
+                let s_cx = stop_x + btn_sz * 0.5;
+                let s_cy = btn_y + btn_sz * 0.5;
+                dc.SetTransform(&scale_around_point(s_cx, s_cy, s_sc));
+                fill_rounded(dc, r_stop, btn_sz * 0.5, rgba(244, 63, 94, lerp(0.22, 0.34, sh) * a));
                 fill_rounded(
                     dc,
                     rect(
@@ -231,6 +236,7 @@ pub(super) unsafe fn draw_side_dynamic_islands(
                     2.0,
                     rgba(251, 113, 133, 0.98 * a),
                 );
+                dc.SetTransform(&Matrix3x2::identity());
                 push_side_hit(app, r_stop.left, r_stop.top, btn_sz, btn_sz, UiAction::RecorderStop);
             }
         }
@@ -344,30 +350,41 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             let pause_x = stop_x - 6.0 * sc - btn_sz;
 
             let r_pause = rect(pause_x, btn_y, pause_x + btn_sz, btn_y + btn_sz);
-            fill_rounded(dc, r_pause, btn_sz * 0.5, rgba(255, 255, 255, 0.11 * a));
-            let p_sym = if is_running { "⏸" } else { "▶" };
-            draw_text_aligned(
-                dc,
-                &gpu.styles.caption,
-                p_sym,
-                r_pause,
-                rgba(248, 250, 252, 0.94 * a),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
+            let pid = action_control_id(&UiAction::FocusIslandTogglePause);
+            let (ph, pp) = app.control_anim(pid);
+            let p_sc = button_tactile_scale_bounce(app, pid, ph, pp);
+            let p_cx = pause_x + btn_sz * 0.5;
+            let p_cy = btn_y + btn_sz * 0.5;
+            dc.SetTransform(&scale_around_point(p_cx, p_cy, p_sc));
+            fill_rounded(dc, r_pause, btn_sz * 0.5, rgba(26, 26, 29, lerp(0.88, 1.0, ph) * a));
+            if is_running {
+                draw_vector_pause(dc, p_cx, p_cy, rgba(248, 250, 252, 0.96 * a));
+            } else {
+                draw_vector_play(dc, p_cx, p_cy, rgba(248, 250, 252, 0.96 * a));
+            }
+            dc.SetTransform(&Matrix3x2::identity());
             push_side_hit(app, r_pause.left, r_pause.top, btn_sz, btn_sz, UiAction::FocusIslandTogglePause);
 
             let r_stop = rect(stop_x, btn_y, stop_x + btn_sz, btn_y + btn_sz);
-            fill_rounded(dc, r_stop, btn_sz * 0.5, rgba(52, 211, 153, 0.18 * a));
-            draw_text_aligned(
+            let sid = action_control_id(&UiAction::FocusIslandStop);
+            let (sh, sp) = app.control_anim(sid);
+            let s_sc = button_tactile_scale_bounce(app, sid, sh, sp);
+            let s_cx = stop_x + btn_sz * 0.5;
+            let s_cy = btn_y + btn_sz * 0.5;
+            dc.SetTransform(&scale_around_point(s_cx, s_cy, s_sc));
+            fill_rounded(dc, r_stop, btn_sz * 0.5, rgba(52, 211, 153, lerp(0.18, 0.30, sh) * a));
+            fill_rounded(
                 dc,
-                &gpu.styles.caption,
-                "■",
-                r_stop,
-                rgba(110, 231, 183, 0.96 * a),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
+                rect(
+                    stop_x + btn_sz * 0.34,
+                    btn_y + btn_sz * 0.34,
+                    stop_x + btn_sz * 0.66,
+                    btn_y + btn_sz * 0.66,
+                ),
+                2.0,
+                rgba(110, 231, 183, 0.98 * a),
             );
+            dc.SetTransform(&Matrix3x2::identity());
             push_side_hit(app, r_stop.left, r_stop.top, btn_sz, btn_sz, UiAction::FocusIslandStop);
         }
     }

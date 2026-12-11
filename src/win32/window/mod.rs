@@ -40,8 +40,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{
-    get_tick_ms, AiTextSelection, AppState, CarouselPage, FocusedField, HudKind, LightboxTarget,
-    MonitorSwitchPhase, NotchLifecycle, PhoneContinuityBanner, PhoneNotifBanner, ShelfMode,
+    get_tick_ms, resolve_closed_notch_scroll, AiTextSelection, AppState, CarouselPage,
+    ClosedNotchWheelOutcome, FocusedField, HudKind, LightboxTarget, MonitorSwitchPhase,
+    NotchLifecycle, PhoneContinuityBanner, PhoneNotifBanner, ShelfMode,
     StoredNotificationSource, UiAction, WheelZone, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{ExpandedSizePreset, FocusSoundKind, NotchShapeMode};
@@ -81,6 +82,9 @@ pub const WM_APP_TEST_LAB_ACTION: u32 = 0x8000 + 68;
 use crate::win32::basket_window::{self, BasketTileIntent, WM_APP_BASKET_ACTION};
 use crate::win32::transform_window::{self, WM_APP_TRANSFORM_DONE};
 use crate::widgets::screen_recorder::{WM_APP_REC_DONE, WM_APP_REC_TICK};
+use crate::widgets::shelf::{
+    DownloadsShelfMailbox, DownloadsWatcher, WM_APP_DOWNLOADS_SHELF_ADDED,
+};
 use crate::widgets::tts::WM_APP_TTS_EVENT;
 use crate::widgets::webcam::WM_APP_WEBCAM_FRAME;
 use crate::win32::drag_drop::{
@@ -88,7 +92,7 @@ use crate::win32::drag_drop::{
     WM_APP_DRAG_OVER, WM_APP_FILES_DROPPED,
 };
 use crate::win32::fullscreen::{
-    enumerate_monitors, is_fullscreen_covering_monitor, WM_APP_FOREGROUND_CHANGED,
+    enumerate_monitors, evaluate_monitor_fullscreen, WM_APP_FOREGROUND_CHANGED,
 };
 use crate::win32::hooks::{
     add_tray_icon, capture_selected_text_non_destructive, play_prayer_chime, register_ai_hotkey,
@@ -195,6 +199,8 @@ pub struct WindowContext {
     pub click_through_active: bool,
     pub dragging_focus_mix_sound: Option<FocusSoundKind>,
     pub dragging_app_vol_pid: Option<u32>,
+    pub downloads_mailbox: DownloadsShelfMailbox,
+    pub downloads_watcher: Option<DownloadsWatcher>,
 }
 
 
@@ -303,11 +309,22 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
                 crate::widgets::shelf::current_epoch_secs(),
             );
         }
+        if app.config.downloads_auto_shelf_ttl_mins > 0 {
+            app.shelf.prune_expired_downloads(
+                app.config.downloads_auto_shelf_ttl_mins,
+                crate::widgets::shelf::current_epoch_secs(),
+            );
+        }
         ocr::set_ocr_runtime_config(
             app.config.ocr_language,
             app.config.ocr_use_gemini_vision,
             app.config.ocr_vision_fallback,
             app.api_key.clone(),
+        );
+        crate::widgets::gemini::set_active_ai_provider_config(
+            app.config.ai_provider,
+            app.config.effective_local_ai_base_url(),
+            app.config.local_ai_model.clone(),
         );
         if app.config.daily_glance_enabled && app.config.smart_greeting_on_wake {
             app.trigger_smart_greeting(hwnd);
@@ -354,6 +371,15 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
         let mut hud_monitors = SmartHudMonitors::new();
         hud_monitors.register_device_notifications(hwnd);
 
+        let downloads_mailbox: DownloadsShelfMailbox =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let downloads_watcher = Some(DownloadsWatcher::start(
+            hwnd,
+            downloads_mailbox.clone(),
+            app.config.downloads_auto_shelf_enabled,
+            app.config.phone_drop.effective_receive_dir(),
+        ));
+
         let ctx = Rc::new(RefCell::new(WindowContext {
             hwnd,
             app,
@@ -383,6 +409,8 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             click_through_active: false,
             dragging_focus_mix_sound: None,
             dragging_app_vol_pid: None,
+            downloads_mailbox,
+            downloads_watcher,
         }));
 
         CTX_TLS.with(|slot| {
@@ -451,6 +479,9 @@ unsafe extern "system" fn wnd_proc(
                 c.drop_target = None;
                 if let Some(mut d) = c.app.phone_drop_daemon.take() {
                     d.stop_now();
+                }
+                if let Some(mut w) = c.downloads_watcher.take() {
+                    w.stop();
                 }
                 unregister_all_hotkeys(hwnd);
                 remove_tray_icon(hwnd);

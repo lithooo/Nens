@@ -222,16 +222,12 @@ pub(super) unsafe fn draw_page_record(
         let p_act = UiAction::RecorderTogglePause;
         let (ph, _) = app.control_anim(action_control_id(&p_act));
         let pr = rect(btn_cx - 46.0, sub_y, btn_cx + 46.0, sub_y + 22.0);
-        fill_rounded(dc, pr, 11.0, rgba(255, 255, 255, lerp(0.10, 0.18, ph) * fade));
-        draw_text_aligned(
-            dc,
-            &gpu.styles.caption,
-            if app.rec_state.paused { "▶" } else { "⏸" },
-            rect(pr.left + 8.0, pr.top, pr.left + 32.0, pr.bottom),
-            rgba(255, 255, 255, 0.94 * fade),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
-        );
+        fill_rounded(dc, pr, 11.0, rgba(26, 26, 29, lerp(0.90, 1.0, ph) * fade));
+        if app.rec_state.paused {
+            draw_vector_play(dc, pr.left + 20.0, sub_y + 11.0, rgba(248, 250, 252, 0.96 * fade));
+        } else {
+            draw_vector_pause(dc, pr.left + 20.0, sub_y + 11.0, rgba(248, 250, 252, 0.96 * fade));
+        }
         draw_per_digit_odometer(
             gpu,
             dc,

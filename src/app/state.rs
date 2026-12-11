@@ -79,24 +79,49 @@ pub enum MascotContextOverride {
     #[default]
     None,
     DragTrack,
+    TransferJoy,
     LowBatteryAlert,
     PomodoroFocused,
+    NotificationPeek,
     LateNightSleepy,
 }
 
+#[allow(dead_code)]
 pub fn classify_mascot_context(
     drag_near: bool,
     battery_low: bool,
     pomodoro_focus_active: bool,
     local_hour: u16,
 ) -> MascotContextOverride {
+    classify_mascot_context_wave4(
+        drag_near,
+        false,
+        battery_low,
+        pomodoro_focus_active,
+        false,
+        local_hour,
+    )
+}
+
+pub fn classify_mascot_context_wave4(
+    drag_near: bool,
+    transfer_joy: bool,
+    battery_low: bool,
+    focus_timer_active: bool,
+    notif_peek: bool,
+    local_hour: u16,
+) -> MascotContextOverride {
     if drag_near {
         MascotContextOverride::DragTrack
+    } else if transfer_joy {
+        MascotContextOverride::TransferJoy
     } else if battery_low {
         MascotContextOverride::LowBatteryAlert
-    } else if pomodoro_focus_active {
+    } else if focus_timer_active {
         MascotContextOverride::PomodoroFocused
-    } else if local_hour < 5 {
+    } else if notif_peek {
+        MascotContextOverride::NotificationPeek
+    } else if local_hour < 5 || local_hour >= 23 {
         MascotContextOverride::LateNightSleepy
     } else {
         MascotContextOverride::None
@@ -970,6 +995,7 @@ pub struct AppState {
     pub monitors: Vec<MonitorRect>,
     pub dpi_scale: f32,
     pub fullscreen_hidden: bool,
+    pub gaming_mode_active: bool,
 
     // 3-State Lifecycle & Pin
     pub lifecycle: NotchLifecycle,
@@ -1066,6 +1092,8 @@ pub struct AppState {
     pub mascot_idle_sleeping: bool,
     pub mascot_context_override: MascotContextOverride,
     pub mascot_demo_sleep_until_ms: u64,
+    pub mascot_transfer_joy_until_ms: u64,
+    pub mascot_notif_peek_until_ms: u64,
     pub local_hour_override: Option<u16>,
     pub odometers: HashMap<u64, OdometerStringState>,
     pub lyrics_scroll: Spring,
@@ -1434,6 +1462,7 @@ impl AppState {
             monitors,
             dpi_scale,
             fullscreen_hidden: false,
+            gaming_mode_active: false,
 
             lifecycle: NotchLifecycle::Hidden,
             pinned: false,
@@ -1534,6 +1563,8 @@ impl AppState {
             mascot_idle_sleeping: false,
             mascot_context_override: MascotContextOverride::None,
             mascot_demo_sleep_until_ms: 0,
+            mascot_transfer_joy_until_ms: 0,
+            mascot_notif_peek_until_ms: 0,
             local_hour_override: None,
             odometers: HashMap::new(),
             lyrics_scroll: Spring::new(0.0, 185.0, 24.0),
@@ -2187,11 +2218,14 @@ impl AppState {
     }
 
     pub fn play_ui_sound_kind(&self, kind: UiSoundKind) {
-        play_ui_sound(
-            kind,
-            self.config.ui_micro_sounds_enabled,
-            self.config.ui_micro_sounds_volume,
-        );
+        let profile = if !self.config.ui_micro_sounds_enabled
+            && self.config.ui_sound_profile == crate::config::UiSoundProfile::SoftMinimal
+        {
+            crate::config::UiSoundProfile::Off
+        } else {
+            self.config.ui_sound_profile
+        };
+        play_ui_sound_profile(kind, profile, self.config.ui_sound_volume);
     }
 
     pub fn current_pill_content_key(&self, now: u64) -> PillContentKey {

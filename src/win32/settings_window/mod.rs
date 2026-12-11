@@ -56,10 +56,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::config::{
-    self, AccentColorMode, AiQuickActionMode, AppConfig, AppLanguage, ExpandedSizePreset,
-    FloatingLyricsStyle, FocusSoundKind, HotkeySpec, MascotExpression, MediaBgMode, MediaBgPreset,
-    MotionPreset, NotchShapeMode, PageId, RecFormat, RecFps, RecQuality, RecResolution,
-    RecTarget as CfgRecTarget, TtsVoicePref, ACCENT_PRESETS, EGYPT_CITY_PRESETS, EYE_TINT_PRESETS,
+    self, AccentColorMode, AiProvider, AiQuickActionMode, AppConfig, AppLanguage,
+    ClosedNotchScrollAction, ExpandedSizePreset, FloatingLyricsStyle, FocusSoundKind, HotkeySpec,
+    MascotExpression, MediaBgMode, MediaBgPreset, MotionPreset, NotchShapeMode, PageId, RecFormat,
+    RecFps, RecQuality, RecResolution, RecTarget as CfgRecTarget, TtsVoicePref, UiSoundProfile,
+    ACCENT_PRESETS, EGYPT_CITY_PRESETS, EYE_TINT_PRESETS,
 };
 use crate::logger::{self, redact_secret};
 use crate::render::geometry::{rgba, sample_desktop_wallpaper_palette};
@@ -68,7 +69,7 @@ use crate::render::ui::{
     draw_text_aligned, draw_text_bi, fill_rounded, rect, resolve_media_bg_palette, stroke_rounded,
 };
 use crate::util::spring::Spring;
-use crate::widgets::ui_sounds::{play_ui_sound, UiSoundKind};
+use crate::widgets::ui_sounds::preview_ui_sound;
 use crate::util::clipboard;
 use crate::widgets::phone_drop::{
     build_pairing_qr_payload, detect_lan_ip, detect_pc_name, detect_tailscale_ip,
@@ -109,7 +110,11 @@ pub fn refresh_if_open() {
 
 pub const WM_APP_SETTINGS_UPDATED: u32 = 0x8000 + 35;
 pub const WM_APP_PREVIEW_DAILY_GLANCE: u32 = 0x8000 + 50;
+pub(super) const WM_APP_LOCAL_MODELS_DONE: u32 = 0x8000 + 82;
 pub(super) const TIMER_SETTINGS_PREVIEW: usize = 9001;
+
+pub(super) static LOCAL_MODELS_MAILBOX: OnceLock<Mutex<Option<Result<Vec<String>, String>>>> =
+    OnceLock::new();
 
 pub(super) const LOGICAL_W: f32 = 880.0;
 pub(super) const LOGICAL_H: f32 = 610.0;
@@ -193,6 +198,8 @@ pub(super) enum EditField {
     Lat,
     Lng,
     CustomModel,
+    LocalAiBaseUrl,
+    LocalAiModel,
     PersonaInstruction,
     ShelfCleanCustom,
 }
@@ -232,7 +239,7 @@ pub(super) enum SliderKind {
     MediaBgCustomR,
     MediaBgCustomG,
     MediaBgCustomB,
-    UiMicroSoundsVolume,
+    UiSoundVolume,
 }
 
 #[derive(Debug, Clone)]
@@ -369,8 +376,17 @@ pub(super) enum SettingsAction {
     ToggleMagneticHoverButtons,
     ToggleSmartGreetingOnWake,
     ToggleMascotContextAware,
-    ToggleUiMicroSounds,
+    SetUiSoundProfile(UiSoundProfile),
     TestUiMicroSound,
+    SetClosedNotchScrollAction(ClosedNotchScrollAction),
+    ToggleGamingMode,
+    ToggleDownloadsAutoShelf,
+    SetDownloadsAutoShelfTtl(u32),
+    SetAiProvider(AiProvider),
+    ResetLocalAiBaseUrl,
+    ApplyLocalAiModel,
+    SelectLocalAiModel(String),
+    RefreshLocalModels,
     ExportBackupJson,
     ImportBackupJson,
     ToggleCheckUpdatesOnStartup,
@@ -432,6 +448,11 @@ pub(super) struct SettingsBridge {
     pub(super) lat_buf: String,
     pub(super) lng_buf: String,
     pub(super) custom_model_buf: String,
+    pub(super) local_ai_base_url_buf: String,
+    pub(super) local_ai_model_buf: String,
+    pub(super) local_ai_models: Vec<String>,
+    pub(super) local_models_busy: bool,
+    pub(super) last_sound_preview_ms: u64,
     pub(super) persona_inst_buf: String,
     pub(super) shelf_clean_buf: String,
     pub(super) search_query: String,
@@ -500,6 +521,11 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             lat_buf: "30.0444".to_string(),
             lng_buf: "31.2357".to_string(),
             custom_model_buf: AppConfig::default().ai_model,
+            local_ai_base_url_buf: String::new(),
+            local_ai_model_buf: String::new(),
+            local_ai_models: Vec::new(),
+            local_models_busy: false,
+            last_sound_preview_ms: 0,
             persona_inst_buf: String::new(),
             shelf_clean_buf: "120m".to_string(),
             search_query: String::new(),
@@ -663,6 +689,8 @@ pub fn open_or_focus(
             g.lat_buf = format!("{:.4}", cfg.prayer.latitude);
             g.lng_buf = format!("{:.4}", cfg.prayer.longitude);
             g.custom_model_buf = cfg.ai_model.clone();
+            g.local_ai_base_url_buf = cfg.effective_local_ai_base_url();
+            g.local_ai_model_buf = cfg.local_ai_model.clone();
             g.persona_inst_buf = cfg
                 .ai_personas
                 .iter()
@@ -952,18 +980,20 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONUP => {
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let (was_slider, drag_commit, act_opt) = get_bridge()
+            let (was_slider, slider_kind_opt, drag_commit, act_opt) = get_bridge()
                 .lock()
                 .ok()
                 .map(|mut g| {
-                    let was = g.active_slider.take().is_some();
+                    let prev_slider = g.active_slider.take();
+                    let was = prev_slider.is_some();
+                    let kind_opt = prev_slider.map(|(k, _, _)| k);
                     let drag = g.dragging_page.take();
                     let sc = g.renderer.as_ref().map(|r| r.dpi_scale).unwrap_or(1.0);
                     let x = x_px / sc;
                     let y = y_px / sc;
                     g.cursor_dip = (x, y);
                     if drag.is_some() {
-                        return (false, drag, None);
+                        return (false, None, drag, None);
                     }
                     let hit = g
                         .hit_boxes
@@ -971,19 +1001,59 @@ unsafe extern "system" fn settings_wnd_proc(
                         .rev()
                         .find(|hb| hb.contains(x, y))
                         .map(|hb| hb.action.clone());
-                    (was, None, hit)
+                    (was, kind_opt, None, hit)
                 })
-                .unwrap_or((false, None, None));
+                .unwrap_or((false, None, None, None));
             if let Some((pid, _, target_idx)) = drag_commit {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
                 handle_action(hwnd, SettingsAction::ReorderPageTo(pid, target_idx));
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if was_slider {
+                if slider_kind_opt == Some(SliderKind::UiSoundVolume) {
+                    if let Ok(g) = get_bridge().lock() {
+                        preview_ui_sound(g.config.ui_sound_profile, g.config.ui_sound_volume);
+                    }
+                }
                 save_and_apply(hwnd);
             } else if let Some(act) = act_opt {
                 handle_action(hwnd, act);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
+            LRESULT(0)
+        }
+        WM_APP_LOCAL_MODELS_DONE => {
+            if let Some(res) = LOCAL_MODELS_MAILBOX
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                let mut auto_saved = false;
+                if let Ok(mut g) = get_bridge().lock() {
+                    g.local_models_busy = false;
+                    match res {
+                        Ok(list) => {
+                            let count = list.len();
+                            g.local_ai_models = list.clone();
+                            if g.config.local_ai_model.trim().is_empty() {
+                                if let Some(first) = list.first() {
+                                    g.config.local_ai_model = first.clone();
+                                    g.local_ai_model_buf = first.clone();
+                                    auto_saved = true;
+                                }
+                            }
+                            g.status_msg = format!("Discovered {count} local model(s)");
+                        }
+                        Err(err) => {
+                            g.status_msg = err;
+                        }
+                    }
+                }
+                if auto_saved {
+                    save_and_apply(hwnd);
+                }
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

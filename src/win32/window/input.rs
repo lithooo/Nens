@@ -884,10 +884,75 @@ pub(super) unsafe fn try_handle_input_msg(
                             }
                         }
                     }
-                } else if c.app.is_hud_active(now) && c.app.hud_kind == Some(HudKind::Volume) {
-                    let new_vol = (c.app.volume.level + delta * 0.04).clamp(0.0, 1.0);
-                    c.handle_action(UiAction::SetVolumeRatio(new_vol));
-                    c.app.show_hud(HudKind::Volume, 2200);
+                } else {
+                    let inside_base = is_point_inside_base_notch(&c.app, lx, ly, false);
+                    let hud_vol_active =
+                        c.app.is_hud_active(now) && c.app.hud_kind == Some(HudKind::Volume);
+                    match resolve_closed_notch_scroll(
+                        c.app.config.closed_notch_scroll_action,
+                        delta,
+                        inside_base || hud_vol_active,
+                    ) {
+                        ClosedNotchWheelOutcome::None => {}
+                        ClosedNotchWheelOutcome::AdjustVolume { delta_ratio } => {
+                            let new_vol = (c.app.volume.level + delta_ratio).clamp(0.0, 1.0);
+                            c.handle_action(UiAction::SetVolumeRatio(new_vol));
+                            c.app.show_hud(HudKind::Volume, 2200);
+                            c.sync_window_geometry();
+                        }
+                        ClosedNotchWheelOutcome::AdjustBrightness { delta_pct } => {
+                            let cur = crate::widgets::hud_monitors::query_display_brightness()
+                                .unwrap_or(c.app.brightness_level);
+                            let next = (cur as i32 + delta_pct).clamp(0, 100) as u8;
+                            match crate::widgets::hud_monitors::set_display_brightness(next) {
+                                Ok(applied) => {
+                                    c.app.brightness_level = applied;
+                                    c.hud_monitors.sync_last_brightness(applied);
+                                    c.app.brightness_bar_t.set_target(applied as f32 / 100.0);
+                                    c.app.show_hud(HudKind::Brightness, 2200);
+                                    c.sync_window_geometry();
+                                }
+                                Err(err) => {
+                                    c.app.set_status(err);
+                                    c.sync_window_geometry();
+                                }
+                            }
+                        }
+                        ClosedNotchWheelOutcome::MediaNext => {
+                            if now.saturating_sub(c.last_wheel_tab_tick) >= 220 {
+                                c.last_wheel_tab_tick = now;
+                                c.handle_action(UiAction::MediaNext);
+                                c.app.wake_collapsed();
+                                c.app.dirty = true;
+                            }
+                        }
+                        ClosedNotchWheelOutcome::MediaPrev => {
+                            if now.saturating_sub(c.last_wheel_tab_tick) >= 220 {
+                                c.last_wheel_tab_tick = now;
+                                c.handle_action(UiAction::MediaPrev);
+                                c.app.wake_collapsed();
+                                c.app.dirty = true;
+                            }
+                        }
+                        ClosedNotchWheelOutcome::SwitchTabNext => {
+                            if now.saturating_sub(c.last_wheel_tab_tick) >= 150 {
+                                c.last_wheel_tab_tick = now;
+                                c.handle_action(UiAction::NextPage);
+                                let page = c.app.active_page;
+                                c.app.expand_page(page);
+                                c.sync_window_geometry();
+                            }
+                        }
+                        ClosedNotchWheelOutcome::SwitchTabPrev => {
+                            if now.saturating_sub(c.last_wheel_tab_tick) >= 150 {
+                                c.last_wheel_tab_tick = now;
+                                c.handle_action(UiAction::PrevPage);
+                                let page = c.app.active_page;
+                                c.app.expand_page(page);
+                                c.sync_window_geometry();
+                            }
+                        }
+                    }
                 }
             });
             LRESULT(0)
@@ -1539,6 +1604,9 @@ pub(super) fn is_point_inside_rounded_rect(
 /// excluding any outer transparent margin, drop shadow, or outward magnetic
 /// edge-stretch bulge so clicks in the hover/stretch zone always pass through.
 pub(super) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_down: bool) -> bool {
+    if app.fullscreen_hidden {
+        return false;
+    }
     if app.lifecycle == NotchLifecycle::Hidden && app.visibility_t.value < 0.02 {
         if (app.config.top_edge_hint || lbtn_down || app.drag_hover) && !app.fullscreen_hidden {
             let cx = CANVAS_LOGICAL_W * 0.5;

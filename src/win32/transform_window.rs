@@ -77,11 +77,12 @@ use crate::config::TransformPreset;
 use crate::render::geometry::create_squircle_rect_path;
 use crate::util::spring::Spring;
 use crate::widgets::transform_studio::{
-    classify_files, estimate_output_size, execute_transform_job_cancellable, format_human_size,
-    generate_live_image_preview_bgra, install_portable_ffmpeg, is_needs_ffmpeg_error,
-    probe_and_decode_preview_mta, AudioTargetFormat, ConvertFormat, FileCategory, MediaProbeInfo,
-    PreviewResult, RotateOp, SaveTarget, TransformOptions, TransformOutcome, TransformTool,
-    VideoResolution, VideoTargetFormat, NEEDS_FFMPEG_PREFIX,
+    build_batch_queue, classify_files, estimate_output_size, execute_transform_job_with_batch,
+    format_human_size, generate_live_image_preview_bgra, install_portable_ffmpeg,
+    is_needs_ffmpeg_error, probe_and_decode_preview_mta, AudioTargetFormat, BatchItemStatus,
+    BatchProgressUpdate, BatchQueueItem, ConvertFormat, FileCategory, MediaProbeInfo,
+    PreviewResult, RotateOp, SaveTarget, TargetSizePreset, TransformOptions, TransformOutcome,
+    TransformTool, VideoResolution, VideoTargetFormat, NEEDS_FFMPEG_PREFIX,
 };
 use crate::win32::drag_drop::{DropMailbox, NotchDropTarget, WM_APP_FILES_DROPPED};
 
@@ -149,6 +150,8 @@ enum StudioAct {
     AdjustTrimEnd(i32),
     ToggleAudioFormat,
     CycleAudioBitrate,
+    SetTargetSize(TargetSizePreset),
+    AdjustCustomTargetMb(f32),
     ToggleHoldOriginal,
     DragControlStart(DragControl),
 }
@@ -220,6 +223,11 @@ struct StudioBridge {
     drag_ctrl: Option<DragControl>,
     timer_running: bool,
     cancel_flag: Arc<AtomicBool>,
+    batch_items: Vec<BatchQueueItem>,
+    batch_current: usize,
+    batch_total: usize,
+    target_size_preset: TargetSizePreset,
+    custom_target_mb: f32,
     drop_mailbox: Arc<Mutex<DropMailbox>>,
     _drop_target: Option<IDropTarget>,
     renderer: Option<StudioRenderer>,
@@ -231,7 +239,12 @@ unsafe impl Send for StudioBridge {}
 static STUDIO_BRIDGE: OnceLock<Arc<Mutex<StudioBridge>>> = OnceLock::new();
 static STUDIO_RESULT: OnceLock<Arc<Mutex<Option<TransformDoneResult>>>> = OnceLock::new();
 static PREVIEW_MAILBOX: OnceLock<Arc<Mutex<PreviewMailbox>>> = OnceLock::new();
+static BATCH_MAILBOX: OnceLock<Arc<Mutex<Vec<BatchProgressUpdate>>>> = OnceLock::new();
 static CLASS_REG: OnceLock<()> = OnceLock::new();
+
+fn batch_mailbox() -> &'static Arc<Mutex<Vec<BatchProgressUpdate>>> {
+    BATCH_MAILBOX.get_or_init(|| Arc::new(Mutex::new(Vec::new())))
+}
 
 fn bridge() -> &'static Arc<Mutex<StudioBridge>> {
     STUDIO_BRIDGE.get_or_init(|| {
@@ -274,6 +287,11 @@ fn bridge() -> &'static Arc<Mutex<StudioBridge>> {
             drag_ctrl: None,
             timer_running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            batch_items: Vec::new(),
+            batch_current: 0,
+            batch_total: 0,
+            target_size_preset: TargetSizePreset::Off,
+            custom_target_mb: 5.0,
             drop_mailbox: Arc::new(Mutex::new(DropMailbox::default())),
             _drop_target: None,
             renderer: None,
@@ -410,6 +428,9 @@ pub fn open_with_files(notch_hwnd: HWND, files: Vec<PathBuf>, presets: Vec<Trans
         g.notch_hwnd = notch_hwnd.0 as usize;
         if !files.is_empty() {
             g.files = files;
+            g.batch_items = build_batch_queue(&g.files);
+            g.batch_current = 0;
+            g.batch_total = g.files.len();
             let cat = classify_files(&g.files);
             let allowed = TransformTool::for_category(cat);
             if !allowed.contains(&g.opts.tool) {
@@ -777,6 +798,9 @@ unsafe extern "system" fn studio_wnd_proc(
                         g.files.push(p);
                     }
                 }
+                g.batch_items = build_batch_queue(&g.files);
+                g.batch_current = 0;
+                g.batch_total = g.files.len();
                 let cat = classify_files(&g.files);
                 let allowed = TransformTool::for_category(cat);
                 if !allowed.contains(&g.opts.tool) {
@@ -838,8 +862,23 @@ unsafe extern "system" fn studio_wnd_proc(
         }
         WM_APP_TRANSFORM_JOB_PROGRESS => {
             let pct = (wparam.0.min(100) as f32) / 100.0;
+            let updates: Vec<BatchProgressUpdate> = batch_mailbox()
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
             if let Ok(mut g) = bridge().lock() {
                 g.progress = pct;
+                for u in updates {
+                    g.batch_total = u.total.max(g.batch_items.len());
+                    g.batch_current = (u.current_idx + 1).min(g.batch_total.max(1));
+                    if let Some(item) = g.batch_items.get_mut(u.current_idx) {
+                        item.status = u.item_status;
+                        item.detail = u.message.clone();
+                    }
+                    if !u.message.is_empty() {
+                        g.status_msg = format!("[{}/{}] {}", g.batch_current, g.batch_total, u.message);
+                    }
+                }
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
@@ -848,16 +887,34 @@ unsafe extern "system" fn studio_wnd_proc(
             let notch_raw = if let Ok(mut g) = bridge().lock() {
                 g.busy = false;
                 g.progress = 1.0;
+                let was_cancelled = g.cancel_flag.load(Ordering::Relaxed);
                 if let Some(res) = result_box().lock().ok().and_then(|g| g.as_ref().cloned()) {
                     match &res.outcome {
                         Ok(o) => {
                             g.needs_ffmpeg_cta = false;
                             g.status_kind = 1;
+                            g.batch_current = g.batch_total;
+                            for item in &mut g.batch_items {
+                                if matches!(item.status, BatchItemStatus::Queued | BatchItemStatus::Processing) {
+                                    item.status = BatchItemStatus::Done;
+                                }
+                            }
                             g.status_msg = format!("Done ✓ — {}", o.summary);
                         }
                         Err(e) => {
                             g.needs_ffmpeg_cta = is_needs_ffmpeg_error(e);
                             g.status_kind = 2;
+                            for item in &mut g.batch_items {
+                                if item.status == BatchItemStatus::Processing {
+                                    item.status = if was_cancelled || e.contains("Cancelled") {
+                                        BatchItemStatus::Cancelled
+                                    } else {
+                                        BatchItemStatus::Failed
+                                    };
+                                } else if item.status == BatchItemStatus::Queued && (was_cancelled || e.contains("Cancelled")) {
+                                    item.status = BatchItemStatus::Cancelled;
+                                }
+                            }
                             g.status_msg = e.replace(NEEDS_FFMPEG_PREFIX, "");
                         }
                     }
@@ -970,8 +1027,13 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
         StudioAct::CancelJob => {
             if let Ok(mut g) = bridge().lock() {
                 g.cancel_flag.store(true, Ordering::Relaxed);
+                for item in &mut g.batch_items {
+                    if item.status == BatchItemStatus::Queued {
+                        item.status = BatchItemStatus::Cancelled;
+                    }
+                }
                 g.status_kind = 0;
-                g.status_msg = "Cancelling job...".into();
+                g.status_msg = "Cancelling batch job...".into();
                 unsafe { ensure_studio_timer(hwnd, &mut g); }
             }
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -987,6 +1049,9 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                             g.files.push(p);
                         }
                     }
+                    g.batch_items = build_batch_queue(&g.files);
+                    g.batch_current = 0;
+                    g.batch_total = g.files.len();
                     let cat = classify_files(&g.files);
                     if !TransformTool::for_category(cat).contains(&g.opts.tool) {
                         g.opts.tool = TransformTool::default_for_category(cat);
@@ -1071,12 +1136,20 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                 }
                 let cancel_arc = Arc::new(AtomicBool::new(false));
                 g.cancel_flag = cancel_arc.clone();
+                g.batch_items = build_batch_queue(&g.files);
+                g.batch_current = 0;
+                g.batch_total = g.files.len();
+                if let Ok(mut bq) = batch_mailbox().lock() {
+                    bq.clear();
+                }
                 g.busy = true;
                 g.needs_ffmpeg_cta = false;
                 g.status_kind = 0;
                 g.progress = 0.05;
                 g.status_msg = if g.opts.save_target == SaveTarget::SendToPhone {
                     format!("Preparing {} & sending to Phone...", g.opts.tool.label())
+                } else if g.files.len() > 1 {
+                    format!("Batch 1/{} · {}...", g.files.len(), g.opts.tool.label())
                 } else {
                     format!("Running {}...", g.opts.tool.label())
                 };
@@ -1091,15 +1164,21 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
             };
             let studio_raw = hwnd.0 as usize;
             std::thread::spawn(move || {
-                let outcome = execute_transform_job_cancellable(&files, &opts, &cancel_arc, |pct, _label| unsafe {
-                    let h = HWND(studio_raw as _);
-                    if !h.is_invalid() {
-                        let _ = PostMessageW(
-                            Some(h),
-                            WM_APP_TRANSFORM_JOB_PROGRESS,
-                            WPARAM((pct.clamp(0.0, 1.0) * 100.0).round() as usize),
-                            LPARAM(0),
-                        );
+                let outcome = execute_transform_job_with_batch(&files, &opts, &cancel_arc, |upd| {
+                    let pct = (upd.overall_fraction.clamp(0.0, 1.0) * 100.0).round() as usize;
+                    if let Ok(mut bq) = batch_mailbox().lock() {
+                        bq.push(upd);
+                    }
+                    unsafe {
+                        let h = HWND(studio_raw as _);
+                        if !h.is_invalid() {
+                            let _ = PostMessageW(
+                                Some(h),
+                                WM_APP_TRANSFORM_JOB_PROGRESS,
+                                WPARAM(pct),
+                                LPARAM(0),
+                            );
+                        }
                     }
                 });
                 if let Ok(mut rb) = result_box().lock() {
@@ -1131,7 +1210,11 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                             g.ctrl_fade.target = 1.0;
                         }
                         g.opts.tool = t;
-                        if t != TransformTool::Compress {
+                        if !matches!(
+                            t,
+                            TransformTool::Compress | TransformTool::Convert | TransformTool::VideoCompress
+                        ) {
+                            g.target_size_preset = TargetSizePreset::Off;
                             g.opts.max_target_mb = None;
                         }
                         need_after_refresh = true;
@@ -1188,8 +1271,11 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                         g.status_msg = "Saved preset to Nens config ✓".into();
                     }
                     StudioAct::RemoveFile(idx) => {
-                        if idx < g.files.len() {
+                        if !g.busy && idx < g.files.len() {
                             g.files.remove(idx);
+                            g.batch_items = build_batch_queue(&g.files);
+                            g.batch_current = 0;
+                            g.batch_total = g.files.len();
                             let cat = classify_files(&g.files);
                             if !TransformTool::for_category(cat).contains(&g.opts.tool) {
                                 g.opts.tool = TransformTool::default_for_category(cat);
@@ -1259,6 +1345,23 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                             _ => 96,
                         };
                     }
+                    StudioAct::SetTargetSize(preset) => {
+                        g.target_size_preset = preset;
+                        g.opts.max_target_mb = preset.target_mb();
+                        if let TargetSizePreset::CustomMb(v) = preset {
+                            g.custom_target_mb = v.clamp(0.5, 500.0);
+                        }
+                        g.status_msg = format!("Target Size: {}", preset.label());
+                        need_after_refresh = true;
+                    }
+                    StudioAct::AdjustCustomTargetMb(delta) => {
+                        g.custom_target_mb = (g.custom_target_mb + delta).clamp(0.5, 500.0);
+                        let preset = TargetSizePreset::CustomMb(g.custom_target_mb);
+                        g.target_size_preset = preset;
+                        g.opts.max_target_mb = preset.target_mb();
+                        g.status_msg = format!("Target Size: {}", preset.label());
+                        need_after_refresh = true;
+                    }
                     StudioAct::ToggleHoldOriginal => {
                         g.hold_original = !g.hold_original;
                     }
@@ -1319,6 +1422,7 @@ fn pick_multiple_files(owner: HWND) -> Vec<PathBuf> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransformSettingsVisibility {
     pub show_quality: bool,
+    pub show_target_size: bool,
     pub show_resize_scale: bool,
     pub show_rotate_ops: bool,
     pub show_bg_tolerance: bool,
@@ -1339,6 +1443,7 @@ pub struct TransformSettingsVisibility {
 impl TransformSettingsVisibility {
     const NONE: Self = Self {
         show_quality: false,
+        show_target_size: false,
         show_resize_scale: false,
         show_rotate_ops: false,
         show_bg_tolerance: false,
@@ -1363,6 +1468,7 @@ pub const fn settings_visibility_for_tool(tool: TransformTool) -> TransformSetti
     match tool {
         TransformTool::Compress | TransformTool::Convert => {
             vis.show_quality = true;
+            vis.show_target_size = true;
             vis.show_image_formats = true;
             vis.show_save_target = true;
             vis.show_presets = true;
@@ -1386,8 +1492,13 @@ pub const fn settings_visibility_for_tool(tool: TransformTool) -> TransformSetti
         TransformTool::StripMeta | TransformTool::CombinePdf | TransformTool::PdfMerge | TransformTool::VideoMute | TransformTool::Unzip | TransformTool::Zip => {
             vis.show_save_target = true;
         }
-        TransformTool::PdfCompress | TransformTool::VideoCompress => {
+        TransformTool::PdfCompress => {
             vis.show_quality = true;
+            vis.show_save_target = true;
+        }
+        TransformTool::VideoCompress => {
+            vis.show_quality = true;
+            vis.show_target_size = true;
             vis.show_save_target = true;
         }
         TransformTool::PdfSplit => {
@@ -1742,31 +1853,71 @@ unsafe fn render_studio(g: &mut StudioBridge) {
     g.hits.push(HitBox { r: min_r, act: StudioAct::MinimizeWin });
     g.hits.push(HitBox { r: cls_r, act: StudioAct::CloseWin });
 
-    // File Strip (y: 54..90)
+    // Visible Batch Queue Strip (y: 54..90)
     let strip_y = 54.0f32;
     let strip_h = 36.0f32;
     fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, rect(pad, strip_y, w_dip - pad, strip_y + strip_h), 12.0, rgba(16, 16, 19, fade));
+    let total_files = g.files.len();
+    let add_r = rect(w_dip - pad - 70.0, strip_y + 5.0, w_dip - pad - 6.0, strip_y + strip_h - 5.0);
+    let queue_badge_w = if total_files > 0 { 72.0 } else { 0.0 };
+    let chips_limit_x = add_r.left - queue_badge_w - 6.0;
+    if total_files > 0 {
+        let q_r = rect(add_r.left - queue_badge_w, strip_y + 5.0, add_r.left - 5.0, strip_y + strip_h - 5.0);
+        let done_cnt = g.batch_items.iter().filter(|b| b.status == BatchItemStatus::Done).count();
+        let q_lbl = if g.busy {
+            format!("{}/{}", g.batch_current.max(1), g.batch_total.max(total_files))
+        } else if done_cnt > 0 {
+            format!("{done_cnt}/{total_files} ✓")
+        } else {
+            format!("0/{total_files}")
+        };
+        let q_bg = if g.busy {
+            rgba(44, 48, 88, 0.95 * fade)
+        } else if done_cnt == total_files && total_files > 0 {
+            rgba(16, 52, 40, 0.95 * fade)
+        } else {
+            rgba(26, 26, 32, 0.95 * fade)
+        };
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, q_r, 8.0, q_bg);
+        r.br_text.SetColor(&rgba(226, 232, 240, 0.95 * fade));
+        draw_text_brush(&dc, &r.f_mono, &q_lbl, q_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    let max_chips = 4usize;
+    let win_start = if total_files > max_chips && g.busy && g.batch_current > 2 {
+        (g.batch_current - 2).min(total_files.saturating_sub(max_chips))
+    } else {
+        0
+    };
     let mut fx = pad + 6.0;
-    for (idx, p) in g.files.iter().enumerate().take(5) {
-        if fx + 112.0 > w_dip - pad - 80.0 {
+    for (idx, item) in g.batch_items.iter().enumerate().skip(win_start).take(max_chips) {
+        let chip_w = 132.0f32;
+        if fx + chip_w > chips_limit_x {
             break;
         }
-        let chip_r = rect(fx, strip_y + 5.0, fx + 108.0, strip_y + strip_h - 5.0);
+        let chip_r = rect(fx, strip_y + 5.0, fx + chip_w, strip_y + strip_h - 5.0);
         let hov = hit(g.hover_pt, chip_r);
-        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, chip_r, 8.0, rgba(28, 28, 34, if hov { 1.0 } else { 0.86 } * fade));
-        let ext_up = p.extension().and_then(|s| s.to_str()).unwrap_or("FILE").to_ascii_uppercase();
-        let ext_tag: String = ext_up.chars().take(4).collect();
-        let tag_r = rect(fx + 4.0, strip_y + 8.0, fx + 34.0, strip_y + strip_h - 8.0);
-        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, tag_r, 6.0, rgba(42, 46, 68, 0.95 * fade));
-        r.br_text.SetColor(&rgba(165, 180, 252, 0.96 * fade));
-        draw_text_brush(&dc, &r.f_mono, &ext_tag, tag_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-        let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+        let status = item.status;
+        let (badge_bg, badge_fg, badge_txt) = match status {
+            BatchItemStatus::Queued => (rgba(36, 36, 44, fade), rgba(161, 161, 175, 0.92 * fade), "Q"),
+            BatchItemStatus::Processing => (rgba(99, 102, 241, fade), rgba(255, 255, 255, fade), "⋯"),
+            BatchItemStatus::Done => (rgba(16, 110, 74, fade), rgba(167, 243, 208, fade), "✓"),
+            BatchItemStatus::Failed => (rgba(120, 28, 44, fade), rgba(254, 202, 202, fade), "!"),
+            BatchItemStatus::Cancelled => (rgba(110, 72, 20, fade), rgba(253, 230, 138, fade), "×"),
+        };
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, chip_r, 8.0, rgba(28, 28, 34, if hov && !g.busy { 1.0 } else { 0.86 } * fade));
+        let st_r = rect(fx + 4.0, strip_y + 8.0, fx + 24.0, strip_y + strip_h - 8.0);
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, st_r, 6.0, badge_bg);
+        r.br_text.SetColor(&badge_fg);
+        draw_text_brush(&dc, &r.f_mono, badge_txt, st_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let nm = item.name.as_str();
         r.br_text.SetColor(&rgba(235, 235, 245, 0.90 * fade));
-        draw_text_brush(&dc, &r.f_small, nm, rect(fx + 38.0, strip_y + 5.0, fx + 104.0, strip_y + strip_h - 5.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
-        g.hits.push(HitBox { r: chip_r, act: StudioAct::RemoveFile(idx) });
-        fx += 113.0;
+        draw_text_brush(&dc, &r.f_small, nm, rect(fx + 28.0, strip_y + 5.0, fx + chip_w - 6.0, strip_y + strip_h - 5.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if !g.busy {
+            g.hits.push(HitBox { r: chip_r, act: StudioAct::RemoveFile(idx) });
+        }
+        fx += chip_w + 5.0;
     }
-    let add_r = rect(w_dip - pad - 72.0, strip_y + 5.0, w_dip - pad - 6.0, strip_y + strip_h - 5.0);
     let add_hov = hit(g.hover_pt, add_r);
     fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, add_r, 8.0, rgba(32, 32, 40, if add_hov { 1.0 } else { 0.85 } * fade));
     r.br_text.SetColor(&rgba(165, 180, 252, 0.96 * fade));
@@ -2211,7 +2362,55 @@ unsafe fn render_studio(g: &mut StudioBridge) {
             g.hits.push(HitBox { r: fr, act: StudioAct::SelectFormat(*fmt) });
             x += fw + 5.0;
         }
-        cy += 34.0;
+        cy += 33.0;
+    }
+
+    if vis.show_target_size {
+        let presets = [
+            ("Off", TargetSizePreset::Off),
+            ("<8MB", TargetSizePreset::Under8Mb),
+            ("<25MB", TargetSizePreset::Under25Mb),
+            ("Custom", TargetSizePreset::CustomMb(g.custom_target_mb)),
+        ];
+        let tw = ((rx1 - rx0) - 15.0) / 4.0;
+        let mut tx = rx0;
+        for (lbl, preset) in presets {
+            let tr = rect(tx, cy, tx + tw, cy + 26.0);
+            let active = matches!(
+                (g.target_size_preset, preset),
+                (TargetSizePreset::Off, TargetSizePreset::Off)
+                    | (TargetSizePreset::Under8Mb, TargetSizePreset::Under8Mb)
+                    | (TargetSizePreset::Under25Mb, TargetSizePreset::Under25Mb)
+                    | (TargetSizePreset::CustomMb(_), TargetSizePreset::CustomMb(_))
+            );
+            let bg = if active {
+                rgba(99, 102, 241, 0.90 * c_fade)
+            } else {
+                chip_bg(hit(g.hover_pt, tr))
+            };
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, tr, 7.0, bg);
+            r.br_text.SetColor(&rgba(255, 255, 255, 0.96 * c_fade));
+            draw_text_brush(&dc, &r.f_small, lbl, tr, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g.hits.push(HitBox { r: tr, act: StudioAct::SetTargetSize(preset) });
+            tx += tw + 5.0;
+        }
+        cy += 32.0;
+
+        if matches!(g.target_size_preset, TargetSizePreset::CustomMb(_)) && cy + 28.0 < odo_y - 36.0 {
+            r.br_text.SetColor(&rgba(203, 213, 225, 0.92 * c_fade));
+            draw_text_brush(&dc, &r.f_small, "Max Size", rect(rx0, cy, rx0 + 64.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+            let m_r = rect(rx0 + 68.0, cy, rx0 + 100.0, cy + 26.0);
+            let p_r = rect(rx1 - 32.0, cy, rx1, cy + 26.0);
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, m_r, 8.0, chip_bg(hit(g.hover_pt, m_r)));
+            fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, p_r, 8.0, chip_bg(hit(g.hover_pt, p_r)));
+            r.br_text.SetColor(&rgba(248, 250, 252, 0.96 * c_fade));
+            draw_text_brush(&dc, &r.f_bold, "−", m_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw_text_brush(&dc, &r.f_mono, &format!("{:.1} MB", g.custom_target_mb), rect(rx0 + 104.0, cy, rx1 - 36.0, cy + 26.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw_text_brush(&dc, &r.f_bold, "+", p_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g.hits.push(HitBox { r: m_r, act: StudioAct::AdjustCustomTargetMb(-1.0) });
+            g.hits.push(HitBox { r: p_r, act: StudioAct::AdjustCustomTargetMb(1.0) });
+            cy += 32.0;
+        }
     }
 
     if vis.show_video_format {

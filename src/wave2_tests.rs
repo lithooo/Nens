@@ -274,3 +274,6 @@ fn transform_studio_context_aware_settings_visibility() {
         assert!(!vis.show_save_target);
     }
 }
+
+#[path = "wave4_tests.rs"]
+mod wave4_tests;

@@ -62,6 +62,12 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                     EditField::CustomModel => {
                         g.custom_model_buf = txt.trim().trim_start_matches("models/").to_string();
                     }
+                    EditField::LocalAiBaseUrl => {
+                        g.local_ai_base_url_buf = txt.trim().to_string();
+                    }
+                    EditField::LocalAiModel => {
+                        g.local_ai_model_buf = txt.trim().to_string();
+                    }
                     EditField::PersonaInstruction => {
                         let clean = txt.trim().chars().take(600).collect::<String>();
                         g.persona_inst_buf.push_str(&clean);
@@ -88,6 +94,8 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 EditField::Lat => { g.lat_buf.pop(); }
                 EditField::Lng => { g.lng_buf.pop(); }
                 EditField::CustomModel => { g.custom_model_buf.pop(); }
+                EditField::LocalAiBaseUrl => { g.local_ai_base_url_buf.pop(); }
+                EditField::LocalAiModel => { g.local_ai_model_buf.pop(); }
                 EditField::PersonaInstruction => { g.persona_inst_buf.pop(); }
                 EditField::ShelfCleanCustom => { g.shelf_clean_buf.pop(); }
                 EditField::None => {}
@@ -159,6 +167,16 @@ pub(super) fn handle_char_input(code: u32) {
             EditField::CustomModel => {
                 if g.custom_model_buf.len() < 96 && !ch.is_whitespace() {
                     g.custom_model_buf.push(ch);
+                }
+            }
+            EditField::LocalAiBaseUrl => {
+                if g.local_ai_base_url_buf.len() < 160 && !ch.is_whitespace() {
+                    g.local_ai_base_url_buf.push(ch);
+                }
+            }
+            EditField::LocalAiModel => {
+                if g.local_ai_model_buf.len() < 120 && !ch.is_whitespace() {
+                    g.local_ai_model_buf.push(ch);
                 }
             }
             EditField::PersonaInstruction => {
@@ -454,8 +472,14 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                         g.config.media_bg_custom_rgb[2] = (r * 255.0).round() as u8;
                         g.config.media_bg_mode = MediaBgMode::CustomColor;
                     }
-                    SliderKind::UiMicroSoundsVolume => {
+                    SliderKind::UiSoundVolume => {
+                        g.config.ui_sound_volume = r;
                         g.config.ui_micro_sounds_volume = r;
+                        let now_ms = crate::app::get_tick_ms();
+                        if now_ms.saturating_sub(g.last_sound_preview_ms) >= 180 {
+                            g.last_sound_preview_ms = now_ms;
+                            preview_ui_sound(g.config.ui_sound_profile, r);
+                        }
                     }
                 }
                 should_save_immediate = g.active_slider.is_none();
@@ -1083,16 +1107,121 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.mascot_context_aware_enabled = !g.config.mascot_context_aware_enabled;
                 should_save_immediate = true;
             }
-            SettingsAction::ToggleUiMicroSounds => {
-                g.config.ui_micro_sounds_enabled = !g.config.ui_micro_sounds_enabled;
-                if g.config.ui_micro_sounds_enabled {
-                    play_ui_sound(UiSoundKind::TabSwitch, true, g.config.ui_micro_sounds_volume);
-                }
+            SettingsAction::SetUiSoundProfile(profile) => {
+                g.config.ui_sound_profile = profile;
+                g.config.ui_micro_sounds_enabled = profile.is_enabled();
+                preview_ui_sound(profile, g.config.ui_sound_volume);
+                g.status_msg = format!("UI Sound Profile: {}", profile.label());
                 should_save_immediate = true;
             }
             SettingsAction::TestUiMicroSound => {
-                play_ui_sound(UiSoundKind::NotchExpand, true, g.config.ui_micro_sounds_volume);
-                g.status_msg = "Played UI micro-sound preview".into();
+                preview_ui_sound(g.config.ui_sound_profile, g.config.ui_sound_volume);
+                g.status_msg = format!(
+                    "Previewed {} ({}%)",
+                    g.config.ui_sound_profile.label(),
+                    (g.config.ui_sound_volume * 100.0).round() as i32
+                );
+                return;
+            }
+            SettingsAction::SetClosedNotchScrollAction(action) => {
+                g.config.closed_notch_scroll_action = action;
+                g.status_msg = format!("Closed-notch scroll gesture: {}", action.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleGamingMode => {
+                g.config.gaming_mode_enabled = !g.config.gaming_mode_enabled;
+                g.status_msg = if g.config.gaming_mode_enabled {
+                    "Gaming Mode ON (auto-hides Notch & Side Islands in fullscreen games)".into()
+                } else {
+                    "Gaming Mode OFF".into()
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleDownloadsAutoShelf => {
+                g.config.downloads_auto_shelf_enabled = !g.config.downloads_auto_shelf_enabled;
+                g.status_msg = if g.config.downloads_auto_shelf_enabled {
+                    "Downloads Auto-Shelf ON".into()
+                } else {
+                    "Downloads Auto-Shelf OFF".into()
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::SetDownloadsAutoShelfTtl(mins) => {
+                g.config.downloads_auto_shelf_ttl_mins = mins.min(1440);
+                g.status_msg = if mins == 0 {
+                    "Downloads Auto-Shelf expiry: Keep until removed".into()
+                } else {
+                    format!("Downloads Auto-Shelf TTL set to {mins}m (pinned preserved)")
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::SetAiProvider(provider) => {
+                g.config.ai_provider = provider;
+                if g.local_ai_base_url_buf.trim().is_empty()
+                    || g.local_ai_base_url_buf == AiProvider::OllamaLocal.default_base_url()
+                    || g.local_ai_base_url_buf == AiProvider::LmStudioLocal.default_base_url()
+                {
+                    g.local_ai_base_url_buf = provider.default_base_url().to_string();
+                    g.config.local_ai_base_url = g.local_ai_base_url_buf.clone();
+                }
+                g.local_ai_models.clear();
+                g.status_msg = format!("AI Provider: {}", provider.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::ResetLocalAiBaseUrl => {
+                let def = g.config.ai_provider.default_base_url().to_string();
+                g.local_ai_base_url_buf = def.clone();
+                g.config.local_ai_base_url = def;
+                g.status_msg = "Reset local AI base URL to default".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::ApplyLocalAiModel => {
+                let cleaned = g.local_ai_model_buf.trim().to_string();
+                g.config.local_ai_model = cleaned.clone();
+                g.status_msg = if cleaned.is_empty() {
+                    "Cleared custom local model name".into()
+                } else {
+                    format!("Active local model: {cleaned}")
+                };
+                should_save_immediate = true;
+            }
+            SettingsAction::SelectLocalAiModel(name) => {
+                g.local_ai_model_buf = name.clone();
+                g.config.local_ai_model = name.clone();
+                g.status_msg = format!("Selected local model: {name}");
+                should_save_immediate = true;
+            }
+            SettingsAction::RefreshLocalModels => {
+                let provider = g.config.ai_provider;
+                if provider == AiProvider::GeminiCloud {
+                    return;
+                }
+                let base_url = if g.local_ai_base_url_buf.trim().is_empty() {
+                    provider.default_base_url().to_string()
+                } else {
+                    g.local_ai_base_url_buf.trim().to_string()
+                };
+                g.config.local_ai_base_url = base_url.clone();
+                g.local_models_busy = true;
+                g.status_msg = format!("Discovering local {} models...", provider.label());
+                let shwnd_raw = hwnd.0 as usize;
+                drop(g);
+                save_and_apply(hwnd);
+                std::thread::spawn(move || {
+                    let res = crate::widgets::gemini::fetch_local_models_http(provider, &base_url);
+                    if let Ok(mut slot) = LOCAL_MODELS_MAILBOX
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                    {
+                        *slot = Some(res);
+                    }
+                    unsafe {
+                        let h = HWND(shwnd_raw as _);
+                        if !h.is_invalid() {
+                            let _ = PostMessageW(Some(h), WM_APP_LOCAL_MODELS_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                });
                 return;
             }
             SettingsAction::ExportBackupJson => {
@@ -1206,7 +1335,19 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
 }
 
 pub(super) fn save_and_apply(hwnd: HWND) {
-    let (mut cfg, api_key, lat_s, lng_s, custom_m, persona_inst, _focused, active_sec, notch_raw) = {
+    let (
+        mut cfg,
+        api_key,
+        lat_s,
+        lng_s,
+        custom_m,
+        local_url_s,
+        local_model_s,
+        persona_inst,
+        _focused,
+        active_sec,
+        notch_raw,
+    ) = {
         let Ok(g) = get_bridge().lock() else { return };
         (
             g.config.clone(),
@@ -1214,6 +1355,8 @@ pub(super) fn save_and_apply(hwnd: HWND) {
             g.lat_buf.clone(),
             g.lng_buf.clone(),
             g.custom_model_buf.clone(),
+            g.local_ai_base_url_buf.clone(),
+            g.local_ai_model_buf.clone(),
             g.persona_inst_buf.clone(),
             g.focused,
             g.section,
@@ -1228,6 +1371,13 @@ pub(super) fn save_and_apply(hwnd: HWND) {
             cfg.cached_ai_models.insert(0, cm);
         }
     }
+    cfg.local_ai_base_url = local_url_s.trim().to_string();
+    cfg.local_ai_model = local_model_s.trim().to_string();
+    crate::widgets::gemini::set_active_ai_provider_config(
+        cfg.ai_provider,
+        cfg.effective_local_ai_base_url(),
+        cfg.local_ai_model.clone(),
+    );
     let active_pid = cfg.ai_active_persona.clone();
     if let Some(p) = cfg.ai_personas.iter_mut().find(|p| p.id == active_pid) {
         p.instruction = persona_inst.trim().to_string();
@@ -1296,14 +1446,14 @@ pub(super) fn search_settings_matches(query: &str) -> Vec<(&'static str, &'stati
         ("Launch at Startup & Daily Glance", "startup boot login daily glance remember tab", SettingsSection::General),
         ("GitHub Releases Auto-Update Checker", "update version github release check", SettingsSection::General),
         ("Replay 3-Step Onboarding Wizard", "onboarding setup wizard welcome intro", SettingsSection::General),
-        ("Backup & Restore Config JSON", "backup export import json micro sounds", SettingsSection::General),
-        ("Notch Shape Mode & Monitors", "notch dynamic island monitor display follow auto hide delay", SettingsSection::DisplayAutoHide),
+        ("Backup & Restore Config JSON", "backup export import json ui sound profile volume", SettingsSection::General),
+        ("Notch Shape, Gaming Mode & Scroll Gesture", "notch dynamic island monitor display follow auto hide delay gaming mode scroll gesture wheel", SettingsSection::DisplayAutoHide),
         ("Accent Colors, Fonts & Media Ambient Glow", "color theme font scale album liquid beat glow media ambient animations", SettingsSection::Appearance),
         ("Reorder or Hide Notch Pages", "pages tabs order music shelf ai prayer focus record mirror", SettingsSection::Pages),
         ("Lyrics Mode, Font Scale & Music", "lyrics floating style media music volume mixer app", SettingsSection::MusicLyrics),
-        ("Gemini API Key, Model & Personas", "gemini ai api key model persona web search", SettingsSection::Ai),
+        ("Ask AI Provider (Gemini / Ollama / LM Studio)", "gemini ollama lm studio local offline ai api key model persona web search", SettingsSection::Ai),
         ("Prayer Times, Qibla, Hijri & Adhan", "prayer adhan chime qibla hijri cairo location coordinates", SettingsSection::Prayer),
-        ("Shelf Auto-Clean & Clipboard History", "shelf clipboard auto clean prune history", SettingsSection::ShelfClipboard),
+        ("Downloads Auto-Shelf & Clipboard History", "shelf clipboard downloads watcher auto clean prune ttl history", SettingsSection::ShelfClipboard),
         ("Screen & Video Recorder Defaults", "record video mp4 gif fps resolution microphone audio", SettingsSection::Recorder),
         ("Android Phone Drop QR & LAN Crypto", "phone android companion qr pair tailscale port aes", SettingsSection::PhoneDrop),
         ("HUD Popups, Notifications & Privacy", "hud volume brightness battery notifications privacy mic cam", SettingsSection::HudPopups),

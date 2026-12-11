@@ -485,6 +485,183 @@ impl RotateOp {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchItemStatus {
+    Queued,
+    Processing,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl BatchItemStatus {
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Processing => "Running",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchProgressUpdate {
+    pub current_idx: usize,
+    pub total: usize,
+    pub item_status: BatchItemStatus,
+    pub overall_fraction: f32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchQueueItem {
+    #[allow(dead_code)]
+    pub path: PathBuf,
+    pub name: String,
+    pub status: BatchItemStatus,
+    pub detail: String,
+}
+
+pub fn build_batch_queue(files: &[PathBuf]) -> Vec<BatchQueueItem> {
+    files
+        .iter()
+        .map(|p| BatchQueueItem {
+            path: p.clone(),
+            name: p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string(),
+            status: BatchItemStatus::Queued,
+            detail: String::new(),
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
+pub fn batch_progress_fraction(statuses: &[BatchItemStatus]) -> f32 {
+    if statuses.is_empty() {
+        return 0.0;
+    }
+    let score: f32 = statuses
+        .iter()
+        .map(|s| match s {
+            BatchItemStatus::Done | BatchItemStatus::Failed | BatchItemStatus::Cancelled => 1.0,
+            BatchItemStatus::Processing => 0.45,
+            BatchItemStatus::Queued => 0.0,
+        })
+        .sum();
+    (score / statuses.len() as f32).clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TargetSizePreset {
+    Off,
+    Under8Mb,
+    Under25Mb,
+    CustomMb(f32),
+}
+
+impl TargetSizePreset {
+    pub fn target_mb(self) -> Option<f32> {
+        match self {
+            Self::Off => None,
+            Self::Under8Mb => Some(8.0),
+            Self::Under25Mb => Some(25.0),
+            Self::CustomMb(v) => Some(v.clamp(0.2, 4096.0)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn target_bytes(self) -> Option<u64> {
+        self.target_mb()
+            .map(|mb| ((mb as f64) * 1_048_576.0).round() as u64)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Off => "Off".into(),
+            Self::Under8Mb => "< 8 MB (Discord)".into(),
+            Self::Under25Mb => "< 25 MB (Email)".into(),
+            Self::CustomMb(v) => format!("< {v:.1} MB"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoBitratePlan {
+    pub video_kbps: u32,
+    pub audio_kbps: u32,
+    pub total_kbps: u32,
+    pub fits_target: bool,
+}
+
+/// Pure estimator computing target video and audio bitrates (kbps) from target byte budget and duration.
+pub fn calculate_video_target_bitrates(
+    target_bytes: u64,
+    duration_secs: f64,
+    has_audio: bool,
+) -> VideoBitratePlan {
+    let dur = duration_secs.max(0.5);
+    // Reserve 5% for MP4 container muxing overhead so output stays strictly under budget.
+    let usable_bits = (target_bytes as f64) * 8.0 * 0.95;
+    let total_kbps = (usable_bits / dur / 1000.0).floor().max(1.0) as u32;
+    let audio_kbps = if !has_audio {
+        0
+    } else if total_kbps >= 900 {
+        128
+    } else if total_kbps >= 450 {
+        96
+    } else if total_kbps >= 220 {
+        64
+    } else {
+        48
+    };
+    let fits_target = total_kbps >= audio_kbps + 120;
+    let video_kbps = total_kbps.saturating_sub(audio_kbps).clamp(120, 25_000);
+    VideoBitratePlan {
+        video_kbps,
+        audio_kbps,
+        total_kbps,
+        fits_target,
+    }
+}
+
+/// Pure binary search returning the highest quality in `low..=high` whose byte size is `<= target_bytes`.
+#[allow(dead_code)]
+pub fn binary_search_max_quality_under_target(
+    low: u8,
+    high: u8,
+    target_bytes: usize,
+    mut size_at_quality: impl FnMut(u8) -> usize,
+) -> Option<u8> {
+    if low > high {
+        return None;
+    }
+    let mut lo = low;
+    let mut hi = high;
+    let mut best: Option<u8> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if size_at_quality(mid) <= target_bytes {
+            best = Some(mid);
+            if mid == u8::MAX {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
 #[derive(Debug, Clone)]
 pub struct TransformOptions {
     pub tool: TransformTool,
@@ -638,14 +815,23 @@ pub fn estimate_output_size(files: &[PathBuf], opts: &TransformOptions) -> (u64,
             }
             out.max(1024)
         }
-        TransformTool::Convert => match opts.format {
-            ConvertFormat::Jpeg => ((orig as f64) * 0.42).round() as u64,
-            ConvertFormat::Webp => ((orig as f64) * 0.34).round() as u64,
-            ConvertFormat::Png => ((orig as f64) * 0.85).round() as u64,
-            ConvertFormat::Bmp => ((orig as f64) * 2.2).round() as u64,
-            ConvertFormat::Ico => 32 * 1024 * files.len().max(1) as u64,
-            ConvertFormat::Pdf => ((orig as f64) * 0.52).round() as u64,
-        },
+        TransformTool::Convert => {
+            let mut out = match opts.format {
+                ConvertFormat::Jpeg => ((orig as f64) * 0.42).round() as u64,
+                ConvertFormat::Webp => ((orig as f64) * 0.34).round() as u64,
+                ConvertFormat::Png => ((orig as f64) * 0.85).round() as u64,
+                ConvertFormat::Bmp => ((orig as f64) * 2.2).round() as u64,
+                ConvertFormat::Ico => 32 * 1024 * files.len().max(1) as u64,
+                ConvertFormat::Pdf => ((orig as f64) * 0.52).round() as u64,
+            };
+            if let Some(cap_mb) = opts.max_target_mb {
+                if matches!(opts.format, ConvertFormat::Jpeg | ConvertFormat::Webp) {
+                    let cap = (cap_mb as f64 * 1_048_576.0) as u64;
+                    out = out.min(cap * files.len().max(1) as u64);
+                }
+            }
+            out.max(1024)
+        }
         TransformTool::Resize => {
             let s = (opts.resize_pct as f64 / 100.0).clamp(0.1, 2.0);
             ((orig as f64) * (s * s * 0.88)).round() as u64
@@ -661,7 +847,12 @@ pub fn estimate_output_size(files: &[PathBuf], opts: &TransformOptions) -> (u64,
         TransformTool::PdfRotate => orig,
         TransformTool::VideoCompress => {
             let qf = (opts.quality as f64 / 100.0).clamp(0.2, 0.95);
-            ((orig as f64) * (0.18 + 0.42 * qf)).round() as u64
+            let mut out = ((orig as f64) * (0.18 + 0.42 * qf)).round() as u64;
+            if let Some(cap_mb) = opts.max_target_mb {
+                let cap = (cap_mb as f64 * 1_048_576.0) as u64;
+                out = out.min(cap * files.len().max(1) as u64);
+            }
+            out.max(4096)
         }
         TransformTool::VideoConvert => match opts.video_format {
             VideoTargetFormat::Mp4 => ((orig as f64) * 0.85).round() as u64,
@@ -733,12 +924,33 @@ pub fn execute_transform_job_cancellable(
     cancel: &AtomicBool,
     on_progress: impl Fn(f32, &str),
 ) -> Result<TransformOutcome, String> {
+    execute_transform_job_with_batch(files, opts, cancel, |u| {
+        on_progress(u.overall_fraction, &u.message);
+    })
+}
+
+pub fn execute_transform_job_with_batch(
+    files: &[PathBuf],
+    opts: &TransformOptions,
+    cancel: &AtomicBool,
+    on_batch: impl Fn(BatchProgressUpdate),
+) -> Result<TransformOutcome, String> {
     if files.is_empty() {
         return Err("Add at least one file".into());
     }
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled by user".into());
     }
+    let total = files.len().max(1);
+    let on_progress = |frac: f32, msg: &str| {
+        on_batch(BatchProgressUpdate {
+            current_idx: 0,
+            total,
+            item_status: BatchItemStatus::Processing,
+            overall_fraction: frac,
+            message: msg.to_string(),
+        });
+    };
     let input_bytes: u64 = files
         .iter()
         .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
@@ -772,16 +984,33 @@ pub fn execute_transform_job_cancellable(
                 let mut pages = Vec::new();
                 for (i, p) in files.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
+                        on_batch(BatchProgressUpdate {
+                            current_idx: i,
+                            total,
+                            item_status: BatchItemStatus::Cancelled,
+                            overall_fraction: i as f32 / total as f32,
+                            message: "Cancelled by user".into(),
+                        });
                         return Err("Cancelled by user".into());
                     }
-                    on_progress(
-                        0.15 + 0.70 * (i as f32 / files.len().max(1) as f32),
-                        "Embedding pages...",
-                    );
+                    on_batch(BatchProgressUpdate {
+                        current_idx: i,
+                        total,
+                        item_status: BatchItemStatus::Processing,
+                        overall_fraction: 0.15 + 0.70 * (i as f32 / total as f32),
+                        message: format!("Embedding page {}/{total}...", i + 1),
+                    });
                     if let Ok((w, h, bgra)) = decode_file_bgra(&wic, p) {
                         let jpg = encode_bgra_jpeg(&wic, w, h, &bgra, 86)?;
                         pages.push((w, h, jpg));
                     }
+                    on_batch(BatchProgressUpdate {
+                        current_idx: i,
+                        total,
+                        item_status: BatchItemStatus::Done,
+                        overall_fraction: 0.15 + 0.70 * ((i + 1) as f32 / total as f32),
+                        message: format!("Embedded page {}/{total}", i + 1),
+                    });
                 }
                 if pages.is_empty() {
                     return Err("Combine PDF requires at least one readable image".into());
@@ -789,7 +1018,13 @@ pub fn execute_transform_job_cancellable(
                 let pdf = build_multi_image_pdf(&pages);
                 fs::write(&out, &pdf).map_err(|e| format!("Write PDF failed: {e}"))?;
                 let ob = fs::metadata(&out).map(|m| m.len()).unwrap_or(pdf.len() as u64);
-                on_progress(1.0, "PDF Ready");
+                on_batch(BatchProgressUpdate {
+                    current_idx: total - 1,
+                    total,
+                    item_status: BatchItemStatus::Done,
+                    overall_fraction: 1.0,
+                    message: "PDF Ready".into(),
+                });
                 Ok(TransformOutcome {
                     outputs: vec![out],
                     input_bytes,
@@ -821,9 +1056,22 @@ pub fn execute_transform_job_cancellable(
                 let mut outs = Vec::new();
                 for (i, p) in files.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
+                        on_batch(BatchProgressUpdate {
+                            current_idx: i,
+                            total,
+                            item_status: BatchItemStatus::Cancelled,
+                            overall_fraction: i as f32 / total as f32,
+                            message: "Cancelled by user".into(),
+                        });
                         return Err("Cancelled by user".into());
                     }
-                    on_progress((i as f32 + 0.5) / files.len() as f32, "Renaming...");
+                    on_batch(BatchProgressUpdate {
+                        current_idx: i,
+                        total,
+                        item_status: BatchItemStatus::Processing,
+                        overall_fraction: (i as f32 + 0.4) / total as f32,
+                        message: format!("Renaming {}/{total}...", i + 1),
+                    });
                     let dir = resolve_output_dir(p, opts.save_target);
                     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
                     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("bin");
@@ -835,6 +1083,13 @@ pub fn execute_transform_job_cancellable(
                     let out = unique_out_path(&dir, &new_stem, "", ext);
                     fs::copy(p, &out).map_err(|e| format!("Rename copy failed: {e}"))?;
                     outs.push(out);
+                    on_batch(BatchProgressUpdate {
+                        current_idx: i,
+                        total,
+                        item_status: BatchItemStatus::Done,
+                        overall_fraction: (i + 1) as f32 / total as f32,
+                        message: format!("Renamed {}/{total}", i + 1),
+                    });
                 }
                 let ob: u64 = outs
                     .iter()
@@ -874,7 +1129,7 @@ pub fn execute_transform_job_cancellable(
             | TransformTool::PdfMerge
             | TransformTool::PdfSplit
             | TransformTool::PdfToImages
-            | TransformTool::PdfRotate => execute_pdf_tool(&wic, files, opts, input_bytes, cancel, &on_progress),
+            | TransformTool::PdfRotate => execute_pdf_tool(&wic, files, opts, input_bytes, cancel, &on_batch),
             TransformTool::VideoCompress
             | TransformTool::VideoConvert
             | TransformTool::VideoExtractAudio
@@ -883,19 +1138,41 @@ pub fn execute_transform_job_cancellable(
             | TransformTool::VideoMute
             | TransformTool::AudioConvert
             | TransformTool::AudioCompress
-            | TransformTool::AudioTrim => execute_av_tool(files, opts, input_bytes, cancel, &on_progress),
+            | TransformTool::AudioTrim => execute_av_tool(files, opts, input_bytes, cancel, &on_batch),
             _ => {
                 let mut outs = Vec::new();
                 let mut total_out = 0u64;
                 for (i, p) in files.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
+                        on_batch(BatchProgressUpdate {
+                            current_idx: i,
+                            total,
+                            item_status: BatchItemStatus::Cancelled,
+                            overall_fraction: i as f32 / total as f32,
+                            message: "Cancelled by user".into(),
+                        });
                         return Err("Cancelled by user".into());
                     }
-                    on_progress(
-                        (i as f32 + 0.2) / files.len() as f32,
-                        &format!("Processing {}...", opts.tool.label()),
-                    );
-                    let (w, h, bgra) = decode_file_bgra(&wic, p)?;
+                    on_batch(BatchProgressUpdate {
+                        current_idx: i,
+                        total,
+                        item_status: BatchItemStatus::Processing,
+                        overall_fraction: (i as f32 + 0.2) / total as f32,
+                        message: format!("{} ({}/{total})...", opts.tool.label(), i + 1),
+                    });
+                    let (w, h, bgra) = match decode_file_bgra(&wic, p) {
+                        Ok(decoded) => decoded,
+                        Err(e) => {
+                            on_batch(BatchProgressUpdate {
+                                current_idx: i,
+                                total,
+                                item_status: BatchItemStatus::Failed,
+                                overall_fraction: (i as f32 + 0.5) / total as f32,
+                                message: e.clone(),
+                            });
+                            return Err(e);
+                        }
+                    };
                     let dir = resolve_output_dir(p, opts.save_target);
                     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
 
@@ -904,7 +1181,7 @@ pub fn execute_transform_job_cancellable(
                             let target_bytes = opts
                                 .max_target_mb
                                 .map(|mb| (mb as f64 * 1_048_576.0) as usize);
-                            let data = compress_image_bytes(
+                            let (data, out_ext) = compress_image_bytes_with_ext(
                                 &wic,
                                 w,
                                 h,
@@ -913,11 +1190,30 @@ pub fn execute_transform_job_cancellable(
                                 opts.quality,
                                 target_bytes,
                             )?;
-                            (data, if opts.format == ConvertFormat::Png { "png" } else { "jpg" }, "_compressed")
+                            (data, out_ext, "_compressed")
                         }
                         TransformTool::Convert => {
-                            let data = convert_bgra_to_format(&wic, w, h, &bgra, opts.format, opts.quality)?;
-                            (data, opts.format.ext(), "_converted")
+                            if let Some(mb) = opts.max_target_mb {
+                                if matches!(opts.format, ConvertFormat::Jpeg | ConvertFormat::Webp) {
+                                    let target_bytes = (mb as f64 * 1_048_576.0) as usize;
+                                    let (data, out_ext) = compress_image_bytes_with_ext(
+                                        &wic,
+                                        w,
+                                        h,
+                                        &bgra,
+                                        opts.format,
+                                        opts.quality,
+                                        Some(target_bytes),
+                                    )?;
+                                    (data, out_ext, "_converted")
+                                } else {
+                                    let data = convert_bgra_to_format(&wic, w, h, &bgra, opts.format, opts.quality)?;
+                                    (data, opts.format.ext(), "_converted")
+                                }
+                            } else {
+                                let data = convert_bgra_to_format(&wic, w, h, &bgra, opts.format, opts.quality)?;
+                                (data, opts.format.ext(), "_converted")
+                            }
                         }
                         TransformTool::Resize => {
                             let (nw, nh) = compute_resize_dims(
@@ -962,8 +1258,21 @@ pub fn execute_transform_job_cancellable(
                     fs::write(&out, &bytes).map_err(|e| format!("Save failed: {e}"))?;
                     total_out += bytes.len() as u64;
                     outs.push(out);
+                    on_batch(BatchProgressUpdate {
+                        current_idx: i,
+                        total,
+                        item_status: BatchItemStatus::Done,
+                        overall_fraction: (i + 1) as f32 / total as f32,
+                        message: format!("Finished {}/{total}", i + 1),
+                    });
                 }
-                on_progress(1.0, "Complete");
+                on_batch(BatchProgressUpdate {
+                    current_idx: total - 1,
+                    total,
+                    item_status: BatchItemStatus::Done,
+                    overall_fraction: 1.0,
+                    message: "Complete".into(),
+                });
                 Ok(TransformOutcome {
                     outputs: outs.clone(),
                     input_bytes,
@@ -1578,5 +1887,48 @@ mod tests {
         let (rw, rh, rot) = apply_rotate_bgra(10, 6, &vec![0x77u8; 10 * 6 * 4], RotateOp::Cw90);
         assert_eq!((rw, rh), (6, 10));
         assert_eq!(rot.len(), 6 * 10 * 4);
+    }
+
+    #[test]
+    fn target_size_bitrate_and_binary_search_math_work() {
+        // 8 MB Discord target over 60 seconds with audio
+        let plan = calculate_video_target_bitrates(8 * 1_048_576, 60.0, true);
+        assert!(plan.fits_target);
+        assert_eq!(plan.audio_kbps, 128);
+        assert!(plan.video_kbps >= 850 && plan.video_kbps <= 1050);
+
+        // No audio allocates full budget to video
+        let plan_mute = calculate_video_target_bitrates(8 * 1_048_576, 60.0, false);
+        assert_eq!(plan_mute.audio_kbps, 0);
+        assert!(plan_mute.video_kbps > plan.video_kbps);
+
+        // Binary search finds highest quality whose simulated size fits <= target
+        let picked = binary_search_max_quality_under_target(15, 95, 4_000_000, |q| (q as usize) * 60_000);
+        assert_eq!(picked, Some(66)); // 66 * 60_000 = 3_960_000 <= 4_000_000
+
+        let none_fit = binary_search_max_quality_under_target(15, 95, 100, |q| (q as usize) * 60_000);
+        assert_eq!(none_fit, None);
+    }
+
+    #[test]
+    fn batch_queue_progress_and_target_presets_work() {
+        let queue = build_batch_queue(&[
+            PathBuf::from("a.png"),
+            PathBuf::from("b.png"),
+            PathBuf::from("c.png"),
+        ]);
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue[0].status, BatchItemStatus::Queued);
+        assert_eq!(
+            batch_progress_fraction(&[
+                BatchItemStatus::Done,
+                BatchItemStatus::Processing,
+                BatchItemStatus::Queued,
+            ]),
+            (1.0 + 0.45) / 3.0
+        );
+        assert_eq!(TargetSizePreset::Under8Mb.target_mb(), Some(8.0));
+        assert_eq!(TargetSizePreset::Under25Mb.target_mb(), Some(25.0));
+        assert_eq!(TargetSizePreset::Off.target_bytes(), None);
     }
 }

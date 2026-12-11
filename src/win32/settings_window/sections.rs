@@ -292,30 +292,68 @@ pub(super) unsafe fn draw_active_section(
             );
             y += 96.0;
 
-            y = draw_card_header(dc, r, x, y, "Updates, Onboarding, Micro-Sounds & Backup");
-            draw_card_box(dc, rect(x, y, x + w, y + 384.0));
-            draw_toggle_row(
-                dc, r, g, x, y, w,
-                "Subtle Fluid UI Micro-Sounds (Expand, Tab Switch, Phone Sync)",
-                g.config.ui_micro_sounds_enabled,
-                SettingsAction::ToggleUiMicroSounds,
+            y = draw_card_header(dc, r, x, y, "UI Sound Profile, Updates & Backup");
+            let card4_h = 424.0_f32;
+            draw_card_box(dc, rect(x, y, x + w, y + card4_h));
+            draw_text_aligned(
+                dc,
+                &r.f_body,
+                "UI Sound Profile (Live Preview)",
+                rect(x + 16.0, y + 6.0, x + w - 16.0, y + 32.0),
+                rgba(244, 244, 248, 1.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             );
+            let prof_gap = 6.0_f32;
+            let prof_w = (w - 32.0 - prof_gap * 4.0) / 5.0;
+            for (idx, prof) in UiSoundProfile::ALL.into_iter().enumerate() {
+                let bx = x + 16.0 + idx as f32 * (prof_w + prof_gap);
+                let br = rect(bx, y + 38.0, bx + prof_w, y + 72.0);
+                let sel = g.config.ui_sound_profile == prof;
+                fill_rounded(
+                    dc,
+                    br,
+                    9.0,
+                    if sel {
+                        rgba(10, 132, 255, 0.90)
+                    } else {
+                        rgba(26, 26, 29, 1.0)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    prof.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: prof_w,
+                    h: 34.0,
+                    action: SettingsAction::SetUiSoundProfile(prof),
+                    slider: None,
+                });
+            }
+            draw_row_divider(dc, x, y + 84.0, w);
             draw_slider_row(
-                dc, r, g, x, y + 48.0, w,
-                "Micro-Sounds Volume",
-                g.config.ui_micro_sounds_volume.clamp(0.0, 1.0),
-                &format!("{}%", (g.config.ui_micro_sounds_volume * 100.0).round() as i32),
-                SliderKind::UiMicroSoundsVolume,
+                dc, r, g, x, y + 86.0, w,
+                "UI Sound Volume",
+                g.config.ui_sound_volume.clamp(0.0, 1.0),
+                &format!("{}%", (g.config.ui_sound_volume * 100.0).round() as i32),
+                SliderKind::UiSoundVolume,
                 true,
             );
-            draw_button_row(dc, r, g, x, y + 96.0, w, "Preview Procedural Micro-Sound", "Test Sound", SettingsAction::TestUiMicroSound, true);
-            draw_toggle_row(dc, r, g, x, y + 144.0, w, "Check GitHub Releases for Nens Updates on Startup", g.config.check_updates_on_startup, SettingsAction::ToggleCheckUpdatesOnStartup, true);
-            draw_button_row(dc, r, g, x, y + 192.0, w, "Check GitHub Releases Now", "Check Updates", SettingsAction::CheckUpdatesNow, true);
-            draw_button_row(dc, r, g, x, y + 240.0, w, "Launch 3-Step First-Run Onboarding Wizard", "Replay Intro", SettingsAction::ReplayOnboarding, true);
-            draw_button_row(dc, r, g, x, y + 288.0, w, "Export Full Settings Backup (.json)", "Export Backup", SettingsAction::ExportBackupJson, true);
-            draw_button_row(dc, r, g, x, y + 336.0, w, "Import Settings Backup (.json)", "Import Backup", SettingsAction::ImportBackupJson, false);
-            y += 400.0;
+            draw_button_row(dc, r, g, x, y + 134.0, w, "Preview Active Sound Profile", "Test Sound", SettingsAction::TestUiMicroSound, true);
+            draw_toggle_row(dc, r, g, x, y + 182.0, w, "Check GitHub Releases for Nens Updates on Startup", g.config.check_updates_on_startup, SettingsAction::ToggleCheckUpdatesOnStartup, true);
+            draw_button_row(dc, r, g, x, y + 230.0, w, "Check GitHub Releases Now", "Check Updates", SettingsAction::CheckUpdatesNow, true);
+            draw_button_row(dc, r, g, x, y + 278.0, w, "Launch 3-Step First-Run Onboarding Wizard", "Replay Intro", SettingsAction::ReplayOnboarding, true);
+            draw_button_row(dc, r, g, x, y + 326.0, w, "Export Full Settings Backup (.json)", "Export Backup", SettingsAction::ExportBackupJson, true);
+            draw_button_row(dc, r, g, x, y + 374.0, w, "Import Settings Backup (.json)", "Import Backup", SettingsAction::ImportBackupJson, false);
+            y += card4_h + 16.0;
         }
         SettingsSection::DisplayAutoHide => {
             let anim_s = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;
@@ -685,6 +723,66 @@ pub(super) unsafe fn draw_active_section(
                 false,
             );
             y += 448.0;
+
+            y = draw_card_header(dc, r, x, y, "Closed-Notch Scroll Gesture & Gaming Mode");
+            let gm_card_h = 134.0_f32;
+            draw_card_box(dc, rect(x, y, x + w, y + gm_card_h));
+            draw_toggle_row(
+                dc,
+                r,
+                g,
+                x,
+                y,
+                w,
+                "Gaming Mode (Hide Notch, Toasts & Side Islands in Fullscreen Games)",
+                g.config.gaming_mode_enabled,
+                SettingsAction::ToggleGamingMode,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &r.f_body,
+                "Closed-Notch Scroll Wheel Gesture",
+                rect(x + 16.0, y + 52.0, x + w - 16.0, y + 78.0),
+                rgba(244, 244, 248, 1.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let scr_gap = 6.0_f32;
+            let scr_w = (w - 32.0 - scr_gap * 4.0) / 5.0;
+            for (idx, act) in ClosedNotchScrollAction::ALL.into_iter().enumerate() {
+                let bx = x + 16.0 + idx as f32 * (scr_w + scr_gap);
+                let br = rect(bx, y + 84.0, bx + scr_w, y + 118.0);
+                let sel = g.config.closed_notch_scroll_action == act;
+                fill_rounded(
+                    dc,
+                    br,
+                    9.0,
+                    if sel {
+                        rgba(10, 132, 255, 0.90)
+                    } else {
+                        rgba(26, 26, 29, 1.0)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    act.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: scr_w,
+                    h: 34.0,
+                    action: SettingsAction::SetClosedNotchScrollAction(act),
+                    slider: None,
+                });
+            }
+            y += gm_card_h + 16.0;
         }
         SettingsSection::Appearance => {
             let anim_s = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;
@@ -1626,92 +1724,264 @@ pub(super) unsafe fn draw_active_section(
             y += 202.0;
         }
         SettingsSection::Ai => {
-            y = draw_card_header(dc, r, x, y, "Gemini API Credentials (Windows DPAPI Protected)");
-            draw_card_box(dc, rect(x, y, x + w, y + 114.0));
-
-            let key_focused = g.focused == EditField::ApiKey;
-            let key_r = rect(x + 16.0, y + 14.0, x + w - 170.0, y + 48.0);
-            fill_rounded(dc, key_r, 8.0, rgba(12, 14, 20, 1.0));
-            stroke_rounded(dc, key_r, 8.0, if key_focused { rgba(10, 132, 255, 0.9) } else { rgba(255, 255, 255, 0.12) }, 1.2);
-
-            let key_disp = if g.api_key.is_empty() {
-                if key_focused { "|".into() } else { "Click here to type or Paste Gemini API Key...".into() }
-            } else if g.show_key || key_focused {
-                if key_focused { format!("{}|", g.api_key) } else { g.api_key.clone() }
-            } else {
-                format!("••••••••••••{}", &g.api_key[g.api_key.len().saturating_sub(4)..])
-            };
-            draw_text_aligned(
-                dc, &r.f_mono, &key_disp,
-                rect(key_r.left + 10.0, key_r.top, key_r.right - 10.0, key_r.bottom),
-                if g.api_key.is_empty() && !key_focused { rgba(130, 136, 154, 1.0) } else { rgba(255, 255, 255, 1.0) },
-                DWRITE_TEXT_ALIGNMENT_LEADING, true,
-            );
-            g.hit_boxes.push(HitBox { x: key_r.left, y: key_r.top, w: key_r.right - key_r.left, h: 34.0, action: SettingsAction::FocusField(EditField::ApiKey), slider: None });
-
-            for (bx, bw, lbl, act, bg) in [
-                (x + w - 160.0, 68.0, "Paste", SettingsAction::PasteApiKey, rgba(255, 255, 255, 0.10)),
-                (x + w - 84.0, 68.0, "Clear", SettingsAction::ClearApiKey, rgba(239, 68, 68, 0.22)),
-            ] {
-                let br = rect(bx, y + 14.0, bx + bw, y + 48.0);
-                fill_rounded(dc, br, 8.0, bg);
-                draw_text_aligned(dc, &r.f_small, lbl, br, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                g.hit_boxes.push(HitBox { x: bx, y: y + 14.0, w: bw, h: 34.0, action: act, slider: None });
+            y = draw_card_header(dc, r, x, y, "AI Provider (Cloud or 100% Offline Local)");
+            draw_card_box(dc, rect(x, y, x + w, y + 54.0));
+            let pv_gap = 8.0_f32;
+            let pv_w = (w - 24.0 - pv_gap * 2.0) / 3.0;
+            for (idx, prov) in AiProvider::ALL.into_iter().enumerate() {
+                let bx = x + 12.0 + idx as f32 * (pv_w + pv_gap);
+                let br = rect(bx, y + 10.0, bx + pv_w, y + 44.0);
+                let sel = g.config.ai_provider == prov;
+                fill_rounded(
+                    dc,
+                    br,
+                    9.0,
+                    if sel {
+                        rgba(99, 102, 241, 0.90)
+                    } else {
+                        rgba(26, 26, 29, 1.0)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    prov.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: pv_w,
+                    h: 34.0,
+                    action: SettingsAction::SetAiProvider(prov),
+                    slider: None,
+                });
             }
+            y += 68.0;
 
-            draw_toggle_row(dc, r, g, x, y + 60.0, w, "Reveal Plaintext Key in Editor", g.show_key, SettingsAction::ToggleShowKey, false);
-            y += 130.0;
+            if g.config.ai_provider == AiProvider::GeminiCloud {
+                y = draw_card_header(dc, r, x, y, "Gemini API Credentials (Windows DPAPI Protected)");
+                draw_card_box(dc, rect(x, y, x + w, y + 114.0));
 
-            // Compact Gemini Model Dropdown Selector + Custom Model ID
-            let models = g.config.effective_models();
-            let hdr_y = y;
-            let hdr_title = format!("Active Gemini Model ({} Available)", models.len());
-            y = draw_card_header(dc, r, x, y, &hdr_title);
-            let ref_r = rect(x + w - 134.0, hdr_y - 2.0, x + w, hdr_y + 20.0);
-            fill_rounded(dc, ref_r, 6.0, rgba(99, 102, 241, 0.28));
-            let ref_lbl = if g.models_busy { "Refreshing..." } else { "↻ Refresh All Models" };
-            draw_text_aligned(dc, &r.f_small, ref_lbl, ref_r, rgba(224, 224, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-            g.hit_boxes.push(HitBox { x: ref_r.left, y: ref_r.top, w: 134.0, h: 22.0, action: SettingsAction::RefreshModels, slider: None });
+                let key_focused = g.focused == EditField::ApiKey;
+                let key_r = rect(x + 16.0, y + 14.0, x + w - 170.0, y + 48.0);
+                fill_rounded(dc, key_r, 8.0, rgba(26, 26, 29, 1.0));
+                if key_focused {
+                    stroke_rounded(dc, key_r, 8.0, rgba(10, 132, 255, 0.9), 1.2);
+                }
 
-            let card_h = 104.0_f32;
-            draw_card_box(dc, rect(x, y, x + w, y + card_h));
+                let key_disp = if g.api_key.is_empty() {
+                    if key_focused { "|".into() } else { "Click here to type or Paste Gemini API Key...".into() }
+                } else if g.show_key || key_focused {
+                    if key_focused { format!("{}|", g.api_key) } else { g.api_key.clone() }
+                } else {
+                    format!("••••••••••••{}", &g.api_key[g.api_key.len().saturating_sub(4)..])
+                };
+                draw_text_aligned(
+                    dc, &r.f_mono, &key_disp,
+                    rect(key_r.left + 10.0, key_r.top, key_r.right - 10.0, key_r.bottom),
+                    if g.api_key.is_empty() && !key_focused { rgba(130, 136, 154, 1.0) } else { rgba(255, 255, 255, 1.0) },
+                    DWRITE_TEXT_ALIGNMENT_LEADING, true,
+                );
+                g.hit_boxes.push(HitBox { x: key_r.left, y: key_r.top, w: key_r.right - key_r.left, h: 34.0, action: SettingsAction::FocusField(EditField::ApiKey), slider: None });
 
-            let trig_r = rect(x + 14.0, y + 10.0, x + w - 14.0, y + 44.0);
-            fill_rounded(dc, trig_r, 9.0, rgba(24, 26, 34, 1.0));
-            stroke_rounded(
-                dc,
-                trig_r,
-                9.0,
-                if g.ai_model_dropdown_open { rgba(99, 102, 241, 0.90) } else { rgba(255, 255, 255, 0.12) },
-                1.1,
-            );
-            draw_text_aligned(dc, &r.f_bold, &g.config.ai_model, rect(trig_r.left + 12.0, trig_r.top, trig_r.right - 34.0, trig_r.bottom), rgba(248, 250, 252, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            draw_text_aligned(dc, &r.f_small, if g.ai_model_dropdown_open { "⌃" } else { "⌄" }, rect(trig_r.right - 30.0, trig_r.top, trig_r.right - 6.0, trig_r.bottom), rgba(165, 180, 252, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-            g.ai_model_dropdown_rect = Some(trig_r);
-            g.hit_boxes.push(HitBox { x: trig_r.left, y: trig_r.top, w: trig_r.right - trig_r.left, h: 34.0, action: SettingsAction::ToggleAiModelDropdown, slider: None });
+                for (bx, bw, lbl, act, bg) in [
+                    (x + w - 160.0, 68.0, "Paste", SettingsAction::PasteApiKey, rgba(26, 26, 29, 1.0)),
+                    (x + w - 84.0, 68.0, "Clear", SettingsAction::ClearApiKey, rgba(239, 68, 68, 0.22)),
+                ] {
+                    let br = rect(bx, y + 14.0, bx + bw, y + 48.0);
+                    fill_rounded(dc, br, 8.0, bg);
+                    draw_text_aligned(dc, &r.f_small, lbl, br, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    g.hit_boxes.push(HitBox { x: bx, y: y + 14.0, w: bw, h: 34.0, action: act, slider: None });
+                }
 
-            let cm_y = y + 58.0;
-            draw_row_divider(dc, x, cm_y - 6.0, w);
-            draw_text_aligned(dc, &r.f_small, "Custom Model ID:", rect(x + 14.0, cm_y, x + 136.0, cm_y + 34.0), rgba(185, 192, 210, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            let cm_focused = g.focused == EditField::CustomModel;
-            let cm_r = rect(x + 138.0, cm_y + 2.0, x + w - 108.0, cm_y + 32.0);
-            fill_rounded(dc, cm_r, 8.0, rgba(12, 14, 20, 1.0));
-            stroke_rounded(dc, cm_r, 8.0, if cm_focused { rgba(10, 132, 255, 0.9) } else { rgba(255, 255, 255, 0.12) }, 1.1);
-            let cm_disp = if cm_focused {
-                format!("{}|", g.custom_model_buf)
-            } else if g.custom_model_buf.is_empty() {
-                "Type any custom model id (e.g. gemini-3.5-flash-lite)...".into()
+                draw_toggle_row(dc, r, g, x, y + 60.0, w, "Reveal Plaintext Key in Editor", g.show_key, SettingsAction::ToggleShowKey, false);
+                y += 130.0;
+
+                // Compact Gemini Model Dropdown Selector + Custom Model ID
+                let models = g.config.effective_models();
+                let hdr_y = y;
+                let hdr_title = format!("Active Gemini Model ({} Available)", models.len());
+                y = draw_card_header(dc, r, x, y, &hdr_title);
+                let ref_r = rect(x + w - 134.0, hdr_y - 2.0, x + w, hdr_y + 20.0);
+                fill_rounded(dc, ref_r, 6.0, rgba(99, 102, 241, 0.28));
+                let ref_lbl = if g.models_busy { "Refreshing..." } else { "↻ Refresh All Models" };
+                draw_text_aligned(dc, &r.f_small, ref_lbl, ref_r, rgba(224, 224, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox { x: ref_r.left, y: ref_r.top, w: 134.0, h: 22.0, action: SettingsAction::RefreshModels, slider: None });
+
+                let card_h = 104.0_f32;
+                draw_card_box(dc, rect(x, y, x + w, y + card_h));
+
+                let trig_r = rect(x + 14.0, y + 10.0, x + w - 14.0, y + 44.0);
+                fill_rounded(dc, trig_r, 9.0, rgba(26, 26, 29, 1.0));
+                if g.ai_model_dropdown_open {
+                    stroke_rounded(dc, trig_r, 9.0, rgba(99, 102, 241, 0.90), 1.1);
+                }
+                draw_text_aligned(dc, &r.f_bold, &g.config.ai_model, rect(trig_r.left + 12.0, trig_r.top, trig_r.right - 34.0, trig_r.bottom), rgba(248, 250, 252, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                draw_text_aligned(dc, &r.f_small, if g.ai_model_dropdown_open { "⌃" } else { "⌄" }, rect(trig_r.right - 30.0, trig_r.top, trig_r.right - 6.0, trig_r.bottom), rgba(165, 180, 252, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.ai_model_dropdown_rect = Some(trig_r);
+                g.hit_boxes.push(HitBox { x: trig_r.left, y: trig_r.top, w: trig_r.right - trig_r.left, h: 34.0, action: SettingsAction::ToggleAiModelDropdown, slider: None });
+
+                let cm_y = y + 58.0;
+                draw_row_divider(dc, x, cm_y - 6.0, w);
+                draw_text_aligned(dc, &r.f_small, "Custom Model ID:", rect(x + 14.0, cm_y, x + 136.0, cm_y + 34.0), rgba(185, 192, 210, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                let cm_focused = g.focused == EditField::CustomModel;
+                let cm_r = rect(x + 138.0, cm_y + 2.0, x + w - 108.0, cm_y + 32.0);
+                fill_rounded(dc, cm_r, 8.0, rgba(26, 26, 29, 1.0));
+                if cm_focused {
+                    stroke_rounded(dc, cm_r, 8.0, rgba(10, 132, 255, 0.9), 1.1);
+                }
+                let cm_disp = if cm_focused {
+                    format!("{}|", g.custom_model_buf)
+                } else if g.custom_model_buf.is_empty() {
+                    "Type any custom model id (e.g. gemini-3.5-flash-lite)...".into()
+                } else {
+                    g.custom_model_buf.clone()
+                };
+                draw_text_aligned(dc, &r.f_mono, &cm_disp, rect(cm_r.left + 8.0, cm_r.top, cm_r.right - 8.0, cm_r.bottom), rgba(255, 255, 255, 0.95), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                g.hit_boxes.push(HitBox { x: cm_r.left, y: cm_r.top, w: cm_r.right - cm_r.left, h: 30.0, action: SettingsAction::FocusField(EditField::CustomModel), slider: None });
+
+                let set_r = rect(x + w - 98.0, cm_y + 2.0, x + w - 14.0, cm_y + 32.0);
+                fill_rounded(dc, set_r, 8.0, rgba(10, 132, 255, 0.85));
+                draw_text_aligned(dc, &r.f_small, "Use Model", set_r, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox { x: set_r.left, y: set_r.top, w: 84.0, h: 30.0, action: SettingsAction::ApplyCustomModel, slider: None });
+                y += card_h + 16.0;
             } else {
-                g.custom_model_buf.clone()
-            };
-            draw_text_aligned(dc, &r.f_mono, &cm_disp, rect(cm_r.left + 8.0, cm_r.top, cm_r.right - 8.0, cm_r.bottom), rgba(255, 255, 255, 0.95), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            g.hit_boxes.push(HitBox { x: cm_r.left, y: cm_r.top, w: cm_r.right - cm_r.left, h: 30.0, action: SettingsAction::FocusField(EditField::CustomModel), slider: None });
+                let hdr_y = y;
+                let prov_title = format!("{} Server & Model (100% Offline · No API Key)", g.config.ai_provider.label());
+                y = draw_card_header(dc, r, x, y, &prov_title);
+                let ref_r = rect(x + w - 150.0, hdr_y - 2.0, x + w, hdr_y + 20.0);
+                fill_rounded(dc, ref_r, 6.0, rgba(99, 102, 241, 0.28));
+                let ref_lbl = if g.local_models_busy {
+                    "Discovering..."
+                } else {
+                    "↻ Refresh Local Models"
+                };
+                draw_text_aligned(dc, &r.f_small, ref_lbl, ref_r, rgba(224, 224, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox {
+                    x: ref_r.left,
+                    y: ref_r.top,
+                    w: 150.0,
+                    h: 22.0,
+                    action: SettingsAction::RefreshLocalModels,
+                    slider: None,
+                });
 
-            let set_r = rect(x + w - 98.0, cm_y + 2.0, x + w - 14.0, cm_y + 32.0);
-            fill_rounded(dc, set_r, 8.0, rgba(10, 132, 255, 0.80));
-            draw_text_aligned(dc, &r.f_small, "Use Model", set_r, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-            g.hit_boxes.push(HitBox { x: set_r.left, y: set_r.top, w: 84.0, h: 30.0, action: SettingsAction::ApplyCustomModel, slider: None });
-            y += card_h + 16.0;
+                let has_chips = !g.local_ai_models.is_empty();
+                let local_card_h = if has_chips { 156.0 } else { 142.0 };
+                draw_card_box(dc, rect(x, y, x + w, y + local_card_h));
+
+                // Base URL Row
+                draw_text_aligned(dc, &r.f_small, "Base URL:", rect(x + 14.0, y + 12.0, x + 114.0, y + 44.0), rgba(185, 192, 210, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                let url_focused = g.focused == EditField::LocalAiBaseUrl;
+                let url_r = rect(x + 118.0, y + 12.0, x + w - 108.0, y + 44.0);
+                fill_rounded(dc, url_r, 8.0, rgba(26, 26, 29, 1.0));
+                if url_focused {
+                    stroke_rounded(dc, url_r, 8.0, rgba(10, 132, 255, 0.9), 1.1);
+                }
+                let url_disp = if url_focused {
+                    format!("{}|", g.local_ai_base_url_buf)
+                } else if g.local_ai_base_url_buf.is_empty() {
+                    g.config.ai_provider.default_base_url().to_string()
+                } else {
+                    g.local_ai_base_url_buf.clone()
+                };
+                draw_text_aligned(dc, &r.f_mono, &url_disp, rect(url_r.left + 10.0, url_r.top, url_r.right - 10.0, url_r.bottom), rgba(244, 244, 248, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                g.hit_boxes.push(HitBox { x: url_r.left, y: url_r.top, w: url_r.right - url_r.left, h: 32.0, action: SettingsAction::FocusField(EditField::LocalAiBaseUrl), slider: None });
+
+                let def_r = rect(x + w - 98.0, y + 12.0, x + w - 14.0, y + 44.0);
+                fill_rounded(dc, def_r, 8.0, rgba(26, 26, 29, 1.0));
+                draw_text_aligned(dc, &r.f_small, "Default", def_r, rgba(203, 213, 225, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox { x: def_r.left, y: def_r.top, w: 84.0, h: 32.0, action: SettingsAction::ResetLocalAiBaseUrl, slider: None });
+
+                // Local Model Row
+                let lm_y = y + 58.0;
+                draw_row_divider(dc, x, lm_y - 6.0, w);
+                draw_text_aligned(dc, &r.f_small, "Local Model:", rect(x + 14.0, lm_y, x + 114.0, lm_y + 32.0), rgba(185, 192, 210, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                let lm_focused = g.focused == EditField::LocalAiModel;
+                let lm_r = rect(x + 118.0, lm_y, x + w - 108.0, lm_y + 32.0);
+                fill_rounded(dc, lm_r, 8.0, rgba(26, 26, 29, 1.0));
+                if lm_focused {
+                    stroke_rounded(dc, lm_r, 8.0, rgba(10, 132, 255, 0.9), 1.1);
+                }
+                let lm_disp = if lm_focused {
+                    format!("{}|", g.local_ai_model_buf)
+                } else if g.local_ai_model_buf.is_empty() {
+                    if g.config.ai_provider == AiProvider::OllamaLocal {
+                        "e.g. llama3.2:latest or qwen2.5:7b".into()
+                    } else {
+                        "e.g. qwen2.5-7b-instruct".into()
+                    }
+                } else {
+                    g.local_ai_model_buf.clone()
+                };
+                draw_text_aligned(
+                    dc,
+                    &r.f_mono,
+                    &lm_disp,
+                    rect(lm_r.left + 10.0, lm_r.top, lm_r.right - 10.0, lm_r.bottom),
+                    if g.local_ai_model_buf.is_empty() && !lm_focused {
+                        rgba(130, 136, 154, 1.0)
+                    } else {
+                        rgba(244, 244, 248, 0.96)
+                    },
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                g.hit_boxes.push(HitBox { x: lm_r.left, y: lm_r.top, w: lm_r.right - lm_r.left, h: 32.0, action: SettingsAction::FocusField(EditField::LocalAiModel), slider: None });
+
+                let use_r = rect(x + w - 98.0, lm_y, x + w - 14.0, lm_y + 32.0);
+                fill_rounded(dc, use_r, 8.0, rgba(10, 132, 255, 0.85));
+                draw_text_aligned(dc, &r.f_small, "Use Model", use_r, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox { x: use_r.left, y: use_r.top, w: 84.0, h: 32.0, action: SettingsAction::ApplyLocalAiModel, slider: None });
+
+                // Discovered local model chips or helpful offline hint
+                let chips_y = y + 104.0;
+                draw_row_divider(dc, x, chips_y - 6.0, w);
+                if g.local_ai_models.is_empty() {
+                    let hint = if g.config.ai_provider == AiProvider::OllamaLocal {
+                        "Click '↻ Refresh Local Models' to discover installed Ollama models (/api/tags)."
+                    } else {
+                        "Click '↻ Refresh Local Models' to discover loaded LM Studio models (/v1/models)."
+                    };
+                    draw_text_aligned(dc, &r.f_small, hint, rect(x + 14.0, chips_y, x + w - 14.0, chips_y + 30.0), rgba(155, 162, 182, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                } else {
+                    let mut cx = x + 14.0;
+                    let models_snap = g.local_ai_models.clone();
+                    for m_name in models_snap {
+                        let cw = (m_name.chars().count() as f32 * 6.8 + 20.0).clamp(68.0, 168.0);
+                        if cx + cw > x + w - 14.0 {
+                            break;
+                        }
+                        let cr = rect(cx, chips_y + 2.0, cx + cw, chips_y + 32.0);
+                        let sel = g.config.local_ai_model == m_name;
+                        fill_rounded(
+                            dc,
+                            cr,
+                            8.0,
+                            if sel {
+                                rgba(99, 102, 241, 0.88)
+                            } else {
+                                rgba(26, 26, 29, 1.0)
+                            },
+                        );
+                        draw_text_aligned(dc, &r.f_small, &m_name, rect(cr.left + 8.0, cr.top, cr.right - 8.0, cr.bottom), rgba(244, 244, 248, 0.96), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                        g.hit_boxes.push(HitBox {
+                            x: cr.left,
+                            y: cr.top,
+                            w: cw,
+                            h: 30.0,
+                            action: SettingsAction::SelectLocalAiModel(m_name),
+                            slider: None,
+                        });
+                        cx += cw + 6.0;
+                    }
+                }
+                y += local_card_h + 16.0;
+            }
 
             // Search Grounding, Auto-Fallback & Customizable Personas
             y = draw_card_header(dc, r, x, y, "Reliability, Web Grounding & Personas");
@@ -1895,6 +2165,81 @@ pub(super) unsafe fn draw_active_section(
                 rgba(165, 172, 190, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, false,
             );
             y += 144.0;
+
+            y = draw_card_header(dc, r, x, y, "Downloads Watcher -> Auto-Shelf");
+            let dl_card_h = 128.0_f32;
+            draw_card_box(dc, rect(x, y, x + w, y + dl_card_h));
+            draw_toggle_row(
+                dc,
+                r,
+                g,
+                x,
+                y,
+                w,
+                "Auto-Add Completed Downloads to Shelf (Ignores .crdownload/.tmp/.part)",
+                g.config.downloads_auto_shelf_enabled,
+                SettingsAction::ToggleDownloadsAutoShelf,
+                true,
+            );
+            let dl_ttl_lbl = if g.config.downloads_auto_shelf_ttl_mins == 0 {
+                "Auto-Prune Downloads: Keep Forever (Pinned always protected)".to_string()
+            } else {
+                format!(
+                    "Auto-Prune Downloads After: {}m (Default 5m · Pinned protected)",
+                    g.config.downloads_auto_shelf_ttl_mins
+                )
+            };
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                &dl_ttl_lbl,
+                rect(x + 16.0, y + 54.0, x + w - 16.0, y + 76.0),
+                rgba(212, 214, 224, 1.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let dl_presets: [(&str, u32); 5] = [
+                ("Off", 0),
+                ("2m", 2),
+                ("5m", 5),
+                ("15m", 15),
+                ("60m", 60),
+            ];
+            let dl_gap = 8.0_f32;
+            let dl_pw = (w - 32.0 - dl_gap * 4.0) / 5.0;
+            for (idx, (lbl, mins)) in dl_presets.into_iter().enumerate() {
+                let bx = x + 16.0 + idx as f32 * (dl_pw + dl_gap);
+                let br = rect(bx, y + 82.0, bx + dl_pw, y + 114.0);
+                let active = g.config.downloads_auto_shelf_ttl_mins == mins;
+                fill_rounded(
+                    dc,
+                    br,
+                    8.0,
+                    if active {
+                        rgba(10, 132, 255, 0.88)
+                    } else {
+                        rgba(26, 26, 29, 1.0)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    if active { &r.f_bold } else { &r.f_small },
+                    lbl,
+                    br,
+                    rgba(255, 255, 255, 1.0),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: dl_pw,
+                    h: 32.0,
+                    action: SettingsAction::SetDownloadsAutoShelfTtl(mins),
+                    slider: None,
+                });
+            }
+            y += dl_card_h + 16.0;
 
             y = draw_card_header(dc, r, x, y, "Smart Shelf Auto-Clean (Pin Protected)");
             draw_card_box(dc, rect(x, y, x + w, y + 114.0));

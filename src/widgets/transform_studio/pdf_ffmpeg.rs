@@ -419,20 +419,35 @@ pub(super) fn execute_pdf_tool(
     opts: &TransformOptions,
     input_bytes: u64,
     cancel: &std::sync::atomic::AtomicBool,
-    on_progress: &impl Fn(f32, &str),
+    on_batch: &impl Fn(BatchProgressUpdate),
 ) -> Result<TransformOutcome, String> {
     use std::sync::atomic::Ordering;
+    let total = files.len().max(1);
+    let on_progress = |idx: usize, st: BatchItemStatus, frac: f32, msg: &str| {
+        on_batch(BatchProgressUpdate {
+            current_idx: idx,
+            total,
+            item_status: st,
+            overall_fraction: frac,
+            message: msg.to_string(),
+        });
+    };
     let dir = resolve_output_dir(&files[0], opts.save_target);
     match opts.tool {
         TransformTool::PdfMerge => {
-            on_progress(0.12, "Merging PDFs...");
+            on_progress(0, BatchItemStatus::Processing, 0.12, "Merging PDFs...");
             let out = unique_out_path(&dir, &opts.pdf_name, "", "pdf");
             let mut jpeg_pages = Vec::new();
             for (i, p) in files.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Cancelled by user".into());
                 }
-                on_progress(0.15 + 0.70 * (i as f32 / files.len().max(1) as f32), "Reading pages...");
+                on_progress(
+                    i,
+                    BatchItemStatus::Processing,
+                    0.15 + 0.70 * (i as f32 / total as f32),
+                    &format!("Reading PDF {}/{total}...", i + 1),
+                );
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                 if ext.eq_ignore_ascii_case("pdf") {
                     for (w, h, bgra) in render_pdf_selected_pages_bgra(wic, p, 1400, None, 0)? {
@@ -444,6 +459,12 @@ pub(super) fn execute_pdf_tool(
                 } else if let Ok((w, h, bgra)) = decode_file_bgra(wic, p) {
                     jpeg_pages.push((w, h, encode_bgra_jpeg(wic, w, h, &bgra, 86)?));
                 }
+                on_progress(
+                    i,
+                    BatchItemStatus::Done,
+                    0.15 + 0.70 * ((i + 1) as f32 / total as f32),
+                    &format!("Read PDF {}/{total}", i + 1),
+                );
             }
             if jpeg_pages.is_empty() {
                 return Err("No readable PDF or image pages to merge".into());
@@ -451,7 +472,7 @@ pub(super) fn execute_pdf_tool(
             let pdf = build_multi_image_pdf(&jpeg_pages);
             fs::write(&out, &pdf).map_err(|e| format!("Write merged PDF failed: {e}"))?;
             let ob = fs::metadata(&out).map(|m| m.len()).unwrap_or(pdf.len() as u64);
-            on_progress(1.0, "Merged PDF Ready");
+            on_progress(total - 1, BatchItemStatus::Done, 1.0, "Merged PDF Ready");
             Ok(TransformOutcome {
                 outputs: vec![out],
                 input_bytes,
@@ -471,7 +492,12 @@ pub(super) fn execute_pdf_tool(
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Cancelled by user".into());
                 }
-                on_progress(0.15 + 0.7 * (fi as f32 / files.len().max(1) as f32), "Rendering pages...");
+                on_progress(
+                    fi,
+                    BatchItemStatus::Processing,
+                    0.15 + 0.7 * (fi as f32 / total as f32),
+                    &format!("Rendering {}/{total}...", fi + 1),
+                );
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("page");
                 let pages = render_pdf_selected_pages_bgra(wic, p, 1400, None, 0)?;
                 for (pi, (w, h, bgra)) in pages.into_iter().enumerate() {
@@ -484,8 +510,14 @@ pub(super) fn execute_pdf_tool(
                     total_out += bytes.len() as u64;
                     outs.push(out);
                 }
+                on_progress(
+                    fi,
+                    BatchItemStatus::Done,
+                    0.15 + 0.7 * ((fi + 1) as f32 / total as f32),
+                    &format!("Rendered {}/{total}", fi + 1),
+                );
             }
-            on_progress(1.0, "Pages Exported");
+            on_progress(total - 1, BatchItemStatus::Done, 1.0, "Pages Exported");
             Ok(TransformOutcome {
                 outputs: outs.clone(),
                 input_bytes,
@@ -507,7 +539,12 @@ pub(super) fn execute_pdf_tool(
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Cancelled by user".into());
                 }
-                on_progress(0.15 + 0.75 * (fi as f32 / files.len().max(1) as f32), "Processing PDF...");
+                on_progress(
+                    fi,
+                    BatchItemStatus::Processing,
+                    0.15 + 0.75 * (fi as f32 / total as f32),
+                    &format!("Processing PDF {}/{total}...", fi + 1),
+                );
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
                 let rendered = render_pdf_selected_pages_bgra(wic, p, width, range, rot)?;
                 let mut pages = Vec::with_capacity(rendered.len());
@@ -522,8 +559,14 @@ pub(super) fn execute_pdf_tool(
                 fs::write(&out, &pdf).map_err(|e| format!("Write PDF failed: {e}"))?;
                 total_out += pdf.len() as u64;
                 outs.push(out);
+                on_progress(
+                    fi,
+                    BatchItemStatus::Done,
+                    0.15 + 0.75 * ((fi + 1) as f32 / total as f32),
+                    &format!("Finished PDF {}/{total}", fi + 1),
+                );
             }
-            on_progress(1.0, "Complete");
+            on_progress(total - 1, BatchItemStatus::Done, 1.0, "Complete");
             Ok(TransformOutcome {
                 outputs: outs,
                 input_bytes,
@@ -604,22 +647,86 @@ pub(super) fn run_ffmpeg_args(ffmpeg: &Path, args: &[String]) -> Result<(), Stri
     }
 }
 
+fn parse_ffmpeg_duration_and_audio(stderr: &str) -> Option<(f64, bool)> {
+    let mut dur_secs = None;
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Duration:") {
+            let ts = rest.split(',').next().unwrap_or("").trim();
+            let mut parts = ts.split(':');
+            if let (Some(h), Some(m), Some(s)) = (parts.next(), parts.next(), parts.next()) {
+                if let (Ok(hv), Ok(mv), Ok(sv)) = (h.parse::<f64>(), m.parse::<f64>(), s.parse::<f64>()) {
+                    let total = hv * 3600.0 + mv * 60.0 + sv;
+                    if total > 0.1 {
+                        dur_secs = Some(total);
+                    }
+                }
+            }
+        }
+    }
+    let has_audio = stderr.contains("Audio:");
+    dur_secs.map(|d| (d, has_audio))
+}
+
+fn probe_duration_and_audio_for_target(ffmpeg: &Path, src: &Path) -> (f64, bool) {
+    if let Some((dur, has_aud)) = mf_av::probe_video_duration_and_audio_mta(src) {
+        if dur > 0.1 {
+            return (dur, has_aud);
+        }
+    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Ok(out) = Command::new(ffmpeg)
+        .args(["-hide_banner", "-i"])
+        .arg(src)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(parsed) = parse_ffmpeg_duration_and_audio(&stderr) {
+            return parsed;
+        }
+    }
+    (10.0, true)
+}
+
 pub(super) fn execute_av_tool(
     files: &[PathBuf],
     opts: &TransformOptions,
     input_bytes: u64,
     cancel: &std::sync::atomic::AtomicBool,
-    on_progress: &impl Fn(f32, &str),
+    on_batch: &impl Fn(BatchProgressUpdate),
 ) -> Result<TransformOutcome, String> {
     use std::sync::atomic::Ordering;
+    let total = files.len().max(1);
+    let emit = |idx: usize, st: BatchItemStatus, frac: f32, msg: &str| {
+        on_batch(BatchProgressUpdate {
+            current_idx: idx,
+            total,
+            item_status: st,
+            overall_fraction: frac,
+            message: msg.to_string(),
+        });
+    };
     let ffmpeg = find_ffmpeg_binary();
+    if opts.tool == TransformTool::VideoCompress && opts.max_target_mb.is_some() && ffmpeg.is_none() {
+        return Err(format!(
+            "{NEEDS_FFMPEG_PREFIX}Target File Size video compression requires FFmpeg (not installed) — click Install FFmpeg below"
+        ));
+    }
+
     let mut outs = Vec::new();
     let mut total_out = 0u64;
     for (i, p) in files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
+            emit(i, BatchItemStatus::Cancelled, i as f32 / total as f32, "Cancelled by user");
             return Err("Cancelled by user".into());
         }
-        on_progress(0.15 + 0.75 * (i as f32 / files.len().max(1) as f32), "Transcoding...");
+        emit(
+            i,
+            BatchItemStatus::Processing,
+            0.12 + 0.78 * (i as f32 / total as f32),
+            &format!("Processing {}/{total}...", i + 1),
+        );
         let dir = resolve_output_dir(p, opts.save_target);
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("media");
         let in_ext = p.extension().and_then(|s| s.to_str()).unwrap_or("mp4").to_ascii_lowercase();
@@ -629,7 +736,70 @@ pub(super) fn execute_av_tool(
             trim_wav_pcm_native(p, &out, opts.trim_start_sec, opts.trim_end_sec)?;
             total_out += fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             outs.push(out);
+            emit(
+                i,
+                BatchItemStatus::Done,
+                0.12 + 0.78 * ((i + 1) as f32 / total as f32),
+                &format!("Finished {}/{total}", i + 1),
+            );
             continue;
+        }
+
+        // Target File Size Video Compression uses FFmpeg bitrate targeting directly
+        if opts.tool == TransformTool::VideoCompress {
+            if let Some(cap_mb) = opts.max_target_mb {
+                let Some(ff) = ffmpeg.as_ref() else {
+                    return Err(format!(
+                        "{NEEDS_FFMPEG_PREFIX}Target File Size video compression requires FFmpeg (not installed) — click Install FFmpeg below"
+                    ));
+                };
+                let target_bytes = ((cap_mb as f64) * 1_048_576.0).round().max(131_072.0) as u64;
+                let (dur_secs, has_audio) = probe_duration_and_audio_for_target(ff, p);
+                let plan = calculate_video_target_bitrates(target_bytes, dur_secs, has_audio);
+                let out = unique_out_path(&dir, stem, "_target", "mp4");
+                let vb = format!("{}k", plan.video_kbps);
+                let mr = format!("{}k", (plan.video_kbps as f32 * 1.15).round() as u32);
+                let bs = format!("{}k", plan.video_kbps.saturating_mul(2));
+                let mut args = vec![
+                    "-y".into(),
+                    "-i".into(),
+                    p.to_string_lossy().into_owned(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-b:v".into(),
+                    vb,
+                    "-maxrate".into(),
+                    mr,
+                    "-bufsize".into(),
+                    bs,
+                    "-preset".into(),
+                    "medium".into(),
+                ];
+                if has_audio && plan.audio_kbps > 0 {
+                    args.extend([
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        format!("{}k", plan.audio_kbps),
+                    ]);
+                } else {
+                    args.push("-an".into());
+                }
+                args.extend(["-movflags".into(), "+faststart".into(), out.to_string_lossy().into_owned()]);
+                if let Err(e) = run_ffmpeg_args(ff, &args) {
+                    emit(i, BatchItemStatus::Failed, i as f32 / total as f32, &e);
+                    return Err(e);
+                }
+                total_out += fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                outs.push(out);
+                emit(
+                    i,
+                    BatchItemStatus::Done,
+                    0.12 + 0.78 * ((i + 1) as f32 / total as f32),
+                    &format!("Finished {}/{total}", i + 1),
+                );
+                continue;
+            }
         }
 
         // Lossless FFmpeg stream-copy fast path for Trim, Mute, and Extract Audio when FFmpeg is available,
@@ -645,7 +815,7 @@ pub(super) fn execute_av_tool(
             };
             let fast_copy_res: Option<(PathBuf, Vec<String>)> = match opts.tool {
                 TransformTool::VideoTrim => {
-                    on_progress(0.35, "Trimming losslessly (FFmpeg stream copy)...");
+                    emit(i, BatchItemStatus::Processing, 0.35, "Trimming losslessly (FFmpeg stream copy)...");
                     let o = unique_out_path(&dir, stem, "_trim", copy_ext);
                     let a = vec![
                         "-y".into(),
@@ -664,7 +834,7 @@ pub(super) fn execute_av_tool(
                     Some((o, a))
                 }
                 TransformTool::VideoMute => {
-                    on_progress(0.35, "Muting losslessly (FFmpeg stream copy)...");
+                    emit(i, BatchItemStatus::Processing, 0.35, "Muting losslessly (FFmpeg stream copy)...");
                     let o = unique_out_path(&dir, stem, "_muted", copy_ext);
                     let a = vec![
                         "-y".into(),
@@ -678,7 +848,7 @@ pub(super) fn execute_av_tool(
                     Some((o, a))
                 }
                 TransformTool::VideoExtractAudio if opts.audio_format == AudioTargetFormat::M4a => {
-                    on_progress(0.35, "Extracting audio (FFmpeg stream copy)...");
+                    emit(i, BatchItemStatus::Processing, 0.35, "Extracting audio (FFmpeg stream copy)...");
                     let o = unique_out_path(&dir, stem, "_audio", "m4a");
                     let a = vec![
                         "-y".into(),
@@ -699,6 +869,12 @@ pub(super) fn execute_av_tool(
                 {
                     total_out += fs::metadata(&out_fast).map(|m| m.len()).unwrap_or(0);
                     outs.push(out_fast);
+                    emit(
+                        i,
+                        BatchItemStatus::Done,
+                        0.12 + 0.78 * ((i + 1) as f32 / total as f32),
+                        &format!("Finished {}/{total}", i + 1),
+                    );
                     continue;
                 }
                 let _ = fs::remove_file(&out_fast);
@@ -706,13 +882,19 @@ pub(super) fn execute_av_tool(
         }
 
         match try_run_av_mf_native(p, &dir, stem, &in_ext, opts, cancel, &|f, lbl| {
-            let base = i as f32 / files.len().max(1) as f32;
-            let span = 0.80 / files.len().max(1) as f32;
-            on_progress(0.12 + base * 0.80 + f.clamp(0.0, 1.0) * span, lbl);
+            let base = i as f32 / total as f32;
+            let span = 0.80 / total as f32;
+            emit(i, BatchItemStatus::Processing, 0.12 + base * 0.80 + f.clamp(0.0, 1.0) * span, lbl);
         }) {
             Ok(Some(out)) => {
                 total_out += fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
                 outs.push(out);
+                emit(
+                    i,
+                    BatchItemStatus::Done,
+                    0.12 + 0.78 * ((i + 1) as f32 / total as f32),
+                    &format!("Finished {}/{total}", i + 1),
+                );
                 continue;
             }
             Ok(None) => {}
@@ -722,21 +904,26 @@ pub(super) fn execute_av_tool(
                     || mf_err.contains("selected trim range")
                     || mf_err.contains("selected range")
                 {
+                    emit(i, BatchItemStatus::Cancelled, i as f32 / total as f32, &mf_err);
                     return Err(mf_err);
                 }
                 if ffmpeg.is_none() {
-                    return Err(format!(
+                    let msg = format!(
                         "{NEEDS_FFMPEG_PREFIX}Native codec unavailable ({mf_err}) — click Install FFmpeg for full format support"
-                    ));
+                    );
+                    emit(i, BatchItemStatus::Failed, i as f32 / total as f32, &msg);
+                    return Err(msg);
                 }
             }
         }
 
         let Some(ff) = ffmpeg.as_ref() else {
-            return Err(format!(
+            let msg = format!(
                 "{NEEDS_FFMPEG_PREFIX}Needs portable FFmpeg for .{in_ext} → {} — click Install FFmpeg below",
                 opts.tool.label()
-            ));
+            );
+            emit(i, BatchItemStatus::Failed, i as f32 / total as f32, &msg);
+            return Err(msg);
         };
         let s_str = p.to_string_lossy().into_owned();
         let start_s = opts.trim_start_sec.to_string();
@@ -826,11 +1013,20 @@ pub(super) fn execute_av_tool(
             _ => return Err("Unsupported A/V tool".into()),
         };
 
-        run_ffmpeg_args(ff, &args)?;
+        if let Err(e) = run_ffmpeg_args(ff, &args) {
+            emit(i, BatchItemStatus::Failed, i as f32 / total as f32, &e);
+            return Err(e);
+        }
         total_out += fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         outs.push(out);
+        emit(
+            i,
+            BatchItemStatus::Done,
+            0.12 + 0.78 * ((i + 1) as f32 / total as f32),
+            &format!("Finished {}/{total}", i + 1),
+        );
     }
-    on_progress(1.0, "Complete");
+    emit(total - 1, BatchItemStatus::Done, 1.0, "Complete");
     Ok(TransformOutcome {
         outputs: outs,
         input_bytes,

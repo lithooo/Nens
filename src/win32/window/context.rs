@@ -777,29 +777,34 @@ impl WindowContext {
     }
 
     pub fn sync_fullscreen_visibility(&mut self) {
-        if !self.app.config.hide_in_fullscreen
-            || self.app.pinned
-            || self.app.lifecycle == NotchLifecycle::Expanded
-            || self.typing_active
-        {
-            if self.app.fullscreen_hidden {
-                self.app.fullscreen_hidden = false;
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_SHOWNA);
-                }
-            }
-            return;
-        }
-
         let mon = self.app.active_monitor().rect;
-        let should_hide = is_fullscreen_covering_monitor(self.hwnd, mon);
+        let decision = evaluate_monitor_fullscreen(
+            self.hwnd,
+            mon,
+            self.app.config.gaming_mode_enabled,
+            self.app.config.hide_in_fullscreen,
+        );
+        // Gaming Mode hides Notch, top-edge hint, detached toasts, and Side Dynamic Islands
+        // unconditionally when a fullscreen/borderless game occupies the monitor.
+        let blocked_by_user_state = !decision.is_game_fullscreen
+            && (self.app.pinned
+                || self.app.lifecycle == NotchLifecycle::Expanded
+                || self.typing_active);
+        let should_hide = decision.hide_for_fullscreen && !blocked_by_user_state;
+        self.app.gaming_mode_active = decision.is_game_fullscreen && should_hide;
+
         if should_hide != self.app.fullscreen_hidden {
             self.app.fullscreen_hidden = should_hide;
             logger::event(&format!(
-                "Fullscreen visibility change: fullscreen_hidden={should_hide}"
+                "Fullscreen visibility change: fullscreen_hidden={should_hide}, gaming_mode={}",
+                self.app.gaming_mode_active
             ));
             unsafe {
                 if should_hide {
+                    if decision.is_game_fullscreen && self.app.lifecycle == NotchLifecycle::Expanded {
+                        self.app.collapse_to_pill();
+                        self.focus_for_typing_opt(false, false);
+                    }
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 } else {
                     let _ = ShowWindow(self.hwnd, SW_SHOWNA);
@@ -812,6 +817,8 @@ impl WindowContext {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
+                    self.app.recompute_targets();
+                    self.sync_window_geometry();
                     self.app.dirty = true;
                 }
             }
@@ -888,6 +895,9 @@ impl WindowContext {
 
     pub fn poll_cursor_and_smart_huds(&mut self, now: u64) {
         self.poll_tick_count += 1;
+        if self.poll_tick_count % 6 == 0 {
+            self.sync_fullscreen_visibility();
+        }
         if self.app.config.mascot_eyes_enabled
             && self.app.config.mascot_context_aware_enabled
             && self.poll_tick_count % 5 == 0

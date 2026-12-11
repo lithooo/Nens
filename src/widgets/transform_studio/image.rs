@@ -191,6 +191,53 @@ pub(super) unsafe fn read_stream_all(stream: &windows::Win32::System::Com::IStre
     Ok(out)
 }
 
+pub(super) fn encode_bgra_webp(
+    wic: &IWICImagingFactory,
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    const CLSID_WIC_WEBP_ENCODER: GUID =
+        GUID::from_u128(0xD3B86A0E_4E6C_43F2_9E9B_12C8B14BB1A7);
+    unsafe {
+        let bmp = wic
+            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGRA, w * 4, bgra)
+            .map_err(|e| e.to_string())?;
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(|e| e.to_string())?;
+        let enc = wic
+            .CreateEncoder(&CLSID_WIC_WEBP_ENCODER, std::ptr::null())
+            .map_err(|e| e.to_string())?;
+        enc.Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|e| e.to_string())?;
+        let mut frame = None;
+        let mut props: Option<IPropertyBag2> = None;
+        enc.CreateNewFrame(&mut frame, &mut props)
+            .map_err(|e| e.to_string())?;
+        let frame = frame.ok_or_else(|| "No WebP frame".to_string())?;
+        if let Some(bag) = props {
+            let qf = (quality.clamp(15, 98) as f32) / 100.0;
+            let name_w: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+            let pb = PROPBAG2 {
+                pstrName: windows::core::PWSTR(name_w.as_ptr() as *mut _),
+                ..Default::default()
+            };
+            let val = VARIANT::from(qf);
+            let _ = bag.Write(1, &pb, &val);
+            let _ = frame.Initialize(Some(&bag));
+        } else {
+            frame.Initialize(None).map_err(|e| e.to_string())?;
+        }
+        frame.SetSize(w, h).map_err(|e| e.to_string())?;
+        frame
+            .WriteSource(&bmp, std::ptr::null())
+            .map_err(|e| e.to_string())?;
+        frame.Commit().map_err(|e| e.to_string())?;
+        enc.Commit().map_err(|e| e.to_string())?;
+        read_stream_all(&stream)
+    }
+}
+
 pub(super) fn convert_bgra_to_format(
     wic: &IWICImagingFactory,
     w: u32,
@@ -209,33 +256,117 @@ pub(super) fn convert_bgra_to_format(
             Ok(build_multi_image_pdf(&[(w, h, jpg)]))
         }
         ConvertFormat::Webp => {
-            // Try Windows WIC WebP encoder GUID if available, otherwise encode compact lossy/PNG fallback.
-            const CLSID_WIC_WEBP_ENCODER: GUID =
-                GUID::from_u128(0xD3B86A0E_4E6C_43F2_9E9B_12C8B14BB1A7);
-            let wic_res: Result<Vec<u8>, String> = unsafe {
-                let bmp = wic
-                    .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGRA, w * 4, bgra)
-                    .map_err(|e| e.to_string())?;
-                let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(|e| e.to_string())?;
-                let enc = wic
-                    .CreateEncoder(&CLSID_WIC_WEBP_ENCODER, std::ptr::null())
-                    .map_err(|e| e.to_string())?;
-                enc.Initialize(&stream, WICBitmapEncoderNoCache).map_err(|e| e.to_string())?;
-                let mut frame = None;
-                enc.CreateNewFrame(&mut frame, std::ptr::null_mut()).map_err(|e| e.to_string())?;
-                let frame = frame.ok_or_else(|| "No WebP frame".to_string())?;
-                frame.Initialize(None).map_err(|e| e.to_string())?;
-                frame.SetSize(w, h).map_err(|e| e.to_string())?;
-                frame.WriteSource(&bmp, std::ptr::null()).map_err(|e| e.to_string())?;
-                frame.Commit().map_err(|e| e.to_string())?;
-                enc.Commit().map_err(|e| e.to_string())?;
-                read_stream_all(&stream)
-            };
-            wic_res.or_else(|_| encode_bgra_png_alpha(wic, w, h, bgra))
+            encode_bgra_webp(wic, w, h, bgra, quality)
+                .or_else(|_| encode_bgra_png_alpha(wic, w, h, bgra))
         }
     }
 }
 
+fn encode_lossy_for_target(
+    wic: &IWICImagingFactory,
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+    format: ConvertFormat,
+    quality: u8,
+) -> Result<(Vec<u8>, &'static str), String> {
+    if format == ConvertFormat::Webp {
+        if let Ok(bytes) = encode_bgra_webp(wic, w, h, bgra, quality) {
+            return Ok((bytes, "webp"));
+        }
+    }
+    let bytes = encode_bgra_jpeg(wic, w, h, bgra, quality)?;
+    Ok((bytes, "jpg"))
+}
+
+pub(super) fn compress_image_bytes_with_ext(
+    wic: &IWICImagingFactory,
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+    format: ConvertFormat,
+    quality: u8,
+    target_max_bytes: Option<usize>,
+) -> Result<(Vec<u8>, &'static str), String> {
+    if format == ConvertFormat::Png && target_max_bytes.is_none() {
+        return Ok((encode_bgra_png_alpha(wic, w, h, bgra)?, "png"));
+    }
+
+    let eff_fmt = if format == ConvertFormat::Webp {
+        ConvertFormat::Webp
+    } else {
+        ConvertFormat::Jpeg
+    };
+
+    let (mut best, mut best_ext) = encode_lossy_for_target(wic, w, h, bgra, eff_fmt, quality)?;
+    if let Some(raw_cap) = target_max_bytes {
+        // Reserve 2% headroom for filesystem/container rounding when aiming under target MB.
+        let cap = (raw_cap.saturating_mul(98) / 100).max(4096);
+        if best.len() <= cap {
+            return Ok((best, best_ext));
+        }
+
+        // 1. Binary search quality in [15..=quality] at native resolution
+        let mut lo = 15u8;
+        let mut hi = quality.clamp(15, 98);
+        let mut found_fit: Option<(Vec<u8>, &'static str)> = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let (cand, ext) = encode_lossy_for_target(wic, w, h, bgra, eff_fmt, mid)?;
+            if cand.len() <= cap {
+                found_fit = Some((cand, ext));
+                if mid == 98 {
+                    break;
+                }
+                lo = mid.saturating_add(1);
+            } else {
+                best = cand;
+                best_ext = ext;
+                if mid <= 15 {
+                    break;
+                }
+                hi = mid.saturating_sub(1);
+            }
+        }
+        if let Some(fit) = found_fit {
+            return Ok(fit);
+        }
+
+        // 2. If minimum quality still exceeds target, progressively scale down + binary search quality
+        for scale in [0.80_f64, 0.62, 0.45, 0.30, 0.20] {
+            let nw = ((w as f64 * scale).round() as u32).max(32);
+            let nh = ((h as f64 * scale).round() as u32).max(32);
+            let scaled = scale_bgra_wic(wic, w, h, bgra, nw, nh)?;
+            let mut s_lo = 15u8;
+            let mut s_hi = 82u8;
+            let mut s_fit: Option<(Vec<u8>, &'static str)> = None;
+            while s_lo <= s_hi {
+                let mid = s_lo + (s_hi - s_lo) / 2;
+                let (cand, ext) = encode_lossy_for_target(wic, nw, nh, &scaled, eff_fmt, mid)?;
+                if cand.len() <= cap {
+                    s_fit = Some((cand, ext));
+                    if mid == 82 {
+                        break;
+                    }
+                    s_lo = mid.saturating_add(1);
+                } else {
+                    best = cand;
+                    best_ext = ext;
+                    if mid <= 15 {
+                        break;
+                    }
+                    s_hi = mid.saturating_sub(1);
+                }
+            }
+            if let Some(fit) = s_fit {
+                return Ok(fit);
+            }
+        }
+    }
+    Ok((best, best_ext))
+}
+
+#[allow(dead_code)]
 pub(super) fn compress_image_bytes(
     wic: &IWICImagingFactory,
     w: u32,
@@ -245,23 +376,8 @@ pub(super) fn compress_image_bytes(
     quality: u8,
     target_max_bytes: Option<usize>,
 ) -> Result<Vec<u8>, String> {
-    if format == ConvertFormat::Png {
-        return encode_bgra_png_alpha(wic, w, h, bgra);
-    }
-    let mut best = encode_bgra_jpeg(wic, w, h, bgra, quality)?;
-    if let Some(cap) = target_max_bytes {
-        let mut q = quality;
-        while best.len() > cap && q > 20 {
-            q = q.saturating_sub(12).max(18);
-            best = encode_bgra_jpeg(wic, w, h, bgra, q)?;
-        }
-        if best.len() > cap {
-            let (nw, nh) = ((w * 3 / 4).max(64), (h * 3 / 4).max(64));
-            let scaled = scale_bgra_wic(wic, w, h, bgra, nw, nh)?;
-            best = encode_bgra_jpeg(wic, nw, nh, &scaled, 72)?;
-        }
-    }
-    Ok(best)
+    compress_image_bytes_with_ext(wic, w, h, bgra, format, quality, target_max_bytes)
+        .map(|(b, _)| b)
 }
 
 pub(super) fn compute_resize_dims(

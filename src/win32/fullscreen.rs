@@ -1,5 +1,5 @@
-//! Automatic fullscreen detection and multi-monitor enumeration using SetWinEventHook,
-//! SHQueryUserNotificationState, and foreground window bounds checks.
+//! Automatic fullscreen & Gaming Mode detection and multi-monitor enumeration using
+//! SetWinEventHook, SHQueryUserNotificationState, window class heuristics, and monitor bounds checks.
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -14,7 +14,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
     IsWindowVisible, IsZoomed, PostMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
-    GWL_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_THICKFRAME,
+    GWL_EXSTYLE, GWL_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION,
+    WS_EX_TOPMOST, WS_THICKFRAME,
 };
 
 pub const WM_APP_FOREGROUND_CHANGED: u32 = 0x8000 + 8;
@@ -24,6 +25,90 @@ pub struct MonitorRect {
     pub name: String,
     pub rect: RECT,
     pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FullscreenProbe {
+    pub quns_d3d_fullscreen: bool,
+    pub quns_busy: bool,
+    pub is_shell: bool,
+    pub is_browser_class: bool,
+    pub is_game_class: bool,
+    pub has_chrome: bool,
+    pub is_zoomed: bool,
+    pub is_topmost: bool,
+    pub covers_target_monitor: bool,
+    pub exact_monitor_cover: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenDecision {
+    pub hide_for_fullscreen: bool,
+    pub is_game_fullscreen: bool,
+}
+
+/// Pure classifier deciding whether Gaming Mode and/or general fullscreen hiding should suppress
+/// the Notch, top-edge hint, detached toasts, and Side Dynamic Islands.
+pub fn evaluate_fullscreen_suppression(
+    probe: FullscreenProbe,
+    gaming_mode_enabled: bool,
+    hide_in_fullscreen: bool,
+) -> FullscreenDecision {
+    if probe.is_shell {
+        return FullscreenDecision {
+            hide_for_fullscreen: false,
+            is_game_fullscreen: false,
+        };
+    }
+
+    let is_game = gaming_mode_enabled
+        && (probe.quns_d3d_fullscreen
+            || (probe.quns_busy && probe.covers_target_monitor)
+            || (probe.covers_target_monitor
+                && (probe.is_game_class
+                    || (!probe.is_browser_class
+                        && (!probe.has_chrome || !probe.is_zoomed || probe.is_topmost || probe.exact_monitor_cover)))));
+
+    let general_fs = hide_in_fullscreen
+        && (probe.quns_d3d_fullscreen
+            || (probe.quns_busy && probe.covers_target_monitor)
+            || (probe.covers_target_monitor && (!probe.has_chrome || !probe.is_zoomed || probe.exact_monitor_cover)));
+
+    FullscreenDecision {
+        hide_for_fullscreen: is_game || general_fs,
+        is_game_fullscreen: is_game,
+    }
+}
+
+pub fn is_known_game_window_class(class_name: &str) -> bool {
+    let low = class_name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "unitywndclass"
+            | "unrealwindow"
+            | "launchunrealuwindowsclient"
+            | "sdl_app"
+            | "glfw30"
+            | "cryengine"
+            | "direct3dwindowclass"
+            | "valve001"
+            | "riotwindowclass"
+            | "respawn001"
+            | "frostbite"
+            | "dunia"
+            | "rage"
+            | "grcwindow64"
+    ) || low.contains("direct3d")
+        || low.contains("unreal")
+        || low.contains("godot")
+}
+
+pub fn is_known_browser_window_class(class_name: &str) -> bool {
+    let low = class_name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "chrome_widgetwin_1" | "mozillawindowclass" | "applicationframewindow"
+    )
 }
 
 static NOTIFY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -97,71 +182,85 @@ impl Drop for FullscreenWatcher {
     }
 }
 
-/// Checks whether a fullscreen app is covering the notch's target monitor.
-pub fn is_fullscreen_covering_monitor(notch_hwnd: HWND, target_monitor: RECT) -> bool {
+/// Inspects `SHQueryUserNotificationState` and the active foreground window to decide whether
+/// Gaming Mode or general fullscreen hiding should suppress the Notch on `target_monitor`.
+pub fn evaluate_monitor_fullscreen(
+    notch_hwnd: HWND,
+    target_monitor: RECT,
+    gaming_mode_enabled: bool,
+    hide_in_fullscreen: bool,
+) -> FullscreenDecision {
+    if !gaming_mode_enabled && !hide_in_fullscreen {
+        return FullscreenDecision {
+            hide_for_fullscreen: false,
+            is_game_fullscreen: false,
+        };
+    }
+
     unsafe {
-        // 1. Check exclusive Direct3D fullscreen or presentation mode via Shell notification state.
+        let mut quns_d3d_fullscreen = false;
+        let mut quns_busy = false;
         if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                return true;
-            }
-            if state == QUNS_BUSY {
-                // Confirm foreground window isn't desktop/shell before hiding on QUNS_BUSY.
-                let fg = GetForegroundWindow();
-                if !fg.is_invalid() && fg != notch_hwnd && !is_shell_window(fg) {
-                    return window_covers_monitor(fg, target_monitor);
-                }
-            }
+            quns_d3d_fullscreen = state == QUNS_RUNNING_D3D_FULL_SCREEN;
+            quns_busy = state == QUNS_BUSY;
         }
 
-        // 2. Inspect active foreground window bounds & style for borderless fullscreen apps / video players.
         let fg = GetForegroundWindow();
         if fg.is_invalid() || fg == notch_hwnd || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-            return false;
+            return evaluate_fullscreen_suppression(
+                FullscreenProbe {
+                    quns_d3d_fullscreen,
+                    ..Default::default()
+                },
+                gaming_mode_enabled,
+                hide_in_fullscreen,
+            );
         }
-        if is_shell_window(fg) {
-            return false;
-        }
+
+        let class_name = read_window_class_name(fg);
+        let is_shell = is_shell_window_class(&class_name);
+        let is_game_class = is_known_game_window_class(&class_name);
+        let is_browser_class = is_known_browser_window_class(&class_name);
 
         let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
         let has_chrome = (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) == (WS_CAPTION.0 | WS_THICKFRAME.0);
-        let zoomed = IsZoomed(fg).as_bool();
+        let is_zoomed = IsZoomed(fg).as_bool();
+        let is_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
 
-        // Borderless window OR non-framed maximized window covering the full monitor rect (not merely work area).
-        if !has_chrome || !zoomed {
-            if window_covers_monitor(fg, target_monitor) {
-                return true;
-            }
-        } else {
-            // Even with caption/thickframe, some games use fullscreen covering exact monitor bounds.
-            let mut wr = RECT::default();
-            if GetWindowRect(fg, &mut wr).is_ok() {
-                let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(mon, &mut mi).as_bool() && monitors_overlap(mi.rcMonitor, target_monitor) {
-                    if wr.left <= mi.rcMonitor.left
-                        && wr.top <= mi.rcMonitor.top
-                        && wr.right >= mi.rcMonitor.right
-                        && wr.bottom >= mi.rcMonitor.bottom
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
+        let (covers_target_monitor, exact_monitor_cover) =
+            window_monitor_coverage(fg, target_monitor);
 
-        false
+        evaluate_fullscreen_suppression(
+            FullscreenProbe {
+                quns_d3d_fullscreen,
+                quns_busy,
+                is_shell,
+                is_browser_class,
+                is_game_class,
+                has_chrome,
+                is_zoomed,
+                is_topmost,
+                covers_target_monitor,
+                exact_monitor_cover,
+            },
+            gaming_mode_enabled,
+            hide_in_fullscreen,
+        )
     }
 }
 
-fn window_covers_monitor(fg: HWND, target_monitor: RECT) -> bool {
+/// Checks whether a fullscreen app is covering the notch's target monitor.
+#[allow(dead_code)]
+pub fn is_fullscreen_covering_monitor(notch_hwnd: HWND, target_monitor: RECT) -> bool {
+    evaluate_monitor_fullscreen(notch_hwnd, target_monitor, true, true).hide_for_fullscreen
+}
+
+fn window_monitor_coverage(fg: HWND, target_monitor: RECT) -> (bool, bool) {
     unsafe {
         let mut wr = RECT::default();
         if GetWindowRect(fg, &mut wr).is_err() {
-            return false;
+            return (false, false);
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO {
@@ -169,17 +268,22 @@ fn window_covers_monitor(fg: HWND, target_monitor: RECT) -> bool {
             ..Default::default()
         };
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-            return false;
+            return (false, false);
         }
         if !monitors_overlap(mi.rcMonitor, target_monitor) {
-            return false;
+            return (false, false);
         }
         let mr = mi.rcMonitor;
         // Tolerance of 2px for DPI rounding on borderless fullscreen windows.
-        wr.left <= mr.left + 2
+        let covers_tol = wr.left <= mr.left + 2
             && wr.top <= mr.top + 2
             && wr.right >= mr.right - 2
-            && wr.bottom >= mr.bottom - 2
+            && wr.bottom >= mr.bottom - 2;
+        let exact = wr.left <= mr.left
+            && wr.top <= mr.top
+            && wr.right >= mr.right
+            && wr.bottom >= mr.bottom;
+        (covers_tol, exact)
     }
 }
 
@@ -187,15 +291,19 @@ fn monitors_overlap(a: RECT, b: RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
-fn is_shell_window(hwnd: HWND) -> bool {
+fn read_window_class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
     if len == 0 {
-        return false;
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len])
     }
-    let name = String::from_utf16_lossy(&buf[..len]);
+}
+
+fn is_shell_window_class(name: &str) -> bool {
     matches!(
-        name.as_str(),
+        name,
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "SecondaryTrayWnd"
     )
 }
@@ -251,4 +359,57 @@ pub fn enumerate_monitors() -> Vec<MonitorRect> {
     // Primary monitor first
     list.sort_by_key(|m| !m.is_primary);
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gaming_mode_suppresses_d3d_and_borderless_games_and_spares_shell() {
+        let d3d = evaluate_fullscreen_suppression(
+            FullscreenProbe {
+                quns_d3d_fullscreen: true,
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        assert!(d3d.hide_for_fullscreen);
+        assert!(d3d.is_game_fullscreen);
+
+        let borderless_game = evaluate_fullscreen_suppression(
+            FullscreenProbe {
+                is_game_class: is_known_game_window_class("UnityWndClass"),
+                covers_target_monitor: true,
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        assert!(borderless_game.hide_for_fullscreen);
+        assert!(borderless_game.is_game_fullscreen);
+
+        let shell_desktop = evaluate_fullscreen_suppression(
+            FullscreenProbe {
+                is_shell: true,
+                covers_target_monitor: true,
+                ..Default::default()
+            },
+            true,
+            true,
+        );
+        assert!(!shell_desktop.hide_for_fullscreen);
+        assert!(!shell_desktop.is_game_fullscreen);
+
+        let disabled = evaluate_fullscreen_suppression(
+            FullscreenProbe {
+                quns_d3d_fullscreen: true,
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert!(!disabled.hide_for_fullscreen);
+    }
 }

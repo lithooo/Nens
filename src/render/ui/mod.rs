@@ -993,7 +993,7 @@ unsafe fn draw_expanded_content(
     let gear_cx = crate::i18n::mirror_x(inner_x, inner_w, inner_x + inner_w - 23.0, 24.0, rtl) + 12.0;
     let gear_cy = hdr_y + 10.0;
     if g_hov > 0.02 {
-        fill_rounded(dc, rect(gear_cx - 12.0, gear_cy - 11.0, gear_cx + 12.0, gear_cy + 11.0), 11.0, rgba(255, 255, 255, 0.11 * g_hov * fade));
+        fill_rounded(dc, rect(gear_cx - 12.0, gear_cy - 11.0, gear_cx + 12.0, gear_cy + 11.0), 11.0, rgba(26, 26, 29, 0.92 * g_hov * fade));
     }
     let gear_col = rgba(255, 255, 255, lerp(0.50, 0.96, g_hov) * fade);
     dc.SetTransform(&(scale_around_point(gear_cx, gear_cy, button_tactile_scale_bounce(app, gear_id, g_hov, g_prs)) * notch_base_tx(app, cx, sc)));
@@ -1008,7 +1008,7 @@ unsafe fn draw_expanded_content(
     if app.pinned {
         paint_radial_glow(dc, pin_cx, pin_cy, 15.0, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.24 * fade));
     } else if p_hov > 0.02 {
-        fill_rounded(dc, rect(pin_cx - 12.0, pin_cy - 11.0, pin_cx + 12.0, pin_cy + 11.0), 11.0, rgba(255, 255, 255, 0.10 * p_hov * fade));
+        fill_rounded(dc, rect(pin_cx - 12.0, pin_cy - 11.0, pin_cx + 12.0, pin_cy + 11.0), 11.0, rgba(26, 26, 29, 0.92 * p_hov * fade));
     }
     let pin_col = if app.pinned {
         rgba_f(acc_r, acc_g, acc_b, 0.98 * fade)
@@ -1029,7 +1029,7 @@ unsafe fn draw_expanded_content(
     if cam_on {
         paint_radial_glow(dc, cam_cx, cam_cy, 14.0, 14.0, rgba(48, 209, 88, 0.26 * fade));
     } else if c_hov > 0.02 {
-        fill_rounded(dc, rect(cam_cx - 12.0, cam_cy - 11.0, cam_cx + 12.0, cam_cy + 11.0), 11.0, rgba(255, 255, 255, 0.10 * c_hov * fade));
+        fill_rounded(dc, rect(cam_cx - 12.0, cam_cy - 11.0, cam_cx + 12.0, cam_cy + 11.0), 11.0, rgba(26, 26, 29, 0.92 * c_hov * fade));
     }
     let cam_col = if cam_on {
         rgba(74, 222, 128, 0.98 * fade)
@@ -1050,7 +1050,7 @@ unsafe fn draw_expanded_content(
     if app.notif_inbox_open {
         paint_radial_glow(dc, bell_cx, bell_cy, 14.0, 14.0, rgba_f(acc_r, acc_g, acc_b, 0.26 * fade));
     } else if b_hov > 0.02 {
-        fill_rounded(dc, rect(bell_cx - 12.0, bell_cy - 11.0, bell_cx + 12.0, bell_cy + 11.0), 11.0, rgba(255, 255, 255, 0.10 * b_hov * fade));
+        fill_rounded(dc, rect(bell_cx - 12.0, bell_cy - 11.0, bell_cx + 12.0, bell_cy + 11.0), 11.0, rgba(26, 26, 29, 0.92 * b_hov * fade));
     }
     let bell_col = if app.notif_inbox_open {
         rgba_f(acc_r, acc_g, acc_b, 0.98 * fade)
@@ -1387,7 +1387,7 @@ unsafe fn draw_expanded_content(
             let tip_w = (tip_lbl.chars().count() as f32 * 6.2 + 16.0).clamp(48.0, 118.0);
             let tip_cx = tip_x.clamp(left + tip_w * 0.5 + 10.0, left + pw - tip_w * 0.5 - 10.0);
             let tip_r = rect(tip_cx - tip_w * 0.5, tip_y - 30.0, tip_cx + tip_w * 0.5, tip_y - 12.0);
-            fill_rounded(dc, tip_r, 8.0, rgba(16, 16, 20, 0.90 * tip_a));
+            fill_rounded(dc, tip_r, 8.0, rgba(18, 18, 20, 0.96 * tip_a));
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,
@@ -1490,7 +1490,7 @@ unsafe fn draw_expanded_content(
                 ExpandedSizePreset::Spacious => "Wide",
             };
             let badge_r = rect(cx + grip_w * 0.5 + 8.0, grip_y - 6.0, cx + grip_w * 0.5 + 68.0, grip_y + 9.0);
-            fill_rounded(dc, badge_r, 6.0, rgba(22, 22, 26, 0.92 * fade));
+            fill_rounded(dc, badge_r, 6.0, rgba(18, 18, 20, 0.96 * fade));
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,
@@ -2050,7 +2050,7 @@ unsafe fn draw_webcam_mirror_panel(
     let vy = frame_top + (max_h - vh) * 0.5;
     let vr = rect(vx, vy, vx + vw, vy + vh);
 
-    fill_rounded(dc, vr, 16.0, rgba(12, 16, 24, 0.65 * fade));
+    fill_rounded(dc, vr, 16.0, rgba(18, 18, 20, 0.92 * fade));
     if let Some(err) = &app.webcam_frame.error {
         draw_text_aligned(
             dc,

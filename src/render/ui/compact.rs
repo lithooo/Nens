@@ -173,14 +173,11 @@ pub(super) unsafe fn draw_compact_content(
                 11.0,
                 rgba(26, 26, 29, lerp(0.85, 1.0, dh) * fade),
             );
-            draw_text_aligned(
+            draw_vector_close_x(
                 dc,
-                &gpu.styles.small,
-                "×",
-                rect(bx, btn_y, bx + 22.0, btn_y + 22.0),
+                bx + 11.0,
+                btn_y + 11.0,
                 rgba(226, 232, 240, lerp(0.76, 0.98, dh) * fade),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
             );
             push_hit(app, cx, sc, bx, btn_y, 22.0, 22.0, dis_act);
 
@@ -866,6 +863,11 @@ pub(super) unsafe fn draw_mascot_eyes(
             [110, 220, 255],
             0.0,
         ),
+        MascotContextOverride::TransferJoy => (
+            MascotExpression::SparkleStarry,
+            [110, 231, 183],
+            0.0,
+        ),
         MascotContextOverride::LowBatteryAlert => (
             MascotExpression::SoftBlink,
             [251, 191, 36],
@@ -874,6 +876,11 @@ pub(super) unsafe fn draw_mascot_eyes(
         MascotContextOverride::PomodoroFocused => (
             MascotExpression::SoftBlink,
             app.config.mascot_eye_tint,
+            0.0,
+        ),
+        MascotContextOverride::NotificationPeek => (
+            MascotExpression::CuriousLook,
+            [125, 211, 252],
             0.0,
         ),
         MascotContextOverride::LateNightSleepy => (
@@ -886,6 +893,16 @@ pub(super) unsafe fn draw_mascot_eyes(
             app.config.mascot_eye_tint,
             app.mascot_eyes.happy_squint_t.value,
         ),
+    };
+
+    let hover_curious_perk = if ctx_ov == MascotContextOverride::None
+        && app.mouse_inside_notch
+        && app.config.mascot_cursor_tracking
+        && app.cursor_pos.0 >= 0.0
+    {
+        0.22
+    } else {
+        0.0
     };
 
     draw_mascot_eyes_expr(
@@ -906,8 +923,21 @@ pub(super) unsafe fn draw_mascot_eyes(
         if ctx_ov == MascotContextOverride::None { app.mascot_eyes.wink_t } else { 0.0 },
         app.mascot_eyes.wink_right,
         eff_squint,
-        app.mascot_eyes.wake_perk_t.value,
+        app.mascot_eyes.wake_perk_t.value.max(hover_curious_perk),
     );
+
+    // Subtle glint dot for Notification Peek (attentive corner ping, zero headphones)
+    if ctx_ov == MascotContextOverride::NotificationPeek {
+        let dot_x = ex_cx + 15.5 * eye_scale;
+        let dot_y = ex_cy - 6.8 * eye_scale;
+        paint_radial_glow(dc, dot_x, dot_y, 4.5 * eye_scale, 4.5 * eye_scale, rgba(56, 189, 248, 0.42 * fade));
+        fill_rounded(
+            dc,
+            rect(dot_x - 1.8 * eye_scale, dot_y - 1.8 * eye_scale, dot_x + 1.8 * eye_scale, dot_y + 1.8 * eye_scale),
+            1.8 * eye_scale,
+            rgba(125, 211, 252, 0.96 * fade),
+        );
+    }
 
     // Subtle brow cues for Focused Pomodoro (determined inward slant) or Low Battery (<15% worried slant)
     if matches!(ctx_ov, MascotContextOverride::PomodoroFocused | MascotContextOverride::LowBatteryAlert) {

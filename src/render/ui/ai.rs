@@ -78,12 +78,25 @@ pub(super) unsafe fn draw_page_ai(
     let inner_l = x + 6.0;
     let inner_r = x + w - 6.0;
     let active_mode = app.ai_mode;
+    let is_local_provider = active_mode == AiMode::Chat
+        && !matches!(app.config.ai_provider, crate::config::AiProvider::GeminiCloud);
     let active_model_id = match active_mode {
-        AiMode::Chat => app.config.ai_model.as_str(),
+        AiMode::Chat => match app.config.ai_provider {
+            crate::config::AiProvider::GeminiCloud => app.config.ai_model.as_str(),
+            crate::config::AiProvider::OllamaLocal => {
+                let m = app.config.local_ai_model.trim();
+                if m.is_empty() { "Ollama" } else { m }
+            }
+            crate::config::AiProvider::LmStudioLocal => {
+                let m = app.config.local_ai_model.trim();
+                if m.is_empty() { "LM Studio" } else { m }
+            }
+        },
         AiMode::Live => app.config.ai_live_model.as_str(),
     };
     let mod_lbl = format!("{} ⌄", shorten_model_name(active_model_id));
-    let mod_w = (mod_lbl.chars().count() as f32 * 5.6 + 12.0).clamp(74.0, 122.0);
+    let dot_pad = if is_local_provider { 12.0 } else { 0.0 };
+    let mod_w = (mod_lbl.chars().count() as f32 * 5.6 + 12.0 + dot_pad).clamp(74.0, 132.0);
     let mod_r = rect(inner_l, y + 1.0, inner_l + mod_w, y + 23.0);
     let (mh_a, _) = app.control_anim(action_control_id(&UiAction::AiToggleModelMenu));
     if app.ai_show_model_menu || mh_a > 0.04 {
@@ -91,14 +104,22 @@ pub(super) unsafe fn draw_page_ai(
             dc,
             mod_r,
             11.0,
-            rgba(255, 255, 255, if app.ai_show_model_menu { 0.14 } else { 0.08 * mh_a } * fade),
+            rgba(26, 26, 29, if app.ai_show_model_menu { 0.96 } else { 0.72 * mh_a } * fade),
+        );
+    }
+    if is_local_provider {
+        fill_rounded(
+            dc,
+            rect(mod_r.left + 6.0, y + 9.0, mod_r.left + 12.0, y + 15.0),
+            3.0,
+            rgba(52, 211, 153, 0.96 * fade),
         );
     }
     draw_text_aligned(
         dc,
         &gpu.styles.small,
         &mod_lbl,
-        mod_r,
+        rect(mod_r.left + dot_pad, mod_r.top, mod_r.right, mod_r.bottom),
         rgba(255, 255, 255, lerp(0.76, 0.96, mh_a) * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,

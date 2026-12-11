@@ -1135,6 +1135,106 @@ impl OcrLanguageMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiSoundProfile {
+    Off,
+    #[default]
+    SoftMinimal,
+    GlassTap,
+    CrispMechanical,
+    ApplePop,
+}
+
+impl UiSoundProfile {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::SoftMinimal,
+        Self::GlassTap,
+        Self::CrispMechanical,
+        Self::ApplePop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::SoftMinimal => "Soft Minimal",
+            Self::GlassTap => "Glass Tap",
+            Self::CrispMechanical => "Crisp Mechanical",
+            Self::ApplePop => "Apple Pop",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ClosedNotchScrollAction {
+    #[default]
+    Volume,
+    Brightness,
+    MediaTrack,
+    SwitchTab,
+    Disabled,
+}
+
+impl ClosedNotchScrollAction {
+    pub const ALL: [Self; 5] = [
+        Self::Volume,
+        Self::Brightness,
+        Self::MediaTrack,
+        Self::SwitchTab,
+        Self::Disabled,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Volume => "Volume",
+            Self::Brightness => "Brightness",
+            Self::MediaTrack => "Media Track",
+            Self::SwitchTab => "Switch Tab",
+            Self::Disabled => "Disabled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AiProvider {
+    #[default]
+    GeminiCloud,
+    OllamaLocal,
+    LmStudioLocal,
+}
+
+impl AiProvider {
+    pub const ALL: [Self; 3] = [Self::GeminiCloud, Self::OllamaLocal, Self::LmStudioLocal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GeminiCloud => "Gemini Cloud",
+            Self::OllamaLocal => "Ollama (Local)",
+            Self::LmStudioLocal => "LM Studio (Local)",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::GeminiCloud => "",
+            Self::OllamaLocal => "http://127.0.0.1:11434",
+            Self::LmStudioLocal => "http://127.0.0.1:1234/v1",
+        }
+    }
+}
+
+fn default_ui_sound_volume() -> f32 {
+    0.75
+}
+
+fn default_downloads_auto_shelf_ttl_mins() -> u32 {
+    5
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AiMode {
     #[default]
     Chat,
@@ -1697,6 +1797,24 @@ pub struct AppConfig {
     pub ui_micro_sounds_enabled: bool,
     #[serde(default = "default_micro_sound_vol")]
     pub ui_micro_sounds_volume: f32,
+    #[serde(default)]
+    pub ui_sound_profile: UiSoundProfile,
+    #[serde(default = "default_ui_sound_volume")]
+    pub ui_sound_volume: f32,
+    #[serde(default)]
+    pub closed_notch_scroll_action: ClosedNotchScrollAction,
+    #[serde(default = "default_true")]
+    pub gaming_mode_enabled: bool,
+    #[serde(default = "default_true")]
+    pub downloads_auto_shelf_enabled: bool,
+    #[serde(default = "default_downloads_auto_shelf_ttl_mins")]
+    pub downloads_auto_shelf_ttl_mins: u32,
+    #[serde(default)]
+    pub ai_provider: AiProvider,
+    #[serde(default)]
+    pub local_ai_base_url: String,
+    #[serde(default)]
+    pub local_ai_model: String,
     #[serde(default = "default_transform_presets")]
     pub transform_presets: Vec<TransformPreset>,
     #[serde(default)]
@@ -1844,6 +1962,15 @@ impl Default for AppConfig {
             media_bg_custom_rgb: default_media_bg_custom_rgb(),
             ui_micro_sounds_enabled: true,
             ui_micro_sounds_volume: default_micro_sound_vol(),
+            ui_sound_profile: UiSoundProfile::SoftMinimal,
+            ui_sound_volume: default_ui_sound_volume(),
+            closed_notch_scroll_action: ClosedNotchScrollAction::Volume,
+            gaming_mode_enabled: true,
+            downloads_auto_shelf_enabled: true,
+            downloads_auto_shelf_ttl_mins: default_downloads_auto_shelf_ttl_mins(),
+            ai_provider: AiProvider::GeminiCloud,
+            local_ai_base_url: String::new(),
+            local_ai_model: String::new(),
             transform_presets: default_transform_presets(),
             island_custom_x_frac: None,
             island_custom_y_px: None,
@@ -1876,6 +2003,15 @@ impl AppConfig {
             }
         } else {
             self.notch_scale.clamp(0.85, 1.50)
+        }
+    }
+
+    pub fn effective_local_ai_base_url(&self) -> String {
+        let trimmed = self.local_ai_base_url.trim();
+        if trimmed.is_empty() {
+            self.ai_provider.default_base_url().to_string()
+        } else {
+            trimmed.trim_end_matches('/').to_string()
         }
     }
 
@@ -2095,6 +2231,8 @@ pub fn load_config_and_key() -> (AppConfig, String) {
     cfg.droplet_ripple_intensity = cfg.droplet_ripple_intensity.clamp(0.0, 2.0);
     cfg.album_liquid_bg_intensity = cfg.album_liquid_bg_intensity.clamp(0.0, 1.5);
     cfg.ui_micro_sounds_volume = cfg.ui_micro_sounds_volume.clamp(0.0, 1.0);
+    cfg.ui_sound_volume = cfg.ui_sound_volume.clamp(0.0, 1.0);
+    cfg.downloads_auto_shelf_ttl_mins = cfg.downloads_auto_shelf_ttl_mins.min(1440);
     cfg.normalize_pages();
 
     if cfg.cached_ai_models.is_empty() {
@@ -2268,6 +2406,8 @@ pub fn sanitize_loaded_config(cfg: &mut AppConfig) {
     cfg.droplet_ripple_intensity = cfg.droplet_ripple_intensity.clamp(0.0, 2.0);
     cfg.album_liquid_bg_intensity = cfg.album_liquid_bg_intensity.clamp(0.0, 1.5);
     cfg.ui_micro_sounds_volume = cfg.ui_micro_sounds_volume.clamp(0.0, 1.0);
+    cfg.ui_sound_volume = cfg.ui_sound_volume.clamp(0.0, 1.0);
+    cfg.downloads_auto_shelf_ttl_mins = cfg.downloads_auto_shelf_ttl_mins.min(1440);
     cfg.normalize_pages();
     if cfg.cached_ai_models.is_empty() {
         cfg.cached_ai_models = default_ai_models();

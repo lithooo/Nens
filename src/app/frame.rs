@@ -921,12 +921,13 @@ impl AppState {
                 }
             }
             NotchLifecycle::Hidden => {
-                if lyrics_playing
-                    || self.has_prayer_reminder(now)
-                    || self.has_active_notification(now)
-                    || rec_banner_active
-                    || self.is_hud_active(now)
-                    || self.drag_hover
+                if !self.fullscreen_hidden
+                    && (lyrics_playing
+                        || self.has_prayer_reminder(now)
+                        || self.has_active_notification(now)
+                        || rec_banner_active
+                        || self.is_hud_active(now)
+                        || self.drag_hover)
                 {
                     self.wake_collapsed();
                     return true;
@@ -2003,17 +2004,32 @@ impl AppState {
             let drag_near = ctx_enabled
                 && (self.drag_hover || self.drag_overlay_t.value > 0.02)
                 && self.cursor_pos.0 >= 0.0;
+            let transfer_joy = ctx_enabled
+                && (now < self.mascot_transfer_joy_until_ms
+                    || (self.hud_kind == Some(HudKind::PhoneTransfer) && now < self.hud_until_tick));
             let battery_low = self.battery.has_battery
                 && !self.battery.on_ac
                 && !self.battery.charging
                 && self.battery.percent > 0
                 && self.battery.percent < 15;
-            let pomodoro_focus_active = self.focus_timer_running && !self.focus_is_break;
+            let focus_timer_active =
+                (self.focus_timer_running && !self.focus_is_break) || self.quick_timer_running;
+            let notif_peek = ctx_enabled
+                && (now < self.mascot_notif_peek_until_ms
+                    || self.has_active_notification(now)
+                    || self.phone_notif_banner.is_some());
             let local_hour = self.local_hour_override.unwrap_or_else(|| unsafe {
                 windows::Win32::System::SystemInformation::GetLocalTime().wHour
             });
             self.mascot_context_override = if ctx_enabled {
-                classify_mascot_context(drag_near, battery_low, pomodoro_focus_active, local_hour)
+                classify_mascot_context_wave4(
+                    drag_near,
+                    transfer_joy,
+                    battery_low,
+                    focus_timer_active,
+                    notif_peek,
+                    local_hour,
+                )
             } else {
                 MascotContextOverride::None
             };
@@ -2365,6 +2381,52 @@ impl AppState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClosedNotchWheelOutcome {
+    None,
+    AdjustVolume { delta_ratio: f32 },
+    AdjustBrightness { delta_pct: i32 },
+    MediaNext,
+    MediaPrev,
+    SwitchTabNext,
+    SwitchTabPrev,
+}
+
+/// Pure dispatcher for mouse-wheel events over the closed Notch / Side-Island bounds.
+pub fn resolve_closed_notch_scroll(
+    action: crate::config::ClosedNotchScrollAction,
+    wheel_delta: f32,
+    inside_base_notch: bool,
+) -> ClosedNotchWheelOutcome {
+    use crate::config::ClosedNotchScrollAction;
+    if !inside_base_notch || !wheel_delta.is_finite() || wheel_delta.abs() < 0.01 {
+        return ClosedNotchWheelOutcome::None;
+    }
+    match action {
+        ClosedNotchScrollAction::Disabled => ClosedNotchWheelOutcome::None,
+        ClosedNotchScrollAction::Volume => ClosedNotchWheelOutcome::AdjustVolume {
+            delta_ratio: wheel_delta * 0.04,
+        },
+        ClosedNotchScrollAction::Brightness => ClosedNotchWheelOutcome::AdjustBrightness {
+            delta_pct: (wheel_delta * 5.0).round() as i32,
+        },
+        ClosedNotchScrollAction::MediaTrack => {
+            if wheel_delta > 0.0 {
+                ClosedNotchWheelOutcome::MediaNext
+            } else {
+                ClosedNotchWheelOutcome::MediaPrev
+            }
+        }
+        ClosedNotchScrollAction::SwitchTab => {
+            if wheel_delta > 0.0 {
+                ClosedNotchWheelOutcome::SwitchTabPrev
+            } else {
+                ClosedNotchWheelOutcome::SwitchTabNext
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WheelZone {
     Ignore,
@@ -2463,6 +2525,7 @@ impl AppState {
             on_phone_target,
             paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()
         ));
+        self.mascot_transfer_joy_until_ms = get_tick_ms() + 2_600;
         if on_phone_target {
             self.shelf.add_paths(paths.clone());
             self.send_files_to_paired_phone(hwnd, paths);

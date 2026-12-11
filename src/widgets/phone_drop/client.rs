@@ -1165,6 +1165,76 @@ pub fn spawn_sync_focus_dnd(
         .ok();
 }
 
+pub fn spawn_sync_focus_state(
+    device: PairedPhoneDevice,
+    token: String,
+    focus: RemoteFocusSnapshot,
+    sync_dnd: Option<bool>,
+) {
+    let payload = serde_json::json!({
+        "focus": focus,
+        "pc_name": detect_pc_name(),
+    })
+    .to_string()
+    .into_bytes();
+    std::thread::Builder::new()
+        .name("MyNotchFocusStateSync".into())
+        .spawn(move || {
+            let _ = send_http_to_phone_hybrid(
+                &device,
+                &token,
+                "POST",
+                "/focus-sync",
+                "application/json",
+                "",
+                &payload,
+            );
+            if let Some(dnd_active) = sync_dnd {
+                let dnd_payload = serde_json::json!({
+                    "active": dnd_active,
+                    "pc_name": detect_pc_name(),
+                })
+                .to_string()
+                .into_bytes();
+                let _ = send_http_to_phone_hybrid(
+                    &device,
+                    &token,
+                    "POST",
+                    "/dnd",
+                    "application/json",
+                    "",
+                    &dnd_payload,
+                );
+            }
+        })
+        .ok();
+}
+
+pub fn spawn_sync_notes_to_phone(
+    device: PairedPhoneDevice,
+    token: String,
+    notes: super::notes::NotesResponsePayload,
+) {
+    let payload = serde_json::to_vec(&notes).unwrap_or_default();
+    if payload.is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("MyNotchNotesSync".into())
+        .spawn(move || {
+            let _ = send_http_to_phone_hybrid(
+                &device,
+                &token,
+                "POST",
+                "/notes-sync",
+                "application/json",
+                "",
+                &payload,
+            );
+        })
+        .ok();
+}
+
 
 pub fn launch_bluetooth_send(path: &Path) -> Result<(), String> {
     if !path.exists() {

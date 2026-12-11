@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStrea
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -607,6 +607,80 @@ pub fn schedule_delayed_power_action(reboot: bool) {
             })
             .ok();
     }
+}
+
+static ACTIVE_SHUTDOWN_TARGET_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn current_shutdown_target_epoch_ms() -> Option<u64> {
+    let target = ACTIVE_SHUTDOWN_TARGET_EPOCH_MS.load(Ordering::Acquire);
+    if target == 0 {
+        return None;
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now_ms >= target {
+        ACTIVE_SHUTDOWN_TARGET_EPOCH_MS.store(0, Ordering::Release);
+        None
+    } else {
+        Some(target)
+    }
+}
+
+pub fn schedule_shutdown_timer(minutes: u32) -> Result<(u32, u64), String> {
+    if !(1..=480).contains(&minutes) {
+        return Err("minutes must be between 1 and 480".into());
+    }
+    let secs = minutes.saturating_mul(60);
+    #[cfg(not(test))]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("shutdown.exe")
+            .args(["/a"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let secs_str = secs.to_string();
+        let out = Command::new("shutdown.exe")
+            .args(["/s", "/t", &secs_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed invoking shutdown.exe: {e}"))?;
+        if !out.status.success() {
+            let code = out.status.code().unwrap_or(-1);
+            return Err(format!("shutdown.exe /s /t {secs} failed (exit {code})"));
+        }
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let target_ms = now_ms.saturating_add((secs as u64).saturating_mul(1000));
+    ACTIVE_SHUTDOWN_TARGET_EPOCH_MS.store(target_ms, Ordering::Release);
+    logger::event(&format!(
+        "[phone-drop] scheduled PC shutdown timer for {minutes}m ({secs}s, target_ms={target_ms})"
+    ));
+    Ok((secs, target_ms))
+}
+
+pub fn cancel_shutdown_timer() -> Result<(), String> {
+    #[cfg(not(test))]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new("shutdown.exe")
+            .args(["/a"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed invoking shutdown.exe /a: {e}"))?;
+        // Exit code 1116 = ERROR_NO_SHUTDOWN_IN_PROGRESS; treat as harmlessly cleared
+        if !out.status.success() && out.status.code() != Some(1116) {
+            let code = out.status.code().unwrap_or(-1);
+            return Err(format!("shutdown.exe /a failed (exit {code})"));
+        }
+    }
+    ACTIVE_SHUTDOWN_TARGET_EPOCH_MS.store(0, Ordering::Release);
+    logger::event("[phone-drop] cancelled PC shutdown timer");
+    Ok(())
 }
 
 // =================================================================================================

@@ -388,39 +388,7 @@ impl AppState {
             })
             .collect();
 
-        let focus_channels: Vec<RemoteFocusSoundChannel> = FocusSoundKind::ALL
-            .iter()
-            .map(|k| {
-                let idx = k.index();
-                RemoteFocusSoundChannel {
-                    id: k.id().to_string(),
-                    label: k.label().to_string(),
-                    active: self.config.focus_mixer_active[idx],
-                    volume_pct: (self.config.focus_mixer_volumes[idx].clamp(0.0, 1.0) * 100.0).round() as u32,
-                }
-            })
-            .collect();
-        let focus_mixes: Vec<RemoteFocusMixPreset> = self
-            .config
-            .focus_custom_mixes
-            .iter()
-            .map(|m| RemoteFocusMixPreset {
-                name: m.name.clone(),
-                active: m.active,
-                volumes: m.volumes,
-            })
-            .collect();
-        let focus = RemoteFocusSnapshot {
-            playing: self.focus_sounds.is_playing(),
-            master_volume_pct: (self.config.focus_sound_volume.clamp(0.0, 1.0) * 100.0).round() as u32,
-            deep_focus: self.deep_focus_active,
-            timer_running: self.focus_timer_running,
-            is_break: self.focus_is_break,
-            remaining_secs: self.focus_timer_rem_secs.round().max(0.0) as u32,
-            total_secs: self.focus_timer_total_secs,
-            channels: focus_channels,
-            mixes: focus_mixes,
-        };
+        let focus = self.build_remote_focus_snapshot();
 
         let art_bytes = self.media.thumbnail_bytes.clone();
         let art_mime = if art_bytes.starts_with(b"\x89PNG") {
@@ -452,6 +420,7 @@ impl AppState {
             focus_dnd: self.deep_focus_active,
             clipboard_items,
             focus,
+            shutdown_target_epoch_ms: crate::widgets::phone_drop::current_shutdown_target_epoch_ms(),
             album_art_bytes: art_bytes,
             album_art_mime: art_mime,
             brightness_pct: crate::widgets::hud_monitors::query_display_brightness()
@@ -1670,6 +1639,8 @@ impl AppState {
                         self.set_status("Break complete");
                     }
                 }
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
             }
         }
         if self.quick_timer_running {
@@ -1683,6 +1654,8 @@ impl AppState {
                 let mins = self.quick_timer_total_secs / 60;
                 let secs = self.quick_timer_total_secs % 60;
                 self.set_status(format!("Timer Done · {:02}:{:02}", mins, secs));
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -2373,6 +2346,35 @@ impl AppState {
         {
             self.spinner_radians = (self.spinner_radians + dt * 6.0) % std::f32::consts::TAU;
             moved = true;
+        }
+
+        let remote_focus_actions = crate::widgets::phone_drop::take_pending_focus_actions();
+        for act in remote_focus_actions {
+            self.apply_remote_focus_action(act);
+            moved = true;
+        }
+        if crate::widgets::phone_drop::notes::take_notes_ui_dirty() {
+            self.refresh_notes_from_disk();
+            moved = true;
+        }
+        if self.notes_edit_target != NotesEditTarget::None
+            && self.focused_field != FocusedField::NotificationReply
+        {
+            self.notes_edit_target = NotesEditTarget::None;
+        }
+        let shutdown_active = crate::widgets::phone_drop::current_shutdown_target_epoch_ms().is_some();
+        if self.focus_timer_running
+            || self.quick_timer_running
+            || self.stopwatch_running
+            || shutdown_active
+        {
+            if now.saturating_sub(self.last_remote_focus_sync_ms) >= 1000 {
+                self.last_remote_focus_sync_ms = now;
+                self.sync_remote_pc_status();
+                if shutdown_active && self.active_page == CarouselPage::Focus {
+                    moved = true;
+                }
+            }
         }
 
         let need_draw = self.dirty || moved;

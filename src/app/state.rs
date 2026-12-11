@@ -225,6 +225,14 @@ pub enum ShelfMode {
     Phone,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotesEditTarget {
+    #[default]
+    None,
+    TodoAdd,
+    QuickNote,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillContentKey {
     EyesPeek,
@@ -727,6 +735,18 @@ pub enum UiAction {
     SelectAudioOutput(String),
     ExportDiagnosticsZip,
     ReportGithubIssue,
+    ShelfToggleNotes,
+    NotesToggleItem(String),
+    NotesDeleteItem(String),
+    NotesClearDone,
+    NotesFocusTodoInput,
+    NotesFocusQuickNote,
+    NotesSaveDraft,
+    NotesPasteDraft,
+    NotesCopyQuickNote,
+    NotesSyncNow,
+    NotesScrollDelta(f32),
+    CancelShutdownTimer,
 }
 
 #[derive(Debug, Clone)]
@@ -974,7 +994,28 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::SelectAudioOutput(_) => 3322,
         UiAction::ExportDiagnosticsZip => 3323,
         UiAction::ReportGithubIssue => 3324,
+        UiAction::ShelfToggleNotes => 3450,
+        UiAction::NotesClearDone => 3451,
+        UiAction::NotesFocusTodoInput => 3452,
+        UiAction::NotesFocusQuickNote => 3453,
+        UiAction::NotesSaveDraft => 3454,
+        UiAction::NotesPasteDraft => 3455,
+        UiAction::NotesCopyQuickNote => 3456,
+        UiAction::NotesSyncNow => 3457,
+        UiAction::NotesScrollDelta(_) => 3458,
+        UiAction::CancelShutdownTimer => 3459,
+        UiAction::NotesToggleItem(id) => 3500 + (hash_str_id(id) % 500),
+        UiAction::NotesDeleteItem(id) => 4000 + (hash_str_id(id) % 500),
     }
+}
+
+fn hash_str_id(s: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    h
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1405,6 +1446,13 @@ pub struct AppState {
     pub notch_resize_live_h: Option<f32>,
     pub notch_resize_preview_preset: Option<ExpandedSizePreset>,
     pub resize_grip_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub shelf_notes_open: bool,
+    pub notes_doc: crate::widgets::phone_drop::notes::NotesDocument,
+    pub notes_edit_target: NotesEditTarget,
+    pub notes_scroll: f32,
+    pub notes_max_scroll: f32,
+    pub last_remote_focus_sync_ms: u64,
+    pub suppress_focus_push: bool,
 }
 
 impl AppState {
@@ -1877,6 +1925,13 @@ impl AppState {
             notch_resize_live_h: None,
             notch_resize_preview_preset: None,
             resize_grip_bounds_dip: None,
+            shelf_notes_open: false,
+            notes_doc: crate::widgets::phone_drop::notes::load_notes_doc(),
+            notes_edit_target: NotesEditTarget::None,
+            notes_scroll: 0.0,
+            notes_max_scroll: 0.0,
+            last_remote_focus_sync_ms: 0,
+            suppress_focus_push: false,
         };
         app.api_key = app.onboarding_api_input.clone();
         if app.onboarding_active {
@@ -2497,6 +2552,491 @@ impl AppState {
         let _ = crate::config::save_config(&self.config);
     }
 
+    pub fn build_remote_focus_snapshot(&self) -> crate::widgets::phone_drop::RemoteFocusSnapshot {
+        let focus_channels: Vec<crate::widgets::phone_drop::RemoteFocusSoundChannel> =
+            FocusSoundKind::ALL
+                .iter()
+                .map(|k| {
+                    let idx = k.index();
+                    crate::widgets::phone_drop::RemoteFocusSoundChannel {
+                        id: k.id().to_string(),
+                        label: k.label().to_string(),
+                        active: self.config.focus_mixer_active[idx],
+                        volume_pct: (self.config.focus_mixer_volumes[idx].clamp(0.0, 1.0) * 100.0)
+                            .round() as u32,
+                    }
+                })
+                .collect();
+        let focus_mixes: Vec<crate::widgets::phone_drop::RemoteFocusMixPreset> = self
+            .config
+            .focus_custom_mixes
+            .iter()
+            .map(|m| crate::widgets::phone_drop::RemoteFocusMixPreset {
+                name: m.name.clone(),
+                active: m.active,
+                volumes: m.volumes,
+            })
+            .collect();
+        let (mode_str, timer_running, paused, remaining_secs, total_secs) =
+            match self.focus_timer_mode {
+                FocusTimerMode::Pomodoro => {
+                    let rem = self.focus_timer_rem_secs.round().max(0.0) as u32;
+                    let paused_flag = !self.focus_timer_running
+                        && (self.focus_side_paused
+                            || (rem > 0 && rem < self.focus_timer_total_secs));
+                    (
+                        "pomodoro".to_string(),
+                        self.focus_timer_running,
+                        paused_flag,
+                        rem,
+                        self.focus_timer_total_secs,
+                    )
+                }
+                FocusTimerMode::Timer => {
+                    let rem = self.quick_timer_rem_secs.round().max(0.0) as u32;
+                    let paused_flag = !self.quick_timer_running
+                        && (self.quick_timer_side_paused
+                            || (rem > 0 && rem < self.quick_timer_total_secs));
+                    (
+                        "timer".to_string(),
+                        self.quick_timer_running,
+                        paused_flag,
+                        rem,
+                        self.quick_timer_total_secs,
+                    )
+                }
+                FocusTimerMode::Stopwatch => {
+                    let elapsed = self.stopwatch_elapsed_secs.round().max(0.0) as u32;
+                    let paused_flag = !self.stopwatch_running
+                        && (self.stopwatch_side_paused || elapsed > 0);
+                    (
+                        "stopwatch".to_string(),
+                        self.stopwatch_running,
+                        paused_flag,
+                        elapsed,
+                        0,
+                    )
+                }
+            };
+        let (preset, preset_label) = if self.config.focus_custom_audio_enabled {
+            ("custom".to_string(), "Custom Track".to_string())
+        } else {
+            (
+                self.config.focus_sound_preset.id().to_string(),
+                self.config.focus_sound_preset.label().to_string(),
+            )
+        };
+        let updated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        crate::widgets::phone_drop::RemoteFocusSnapshot {
+            playing: self.focus_sounds.is_playing(),
+            master_volume_pct: (self.config.focus_sound_volume.clamp(0.0, 1.0) * 100.0).round()
+                as u32,
+            deep_focus: self.deep_focus_active,
+            timer_running,
+            is_break: self.focus_timer_mode == FocusTimerMode::Pomodoro && self.focus_is_break,
+            remaining_secs,
+            total_secs,
+            mode: mode_str,
+            paused,
+            preset,
+            preset_label,
+            updated_at_ms,
+            channels: focus_channels,
+            mixes: focus_mixes,
+        }
+    }
+
+    pub fn push_focus_to_phone(&self, sync_dnd: Option<bool>) {
+        if self.suppress_focus_push {
+            return;
+        }
+        if let Some(dev) = self.config.phone_drop.paired_device.clone() {
+            let focus = self.build_remote_focus_snapshot();
+            let dnd_opt = if self.config.focus_deep_sync_dnd {
+                sync_dnd
+            } else {
+                None
+            };
+            crate::widgets::phone_drop::spawn_sync_focus_state(
+                dev,
+                self.config.phone_drop.pair_token.clone(),
+                focus,
+                dnd_opt,
+            );
+        }
+    }
+
+    pub fn refresh_notes_from_disk(&mut self) {
+        self.notes_doc = crate::widgets::phone_drop::notes::load_notes_doc();
+        self.dirty = true;
+    }
+
+    pub fn push_notes_to_phone(&self) {
+        if let Some(dev) = self.config.phone_drop.paired_device.clone() {
+            let payload = crate::widgets::phone_drop::notes::doc_to_response(&self.notes_doc);
+            crate::widgets::phone_drop::spawn_sync_notes_to_phone(
+                dev,
+                self.config.phone_drop.pair_token.clone(),
+                payload,
+            );
+        }
+    }
+
+    pub fn apply_remote_focus_action(&mut self, v: serde_json::Value) {
+        fn parse_vol_unit(val: &serde_json::Value) -> Option<f32> {
+            val.as_f64().map(|raw| {
+                let norm = if raw > 1.0 { raw / 100.0 } else { raw };
+                (norm as f32).clamp(0.0, 1.0)
+            })
+        }
+
+        self.suppress_focus_push = true;
+        if let Some(mode_str) = v.get("mode").and_then(|x| x.as_str()) {
+            let next_mode = match mode_str.to_ascii_lowercase().as_str() {
+                "timer" => Some(FocusTimerMode::Timer),
+                "stopwatch" => Some(FocusTimerMode::Stopwatch),
+                "pomodoro" => Some(FocusTimerMode::Pomodoro),
+                _ => None,
+            };
+            if let Some(m) = next_mode {
+                if self.focus_timer_mode != m {
+                    self.focus_timer_mode = m;
+                    self.seg_focus_mode_t.set_target(match m {
+                        FocusTimerMode::Pomodoro => 0.0,
+                        FocusTimerMode::Timer => 1.0,
+                        FocusTimerMode::Stopwatch => 2.0,
+                    });
+                }
+            }
+        }
+
+        if let Some(preset_str) = v.get("preset").and_then(|x| x.as_str()) {
+            let key = preset_str.trim().to_ascii_lowercase();
+            if key == "none" || key == "off" {
+                if self.focus_sounds.is_playing() {
+                    self.focus_sounds.stop();
+                }
+            } else if let Some(kind) = FocusSoundKind::ALL
+                .iter()
+                .copied()
+                .find(|k| k.id().eq_ignore_ascii_case(&key) || k.label().eq_ignore_ascii_case(&key))
+            {
+                self.config.focus_sound_preset = kind;
+                self.config.focus_custom_audio_enabled = false;
+                self.focus_sounds.set_preset(kind);
+                let _ = crate::config::save_config(&self.config);
+            }
+        }
+
+        let mins_opt = v
+            .get("duration_mins")
+            .or_else(|| v.get("minutes"))
+            .and_then(|x| x.as_u64());
+        if let Some(mins) = mins_opt {
+            let secs = (mins as u32).clamp(1, 180) * 60;
+            match self.focus_timer_mode {
+                FocusTimerMode::Pomodoro => {
+                    self.focus_is_break = false;
+                    self.focus_timer_total_secs = secs;
+                    self.focus_timer_rem_secs = secs as f32;
+                }
+                FocusTimerMode::Timer => {
+                    self.quick_timer_total_secs = secs;
+                    self.quick_timer_rem_secs = secs as f32;
+                }
+                FocusTimerMode::Stopwatch => {}
+            }
+        } else if let Some(secs_raw) = v.get("duration_secs").and_then(|x| x.as_u64()) {
+            let secs = (secs_raw as u32).clamp(1, 180 * 60);
+            match self.focus_timer_mode {
+                FocusTimerMode::Pomodoro => {
+                    self.focus_is_break = false;
+                    self.focus_timer_total_secs = secs;
+                    self.focus_timer_rem_secs = secs as f32;
+                }
+                FocusTimerMode::Timer => {
+                    self.quick_timer_total_secs = secs;
+                    self.quick_timer_rem_secs = secs as f32;
+                }
+                FocusTimerMode::Stopwatch => {}
+            }
+        }
+
+        let action = v
+            .get("action")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        if let Some(vol) = v.get("master_volume_pct").and_then(|x| x.as_u64()).map(|vp| ((vp.min(100)) as f32) / 100.0)
+            .or_else(|| if action == "master_volume" { v.get("volume").and_then(parse_vol_unit) } else { None })
+        {
+            self.config.focus_sound_volume = vol;
+            self.focus_sounds.set_volume(vol);
+        }
+
+        match action.as_str() {
+            "start" | "resume" => {
+                match self.focus_timer_mode {
+                    FocusTimerMode::Pomodoro => {
+                        if self.focus_timer_rem_secs <= 0.5 {
+                            self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
+                        }
+                        self.focus_timer_running = true;
+                        self.focus_side_paused = false;
+                    }
+                    FocusTimerMode::Timer => {
+                        if self.quick_timer_rem_secs <= 0.5 {
+                            self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
+                        }
+                        self.quick_timer_running = true;
+                        self.quick_timer_side_paused = false;
+                    }
+                    FocusTimerMode::Stopwatch => {
+                        self.stopwatch_running = true;
+                        self.stopwatch_side_paused = false;
+                    }
+                }
+                if !self.focus_sounds.is_playing()
+                    && !matches!(v.get("preset").and_then(|x| x.as_str()), Some("none" | "off"))
+                {
+                    let _ = self.focus_sounds.start();
+                }
+            }
+            "pause" => match self.focus_timer_mode {
+                FocusTimerMode::Pomodoro => {
+                    self.focus_timer_running = false;
+                    self.focus_side_paused = true;
+                }
+                FocusTimerMode::Timer => {
+                    self.quick_timer_running = false;
+                    self.quick_timer_side_paused = true;
+                }
+                FocusTimerMode::Stopwatch => {
+                    self.stopwatch_running = false;
+                    self.stopwatch_side_paused = true;
+                }
+            },
+            "toggle" | "toggle_timer" => match self.focus_timer_mode {
+                FocusTimerMode::Pomodoro => {
+                    if !self.focus_timer_running && self.focus_timer_rem_secs <= 0.5 {
+                        self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
+                    }
+                    self.focus_timer_running = !self.focus_timer_running;
+                    self.focus_side_paused = !self.focus_timer_running;
+                }
+                FocusTimerMode::Timer => {
+                    if !self.quick_timer_running && self.quick_timer_rem_secs <= 0.5 {
+                        self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
+                    }
+                    self.quick_timer_running = !self.quick_timer_running;
+                    self.quick_timer_side_paused = !self.quick_timer_running;
+                }
+                FocusTimerMode::Stopwatch => {
+                    self.stopwatch_running = !self.stopwatch_running;
+                    self.stopwatch_side_paused = !self.stopwatch_running;
+                }
+            },
+            "stop" | "reset" | "reset_timer" => {
+                match self.focus_timer_mode {
+                    FocusTimerMode::Pomodoro => {
+                        self.focus_is_break = false;
+                        self.focus_timer_running = false;
+                        self.focus_side_paused = false;
+                        self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
+                    }
+                    FocusTimerMode::Timer => {
+                        self.quick_timer_running = false;
+                        self.quick_timer_side_paused = false;
+                        self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
+                    }
+                    FocusTimerMode::Stopwatch => {
+                        self.stopwatch_running = false;
+                        self.stopwatch_side_paused = false;
+                        self.stopwatch_elapsed_secs = 0.0;
+                        self.stopwatch_laps.clear();
+                    }
+                }
+                if action == "stop" && self.focus_sounds.is_playing() {
+                    self.focus_sounds.stop();
+                }
+                if action == "stop" && self.deep_focus_active {
+                    self.deep_focus_active = false;
+                }
+            }
+            "sound_toggle" | "toggle_play" => {
+                self.focus_sounds.toggle();
+            }
+            "preset" => {
+                if !self.focus_sounds.is_playing()
+                    && !matches!(v.get("preset").and_then(|x| x.as_str()), Some("none" | "off"))
+                {
+                    let _ = self.focus_sounds.start();
+                }
+            }
+            "deep_focus" | "set_deep_focus" | "toggle_dnd" => {
+                let enable = v
+                    .get("deep_focus")
+                    .or_else(|| v.get("enabled"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(!self.deep_focus_active);
+                self.set_deep_focus(enable);
+            }
+            "channel_toggle" | "toggle_sound" => {
+                if let Some(cid) = v
+                    .get("channel_id")
+                    .or_else(|| v.get("sound_id"))
+                    .and_then(|x| x.as_str())
+                {
+                    if let Some(kind) = FocusSoundKind::ALL
+                        .iter()
+                        .copied()
+                        .find(|k| k.id().eq_ignore_ascii_case(cid))
+                    {
+                        let idx = kind.index();
+                        let next = v
+                            .get("active")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(!self.config.focus_mixer_active[idx]);
+                        self.config.focus_mixer_active[idx] = next;
+                        self.config.focus_custom_audio_enabled = false;
+                        self.sync_focus_sound_mix();
+                        if next && !self.focus_sounds.is_playing() {
+                            let _ = self.focus_sounds.start();
+                        }
+                    }
+                }
+            }
+            "channel_volume" | "set_sound_volume" => {
+                let cid_opt = v
+                    .get("channel_id")
+                    .or_else(|| v.get("sound_id"))
+                    .and_then(|x| x.as_str());
+                let vol_opt = v
+                    .get("volume_pct")
+                    .and_then(|x| x.as_u64())
+                    .map(|vp| ((vp.min(100)) as f32) / 100.0)
+                    .or_else(|| v.get("volume").and_then(parse_vol_unit));
+                if let (Some(cid), Some(vol)) = (cid_opt, vol_opt) {
+                    if let Some(kind) = FocusSoundKind::ALL
+                        .iter()
+                        .copied()
+                        .find(|k| k.id().eq_ignore_ascii_case(cid))
+                    {
+                        self.config.focus_mixer_volumes[kind.index()] = vol;
+                        self.sync_focus_sound_mix();
+                    }
+                }
+            }
+            "apply_mix" => {
+                if let Some(name) = v
+                    .get("mix_name")
+                    .or_else(|| v.get("name"))
+                    .and_then(|x| x.as_str())
+                {
+                    if let Some(m) = self
+                        .config
+                        .focus_custom_mixes
+                        .iter()
+                        .find(|m| m.name.eq_ignore_ascii_case(name))
+                        .cloned()
+                    {
+                        self.config.focus_mixer_active = m.active;
+                        self.config.focus_mixer_volumes = m.volumes;
+                        self.config.focus_custom_audio_enabled = false;
+                        self.sync_focus_sound_mix();
+                        if m.active.iter().any(|&b| b) && !self.focus_sounds.is_playing() {
+                            let _ = self.focus_sounds.start();
+                        }
+                    }
+                }
+            }
+            "sync_state" => {
+                if let Some(df) = v.get("deep_focus").and_then(|x| x.as_bool()) {
+                    if df != self.deep_focus_active {
+                        self.set_deep_focus(df);
+                    }
+                }
+                if let Some(ib) = v.get("is_break").and_then(|x| x.as_bool()) {
+                    if self.focus_timer_mode == FocusTimerMode::Pomodoro {
+                        self.focus_is_break = ib;
+                    }
+                }
+                if let Some(ts) = v.get("total_secs").and_then(|x| x.as_u64()) {
+                    let secs = (ts as u32).clamp(1, 180 * 60);
+                    match self.focus_timer_mode {
+                        FocusTimerMode::Pomodoro => self.focus_timer_total_secs = secs,
+                        FocusTimerMode::Timer => self.quick_timer_total_secs = secs,
+                        FocusTimerMode::Stopwatch => {}
+                    }
+                }
+                if let Some(rs) = v.get("remaining_secs").and_then(|x| x.as_u64()) {
+                    let secs = (rs as f32).clamp(0.0, (180 * 60) as f32);
+                    match self.focus_timer_mode {
+                        FocusTimerMode::Pomodoro => self.focus_timer_rem_secs = secs,
+                        FocusTimerMode::Timer => self.quick_timer_rem_secs = secs,
+                        FocusTimerMode::Stopwatch => self.stopwatch_elapsed_secs = secs,
+                    }
+                }
+                if let Some(tr) = v.get("timer_running").and_then(|x| x.as_bool()) {
+                    let paused_flag = v.get("paused").and_then(|x| x.as_bool()).unwrap_or(!tr);
+                    match self.focus_timer_mode {
+                        FocusTimerMode::Pomodoro => {
+                            self.focus_timer_running = tr;
+                            self.focus_side_paused = !tr && paused_flag;
+                        }
+                        FocusTimerMode::Timer => {
+                            self.quick_timer_running = tr;
+                            self.quick_timer_side_paused = !tr && paused_flag;
+                        }
+                        FocusTimerMode::Stopwatch => {
+                            self.stopwatch_running = tr;
+                            self.stopwatch_side_paused = !tr && paused_flag;
+                        }
+                    }
+                } else if let Some(p) = v.get("paused").and_then(|x| x.as_bool()) {
+                    match self.focus_timer_mode {
+                        FocusTimerMode::Pomodoro => {
+                            self.focus_timer_running = !p;
+                            self.focus_side_paused = p;
+                        }
+                        FocusTimerMode::Timer => {
+                            self.quick_timer_running = !p;
+                            self.quick_timer_side_paused = p;
+                        }
+                        FocusTimerMode::Stopwatch => {
+                            self.stopwatch_running = !p;
+                            self.stopwatch_side_paused = p;
+                        }
+                    }
+                }
+                if let Some(pl) = v.get("playing").and_then(|x| x.as_bool()) {
+                    if pl && !self.focus_sounds.is_playing() {
+                        let _ = self.focus_sounds.start();
+                    } else if !pl && self.focus_sounds.is_playing() {
+                        self.focus_sounds.stop();
+                    }
+                }
+            }
+            "set_minutes" | "master_volume" | "set_mode" | "sync" | "" => {}
+            _ => {
+                if let Some(df) = v.get("deep_focus").and_then(|x| x.as_bool()) {
+                    if df != self.deep_focus_active {
+                        self.set_deep_focus(df);
+                    }
+                }
+            }
+        }
+        self.suppress_focus_push = false;
+        self.sync_remote_pc_status();
+        self.recompute_targets();
+        self.dirty = true;
+    }
+
     pub fn set_deep_focus(&mut self, enable: bool) {
         self.deep_focus_active = enable;
         if enable {
@@ -2519,11 +3059,11 @@ impl AppState {
             self.set_status("Deep Focus ended");
         }
         self.sync_remote_pc_status();
-        if self.config.focus_deep_sync_dnd {
-            if let Some(dev) = self.config.phone_drop.paired_device.clone() {
-                spawn_sync_focus_dnd(dev, self.config.phone_drop.pair_token.clone(), enable);
-            }
-        }
+        self.push_focus_to_phone(if self.config.focus_deep_sync_dnd {
+            Some(enable)
+        } else {
+            None
+        });
         self.recompute_targets();
         self.dirty = true;
     }

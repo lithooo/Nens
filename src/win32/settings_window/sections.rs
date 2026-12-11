@@ -2589,6 +2589,168 @@ pub(super) unsafe fn draw_active_section(
             );
             y += 264.0;
 
+            // 3b. Optional Named Cloudflare Tunnel (Fixed Domain + Windows DPAPI Token)
+            y = draw_card_header(dc, r, x, y, "Named Cloudflare Tunnel (Optional — Fixed Domain)");
+            draw_card_box(dc, rect(x, y, x + w, y + 148.0));
+
+            // Row 1: Fixed URL
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                "Fixed URL:",
+                rect(x + 14.0, y + 12.0, x + 108.0, y + 44.0),
+                rgba(185, 192, 210, 1.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let cf_url_focused = g.focused == EditField::CloudflareTunnelUrl;
+            let cf_url_r = rect(x + 112.0, y + 12.0, x + w - 92.0, y + 44.0);
+            fill_rounded(dc, cf_url_r, 8.0, rgba(26, 26, 29, 1.0));
+            if cf_url_focused {
+                stroke_rounded(dc, cf_url_r, 8.0, rgba(10, 132, 255, 0.9), 1.1);
+            }
+            let cf_url_disp = if cf_url_focused {
+                format!("{}|", g.cf_tunnel_url_buf)
+            } else if g.cf_tunnel_url_buf.is_empty() {
+                "https://notch.example.com (blank = Quick Tunnel)".to_string()
+            } else {
+                g.cf_tunnel_url_buf.clone()
+            };
+            draw_text_aligned(
+                dc,
+                &r.f_mono,
+                &cf_url_disp,
+                rect(cf_url_r.left + 8.0, cf_url_r.top, cf_url_r.right - 8.0, cf_url_r.bottom),
+                if cf_url_focused || !g.cf_tunnel_url_buf.is_empty() {
+                    rgba(255, 255, 255, 0.95)
+                } else {
+                    rgba(148, 163, 184, 0.72)
+                },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            g.hit_boxes.push(HitBox {
+                x: cf_url_r.left,
+                y: cf_url_r.top,
+                w: cf_url_r.right - cf_url_r.left,
+                h: 32.0,
+                action: SettingsAction::FocusField(EditField::CloudflareTunnelUrl),
+                slider: None,
+            });
+            let cf_clr_r = rect(x + w - 84.0, y + 12.0, x + w - 14.0, y + 44.0);
+            fill_rounded(dc, cf_clr_r, 8.0, rgba(255, 255, 255, 0.08));
+            draw_text_aligned(dc, &r.f_small, "Clear", cf_clr_r, rgba(252, 165, 165, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            g.hit_boxes.push(HitBox {
+                x: cf_clr_r.left,
+                y: cf_clr_r.top,
+                w: 70.0,
+                h: 32.0,
+                action: SettingsAction::ClearCfNamedTunnel,
+                slider: None,
+            });
+
+            // Row 2: DPAPI-encrypted Tunnel Token
+            draw_row_divider(dc, x, y + 50.0, w);
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                "Tunnel Token:",
+                rect(x + 14.0, y + 58.0, x + 108.0, y + 90.0),
+                rgba(185, 192, 210, 1.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let cf_tok_focused = g.focused == EditField::CloudflareTunnelToken;
+            let cf_tok_r = rect(x + 112.0, y + 58.0, x + w - 210.0, y + 90.0);
+            fill_rounded(dc, cf_tok_r, 8.0, rgba(26, 26, 29, 1.0));
+            if cf_tok_focused {
+                stroke_rounded(dc, cf_tok_r, 8.0, rgba(10, 132, 255, 0.9), 1.1);
+            }
+            let cf_tok_disp = if !g.cf_tunnel_token_buf.is_empty() {
+                if g.show_cf_token {
+                    if cf_tok_focused {
+                        format!("{}|", g.cf_tunnel_token_buf)
+                    } else {
+                        g.cf_tunnel_token_buf.clone()
+                    }
+                } else {
+                    let stars = "•".repeat(g.cf_tunnel_token_buf.chars().count().min(28));
+                    if cf_tok_focused { format!("{stars}|") } else { stars }
+                }
+            } else if cf_tok_focused {
+                "|".to_string()
+            } else if g.cf_token_saved {
+                "•••••••••••••••• (DPAPI Encrypted)".to_string()
+            } else {
+                "Paste cloudflared token (DPAPI encrypted)...".to_string()
+            };
+            draw_text_aligned(
+                dc,
+                &r.f_mono,
+                &cf_tok_disp,
+                rect(cf_tok_r.left + 8.0, cf_tok_r.top, cf_tok_r.right - 8.0, cf_tok_r.bottom),
+                if cf_tok_focused || !g.cf_tunnel_token_buf.is_empty() || g.cf_token_saved {
+                    rgba(255, 255, 255, 0.95)
+                } else {
+                    rgba(148, 163, 184, 0.72)
+                },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            g.hit_boxes.push(HitBox {
+                x: cf_tok_r.left,
+                y: cf_tok_r.top,
+                w: cf_tok_r.right - cf_tok_r.left,
+                h: 32.0,
+                action: SettingsAction::FocusField(EditField::CloudflareTunnelToken),
+                slider: None,
+            });
+
+            let cf_paste_r = rect(x + w - 202.0, y + 58.0, x + w - 146.0, y + 90.0);
+            fill_rounded(dc, cf_paste_r, 8.0, rgba(255, 255, 255, 0.09));
+            draw_text_aligned(dc, &r.f_small, "Paste", cf_paste_r, rgba(255, 255, 255, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            g.hit_boxes.push(HitBox { x: cf_paste_r.left, y: cf_paste_r.top, w: 56.0, h: 32.0, action: SettingsAction::PasteCfTunnelToken, slider: None });
+
+            let cf_eye_r = rect(x + w - 140.0, y + 58.0, x + w - 84.0, y + 90.0);
+            fill_rounded(dc, cf_eye_r, 8.0, rgba(255, 255, 255, 0.08));
+            draw_text_aligned(dc, &r.f_small, if g.show_cf_token { "Hide" } else { "Show" }, cf_eye_r, rgba(203, 213, 225, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            g.hit_boxes.push(HitBox { x: cf_eye_r.left, y: cf_eye_r.top, w: 56.0, h: 32.0, action: SettingsAction::ToggleShowCfToken, slider: None });
+
+            let cf_save_r = rect(x + w - 78.0, y + 58.0, x + w - 14.0, y + 90.0);
+            fill_rounded(dc, cf_save_r, 8.0, rgba(10, 132, 255, 0.85));
+            draw_text_aligned(dc, &r.f_small, "Save", cf_save_r, rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            g.hit_boxes.push(HitBox { x: cf_save_r.left, y: cf_save_r.top, w: 64.0, h: 32.0, action: SettingsAction::SaveCfNamedTunnel, slider: None });
+
+            // Row 3: Mode Status Caption
+            let has_tok_now = g.cf_token_saved || !g.cf_tunnel_token_buf.trim().is_empty();
+            let norm_preview_url = config::normalize_named_tunnel_url(&g.cf_tunnel_url_buf).unwrap_or_default();
+            let (mode_msg, mode_col) = if !norm_preview_url.is_empty() && has_tok_now {
+                (
+                    format!("Mode: Named Tunnel -> {} (token stored via Windows DPAPI, never logged)", norm_preview_url),
+                    rgba(110, 231, 183, 0.94),
+                )
+            } else if !g.cf_tunnel_url_buf.trim().is_empty() || has_tok_now {
+                (
+                    "Incomplete: provide BOTH a valid https:// URL and DPAPI token to activate Named Tunnel".to_string(),
+                    rgba(253, 224, 71, 0.92),
+                )
+            } else {
+                (
+                    "Mode: Automatic Quick Tunnel (uses ephemeral trycloudflare.com URL when enabled)".to_string(),
+                    rgba(148, 163, 184, 0.86),
+                )
+            };
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                &mode_msg,
+                rect(x + 14.0, y + 100.0, x + w - 14.0, y + 140.0),
+                mode_col,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            y += 164.0;
+
             // 4. Apple-Style Continuity Automation Card
             y = draw_card_header(dc, r, x, y, "Continuity Clipboard, Battery Alerts & Phone Notifications");
             draw_card_box(dc, rect(x, y, x + w, y + 144.0));

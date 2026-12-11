@@ -337,6 +337,79 @@ pub(super) fn resolve_sandboxed_pc_root(root_name: &str) -> Result<(String, Path
     Ok((norm, sub))
 }
 
+pub(super) fn strip_win32_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+pub(crate) fn is_win32_reserved_name(name: &str) -> bool {
+    let trimmed = name.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn validate_pc_filename(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("Filename cannot be empty".into());
+    }
+    if raw != raw.trim() {
+        return Err("Filename cannot start or end with whitespace".into());
+    }
+    if raw == "." || raw == ".." || raw.ends_with('.') {
+        return Err("Invalid filename".into());
+    }
+    if raw.chars().count() > 200 {
+        return Err("Filename too long (max 200 chars)".into());
+    }
+    if raw.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+            )
+    }) {
+        return Err("Filename contains forbidden characters".into());
+    }
+    if is_win32_reserved_name(raw) {
+        return Err("Filename uses a reserved Windows device name".into());
+    }
+    Ok(raw.to_string())
+}
+
 pub(super) fn sanitize_sandboxed_rel_path(rel_path: &str) -> Result<String, String> {
     let clean = rel_path.trim();
     if clean.is_empty() {
@@ -364,11 +437,20 @@ pub(super) fn sanitize_sandboxed_rel_path(rel_path: &str) -> Result<String, Stri
 
 pub(super) fn resolve_sandboxed_in_dir(root_dir: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let safe_rel = sanitize_sandboxed_rel_path(rel_path)?;
+    let root_meta = fs::symlink_metadata(root_dir).map_err(|e| format!("Root stat failed: {e}"))?;
+    if root_meta.file_type().is_symlink() {
+        return Err("Root symlink rejected".into());
+    }
     let canon_root = fs::canonicalize(root_dir).map_err(|e| format!("Root canonicalize failed: {e}"))?;
     let mut candidate = root_dir.to_path_buf();
     if !safe_rel.is_empty() {
         for seg in safe_rel.split('/') {
             candidate.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if meta.file_type().is_symlink() {
+                    return Err("Symlink inside sandboxed path rejected".into());
+                }
+            }
         }
     }
     let canon_target = fs::canonicalize(&candidate).map_err(|e| format!("Path not found: {e}"))?;
@@ -381,6 +463,272 @@ pub(super) fn resolve_sandboxed_in_dir(root_dir: &Path, rel_path: &str) -> Resul
 pub(super) fn resolve_sandboxed_pc_path(root_name: &str, rel_path: &str) -> Result<PathBuf, String> {
     let (_norm, root_dir) = resolve_sandboxed_pc_root(root_name)?;
     resolve_sandboxed_in_dir(&root_dir, rel_path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SandboxedFileOpError {
+    BadRequest(String),
+    Forbidden(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl SandboxedFileOpError {
+    pub(crate) fn status_code(&self) -> u16 {
+        match self {
+            Self::BadRequest(_) => 400,
+            Self::Forbidden(_) => 403,
+            Self::NotFound(_) => 404,
+            Self::Conflict(_) => 409,
+            Self::Internal(_) => 500,
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::BadRequest(s)
+            | Self::Forbidden(s)
+            | Self::NotFound(s)
+            | Self::Conflict(s)
+            | Self::Internal(s) => s,
+        }
+    }
+}
+
+fn map_resolve_err(err: String) -> SandboxedFileOpError {
+    if err.contains("escapes")
+        || err.contains("traversal")
+        || err.contains("Symlink")
+        || err.contains("symlink")
+        || err.contains("Invalid root")
+        || err.contains("Forbidden")
+    {
+        SandboxedFileOpError::Forbidden(err)
+    } else if err.contains("not found") || err.contains("Path not found") {
+        SandboxedFileOpError::NotFound(err)
+    } else {
+        SandboxedFileOpError::BadRequest(err)
+    }
+}
+
+pub(crate) fn mkdir_in_dir(
+    root_dir: &Path,
+    parent_rel: &str,
+    folder_name: &str,
+) -> Result<(String, String), SandboxedFileOpError> {
+    let valid_name =
+        validate_pc_filename(folder_name).map_err(SandboxedFileOpError::BadRequest)?;
+    let norm_parent =
+        sanitize_sandboxed_rel_path(parent_rel).map_err(SandboxedFileOpError::Forbidden)?;
+    let canon_root = fs::canonicalize(root_dir)
+        .map_err(|e| SandboxedFileOpError::Internal(format!("Root canonicalize failed: {e}")))?;
+    let parent_dir =
+        resolve_sandboxed_in_dir(root_dir, &norm_parent).map_err(map_resolve_err)?;
+    if !parent_dir.is_dir() {
+        return Err(SandboxedFileOpError::BadRequest(
+            "Parent path is not a directory".into(),
+        ));
+    }
+    let target = parent_dir.join(&valid_name);
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(SandboxedFileOpError::Conflict(
+            "Folder or file already exists".into(),
+        ));
+    }
+    fs::create_dir(&target)
+        .map_err(|e| SandboxedFileOpError::Internal(format!("Create folder failed: {e}")))?;
+    let canon_created = fs::canonicalize(&target)
+        .map_err(|e| SandboxedFileOpError::Internal(format!("Verify folder failed: {e}")))?;
+    if !canon_created.starts_with(&canon_root) {
+        let _ = fs::remove_dir(&target);
+        return Err(SandboxedFileOpError::Forbidden(
+            "Created path escapes sandboxed root".into(),
+        ));
+    }
+    let new_rel = if norm_parent.is_empty() {
+        valid_name.clone()
+    } else {
+        format!("{norm_parent}/{valid_name}")
+    };
+    Ok((new_rel, valid_name))
+}
+
+pub(crate) fn rename_in_dir(
+    root_dir: &Path,
+    rel_path: &str,
+    new_name: &str,
+) -> Result<(String, String, String), SandboxedFileOpError> {
+    let norm_rel =
+        sanitize_sandboxed_rel_path(rel_path).map_err(SandboxedFileOpError::Forbidden)?;
+    if norm_rel.is_empty() {
+        return Err(SandboxedFileOpError::BadRequest(
+            "Cannot rename root directory".into(),
+        ));
+    }
+    let valid_new = validate_pc_filename(new_name).map_err(SandboxedFileOpError::BadRequest)?;
+    let canon_root = fs::canonicalize(root_dir)
+        .map_err(|e| SandboxedFileOpError::Internal(format!("Root canonicalize failed: {e}")))?;
+    let src_canon = resolve_sandboxed_in_dir(root_dir, &norm_rel).map_err(map_resolve_err)?;
+    if src_canon == canon_root {
+        return Err(SandboxedFileOpError::Forbidden(
+            "Cannot rename sandboxed root".into(),
+        ));
+    }
+    let parent = src_canon.parent().ok_or_else(|| {
+        SandboxedFileOpError::Forbidden("Target has no parent directory".into())
+    })?;
+    if !parent.starts_with(&canon_root) {
+        return Err(SandboxedFileOpError::Forbidden(
+            "Target parent escapes sandboxed root".into(),
+        ));
+    }
+    let dst = parent.join(&valid_new);
+    if let Ok(dst_canon) = fs::canonicalize(&dst) {
+        if dst_canon != src_canon {
+            return Err(SandboxedFileOpError::Conflict(
+                "Target filename already exists".into(),
+            ));
+        }
+    } else if fs::symlink_metadata(&dst).is_ok() {
+        return Err(SandboxedFileOpError::Conflict(
+            "Target filename already exists".into(),
+        ));
+    }
+    fs::rename(&src_canon, &dst)
+        .map_err(|e| SandboxedFileOpError::Internal(format!("Rename failed: {e}")))?;
+    let new_rel = match norm_rel.rsplit_once('/') {
+        Some((dir_part, _)) => format!("{dir_part}/{valid_new}"),
+        None => valid_new.clone(),
+    };
+    Ok((norm_rel, new_rel, valid_new))
+}
+
+#[cfg(windows)]
+pub(crate) fn move_path_to_recycle_bin(target: &Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FO_DELETE, SHFILEOPSTRUCTW,
+    };
+
+    let clean = strip_win32_verbatim_prefix(target);
+    let mut from_w: Vec<u16> = clean.to_string_lossy().encode_utf16().collect();
+    from_w.push(0);
+    from_w.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from_w.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fAnyOperationsAborted: false.into(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.fAnyOperationsAborted.as_bool() {
+        return Err(format!("Recycle Bin move failed (code {rc})"));
+    }
+    Ok(())
+}
+
+pub(crate) fn delete_in_dir(
+    root_dir: &Path,
+    rel_path: &str,
+) -> Result<String, SandboxedFileOpError> {
+    let norm_rel =
+        sanitize_sandboxed_rel_path(rel_path).map_err(SandboxedFileOpError::Forbidden)?;
+    if norm_rel.is_empty() {
+        return Err(SandboxedFileOpError::BadRequest(
+            "Cannot delete root directory".into(),
+        ));
+    }
+    let canon_root = fs::canonicalize(root_dir)
+        .map_err(|e| SandboxedFileOpError::Internal(format!("Root canonicalize failed: {e}")))?;
+    let target_canon = resolve_sandboxed_in_dir(root_dir, &norm_rel).map_err(map_resolve_err)?;
+    if target_canon == canon_root {
+        return Err(SandboxedFileOpError::Forbidden(
+            "Cannot delete sandboxed root".into(),
+        ));
+    }
+    move_path_to_recycle_bin(&target_canon).map_err(SandboxedFileOpError::Internal)?;
+    Ok(norm_rel)
+}
+
+pub(crate) fn open_in_dir(
+    root_dir: &Path,
+    rel_path: &str,
+) -> Result<String, SandboxedFileOpError> {
+    let norm_rel =
+        sanitize_sandboxed_rel_path(rel_path).map_err(SandboxedFileOpError::Forbidden)?;
+    let target_canon = resolve_sandboxed_in_dir(root_dir, &norm_rel).map_err(map_resolve_err)?;
+    if !target_canon.exists() {
+        return Err(SandboxedFileOpError::NotFound("Target path does not exist".into()));
+    }
+    #[cfg(not(test))]
+    {
+        let clean = strip_win32_verbatim_prefix(&target_canon);
+        let op = HSTRING::from("open");
+        let file = HSTRING::from(clean.to_string_lossy().as_ref());
+        let rc = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc.0 as isize) <= 32 {
+            return Err(SandboxedFileOpError::Internal(
+                "ShellExecuteW failed to open target".into(),
+            ));
+        }
+    }
+    Ok(norm_rel)
+}
+
+pub(super) fn create_sandboxed_pc_dir(
+    root_name: &str,
+    parent_rel: &str,
+    folder_name: &str,
+) -> Result<(String, String, String), SandboxedFileOpError> {
+    let (norm_root, root_dir) =
+        resolve_sandboxed_pc_root(root_name).map_err(SandboxedFileOpError::Forbidden)?;
+    let (new_rel, valid_name) = mkdir_in_dir(&root_dir, parent_rel, folder_name)?;
+    Ok((norm_root, new_rel, valid_name))
+}
+
+pub(super) fn rename_sandboxed_pc_entry(
+    root_name: &str,
+    rel_path: &str,
+    new_name: &str,
+) -> Result<(String, String, String, String), SandboxedFileOpError> {
+    let (norm_root, root_dir) =
+        resolve_sandboxed_pc_root(root_name).map_err(SandboxedFileOpError::Forbidden)?;
+    let (old_rel, new_rel, valid_new) = rename_in_dir(&root_dir, rel_path, new_name)?;
+    Ok((norm_root, old_rel, new_rel, valid_new))
+}
+
+pub(super) fn delete_sandboxed_pc_entry(
+    root_name: &str,
+    rel_path: &str,
+) -> Result<(String, String), SandboxedFileOpError> {
+    let (norm_root, root_dir) =
+        resolve_sandboxed_pc_root(root_name).map_err(SandboxedFileOpError::Forbidden)?;
+    let norm_rel = delete_in_dir(&root_dir, rel_path)?;
+    Ok((norm_root, norm_rel))
+}
+
+pub(super) fn open_sandboxed_pc_entry(
+    root_name: &str,
+    rel_path: &str,
+) -> Result<(String, String), SandboxedFileOpError> {
+    let (norm_root, root_dir) =
+        resolve_sandboxed_pc_root(root_name).map_err(SandboxedFileOpError::Forbidden)?;
+    let norm_rel = open_in_dir(&root_dir, rel_path)?;
+    Ok((norm_root, norm_rel))
 }
 
 pub(super) fn list_sandboxed_pc_dir(

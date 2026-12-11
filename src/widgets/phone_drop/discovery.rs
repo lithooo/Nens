@@ -59,8 +59,34 @@ fn cloudflare_restart_cell() -> &'static AtomicBool {
     CLOUDFLARE_RESTART_REQ.get_or_init(|| AtomicBool::new(false))
 }
 
-pub(super) fn request_cloudflare_tunnel_restart() {
+pub fn request_cloudflare_tunnel_restart() {
     cloudflare_restart_cell().store(true, Ordering::Release);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TunnelLaunchMode {
+    Named { url: String, token: String },
+    Quick { target_url: String },
+}
+
+pub(crate) fn resolve_tunnel_launch_mode(
+    named_url: &str,
+    dpapi_token: Option<&str>,
+    port: u16,
+) -> TunnelLaunchMode {
+    let clean_url = crate::config::normalize_named_tunnel_url(named_url).unwrap_or_default();
+    let clean_tok = dpapi_token.map(str::trim).filter(|t| !t.is_empty());
+    if !clean_url.is_empty() {
+        if let Some(tok) = clean_tok {
+            return TunnelLaunchMode::Named {
+                url: clean_url,
+                token: tok.to_string(),
+            };
+        }
+    }
+    TunnelLaunchMode::Quick {
+        target_url: format!("http://127.0.0.1:{port}"),
+    }
 }
 
 pub(super) fn cloudflare_url_cell() -> &'static Mutex<String> {
@@ -167,20 +193,35 @@ pub(super) fn run_cloudflare_tunnel_supervisor(
             std::thread::sleep(Duration::from_secs(5));
             continue;
         };
-        let target_url = format!("http://127.0.0.1:{port}");
-        let spawned = Command::new(&bin)
-            .args([
-                "tunnel",
-                "--url",
-                &target_url,
-                "--no-autoupdate",
-                "--protocol",
-                "http2",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        let named_url = runtime
+            .lock()
+            .map(|g| g.named_tunnel_url.clone())
+            .unwrap_or_default();
+        let dpapi_token = crate::config::load_dpapi_cf_tunnel_token();
+        let launch_mode = resolve_tunnel_launch_mode(&named_url, dpapi_token.as_deref(), port);
+        let is_named_mode = matches!(launch_mode, TunnelLaunchMode::Named { .. });
+
+        let spawned = match &launch_mode {
+            TunnelLaunchMode::Named { token, .. } => Command::new(&bin)
+                .args(["tunnel", "run", "--token", token])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn(),
+            TunnelLaunchMode::Quick { target_url } => Command::new(&bin)
+                .args([
+                    "tunnel",
+                    "--url",
+                    target_url,
+                    "--no-autoupdate",
+                    "--protocol",
+                    "http2",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn(),
+        };
 
         let mut child = match spawned {
             Ok(c) => c,
@@ -190,6 +231,12 @@ pub(super) fn run_cloudflare_tunnel_supervisor(
                 continue;
             }
         };
+
+        if let TunnelLaunchMode::Named { ref url, .. } = launch_mode {
+            set_cloudflare_tunnel_url(url);
+            push_pc_network_update(&runtime);
+            logger::event(&format!("[cloudflare] named tunnel active: {url}"));
+        }
 
         let stderr_pipe = child.stderr.take();
         let stdout_pipe = child.stdout.take();
@@ -207,7 +254,7 @@ pub(super) fn run_cloudflare_tunnel_supervisor(
                 if cloudflare_restart_cell().swap(false, Ordering::AcqRel) {
                     if let Ok(mut g) = watch_slot.lock() {
                         if let Some(mut ch) = g.take() {
-                            logger::event("[cloudflare] network changed — restarting tunnel");
+                            logger::event("[cloudflare] config/network changed — restarting tunnel");
                             let _ = ch.kill();
                             let _ = ch.wait();
                         }
@@ -228,10 +275,12 @@ pub(super) fn run_cloudflare_tunnel_supervisor(
                     if stop_out.load(Ordering::Relaxed) || !en_out.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Some(u) = extract_trycloudflare_url(&line) {
-                        set_cloudflare_tunnel_url(&u);
-                        push_pc_network_update(&rt_out);
-                        logger::event(&format!("[cloudflare] tunnel active: {u}"));
+                    if !is_named_mode {
+                        if let Some(u) = extract_trycloudflare_url(&line) {
+                            set_cloudflare_tunnel_url(&u);
+                            push_pc_network_update(&rt_out);
+                            logger::event(&format!("[cloudflare] tunnel active: {u}"));
+                        }
                     }
                 }
             })
@@ -243,10 +292,12 @@ pub(super) fn run_cloudflare_tunnel_supervisor(
                 if stop.load(Ordering::Relaxed) || !enabled.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some(u) = extract_trycloudflare_url(&line) {
-                    set_cloudflare_tunnel_url(&u);
-                    push_pc_network_update(&runtime);
-                    logger::event(&format!("[cloudflare] tunnel active: {u}"));
+                if !is_named_mode {
+                    if let Some(u) = extract_trycloudflare_url(&line) {
+                        set_cloudflare_tunnel_url(&u);
+                        push_pc_network_update(&runtime);
+                        logger::event(&format!("[cloudflare] tunnel active: {u}"));
+                    }
                 }
             }
         }

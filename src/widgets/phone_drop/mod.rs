@@ -62,6 +62,7 @@ use crate::logger;
 mod client;
 mod crypto;
 mod discovery;
+pub mod notes;
 mod routes_files;
 mod routes_remote;
 mod server;
@@ -74,7 +75,8 @@ pub use client::{
     spawn_reply_phone_notification, spawn_dismiss_phone_notification,
     spawn_request_continuity_camera, spawn_ring_phone,
     spawn_send_clipboard_image_to_phone, spawn_send_clipboard_text_to_phone,
-    spawn_send_files_to_phone, spawn_sync_focus_dnd,
+    spawn_send_files_to_phone, spawn_sync_focus_dnd, spawn_sync_focus_state,
+    spawn_sync_notes_to_phone,
 };
 pub use crypto::{
     build_pairing_qr_payload, clear_replay_cache, clipboard_fingerprint_sha256,
@@ -86,11 +88,13 @@ pub use crypto::{
 pub use discovery::{
     current_cloudflare_tunnel_url, detect_lan_ip, detect_lan_mac, detect_pc_name,
     detect_tailscale_ip, has_inbound_firewall_rule, launch_add_firewall_rule,
+    request_cloudflare_tunnel_restart,
 };
 pub(crate) use discovery::{is_tailscale_ipv4, is_virtual_or_vpn_adapter_name};
 pub use routes_files::format_human_bytes;
 pub use routes_remote::{
-    extract_first_http_url, is_safe_http_url, lock_workstation, open_url_in_default_browser,
+    cancel_shutdown_timer, current_shutdown_target_epoch_ms, extract_first_http_url,
+    is_safe_http_url, lock_workstation, open_url_in_default_browser, schedule_shutdown_timer,
     sleep_workstation, turn_off_monitor,
 };
 pub use server::{PhoneDropDaemon, PhoneDropServer};
@@ -150,9 +154,19 @@ pub struct RemoteFocusSnapshot {
     pub master_volume_pct: u32,
     pub deep_focus: bool,
     pub timer_running: bool,
+    #[serde(default)]
+    pub paused: bool,
     pub is_break: bool,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub preset_label: String,
     pub remaining_secs: u32,
     pub total_secs: u32,
+    #[serde(default)]
+    pub updated_at_ms: u64,
     pub channels: Vec<RemoteFocusSoundChannel>,
     pub mixes: Vec<RemoteFocusMixPreset>,
 }
@@ -173,6 +187,8 @@ pub struct RemotePcStatusSnapshot {
     pub battery_charging: bool,
     pub has_battery: bool,
     pub focus_dnd: bool,
+    #[serde(default)]
+    pub shutdown_target_epoch_ms: Option<u64>,
     #[serde(default)]
     pub clipboard_items: Vec<RemoteClipboardItem>,
     #[serde(default)]
@@ -407,6 +423,28 @@ pub struct PhoneDaemonRuntime {
     pub paired_device: Option<PairedPhoneDevice>,
     pub listen_port: u16,
     pub strict_lan_encryption: bool,
+    pub named_tunnel_url: String,
+}
+
+static PENDING_FOCUS_ACTIONS: OnceLock<Mutex<Vec<serde_json::Value>>> = OnceLock::new();
+
+pub(crate) fn queue_pending_focus_action(v: serde_json::Value) {
+    let slot = PENDING_FOCUS_ACTIONS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = slot.lock() {
+        g.push(v);
+    }
+}
+
+pub fn take_pending_focus_actions() -> Vec<serde_json::Value> {
+    let slot = PENDING_FOCUS_ACTIONS.get_or_init(|| Mutex::new(Vec::new()));
+    slot.lock()
+        .map(|mut g| g.drain(..).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn pending_focus_actions_len() -> usize {
+    let slot = PENDING_FOCUS_ACTIONS.get_or_init(|| Mutex::new(Vec::new()));
+    slot.lock().map(|g| g.len()).unwrap_or(0)
 }
 
 
@@ -1617,5 +1655,190 @@ mod tests {
 
         daemon.stop_now();
         let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn wave5_sandboxed_file_ops_enforce_root_traversal_reserved_and_symlink_guards() {
+        let base = std::env::temp_dir().join(format!("mynotch_wave5_fs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("sandbox");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"secret").unwrap();
+
+        // mkdir valid + duplicate conflict + reserved Win32 rejection
+        let (rel_dir, name) = routes_files::mkdir_in_dir(&root, "", "Projects").expect("mkdir Projects");
+        assert_eq!(rel_dir, "Projects");
+        assert_eq!(name, "Projects");
+        assert!(root.join("Projects").is_dir());
+
+        let dup = routes_files::mkdir_in_dir(&root, "", "Projects").unwrap_err();
+        assert_eq!(dup.status_code(), 409);
+
+        for bad_name in ["CON", "nul.txt", "COM1", "LPT9.md", "bad/name", "a:b", ".."] {
+            assert!(
+                routes_files::mkdir_in_dir(&root, "", bad_name).is_err(),
+                "reserved/bad name {bad_name} must fail"
+            );
+        }
+
+        // create file -> rename valid -> rename traversal/reserved rejected
+        fs::write(root.join("Projects/draft.txt"), b"hello").unwrap();
+        let (old_rel, new_rel, new_name) =
+            routes_files::rename_in_dir(&root, "Projects/draft.txt", "final.txt").expect("rename");
+        assert_eq!(old_rel, "Projects/draft.txt");
+        assert_eq!(new_rel, "Projects/final.txt");
+        assert_eq!(new_name, "final.txt");
+        assert!(root.join("Projects/final.txt").is_file());
+
+        assert_eq!(
+            routes_files::rename_in_dir(&root, "Projects/final.txt", "AUX.txt")
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+        assert_eq!(
+            routes_files::rename_in_dir(&root, "../outside/secret.txt", "pwn.txt")
+                .unwrap_err()
+                .status_code(),
+            403
+        );
+
+        // open validates existence and rejects traversal
+        assert_eq!(
+            routes_files::open_in_dir(&root, "Projects/final.txt").expect("open valid"),
+            "Projects/final.txt"
+        );
+        assert_eq!(
+            routes_files::open_in_dir(&root, "Projects/missing.txt")
+                .unwrap_err()
+                .status_code(),
+            404
+        );
+
+        // delete rejects root, traversal, missing (never permanently deletes root)
+        assert_eq!(
+            routes_files::delete_in_dir(&root, "").unwrap_err().status_code(),
+            400
+        );
+        assert_eq!(
+            routes_files::delete_in_dir(&root, "../outside/secret.txt")
+                .unwrap_err()
+                .status_code(),
+            403
+        );
+        assert_eq!(
+            routes_files::delete_in_dir(&root, "Projects/missing.txt")
+                .unwrap_err()
+                .status_code(),
+            404
+        );
+
+        // If OS allows symlink creation without admin, verify symlink escape is rejected cleanly
+        if std::os::windows::fs::symlink_file(outside.join("secret.txt"), root.join("link.txt")).is_ok() {
+            let sym_err = routes_files::resolve_sandboxed_in_dir(&root, "link.txt").unwrap_err();
+            assert!(sym_err.to_ascii_lowercase().contains("symlink"));
+            assert_eq!(
+                routes_files::open_in_dir(&root, "link.txt").unwrap_err().status_code(),
+                403
+            );
+            assert_eq!(
+                routes_files::delete_in_dir(&root, "link.txt").unwrap_err().status_code(),
+                403
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave5_notes_lww_merge_preserves_latest_edit_and_tombstones() {
+        let mut local = notes::NotesDocument {
+            quick_note: "Local note".to_string(),
+            quick_note_updated_at: 1000,
+            updated_at: 1000,
+            items: vec![
+                notes::NoteChecklistItem {
+                    id: "a".to_string(),
+                    text: "Buy milk".to_string(),
+                    checked: false,
+                    updated_at: 1000,
+                    deleted: false,
+                },
+                notes::NoteChecklistItem {
+                    id: "b".to_string(),
+                    text: "Old item".to_string(),
+                    checked: false,
+                    updated_at: 900,
+                    deleted: false,
+                },
+            ],
+        };
+        let incoming = notes::NotesIncomingPayload {
+            quick_note: Some("Phone updated note".to_string()),
+            quick_note_updated_at: Some(2000),
+            updated_at: Some(2000),
+            items: Some(vec![notes::NoteChecklistItem {
+                id: "a".to_string(),
+                text: "Buy milk & coffee".to_string(),
+                checked: true,
+                updated_at: 1500,
+                deleted: false,
+            }]),
+            deleted_ids: Some(vec!["b".to_string()]),
+        };
+
+        notes::merge_notes_docs(&mut local, incoming, 2500);
+        assert_eq!(local.quick_note, "Phone updated note");
+        assert_eq!(local.quick_note_updated_at, 2000);
+        let item_a = local.items.iter().find(|i| i.id == "a").expect("item a present");
+        assert!(item_a.checked);
+        assert_eq!(item_a.text, "Buy milk & coffee");
+        assert!(!local.items.iter().any(|i| i.id == "b" && !i.deleted), "item b deleted by incoming delete_id");
+    }
+
+    #[test]
+    fn wave5_named_tunnel_config_normalization_and_mode_resolution() {
+        assert_eq!(
+            crate::config::normalize_named_tunnel_url("https://notch.example.com/"),
+            Ok("https://notch.example.com".to_string())
+        );
+        assert_eq!(
+            crate::config::normalize_named_tunnel_url("   "),
+            Ok(String::new())
+        );
+        assert!(crate::config::normalize_named_tunnel_url("notch.example.com").is_err());
+        assert!(crate::config::normalize_named_tunnel_url("http://insecure.local").is_err());
+
+        assert_eq!(
+            discovery::resolve_tunnel_launch_mode("https://notch.example.com", Some("tok123"), 47821),
+            discovery::TunnelLaunchMode::Named {
+                url: "https://notch.example.com".to_string(),
+                token: "tok123".to_string(),
+            }
+        );
+        assert_eq!(
+            discovery::resolve_tunnel_launch_mode("https://notch.example.com", None, 47821),
+            discovery::TunnelLaunchMode::Quick {
+                target_url: "http://127.0.0.1:47821".to_string(),
+            }
+        );
+        assert_eq!(
+            discovery::resolve_tunnel_launch_mode("", Some("tok123"), 47821),
+            discovery::TunnelLaunchMode::Quick {
+                target_url: "http://127.0.0.1:47821".to_string(),
+            }
+        );
+
+        let val = serde_json::json!({"listen_port": 47821});
+        let parsed: PhoneDropConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.cloudflare_named_tunnel_url, "");
+    }
+
+    #[test]
+    fn wave5_shutdown_timer_rejects_out_of_range_minutes() {
+        assert!(routes_remote::schedule_shutdown_timer(0).is_err());
+        assert!(routes_remote::schedule_shutdown_timer(481).is_err());
     }
 }

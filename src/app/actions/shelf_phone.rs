@@ -1,6 +1,50 @@
 use super::super::*;
 
 impl AppState {
+    fn apply_notes_op(
+        &mut self,
+        res: Result<crate::widgets::phone_drop::notes::NotesDocument, String>,
+        ok_msg: Option<&str>,
+    ) {
+        match res {
+            Ok(doc) => {
+                self.notes_doc = doc;
+                self.push_notes_to_phone();
+                if let Some(msg) = ok_msg {
+                    self.set_status(msg);
+                }
+            }
+            Err(e) => self.set_status(format!("Notes error: {e}")),
+        }
+        self.dirty = true;
+    }
+
+    fn commit_notes_draft(&mut self) {
+        if self.notes_edit_target == NotesEditTarget::None {
+            return;
+        }
+        let draft = std::mem::take(&mut self.notif_reply_text);
+        match self.notes_edit_target {
+            NotesEditTarget::TodoAdd => {
+                let trimmed = draft.trim();
+                if !trimmed.is_empty() {
+                    let res = crate::widgets::phone_drop::notes::add_local_note_item(trimmed);
+                    self.apply_notes_op(res, Some("Task added"));
+                }
+            }
+            NotesEditTarget::QuickNote => {
+                let res = crate::widgets::phone_drop::notes::set_local_quick_note(&draft);
+                self.apply_notes_op(res, Some("Quick note saved"));
+            }
+            NotesEditTarget::None => {}
+        }
+        self.notes_edit_target = NotesEditTarget::None;
+        if self.focused_field == FocusedField::NotificationReply {
+            self.focused_field = FocusedField::None;
+        }
+        self.dirty = true;
+    }
+
     pub fn send_files_to_paired_phone(
         &mut self,
         hwnd: windows::Win32::Foundation::HWND,
@@ -269,6 +313,8 @@ impl AppState {
                         }
                     }
                     self.dirty = true;
+                } else if self.notes_edit_target != NotesEditTarget::None {
+                    self.commit_notes_draft();
                 }
             }
             UiAction::NotificationDismissOs(id) => {
@@ -307,12 +353,22 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::SetShelfMode(mode) => {
-                if self.shelf_mode != mode {
+                if self.shelf_mode != mode || self.shelf_notes_open {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
                     if self.config.motion_preset != MotionPreset::ReducedMotion {
                         self.expanded_sub_trans_t.snap(0.0);
                         self.expanded_sub_trans_t.set_target(1.0);
                     }
+                }
+                self.shelf_notes_open = false;
+                self.notes_edit_target = NotesEditTarget::None;
+                if self.focused_field == FocusedField::NotificationReply
+                    && self.active_notification.is_none()
+                    && !self.phone_notif_reply_open
+                    && self.inbox_reply_id.is_none()
+                {
+                    self.notif_reply_text.clear();
+                    self.focused_field = FocusedField::None;
                 }
                 self.shelf_mode = mode;
                 let seg_target = match mode {
@@ -1221,6 +1277,96 @@ impl AppState {
                     self.selected_shelf_idx = None;
                     self.dirty = true;
                 }
+            }
+            UiAction::ShelfToggleNotes => {
+                self.shelf_notes_open = !self.shelf_notes_open;
+                self.notes_edit_target = NotesEditTarget::None;
+                if self.focused_field == FocusedField::NotificationReply
+                    && self.active_notification.is_none()
+                    && !self.phone_notif_reply_open
+                    && self.inbox_reply_id.is_none()
+                {
+                    self.notif_reply_text.clear();
+                    self.focused_field = FocusedField::None;
+                }
+                if self.shelf_notes_open {
+                    self.refresh_notes_from_disk();
+                    self.notes_scroll = 0.0;
+                }
+                self.dirty = true;
+            }
+            UiAction::NotesFocusTodoInput => {
+                self.shelf_notes_open = true;
+                self.notes_edit_target = NotesEditTarget::TodoAdd;
+                self.notif_reply_text.clear();
+                self.focused_field = FocusedField::NotificationReply;
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::NotesFocusQuickNote => {
+                self.shelf_notes_open = true;
+                self.notes_edit_target = NotesEditTarget::QuickNote;
+                self.notif_reply_text = self.notes_doc.quick_note.clone();
+                self.focused_field = FocusedField::NotificationReply;
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::NotesSaveDraft => {
+                self.commit_notes_draft();
+            }
+            UiAction::NotesPasteDraft => {
+                if self.notes_edit_target != NotesEditTarget::None {
+                    let latest_clip = self.clipboard_history.items.iter().find_map(|e| match &e.payload {
+                        ClipboardPayload::Text(t) if !t.trim().is_empty() => Some(t.clone()),
+                        _ => None,
+                    });
+                    if let Some(txt) = latest_clip {
+                        let clipped: String = txt.chars().take(1800).collect();
+                        self.notif_reply_text = clipped;
+                        self.focused_field = FocusedField::NotificationReply;
+                        *wants_focus = true;
+                        self.dirty = true;
+                    }
+                }
+            }
+            UiAction::NotesCopyQuickNote => {
+                let text = self.notes_doc.quick_note.clone();
+                if !text.trim().is_empty() {
+                    let _ = clipboard::write_text(hwnd, &text);
+                    self.set_status("Quick note copied");
+                }
+            }
+            UiAction::NotesToggleItem(id) => {
+                let res = crate::widgets::phone_drop::notes::toggle_local_note_item(&id);
+                self.apply_notes_op(res, None);
+            }
+            UiAction::NotesDeleteItem(id) => {
+                let res = crate::widgets::phone_drop::notes::delete_local_note_item(&id);
+                self.apply_notes_op(res, None);
+            }
+            UiAction::NotesClearDone => {
+                let res = crate::widgets::phone_drop::notes::clear_checked_note_items();
+                self.apply_notes_op(res, Some("Cleared completed tasks"));
+            }
+            UiAction::NotesSyncNow => {
+                self.refresh_notes_from_disk();
+                self.push_notes_to_phone();
+                self.set_status("Notes synced");
+            }
+            UiAction::NotesScrollDelta(delta) => {
+                self.notes_scroll =
+                    (self.notes_scroll + delta).clamp(0.0, self.notes_max_scroll.max(0.0));
+                self.dirty = true;
+            }
+            UiAction::CancelShutdownTimer => {
+                match crate::widgets::phone_drop::cancel_shutdown_timer() {
+                    Ok(()) => {
+                        self.sync_remote_pc_status();
+                        self.set_status("Shutdown timer cancelled");
+                    }
+                    Err(e) => self.set_status(format!("Cancel shutdown failed: {e}")),
+                }
+                self.dirty = true;
             }
             other => return Err(other),
         }

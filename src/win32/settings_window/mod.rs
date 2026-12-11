@@ -202,6 +202,8 @@ pub(super) enum EditField {
     LocalAiModel,
     PersonaInstruction,
     ShelfCleanCustom,
+    CloudflareTunnelUrl,
+    CloudflareTunnelToken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +397,10 @@ pub(super) enum SettingsAction {
     JumpSearchResult(SettingsSection),
     ClearSearch,
     TriggerTestLab(u32),
+    ToggleShowCfToken,
+    PasteCfTunnelToken,
+    SaveCfNamedTunnel,
+    ClearCfNamedTunnel,
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +461,10 @@ pub(super) struct SettingsBridge {
     pub(super) last_sound_preview_ms: u64,
     pub(super) persona_inst_buf: String,
     pub(super) shelf_clean_buf: String,
+    pub(super) cf_tunnel_url_buf: String,
+    pub(super) cf_tunnel_token_buf: String,
+    pub(super) cf_token_saved: bool,
+    pub(super) show_cf_token: bool,
     pub(super) search_query: String,
     pub(super) show_key: bool,
     pub(super) models_busy: bool,
@@ -528,6 +538,10 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             last_sound_preview_ms: 0,
             persona_inst_buf: String::new(),
             shelf_clean_buf: "120m".to_string(),
+            cf_tunnel_url_buf: String::new(),
+            cf_tunnel_token_buf: String::new(),
+            cf_token_saved: false,
+            show_cf_token: false,
             search_query: String::new(),
             show_key: false,
             models_busy: false,
@@ -702,6 +716,10 @@ pub fn open_or_focus(
             } else {
                 format!("{}m", cfg.shelf_auto_clean_mins)
             };
+            g.cf_tunnel_url_buf = cfg.phone_drop.cloudflare_named_tunnel_url.clone();
+            g.cf_tunnel_token_buf.clear();
+            g.cf_token_saved = config::has_dpapi_cf_tunnel_token();
+            g.show_cf_token = false;
             g.monitors = monitors.to_vec();
             g.section = section;
             g.focused = EditField::None;

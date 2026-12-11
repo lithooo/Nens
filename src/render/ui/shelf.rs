@@ -88,7 +88,9 @@ pub(super) unsafe fn draw_page_shelf(
     );
 
     let seg_w = 224.0;
-    let seg_x = x + (w - seg_w) * 0.5;
+    let notes_w = 54.0;
+    let notes_r = rect(x + w - 88.0, y + 2.0, x + w - 34.0, y + 24.0);
+    let seg_x = (x + (w - seg_w) * 0.5).min(notes_r.left - 8.0 - seg_w).max(x + 66.0);
     draw_ios_segmented_control_3(
         gpu,
         dc,
@@ -104,11 +106,49 @@ pub(super) unsafe fn draw_page_shelf(
         allow_hits,
     );
 
+    let (nh, _) = app.control_anim(action_control_id(&UiAction::ShelfToggleNotes));
+    fill_rounded(
+        dc,
+        notes_r,
+        11.0,
+        if app.shelf_notes_open {
+            rgba_f(acc_r, acc_g, acc_b, lerp(0.24, 0.34, nh) * fade)
+        } else {
+            rgba(18, 18, 20, lerp(0.86, 1.0, nh) * fade)
+        },
+    );
+    draw_text_aligned(
+        dc,
+        &gpu.styles.caption,
+        "Notes",
+        notes_r,
+        rgba(248, 250, 252, if app.shelf_notes_open { 0.98 } else { lerp(0.70, 0.94, nh) } * fade),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+    if allow_hits {
+        push_hit(app, cx, sc, notes_r.left, notes_r.top, notes_w, 22.0, UiAction::ShelfToggleNotes);
+    }
+
     let clr_id = action_control_id(&UiAction::PhoneGalleryRefresh);
     let (ch, cp) = app.control_anim(clr_id);
     let clr_cx = x + w - 18.0;
     let clr_cy = y + 13.0;
-    if app.shelf_mode == ShelfMode::Phone {
+    if app.shelf_notes_open {
+        let sync_id = action_control_id(&UiAction::NotesSyncNow);
+        let (syh, syp) = app.control_anim(sync_id);
+        if syh > 0.03 {
+            paint_radial_glow(dc, clr_cx, clr_cy, 12.0, 12.0, rgba(56, 189, 248, 0.22 * syh * fade));
+        }
+        let ref_col = rgba(125, 211, 252, lerp(0.60, 0.98, syh) * fade);
+        let base_tx_hdr = notch_base_tx(app, cx, sc);
+        dc.SetTransform(&(scale_around_point(clr_cx, clr_cy, button_tactile_scale(syh, syp)) * base_tx_hdr));
+        draw_vector_refresh(dc, clr_cx, clr_cy, ref_col);
+        dc.SetTransform(&base_tx_hdr);
+        if allow_hits {
+            push_hit(app, cx, sc, clr_cx - 13.0, y, 26.0, 26.0, UiAction::NotesSyncNow);
+        }
+    } else if app.shelf_mode == ShelfMode::Phone {
         if ch > 0.03 {
             paint_radial_glow(dc, clr_cx, clr_cy, 12.0, 12.0, rgba(56, 189, 248, 0.24 * ch * fade));
         }
@@ -156,6 +196,28 @@ pub(super) unsafe fn draw_page_shelf(
     dc.SetTransform(&base_tx);
     let mut body_y = raw_body_y;
     let body_full_h = (y + h - 2.0 - raw_body_y).max(60.0);
+
+    if app.shelf_notes_open {
+        draw_shelf_notes_view(
+            gpu,
+            dc,
+            app,
+            cx,
+            sc,
+            x + 6.0,
+            raw_body_y,
+            w - 12.0,
+            body_full_h,
+            fade,
+            allow_hits,
+            acc_r,
+            acc_g,
+            acc_b,
+        );
+        dc.SetTransform(&notch_base_tx(app, cx, sc));
+        dc.PopAxisAlignedClip();
+        return;
+    }
 
     // Spring-animated Split Drag-Drop Overlay when dragging files onto Shelf Files view:
     let drag_t = app.drag_overlay_t.value.clamp(0.0, 1.0);
@@ -1525,6 +1587,347 @@ pub(super) unsafe fn draw_vector_translate(dc: &ID2D1DeviceContext, cx: f32, cy:
         dc.DrawLine(Vector2::new(cx - 2.8, cy - 2.6), Vector2::new(cx + 2.2, cy + 3.4), &b, 1.25, None);
         dc.DrawLine(Vector2::new(cx + 2.8, cy - 2.6), Vector2::new(cx - 2.8, cy + 4.0), &b, 1.25, None);
         dc.DrawLine(Vector2::new(cx + 1.5, cy + 4.4), Vector2::new(cx + 4.6, cy + 4.4), &b, 1.25, None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_shelf_notes_view(
+    gpu: &mut GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fade: f32,
+    allow_hits: bool,
+    acc_r: f32,
+    acc_g: f32,
+    acc_b: f32,
+) {
+    use crate::app::NotesEditTarget;
+
+    let gap = 10.0_f32;
+    let left_w = ((w - gap) * 0.54).max(160.0);
+    let right_w = (w - gap - left_w).max(140.0);
+    let left_r = rect(x, y + 2.0, x + left_w, y + h - 4.0);
+    let right_r = rect(left_r.right + gap, y + 2.0, x + w, y + h - 4.0);
+
+    // Pure OLED #121214 borderless squircles for Tasks (left) and Scratchpad (right)
+    fill_rounded(dc, left_r, 15.0, rgba(18, 18, 20, 0.98 * fade));
+    fill_rounded(dc, right_r, 15.0, rgba(18, 18, 20, 0.98 * fade));
+
+    // ---- LEFT COLUMN: Checklist / To-Do ----
+    let lx = left_r.left + 12.0;
+    let lw = left_w - 24.0;
+    let hdr_y = left_r.top + 10.0;
+    let pending_cnt = app.notes_doc.items.iter().filter(|i| !i.checked).count();
+    let has_done = app.notes_doc.items.iter().any(|i| i.checked);
+    let todo_hdr = if pending_cnt > 0 {
+        format!("Tasks · {pending_cnt}")
+    } else {
+        "Tasks".to_string()
+    };
+    draw_text_aligned(
+        dc,
+        &gpu.styles.bold,
+        &todo_hdr,
+        rect(lx, hdr_y, lx + lw - 66.0, hdr_y + 20.0),
+        rgba(248, 250, 252, 0.95 * fade),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    if has_done {
+        let (cdh, _) = app.control_anim(action_control_id(&UiAction::NotesClearDone));
+        let clr_r = rect(lx + lw - 64.0, hdr_y + 1.0, lx + lw, hdr_y + 20.0);
+        fill_rounded(dc, clr_r, 9.0, rgba(26, 26, 29, lerp(0.85, 1.0, cdh) * fade));
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            "Clear done",
+            clr_r,
+            rgba(252, 165, 165, lerp(0.75, 0.98, cdh) * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if allow_hits {
+            push_hit(app, cx, sc, clr_r.left, clr_r.top, 64.0, 19.0, UiAction::NotesClearDone);
+        }
+    }
+
+    // Inline Add bar (#1A1A1D borderless squircle)
+    let add_y = hdr_y + 24.0;
+    let add_h = 26.0;
+    let editing_todo = app.notes_edit_target == NotesEditTarget::TodoAdd
+        && app.focused_field == FocusedField::NotificationReply;
+    let add_btn_w = if editing_todo { 44.0 } else { 0.0 };
+    let input_r = rect(lx, add_y, lx + lw - if editing_todo { add_btn_w + 6.0 } else { 0.0 }, add_y + add_h);
+    fill_rounded(
+        dc,
+        input_r,
+        10.0,
+        if editing_todo {
+            rgba(26, 26, 29, 0.98 * fade)
+        } else {
+            rgba(26, 26, 29, 0.78 * fade)
+        },
+    );
+    let add_label = if editing_todo {
+        if app.notif_reply_text.is_empty() {
+            "Type task & press Enter…|".to_string()
+        } else {
+            format!("{}|", app.notif_reply_text)
+        }
+    } else {
+        "+ Add a task…".to_string()
+    };
+    draw_text_aligned(
+        dc,
+        &gpu.styles.caption,
+        &add_label,
+        rect(input_r.left + 10.0, input_r.top, input_r.right - 10.0, input_r.bottom),
+        if editing_todo && !app.notif_reply_text.is_empty() {
+            rgba(248, 250, 252, 0.96 * fade)
+        } else {
+            rgba(255, 255, 255, 0.46 * fade)
+        },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    if allow_hits {
+        push_hit(
+            app,
+            cx,
+            sc,
+            input_r.left,
+            input_r.top,
+            input_r.right - input_r.left,
+            add_h,
+            UiAction::NotesFocusTodoInput,
+        );
+    }
+    if editing_todo {
+        let save_r = rect(input_r.right + 6.0, add_y, lx + lw, add_y + add_h);
+        fill_rounded(dc, save_r, 10.0, rgba_f(acc_r, acc_g, acc_b, 0.30 * fade));
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            "Add",
+            save_r,
+            rgba(248, 250, 252, 0.96 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if allow_hits {
+            push_hit(app, cx, sc, save_r.left, save_r.top, add_btn_w, add_h, UiAction::NotesSaveDraft);
+        }
+    }
+
+    // Checklist items viewport
+    let list_top = add_y + add_h + 8.0;
+    let list_bot = left_r.bottom - 10.0;
+    let list_h = (list_bot - list_top).max(20.0);
+    if allow_hits {
+        app.shelf_scroll_bounds_dip = Some(scale_bounds_dip(
+            app.notch_top_y_dip,
+            cx,
+            sc,
+            left_r.left,
+            list_top,
+            left_r.right,
+            list_bot,
+        ));
+    }
+    let row_h = 26.0_f32;
+    let row_gap = 4.0_f32;
+    let total_h = if app.notes_doc.items.is_empty() {
+        0.0
+    } else {
+        app.notes_doc.items.len() as f32 * (row_h + row_gap) - row_gap
+    };
+    app.shelf_max_scroll = (total_h - list_h).max(0.0);
+    app.shelf_scroll = app.shelf_scroll.clamp(0.0, app.shelf_max_scroll);
+
+    let clip_r = rect(left_r.left + 4.0, list_top, left_r.right - 4.0, list_bot);
+    dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if app.notes_doc.items.is_empty() {
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            "No tasks yet — add here or from Phone.",
+            rect(lx, list_top + 8.0, lx + lw, list_bot),
+            rgba(255, 255, 255, 0.38 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+    } else {
+        let items_clone = app.notes_doc.items.clone();
+        for (idx, item) in items_clone.iter().enumerate() {
+            let ry = list_top + idx as f32 * (row_h + row_gap) - app.shelf_scroll;
+            if ry + row_h < list_top - 4.0 || ry > list_bot + 4.0 {
+                continue;
+            }
+            let row_r = rect(lx, ry, lx + lw, ry + row_h);
+            let tog_act = UiAction::NotesToggleItem(item.id.clone());
+            let del_act = UiAction::NotesDeleteItem(item.id.clone());
+            let (th, _) = app.control_anim(action_control_id(&tog_act));
+            let (dh, _) = app.control_anim(action_control_id(&del_act));
+            if th > 0.04 || dh > 0.04 {
+                fill_rounded(dc, row_r, 9.0, rgba(26, 26, 29, 0.90 * th.max(dh) * fade));
+            }
+            let dot_r = rect(row_r.left + 5.0, ry + 6.0, row_r.left + 19.0, ry + 20.0);
+            fill_rounded(
+                dc,
+                dot_r,
+                7.0,
+                if item.checked {
+                    rgba(52, 211, 153, 0.92 * fade)
+                } else {
+                    rgba(26, 26, 29, fade)
+                },
+            );
+            if item.checked {
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    "✓",
+                    dot_r,
+                    rgba(0, 0, 0, 0.95 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+            }
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &item.text,
+                rect(row_r.left + 26.0, ry, row_r.right - 24.0, ry + row_h),
+                if item.checked {
+                    rgba(255, 255, 255, 0.42 * fade)
+                } else {
+                    rgba(248, 250, 252, 0.92 * fade)
+                },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let del_r = rect(row_r.right - 22.0, ry + 3.0, row_r.right - 2.0, ry + row_h - 3.0);
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "×",
+                del_r,
+                rgba(248, 113, 113, lerp(0.32, 0.95, dh) * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if allow_hits {
+                push_hit(
+                    app,
+                    cx,
+                    sc,
+                    row_r.left,
+                    ry,
+                    (row_r.right - row_r.left - 24.0).max(20.0),
+                    row_h,
+                    tog_act,
+                );
+                push_hit(app, cx, sc, del_r.left, ry, 22.0, row_h, del_act);
+            }
+        }
+    }
+    dc.PopAxisAlignedClip();
+
+    // ---- RIGHT COLUMN: Quick Scratchpad ----
+    let rx = right_r.left + 12.0;
+    let rw = right_w - 24.0;
+    let editing_note = app.notes_edit_target == NotesEditTarget::QuickNote
+        && app.focused_field == FocusedField::NotificationReply;
+
+    draw_text_aligned(
+        dc,
+        &gpu.styles.bold,
+        "Scratchpad",
+        rect(rx, hdr_y, rx + rw - 92.0, hdr_y + 20.0),
+        rgba(248, 250, 252, 0.95 * fade),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    if editing_note {
+        let paste_r = rect(rx + rw - 90.0, hdr_y + 1.0, rx + rw - 46.0, hdr_y + 20.0);
+        let save_r = rect(rx + rw - 42.0, hdr_y + 1.0, rx + rw, hdr_y + 20.0);
+        fill_rounded(dc, paste_r, 9.0, rgba(26, 26, 29, 0.95 * fade));
+        fill_rounded(dc, save_r, 9.0, rgba_f(acc_r, acc_g, acc_b, 0.30 * fade));
+        draw_text_aligned(dc, &gpu.styles.caption, "Paste", paste_r, rgba(226, 232, 240, 0.92 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        draw_text_aligned(dc, &gpu.styles.caption, "Save", save_r, rgba(248, 250, 252, 0.98 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        if allow_hits {
+            push_hit(app, cx, sc, paste_r.left, paste_r.top, 44.0, 19.0, UiAction::NotesPasteDraft);
+            push_hit(app, cx, sc, save_r.left, save_r.top, 42.0, 19.0, UiAction::NotesSaveDraft);
+        }
+    } else {
+        let copy_r = rect(rx + rw - 88.0, hdr_y + 1.0, rx + rw - 44.0, hdr_y + 20.0);
+        let edit_r = rect(rx + rw - 40.0, hdr_y + 1.0, rx + rw, hdr_y + 20.0);
+        let (ch2, _) = app.control_anim(action_control_id(&UiAction::NotesCopyQuickNote));
+        let (eh2, _) = app.control_anim(action_control_id(&UiAction::NotesFocusQuickNote));
+        fill_rounded(dc, copy_r, 9.0, rgba(26, 26, 29, lerp(0.82, 1.0, ch2) * fade));
+        fill_rounded(dc, edit_r, 9.0, rgba(26, 26, 29, lerp(0.82, 1.0, eh2) * fade));
+        draw_text_aligned(dc, &gpu.styles.caption, "Copy", copy_r, rgba(226, 232, 240, 0.88 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        draw_text_aligned(dc, &gpu.styles.caption, "Edit", edit_r, rgba(125, 211, 252, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        if allow_hits {
+            push_hit(app, cx, sc, copy_r.left, copy_r.top, 44.0, 19.0, UiAction::NotesCopyQuickNote);
+            push_hit(app, cx, sc, edit_r.left, edit_r.top, 40.0, 19.0, UiAction::NotesFocusQuickNote);
+        }
+    }
+
+    let pad_r = rect(rx, add_y, rx + rw, list_bot);
+    fill_rounded(
+        dc,
+        pad_r,
+        12.0,
+        if editing_note {
+            rgba(26, 26, 29, 0.98 * fade)
+        } else {
+            rgba(26, 26, 29, 0.56 * fade)
+        },
+    );
+    let pad_text_r = rect(pad_r.left + 10.0, pad_r.top + 8.0, pad_r.right - 10.0, pad_r.bottom - 8.0);
+    let pad_txt = if editing_note {
+        if app.notif_reply_text.is_empty() {
+            "Type scratchpad note (Enter to save)…|".to_string()
+        } else {
+            format!("{}|", app.notif_reply_text)
+        }
+    } else if app.notes_doc.quick_note.trim().is_empty() {
+        "Click to jot a quick note (syncs two-way with Phone)…".to_string()
+    } else {
+        app.notes_doc.quick_note.clone()
+    };
+    draw_text_aligned(
+        dc,
+        &gpu.styles.caption,
+        &pad_txt,
+        pad_text_r,
+        if editing_note || !app.notes_doc.quick_note.trim().is_empty() {
+            rgba(241, 245, 249, 0.92 * fade)
+        } else {
+            rgba(255, 255, 255, 0.38 * fade)
+        },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    if allow_hits && !editing_note {
+        push_hit(
+            app,
+            cx,
+            sc,
+            pad_r.left,
+            pad_r.top,
+            rw,
+            (pad_r.bottom - pad_r.top).max(24.0),
+            UiAction::NotesFocusQuickNote,
+        );
     }
 }
 

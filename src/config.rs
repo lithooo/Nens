@@ -1439,6 +1439,8 @@ pub struct PhoneDropConfig {
     #[serde(default = "default_true")]
     pub cloudflare_tunnel_enabled: bool,
     #[serde(default)]
+    pub cloudflare_named_tunnel_url: String,
+    #[serde(default)]
     pub strict_lan_encryption: bool,
     #[serde(default = "default_true")]
     pub virtual_cam_enabled: bool,
@@ -1459,6 +1461,7 @@ impl Default for PhoneDropConfig {
             phone_battery_alerts: true,
             phone_notifications_in_notch: true,
             cloudflare_tunnel_enabled: true,
+            cloudflare_named_tunnel_url: String::new(),
             strict_lan_encryption: false,
             virtual_cam_enabled: true,
             virtual_cam_port: default_virtual_cam_port(),
@@ -2144,6 +2147,35 @@ pub fn pinned_clipboard_file_path() -> PathBuf {
     app_data_dir().join("pinned_clipboard.json")
 }
 
+pub fn notes_file_path() -> PathBuf {
+    app_data_dir().join("notes.json")
+}
+
+pub fn cf_tunnel_key_file_path() -> PathBuf {
+    app_data_dir().join("cf_tunnel.key")
+}
+
+pub fn normalize_named_tunnel_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+    {
+        return Err("Named tunnel URL contains invalid characters".into());
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if !low.starts_with("https://") {
+        return Err("Named tunnel URL must start with https://".into());
+    }
+    let host = &trimmed[8..];
+    if host.is_empty() || !host.contains('.') {
+        return Err("Named tunnel URL must include a valid domain".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn is_deprecated_model(model: &str) -> bool {
     let low = model.trim().trim_start_matches("models/").to_ascii_lowercase();
     let is_retired_2_5_chat = low.starts_with("gemini-2.5-")
@@ -2259,6 +2291,9 @@ pub fn load_config_and_key() -> (AppConfig, String) {
     if cfg.phone_drop.listen_port == 0 {
         cfg.phone_drop.listen_port = default_phone_drop_port();
     }
+    cfg.phone_drop.cloudflare_named_tunnel_url =
+        normalize_named_tunnel_url(&cfg.phone_drop.cloudflare_named_tunnel_url)
+            .unwrap_or_default();
     let mut needs_save = false;
     if cfg.phone_drop.pair_token.trim().is_empty() {
         cfg.phone_drop.pair_token = generate_pairing_token_256();
@@ -2429,6 +2464,9 @@ pub fn sanitize_loaded_config(cfg: &mut AppConfig) {
     if cfg.phone_drop.listen_port == 0 {
         cfg.phone_drop.listen_port = default_phone_drop_port();
     }
+    cfg.phone_drop.cloudflare_named_tunnel_url =
+        normalize_named_tunnel_url(&cfg.phone_drop.cloudflare_named_tunnel_url)
+            .unwrap_or_default();
     if cfg.phone_drop.paired_devices.is_empty() {
         if let Some(legacy_dev) = cfg.phone_drop.paired_device.clone() {
             cfg.phone_drop.paired_devices.push(legacy_dev);
@@ -2514,6 +2552,51 @@ pub fn load_dpapi_key() -> Option<String> {
             None
         }
     }
+}
+
+pub fn save_dpapi_cf_tunnel_token(token: &str) -> Result<(), String> {
+    let trimmed = token.trim();
+    let path = cf_tunnel_key_file_path();
+    if trimmed.is_empty() {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        logger::info("Cleared DPAPI Cloudflare tunnel token");
+        return Ok(());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Cloudflare tunnel token cannot contain spaces or control characters".into());
+    }
+    let encrypted = dpapi_protect(trimmed.as_bytes())?;
+    fs::write(&path, encrypted).map_err(|e| e.to_string())?;
+    logger::info(&format!(
+        "Saved DPAPI encrypted Cloudflare tunnel token ({}) to {}",
+        redact_secret(trimmed),
+        path.display()
+    ));
+    Ok(())
+}
+
+pub fn load_dpapi_cf_tunnel_token() -> Option<String> {
+    let path = cf_tunnel_key_file_path();
+    let bytes = fs::read(&path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    match dpapi_unprotect(&bytes) {
+        Ok(plain) => String::from_utf8(plain)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        Err(e) => {
+            logger::error(&format!("Failed to unprotect {}: {e}", path.display()));
+            None
+        }
+    }
+}
+
+pub fn has_dpapi_cf_tunnel_token() -> bool {
+    load_dpapi_cf_tunnel_token().is_some()
 }
 
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {

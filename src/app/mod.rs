@@ -49,12 +49,12 @@ use crate::widgets::phone_drop::{
     spawn_fetch_phone_gallery, spawn_open_url_on_phone, spawn_probe_phone_status,
     spawn_reply_phone_notification, spawn_request_continuity_camera, spawn_ring_phone,
     spawn_send_clipboard_image_to_phone, spawn_send_clipboard_text_to_phone,
-    spawn_send_files_to_phone, spawn_sync_focus_dnd, PhoneConnectionRoute, PhoneContinuityMailbox,
+    spawn_send_files_to_phone, PhoneConnectionRoute, PhoneContinuityMailbox,
     PhoneDropDaemon,
     PhoneDropMailbox, PhoneDropServer, PhoneGalleryItem, PhoneGalleryMailbox, PhonePairMailbox,
     PhonePhotoAction, PhonePhotoMailbox, PhoneProgressState, PhoneReplyMailbox,
-    PhoneTransferProgress, ReceivedPhoneFile, RemoteClipboardItem, RemoteFocusMixPreset,
-    RemoteFocusSnapshot, RemoteFocusSoundChannel, RemotePcStatusSnapshot, SharedRemotePcStatus,
+    PhoneTransferProgress, ReceivedPhoneFile, RemoteClipboardItem, RemotePcStatusSnapshot,
+    SharedRemotePcStatus,
 };
 use crate::widgets::update_checker::AvailableUpdate;
 use crate::widgets::prayer::{PrayerKind, PrayerManager};
@@ -930,5 +930,92 @@ mod tests {
             classify_mascot_context_wave4(false, false, false, false, false, 23),
             MascotContextOverride::LateNightSleepy
         );
+    }
+
+    #[test]
+    fn wave5_two_way_focus_sync_snapshot_and_remote_actions() {
+        let mut app = AppState::new(AppConfig::default(), String::new(), test_monitors(), 1.0);
+        app.apply_remote_focus_action(serde_json::json!({
+            "mode": "timer",
+            "duration_mins": 12,
+            "action": "start",
+            "preset": "rain",
+            "deep_focus": false
+        }));
+        assert_eq!(app.focus_timer_mode, FocusTimerMode::Timer);
+        assert!(app.quick_timer_running);
+        assert_eq!(app.quick_timer_total_secs, 12 * 60);
+        let snap = app.build_remote_focus_snapshot();
+        assert_eq!(snap.mode, "timer");
+        assert!(snap.timer_running);
+        assert!(!snap.paused);
+        assert_eq!(snap.total_secs, 12 * 60);
+
+        app.apply_remote_focus_action(serde_json::json!({
+            "action": "pause"
+        }));
+        let paused_snap = app.build_remote_focus_snapshot();
+        assert!(!paused_snap.timer_running);
+        assert!(paused_snap.paused);
+
+        // Android FocusMixerActivity & #6 contract aliases
+        app.apply_remote_focus_action(serde_json::json!({
+            "mode": "pomodoro",
+            "action": "set_minutes",
+            "minutes": 35
+        }));
+        assert_eq!(app.focus_timer_mode, FocusTimerMode::Pomodoro);
+        assert_eq!(app.focus_timer_total_secs, 35 * 60);
+
+        app.apply_remote_focus_action(serde_json::json!({
+            "action": "master_volume",
+            "volume": 0.65
+        }));
+        assert!((app.config.focus_sound_volume - 0.65).abs() < 0.01);
+
+        let first_sound = FocusSoundKind::ALL[0];
+        let prev_active = app.config.focus_mixer_active[first_sound.index()];
+        app.apply_remote_focus_action(serde_json::json!({
+            "action": "toggle_sound",
+            "sound_id": first_sound.id()
+        }));
+        assert_eq!(app.config.focus_mixer_active[first_sound.index()], !prev_active);
+
+        app.apply_remote_focus_action(serde_json::json!({
+            "action": "set_sound_volume",
+            "sound_id": first_sound.id(),
+            "volume": 0.42
+        }));
+        assert!((app.config.focus_mixer_volumes[first_sound.index()] - 0.42).abs() < 0.01);
+
+        app.apply_remote_focus_action(serde_json::json!({ "action": "toggle_dnd" }));
+        assert!(app.deep_focus_active);
+        app.apply_remote_focus_action(serde_json::json!({ "action": "toggle_dnd" }));
+        assert!(!app.deep_focus_active);
+
+        let mix_name = app.config.focus_custom_mixes[0].name.clone();
+        app.apply_remote_focus_action(serde_json::json!({
+            "action": "apply_mix",
+            "name": mix_name
+        }));
+
+        app.apply_remote_focus_action(serde_json::json!({
+            "action": "sync_state",
+            "mode": "timer",
+            "total_secs": 900,
+            "remaining_secs": 420,
+            "timer_running": true,
+            "paused": false,
+            "deep_focus": false
+        }));
+        assert_eq!(app.focus_timer_mode, FocusTimerMode::Timer);
+        assert_eq!(app.quick_timer_total_secs, 900);
+        assert!((app.quick_timer_rem_secs - 420.0).abs() < 0.1);
+        assert!(app.quick_timer_running);
+        assert!(!app.quick_timer_side_paused);
+
+        app.apply_remote_focus_action(serde_json::json!({ "action": "stop" }));
+        assert!(!app.quick_timer_running);
+        assert!(!app.focus_sounds.is_playing());
     }
 }

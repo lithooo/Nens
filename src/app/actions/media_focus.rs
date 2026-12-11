@@ -493,6 +493,8 @@ impl AppState {
             }
             UiAction::FocusTogglePlayPause => {
                 self.focus_sounds.toggle();
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -505,6 +507,8 @@ impl AppState {
                 }
                 let _ = crate::config::save_config(&self.config);
                 self.set_status(format!("Focus: {}", preset.label()));
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -512,6 +516,7 @@ impl AppState {
                 let v = vol.clamp(0.0, 1.0);
                 self.config.focus_sound_volume = v;
                 self.focus_sounds.set_volume(v);
+                self.sync_remote_pc_status();
                 self.dirty = true;
             }
             UiAction::FocusToggleCustomAudio => {
@@ -530,6 +535,8 @@ impl AppState {
                         self.set_status(format!("Focus: {}", self.config.focus_sound_preset.label()));
                     }
                     let _ = crate::config::save_config(&self.config);
+                    self.sync_remote_pc_status();
+                    self.push_focus_to_phone(None);
                     self.dirty = true;
                 }
             }
@@ -556,6 +563,8 @@ impl AppState {
                 self.focus_timer_running = false;
                 self.focus_side_paused = false;
                 self.set_status(format!("Timer set to {mins} min"));
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -565,6 +574,8 @@ impl AppState {
                 }
                 self.focus_timer_running = !self.focus_timer_running;
                 self.focus_side_paused = false;
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -573,6 +584,8 @@ impl AppState {
                 self.focus_timer_running = false;
                 self.focus_side_paused = false;
                 self.focus_timer_rem_secs = self.focus_timer_total_secs.max(1) as f32;
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -589,6 +602,8 @@ impl AppState {
                         FocusTimerMode::Timer => 1.0,
                         FocusTimerMode::Stopwatch => 2.0,
                     });
+                    self.sync_remote_pc_status();
+                    self.push_focus_to_phone(None);
                     self.recompute_targets();
                     self.dirty = true;
                 }
@@ -623,6 +638,8 @@ impl AppState {
                     }
                     self.focus_custom_input.clear();
                     self.focused_field = FocusedField::None;
+                    self.sync_remote_pc_status();
+                    self.push_focus_to_phone(None);
                     self.recompute_targets();
                 } else {
                     self.set_status("Enter MM:SS (e.g. 00:30 or 07:30)");
@@ -636,6 +653,8 @@ impl AppState {
                 self.quick_timer_running = false;
                 self.quick_timer_side_paused = false;
                 self.set_status(format!("Quick Timer set to {mins}m"));
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -646,6 +665,8 @@ impl AppState {
                 self.quick_timer_running = false;
                 self.quick_timer_side_paused = false;
                 self.set_status(format!("Timer set to {:02}:{:02}", secs / 60, secs % 60));
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -656,6 +677,8 @@ impl AppState {
                 if !self.quick_timer_running {
                     self.quick_timer_total_secs = next;
                 }
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.dirty = true;
             }
             UiAction::QuickTimerToggle => {
@@ -664,6 +687,8 @@ impl AppState {
                 }
                 self.quick_timer_running = !self.quick_timer_running;
                 self.quick_timer_side_paused = false;
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -671,12 +696,16 @@ impl AppState {
                 self.quick_timer_running = false;
                 self.quick_timer_side_paused = false;
                 self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
             UiAction::StopwatchToggle => {
                 self.stopwatch_running = !self.stopwatch_running;
                 self.stopwatch_side_paused = false;
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -685,6 +714,8 @@ impl AppState {
                 self.stopwatch_side_paused = false;
                 self.stopwatch_elapsed_secs = 0.0;
                 self.stopwatch_laps.clear();
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -738,6 +769,8 @@ impl AppState {
                             }
                         }
                     }
+                    self.sync_remote_pc_status();
+                    self.push_focus_to_phone(None);
                     self.recompute_targets();
                     self.dirty = true;
                 }
@@ -766,6 +799,8 @@ impl AppState {
                             self.set_status("Stopwatch reset");
                         }
                     }
+                    self.sync_remote_pc_status();
+                    self.push_focus_to_phone(None);
                     self.recompute_targets();
                     self.dirty = true;
                 }
@@ -1146,6 +1181,8 @@ impl AppState {
                 } else {
                     format!("− {} layer OFF", kind.label())
                 });
+                self.sync_remote_pc_status();
+                self.push_focus_to_phone(None);
                 self.recompute_targets();
                 self.dirty = true;
             }
@@ -1184,6 +1221,8 @@ impl AppState {
                         let _ = self.focus_sounds.start();
                     }
                     self.set_status(format!("Mix: {name}"));
+                    self.sync_remote_pc_status();
+                    self.push_focus_to_phone(None);
                     self.recompute_targets();
                     self.dirty = true;
                 }

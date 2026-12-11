@@ -277,3 +277,6 @@ fn transform_studio_context_aware_settings_visibility() {
 
 #[path = "wave4_tests.rs"]
 mod wave4_tests;
+
+#[path = "wave5_tests.rs"]
+mod wave5_tests;

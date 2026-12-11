@@ -133,12 +133,27 @@ pub(super) unsafe fn draw_page_focus(
 
     let focus_playing = app.focus_sounds.is_playing();
     let deep_on = app.deep_focus_active;
+    let shutdown_rem_secs = crate::widgets::phone_drop::current_shutdown_target_epoch_ms().map(|t| {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        t.saturating_sub(now_ms) / 1000
+    });
     let deep_w = if deep_on { 86.0 } else { 84.0 };
     let fbadge_w = if focus_playing { 76.0 } else { 66.0 };
     let deep_r = rect(x + w - deep_w, y_in + 2.0, x + w, y_in + bar_h + 1.0);
     let fbadge_r = rect(deep_r.left - 6.0 - fbadge_w, y_in + 2.0, deep_r.left - 6.0, y_in + bar_h + 1.0);
+    let shut_w = if shutdown_rem_secs.is_some() { 96.0 } else { 0.0 };
+    let shut_r = rect(fbadge_r.left - 6.0 - shut_w, y_in + 2.0, fbadge_r.left - 6.0, y_in + bar_h + 1.0);
     let seg_l = x + 74.0;
-    let seg_r = rect(seg_l, y_in + 2.0, (fbadge_r.left - 10.0).min(seg_l + 244.0), y_in + bar_h + 1.0);
+    let seg_max_w = if shutdown_rem_secs.is_some() { 204.0 } else { 244.0 };
+    let seg_right_limit = if shutdown_rem_secs.is_some() {
+        shut_r.left - 8.0
+    } else {
+        fbadge_r.left - 10.0
+    };
+    let seg_r = rect(seg_l, y_in + 2.0, seg_right_limit.min(seg_l + seg_max_w), y_in + bar_h + 1.0);
     if seg_r.right - seg_r.left >= 120.0 {
         draw_ios_segmented_control_3(
             gpu,
@@ -154,6 +169,41 @@ pub(super) unsafe fn draw_page_focus(
             fade,
             interactive,
         );
+    }
+    if let Some(rem_s) = shutdown_rem_secs {
+        let (sh_h, _) = app.control_anim(action_control_id(&UiAction::CancelShutdownTimer));
+        fill_rounded(
+            dc,
+            shut_r,
+            12.0,
+            rgba(245, 158, 11, lerp(0.20, 0.34, sh_h) * fade),
+        );
+        let shut_lbl = if rem_s >= 3600 {
+            format!("Off {}h{:02}m ✕", rem_s / 3600, (rem_s % 3600) / 60)
+        } else {
+            format!("Off {:02}:{:02} ✕", rem_s / 60, rem_s % 60)
+        };
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            &shut_lbl,
+            shut_r,
+            rgba(254, 243, 199, 0.96 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if interactive {
+            push_hit(
+                app,
+                cx,
+                sc,
+                shut_r.left,
+                shut_r.top,
+                shut_w,
+                25.0,
+                UiAction::CancelShutdownTimer,
+            );
+        }
     }
 
     let (fh, _) = app.control_anim(action_control_id(&UiAction::FocusTogglePlayPause));

@@ -87,6 +87,7 @@ impl PhoneDropDaemon {
             paired_device: cfg.paired_device.clone(),
             listen_port: bound_port,
             strict_lan_encryption: cfg.strict_lan_encryption,
+            named_tunnel_url: cfg.cloudflare_named_tunnel_url.trim().to_string(),
         }));
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -204,14 +205,20 @@ impl PhoneDropDaemon {
 
     pub fn sync_config(&self, cfg: &PhoneDropConfig) {
         let mut token_changed = false;
+        let mut tunnel_mode_changed = false;
+        let next_named_url = cfg.cloudflare_named_tunnel_url.trim().to_string();
         if let Ok(mut g) = self.runtime.lock() {
             if g.pair_token != cfg.pair_token {
                 token_changed = true;
+            }
+            if g.named_tunnel_url != next_named_url {
+                tunnel_mode_changed = true;
             }
             g.pair_token = cfg.pair_token.clone();
             g.receive_dir = cfg.effective_receive_dir();
             g.paired_device = cfg.paired_device.clone();
             g.strict_lan_encryption = cfg.strict_lan_encryption;
+            g.named_tunnel_url = next_named_url;
         }
         if token_changed {
             clear_replay_cache();
@@ -225,6 +232,8 @@ impl PhoneDropDaemon {
                     let _ = ch.wait();
                 }
             }
+        } else if cfg.cloudflare_tunnel_enabled && (!prev || tunnel_mode_changed) {
+            request_cloudflare_tunnel_restart();
         }
     }
 
@@ -1478,6 +1487,8 @@ pub(super) fn handle_daemon_tcp_client(
             "battery_charging": b_chg,
             "has_battery": b_has,
             "focus_dnd": snap.focus_dnd,
+            "focus": snap.focus,
+            "shutdown_target_epoch_ms": current_shutdown_target_epoch_ms().or(snap.shutdown_target_epoch_ms),
         })
         .to_string();
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
@@ -1895,12 +1906,253 @@ pub(super) fn handle_daemon_tcp_client(
             return;
         };
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-        push_continuity_event(
-            &continuity_mailbox,
-            hwnd_raw,
-            ContinuityEvent::RemoteFocusAction(v),
-        );
-        let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true}"#, resp_enc);
+        queue_pending_focus_action(v);
+        post_window_msg(hwnd_raw, WM_APP_PHONE_CONTINUITY);
+        if hwnd_raw != 0 {
+            for _ in 0..12 {
+                if pending_focus_actions_len() == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let focus = remote_status
+            .lock()
+            .map(|g| g.focus.clone())
+            .unwrap_or_default();
+        let resp = serde_json::json!({
+            "ok": true,
+            "focus": focus,
+        })
+        .to_string();
+        let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+        return;
+    }
+
+    if method == "GET" && path_only == "/remote/notes" {
+        let payload = super::notes::get_notes_response();
+        let resp = serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"ok":false,"error":"serialize failed"}"#.into());
+        let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+        return;
+    }
+
+    if method == "POST" && path_only == "/remote/notes" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 512 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid notes payload"}"#, resp_enc);
+            return;
+        };
+        let Ok(incoming) = serde_json::from_slice::<super::notes::NotesIncomingPayload>(&body) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"malformed notes json"}"#, resp_enc);
+            return;
+        };
+        match super::notes::merge_and_save_notes(incoming) {
+            Ok(merged) => {
+                post_window_msg(hwnd_raw, WM_APP_PHONE_CONTINUITY);
+                let resp = serde_json::to_string(&merged).unwrap_or_else(|_| r#"{"ok":true}"#.into());
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                let _ = write_json_response_enc(&mut stream, 500, &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+    if method == "GET" && path_only == "/remote/system-stats" {
+        let st = crate::widgets::hud_monitors::sample_live_system_stats();
+        let resp = serde_json::json!({
+            "ok": true,
+            "cpu_pct": st.cpu_pct,
+            "gpu_pct": st.gpu_pct,
+            "ram_used_gb": st.ram_used_gb,
+            "ram_total_gb": st.ram_total_gb,
+            "ram_pct": st.ram_pct,
+            "cpu_temp_c": st.cpu_temp_c,
+            "gpu_temp_c": st.gpu_temp_c,
+            "sampled_at_ms": st.sampled_at_ms,
+        })
+        .to_string();
+        let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+        return;
+    }
+
+    if method == "POST" && path_only == "/remote/files/mkdir" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid mkdir payload"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let root = v.get("root").and_then(|x| x.as_str()).unwrap_or("downloads");
+        let rel_path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        let name = v
+            .get("name")
+            .or_else(|| v.get("folder_name"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        match create_sandboxed_pc_dir(root, rel_path, name) {
+            Ok((norm_root, new_rel, valid_name)) => {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "root": norm_root,
+                    "path": new_rel,
+                    "name": valid_name,
+                })
+                .to_string();
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e.message()}).to_string();
+                let _ = write_json_response_enc(&mut stream, e.status_code(), &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path_only == "/remote/files/rename" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid rename payload"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let root = v.get("root").and_then(|x| x.as_str()).unwrap_or("downloads");
+        let rel_path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        let new_name = v
+            .get("new_name")
+            .or_else(|| v.get("name"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        match rename_sandboxed_pc_entry(root, rel_path, new_name) {
+            Ok((norm_root, old_rel, new_rel, valid_new)) => {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "root": norm_root,
+                    "old_path": old_rel,
+                    "path": new_rel,
+                    "name": valid_new,
+                })
+                .to_string();
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e.message()}).to_string();
+                let _ = write_json_response_enc(&mut stream, e.status_code(), &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path_only == "/remote/files/delete" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid delete payload"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let root = v.get("root").and_then(|x| x.as_str()).unwrap_or("downloads");
+        let rel_path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        match delete_sandboxed_pc_entry(root, rel_path) {
+            Ok((norm_root, norm_rel)) => {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "root": norm_root,
+                    "path": norm_rel,
+                    "recycled": true,
+                })
+                .to_string();
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e.message()}).to_string();
+                let _ = write_json_response_enc(&mut stream, e.status_code(), &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path_only == "/remote/files/open" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid open payload"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let root = v.get("root").and_then(|x| x.as_str()).unwrap_or("downloads");
+        let rel_path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        match open_sandboxed_pc_entry(root, rel_path) {
+            Ok((norm_root, norm_rel)) => {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "root": norm_root,
+                    "path": norm_rel,
+                })
+                .to_string();
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e.message()}).to_string();
+                let _ = write_json_response_enc(&mut stream, e.status_code(), &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path_only == "/remote/power/shutdown-timer" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid shutdown-timer payload"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let is_cancel = v.get("cancel").and_then(|x| x.as_bool()).unwrap_or(false)
+            || v.get("action")
+                .and_then(|x| x.as_str())
+                .is_some_and(|a| a.eq_ignore_ascii_case("cancel"));
+        if is_cancel {
+            match cancel_shutdown_timer() {
+                Ok(()) => {
+                    if let Ok(mut g) = remote_status.lock() {
+                        g.shutdown_target_epoch_ms = None;
+                    }
+                    post_window_msg(hwnd_raw, WM_APP_PHONE_CONTINUITY);
+                    let resp = serde_json::json!({
+                        "ok": true,
+                        "cancelled": true,
+                        "shutdown_target_epoch_ms": serde_json::Value::Null,
+                    })
+                    .to_string();
+                    let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                    let _ = write_json_response_enc(&mut stream, 500, &err, resp_enc);
+                }
+            }
+        } else {
+            let mins_u64 = v.get("minutes").and_then(|x| x.as_u64()).unwrap_or(0);
+            let Ok(mins) = u32::try_from(mins_u64) else {
+                let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"minutes must be between 1 and 480"}"#, resp_enc);
+                return;
+            };
+            match schedule_shutdown_timer(mins) {
+                Ok((secs, target_ms)) => {
+                    if let Ok(mut g) = remote_status.lock() {
+                        g.shutdown_target_epoch_ms = Some(target_ms);
+                    }
+                    post_window_msg(hwnd_raw, WM_APP_PHONE_CONTINUITY);
+                    let resp = serde_json::json!({
+                        "ok": true,
+                        "minutes": mins,
+                        "seconds": secs,
+                        "shutdown_target_epoch_ms": target_ms,
+                    })
+                    .to_string();
+                    let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+                }
+                Err(e) => {
+                    let status = if e.contains("between 1 and 480") { 400 } else { 500 };
+                    let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                    let _ = write_json_response_enc(&mut stream, status, &err, resp_enc);
+                }
+            }
+        }
         return;
     }
 

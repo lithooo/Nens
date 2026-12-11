@@ -37,9 +37,12 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_QWORD, REG_SZ,
 };
 use windows::Win32::System::SystemInformation::{
-    GetSystemInfo, GetSystemTimeAsFileTime, GetTickCount, SYSTEM_INFO,
+    GetSystemInfo, GetSystemTimeAsFileTime, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    SYSTEM_INFO,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetProcessTimes};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, GetSystemTimes,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL,
 };
@@ -1451,6 +1454,377 @@ pub fn query_system_idle_ms() -> u64 {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LiveSystemStatsSnapshot {
+    pub cpu_pct: f32,
+    pub gpu_pct: f32,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_pct: f32,
+    pub cpu_temp_c: Option<f32>,
+    pub gpu_temp_c: Option<f32>,
+    pub sampled_at_ms: u64,
+}
+
+fn round1(v: f64) -> f32 {
+    ((v * 10.0).round() / 10.0) as f32
+}
+
+pub(crate) fn compute_ram_gb_and_pct(total_bytes: u64, avail_bytes: u64) -> (f32, f32, f32) {
+    if total_bytes == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    const GIB: f64 = 1_073_741_824.0;
+    let used_bytes = total_bytes.saturating_sub(avail_bytes);
+    let total_gb = total_bytes as f64 / GIB;
+    let used_gb = used_bytes as f64 / GIB;
+    let pct = (used_bytes as f64 / total_bytes as f64) * 100.0;
+    (round1(used_gb), round1(total_gb), round1(pct.clamp(0.0, 100.0)))
+}
+
+pub(crate) fn compute_system_cpu_pct(prev: (u64, u64, u64), cur: (u64, u64, u64)) -> f32 {
+    let idle_d = cur.0.saturating_sub(prev.0);
+    let kernel_d = cur.1.saturating_sub(prev.1);
+    let user_d = cur.2.saturating_sub(prev.2);
+    let total_d = kernel_d.saturating_add(user_d);
+    if total_d == 0 {
+        return 0.0;
+    }
+    let busy_d = total_d.saturating_sub(idle_d);
+    let pct = (busy_d as f64 / total_d as f64) * 100.0;
+    round1(pct.clamp(0.0, 100.0))
+}
+
+fn read_system_cpu_times() -> Option<(u64, u64, u64)> {
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+    unsafe {
+        GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()?;
+    }
+    Some((to_u64(idle), to_u64(kernel), to_u64(user)))
+}
+
+fn read_system_ram_gb_and_pct() -> (f32, f32, f32) {
+    let mut ms = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut ms).is_ok() };
+    if !ok {
+        return (0.0, 0.0, 0.0);
+    }
+    compute_ram_gb_and_pct(ms.ullTotalPhys, ms.ullAvailPhys)
+}
+
+pub(crate) fn parse_gpu_engine_bucket(instance_name: &str) -> String {
+    let mut luid = "default";
+    if let Some(idx) = instance_name.find("luid_") {
+        let rest = &instance_name[idx + 5..];
+        luid = rest.split("_phys_").next().unwrap_or(rest);
+    }
+    let engtype = instance_name
+        .rsplit("engtype_")
+        .next()
+        .filter(|s| !s.is_empty() && *s != instance_name)
+        .unwrap_or("all");
+    format!("{luid}:{engtype}")
+}
+
+pub(crate) fn kelvin_raw_to_celsius(raw: f64) -> Option<f32> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let c = if raw > 1000.0 {
+        (raw / 10.0) - 273.15
+    } else {
+        raw - 273.15
+    };
+    if (10.0..=125.0).contains(&c) {
+        Some(((c * 100.0).round() / 100.0) as f32)
+    } else {
+        None
+    }
+}
+
+struct PdhApi {
+    open_query: PdhOpenQueryW,
+    add_counter: PdhAddEnglishCounterW,
+    collect_data: PdhCollectQueryData,
+    get_array: PdhGetFormattedCounterArrayW,
+    close_query: PdhCloseQuery,
+}
+
+impl PdhApi {
+    fn load() -> Option<Self> {
+        unsafe {
+            let dll: Vec<u16> = "pdh.dll\0".encode_utf16().collect();
+            let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+            let p_open = GetProcAddress(hmod, PCSTR(b"PdhOpenQueryW\0".as_ptr()))?;
+            let p_add = GetProcAddress(hmod, PCSTR(b"PdhAddEnglishCounterW\0".as_ptr()))?;
+            let p_collect = GetProcAddress(hmod, PCSTR(b"PdhCollectQueryData\0".as_ptr()))?;
+            let p_arr = GetProcAddress(hmod, PCSTR(b"PdhGetFormattedCounterArrayW\0".as_ptr()))?;
+            let p_close = GetProcAddress(hmod, PCSTR(b"PdhCloseQuery\0".as_ptr()))?;
+            Some(Self {
+                open_query: std::mem::transmute(p_open),
+                add_counter: std::mem::transmute(p_add),
+                collect_data: std::mem::transmute(p_collect),
+                get_array: std::mem::transmute(p_arr),
+                close_query: std::mem::transmute(p_close),
+            })
+        }
+    }
+
+    unsafe fn open_counter(&self, path_nul: &str) -> Option<(isize, isize)> {
+        let mut q: isize = 0;
+        if (self.open_query)(PCWSTR::null(), 0, &mut q) != 0 || q == 0 {
+            return None;
+        }
+        let path_w: Vec<u16> = path_nul.encode_utf16().collect();
+        let mut c: isize = 0;
+        if (self.add_counter)(q, PCWSTR(path_w.as_ptr()), 0, &mut c) != 0 || c == 0 {
+            let _ = (self.close_query)(q);
+            return None;
+        }
+        Some((q, c))
+    }
+
+    unsafe fn collect_array(&self, counter: isize) -> Vec<(String, f64)> {
+        const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+        const PDH_MORE_DATA: i32 = 0x8000_07D2u32 as i32;
+        let mut buf_size = 0u32;
+        let mut count = 0u32;
+        let st = (self.get_array)(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut count,
+            std::ptr::null_mut(),
+        );
+        if st != PDH_MORE_DATA || buf_size == 0 || count == 0 {
+            return Vec::new();
+        }
+        let item_size = std::mem::size_of::<PdhFmtCountervalueItemW>();
+        let min_bytes = (count as usize).saturating_mul(item_size);
+        let alloc_len = (buf_size as usize).max(min_bytes);
+        let mut buf = vec![0u8; alloc_len];
+        let st2 = (self.get_array)(counter, PDH_FMT_DOUBLE, &mut buf_size, &mut count, buf.as_mut_ptr());
+        if st2 != 0 || count == 0 {
+            return Vec::new();
+        }
+        let items = std::slice::from_raw_parts(
+            buf.as_ptr() as *const PdhFmtCountervalueItemW,
+            (count as usize).min(buf.len() / item_size),
+        );
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            if item.fmt_value.c_status <= 1 && item.fmt_value.double_value.is_finite() {
+                let name = pwstr_to_string_lossy(item.sz_name, 160);
+                out.push((name, item.fmt_value.double_value));
+            }
+        }
+        out
+    }
+}
+
+struct SystemWideStatsSampler {
+    pdh: Option<PdhApi>,
+    pdh_probed: bool,
+    gpu_query: isize,
+    gpu_counter: isize,
+    gpu_baseline: bool,
+    temp_query: isize,
+    temp_counter: isize,
+    temp_unavailable: bool,
+    prev_cpu: Option<(u64, u64, u64)>,
+    last_sampled_ms: u64,
+    cached: Option<LiveSystemStatsSnapshot>,
+}
+
+impl Default for SystemWideStatsSampler {
+    fn default() -> Self {
+        Self {
+            pdh: None,
+            pdh_probed: false,
+            gpu_query: 0,
+            gpu_counter: 0,
+            gpu_baseline: false,
+            temp_query: 0,
+            temp_counter: 0,
+            temp_unavailable: false,
+            prev_cpu: None,
+            last_sampled_ms: 0,
+            cached: None,
+        }
+    }
+}
+
+impl Drop for SystemWideStatsSampler {
+    fn drop(&mut self) {
+        if let Some(ref pdh) = self.pdh {
+            unsafe {
+                if self.gpu_query != 0 {
+                    let _ = (pdh.close_query)(self.gpu_query);
+                }
+                if self.temp_query != 0 {
+                    let _ = (pdh.close_query)(self.temp_query);
+                }
+            }
+        }
+    }
+}
+
+impl SystemWideStatsSampler {
+    fn ensure_pdh(&mut self) {
+        if !self.pdh_probed {
+            self.pdh_probed = true;
+            self.pdh = PdhApi::load();
+        }
+        let Some(ref pdh) = self.pdh else {
+            return;
+        };
+        unsafe {
+            if self.gpu_query == 0 {
+                if let Some((q, c)) = pdh.open_counter("\\GPU Engine(*)\\Utilization Percentage\0") {
+                    self.gpu_query = q;
+                    self.gpu_counter = c;
+                    let _ = (pdh.collect_data)(q);
+                    self.gpu_baseline = true;
+                }
+            }
+            if !self.temp_unavailable && self.temp_query == 0 {
+                if let Some((q, c)) = pdh.open_counter("\\Thermal Zone Information(*)\\Temperature\0") {
+                    self.temp_query = q;
+                    self.temp_counter = c;
+                    let _ = (pdh.collect_data)(q);
+                } else {
+                    self.temp_unavailable = true;
+                }
+            }
+        }
+    }
+
+    fn sample_gpu_pct(&mut self) -> f32 {
+        let Some(ref pdh) = self.pdh else {
+            return 0.0;
+        };
+        if self.gpu_query == 0 {
+            return 0.0;
+        }
+        unsafe {
+            if (pdh.collect_data)(self.gpu_query) != 0 {
+                let _ = (pdh.close_query)(self.gpu_query);
+                self.gpu_query = 0;
+                self.gpu_counter = 0;
+                self.gpu_baseline = false;
+                return 0.0;
+            }
+            if !self.gpu_baseline {
+                self.gpu_baseline = true;
+                return 0.0;
+            }
+            let entries = pdh.collect_array(self.gpu_counter);
+            if entries.is_empty() {
+                return 0.0;
+            }
+            let mut buckets: HashMap<String, f64> = HashMap::new();
+            for (name, val) in entries {
+                let bucket = parse_gpu_engine_bucket(&name);
+                *buckets.entry(bucket).or_insert(0.0) += val.max(0.0);
+            }
+            let max_pct = buckets.values().copied().fold(0.0f64, f64::max);
+            round1(max_pct.clamp(0.0, 100.0))
+        }
+    }
+
+    fn sample_cpu_temp_c(&mut self) -> Option<f32> {
+        let pdh = self.pdh.as_ref()?;
+        if self.temp_unavailable || self.temp_query == 0 {
+            return None;
+        }
+        unsafe {
+            if (pdh.collect_data)(self.temp_query) != 0 {
+                let _ = (pdh.close_query)(self.temp_query);
+                self.temp_query = 0;
+                self.temp_counter = 0;
+                self.temp_unavailable = true;
+                return None;
+            }
+            let entries = pdh.collect_array(self.temp_counter);
+            entries
+                .into_iter()
+                .filter_map(|(_, val)| kelvin_raw_to_celsius(val))
+                .reduce(f32::max)
+                .map(|c| round1(c as f64))
+        }
+    }
+
+    fn sample_now(&mut self) -> LiveSystemStatsSnapshot {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Some(ref cached) = self.cached {
+            if now_ms.saturating_sub(self.last_sampled_ms) < 350 {
+                return cached.clone();
+            }
+        }
+
+        self.ensure_pdh();
+        if self.prev_cpu.is_none() {
+            self.prev_cpu = read_system_cpu_times();
+            std::thread::sleep(std::time::Duration::from_millis(110));
+        }
+
+        let cur_cpu = read_system_cpu_times();
+        let cpu_pct = match (self.prev_cpu, cur_cpu) {
+            (Some(prev), Some(cur)) => compute_system_cpu_pct(prev, cur),
+            _ => 0.0,
+        };
+        if cur_cpu.is_some() {
+            self.prev_cpu = cur_cpu;
+        }
+
+        let (ram_used_gb, ram_total_gb, ram_pct) = read_system_ram_gb_and_pct();
+        let gpu_pct = self.sample_gpu_pct();
+        let cpu_temp_c = self.sample_cpu_temp_c();
+
+        let snap = LiveSystemStatsSnapshot {
+            cpu_pct,
+            gpu_pct,
+            ram_used_gb,
+            ram_total_gb,
+            ram_pct,
+            cpu_temp_c,
+            gpu_temp_c: None,
+            sampled_at_ms: now_ms,
+        };
+        self.last_sampled_ms = now_ms;
+        self.cached = Some(snap.clone());
+        snap
+    }
+}
+
+static LIVE_SYSTEM_STATS_SAMPLER: OnceLock<Mutex<SystemWideStatsSampler>> = OnceLock::new();
+
+pub fn sample_live_system_stats() -> LiveSystemStatsSnapshot {
+    let m = LIVE_SYSTEM_STATS_SAMPLER.get_or_init(|| Mutex::new(SystemWideStatsSampler::default()));
+    match m.lock() {
+        Ok(mut g) => g.sample_now(),
+        Err(_) => LiveSystemStatsSnapshot {
+            cpu_pct: 0.0,
+            gpu_pct: 0.0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+            ram_pct: 0.0,
+            cpu_temp_c: None,
+            gpu_temp_c: None,
+            sampled_at_ms: 0,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1484,6 +1858,26 @@ mod tests {
         assert_eq!(wmo_weather_label(2, false), "Partly Cloudy");
         assert_eq!(wmo_weather_label(63, false), "Rain");
         assert_eq!(wmo_weather_label(95, false), "Thunderstorm");
+    }
+
+    #[test]
+    fn system_stats_math_and_gpu_bucket_aggregation_work() {
+        let (used_gb, total_gb, pct) = compute_ram_gb_and_pct(16 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+        assert!((total_gb - 16.0).abs() < 0.05);
+        assert!((used_gb - 12.0).abs() < 0.05);
+        assert!((pct - 75.0).abs() < 0.05);
+
+        let cpu = compute_system_cpu_pct((1000, 2000, 1000), (1500, 2750, 1250));
+        // total diff = 750 + 250 = 1000; idle diff = 500 -> 50.0%
+        assert!((cpu - 50.0).abs() < 0.05);
+
+        assert_eq!(
+            parse_gpu_engine_bucket("pid_1234_luid_0x0_0x123_phys_0_eng_0_engtype_3D"),
+            "0x0_0x123:3D"
+        );
+        assert_eq!(kelvin_raw_to_celsius(3150.0), Some(41.85));
+        assert_eq!(kelvin_raw_to_celsius(320.15), Some(47.0));
+        assert_eq!(kelvin_raw_to_celsius(0.0), None);
     }
 
     #[test]

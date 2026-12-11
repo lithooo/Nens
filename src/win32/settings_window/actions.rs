@@ -75,6 +75,12 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                     EditField::ShelfCleanCustom => {
                         g.shelf_clean_buf = txt.trim().chars().take(12).collect();
                     }
+                    EditField::CloudflareTunnelUrl => {
+                        g.cf_tunnel_url_buf = txt.trim().chars().take(200).collect();
+                    }
+                    EditField::CloudflareTunnelToken => {
+                        g.cf_tunnel_token_buf = txt.trim().chars().take(512).collect();
+                    }
                     EditField::SearchSettings => {
                         let clean = txt.trim().chars().take(48).collect::<String>();
                         g.search_query.push_str(&clean);
@@ -98,6 +104,8 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 EditField::LocalAiModel => { g.local_ai_model_buf.pop(); }
                 EditField::PersonaInstruction => { g.persona_inst_buf.pop(); }
                 EditField::ShelfCleanCustom => { g.shelf_clean_buf.pop(); }
+                EditField::CloudflareTunnelUrl => { g.cf_tunnel_url_buf.pop(); }
+                EditField::CloudflareTunnelToken => { g.cf_tunnel_token_buf.pop(); }
                 EditField::None => {}
             }
         }
@@ -187,6 +195,16 @@ pub(super) fn handle_char_input(code: u32) {
             EditField::ShelfCleanCustom => {
                 if g.shelf_clean_buf.len() < 12 && (ch.is_ascii_digit() || matches!(ch, 'm' | 'M' | 'h' | 'H')) {
                     g.shelf_clean_buf.push(ch);
+                }
+            }
+            EditField::CloudflareTunnelUrl => {
+                if g.cf_tunnel_url_buf.len() < 200 && !ch.is_whitespace() {
+                    g.cf_tunnel_url_buf.push(ch);
+                }
+            }
+            EditField::CloudflareTunnelToken => {
+                if g.cf_tunnel_token_buf.len() < 512 && !ch.is_whitespace() {
+                    g.cf_tunnel_token_buf.push(ch);
                 }
             }
             EditField::SearchSettings => {
@@ -942,6 +960,43 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 };
                 should_save_immediate = true;
             }
+            SettingsAction::ToggleShowCfToken => {
+                g.show_cf_token = !g.show_cf_token;
+                return;
+            }
+            SettingsAction::PasteCfTunnelToken => {
+                if let Some(txt) = clipboard::read_text(hwnd) {
+                    let clean = txt.trim().chars().take(512).collect::<String>();
+                    if clean.is_empty() {
+                        g.status_msg = "Clipboard is empty — copy your Cloudflare tunnel token first".into();
+                    } else {
+                        g.cf_tunnel_token_buf = clean;
+                        g.status_msg = "Pasted tunnel token — click Save Tunnel to encrypt via DPAPI".into();
+                    }
+                }
+                return;
+            }
+            SettingsAction::SaveCfNamedTunnel => {
+                let norm_url = config::normalize_named_tunnel_url(&g.cf_tunnel_url_buf).unwrap_or_default();
+                if !g.cf_tunnel_url_buf.trim().is_empty() && norm_url.is_empty() {
+                    g.status_msg = "Invalid Tunnel URL — enter an https:// hostname (e.g. https://notch.example.com)".into();
+                    return;
+                }
+                g.cf_tunnel_url_buf = norm_url.clone();
+                g.config.phone_drop.cloudflare_named_tunnel_url = norm_url;
+                g.status_msg = "Saved Named Cloudflare Tunnel settings".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::ClearCfNamedTunnel => {
+                g.cf_tunnel_url_buf.clear();
+                g.cf_tunnel_token_buf.clear();
+                g.config.phone_drop.cloudflare_named_tunnel_url.clear();
+                let _ = config::save_dpapi_cf_tunnel_token("");
+                g.cf_token_saved = false;
+                g.show_cf_token = false;
+                g.status_msg = "Cleared Named Tunnel — automatic Quick Tunnel active".into();
+                should_save_immediate = true;
+            }
             SettingsAction::TogglePhoneStrictLanEncryption => {
                 g.config.phone_drop.strict_lan_encryption = !g.config.phone_drop.strict_lan_encryption;
                 g.status_msg = if g.config.phone_drop.strict_lan_encryption {
@@ -1344,6 +1399,8 @@ pub(super) fn save_and_apply(hwnd: HWND) {
         local_url_s,
         local_model_s,
         persona_inst,
+        cf_url_s,
+        cf_tok_s,
         _focused,
         active_sec,
         notch_raw,
@@ -1358,11 +1415,34 @@ pub(super) fn save_and_apply(hwnd: HWND) {
             g.local_ai_base_url_buf.clone(),
             g.local_ai_model_buf.clone(),
             g.persona_inst_buf.clone(),
+            g.cf_tunnel_url_buf.clone(),
+            g.cf_tunnel_token_buf.clone(),
             g.focused,
             g.section,
             g.notch_hwnd,
         )
     };
+
+    let prev_named_url = cfg.phone_drop.cloudflare_named_tunnel_url.clone();
+    let norm_cf_url = config::normalize_named_tunnel_url(&cf_url_s).unwrap_or_default();
+    if !cf_url_s.trim().is_empty() && norm_cf_url.is_empty() && active_sec == SettingsSection::PhoneDrop {
+        if let Ok(mut g) = get_bridge().lock() {
+            g.status_msg = "Invalid Tunnel URL — enter an https:// domain (e.g. https://notch.example.com)".into();
+        }
+        return;
+    }
+    cfg.phone_drop.cloudflare_named_tunnel_url = norm_cf_url.clone();
+    let mut tunnel_changed = norm_cf_url != prev_named_url;
+    let cf_tok_trimmed = cf_tok_s.trim();
+    if !cf_tok_trimmed.is_empty() {
+        if let Err(e) = config::save_dpapi_cf_tunnel_token(cf_tok_trimmed) {
+            if let Ok(mut g) = get_bridge().lock() {
+                g.status_msg = format!("Tunnel token DPAPI error: {e}");
+            }
+            return;
+        }
+        tunnel_changed = true;
+    }
 
     let cm = custom_m.trim().trim_start_matches("models/").to_string();
     if !cm.is_empty() && cm != cfg.ai_model {
@@ -1416,11 +1496,19 @@ pub(super) fn save_and_apply(hwnd: HWND) {
     if let Ok(mut g) = get_bridge().lock() {
         g.config = cfg.clone();
         g.api_key = api_key.clone();
+        g.cf_tunnel_url_buf = cfg.phone_drop.cloudflare_named_tunnel_url.clone();
+        if !cf_tok_s.trim().is_empty() {
+            g.cf_tunnel_token_buf.clear();
+            g.cf_token_saved = config::has_dpapi_cf_tunnel_token();
+        }
         g.pending_update = Some(PendingSettingsUpdate {
             config: cfg.clone(),
             api_key: api_key.clone(),
         });
         g.status_msg = "Saved and applied to Nens!".into();
+    }
+    if tunnel_changed {
+        crate::widgets::phone_drop::request_cloudflare_tunnel_restart();
     }
 
     logger::event(&format!(
@@ -1455,7 +1543,7 @@ pub(super) fn search_settings_matches(query: &str) -> Vec<(&'static str, &'stati
         ("Prayer Times, Qibla, Hijri & Adhan", "prayer adhan chime qibla hijri cairo location coordinates", SettingsSection::Prayer),
         ("Downloads Auto-Shelf & Clipboard History", "shelf clipboard downloads watcher auto clean prune ttl history", SettingsSection::ShelfClipboard),
         ("Screen & Video Recorder Defaults", "record video mp4 gif fps resolution microphone audio", SettingsSection::Recorder),
-        ("Android Phone Drop QR & LAN Crypto", "phone android companion qr pair tailscale port aes", SettingsSection::PhoneDrop),
+        ("Android Phone Drop, Cloudflare Tunnel & LAN Crypto", "phone android companion qr pair tailscale port aes cloudflare named tunnel domain token dpapi", SettingsSection::PhoneDrop),
         ("HUD Popups, Notifications & Privacy", "hud volume brightness battery notifications privacy mic cam", SettingsSection::HudPopups),
         ("System Diagnostics & Logs", "diagnostics log health troubleshooting", SettingsSection::Diagnostics),
         ("Live Animations & Test Lab Demos", "test lab demo preview odometer onboarding mixer", SettingsSection::TestLab),

@@ -551,6 +551,7 @@ pub(super) fn handle_daemon_tcp_client(
                 && (path_only == "/remote/file"
                     || path_only == "/pc-files/download"
                     || path_only == "/remote/screen"
+                    || path_only == "/remote/screen/h264"
                     || path_only == "/api/screen/stream"
                     || path_only == "/remote/audio/stream"));
         let has_req_encryption = req_enc.is_some() || (is_streaming_route && req_stream_enc);
@@ -1597,9 +1598,36 @@ pub(super) fn handle_daemon_tcp_client(
             "backend": backend,
             "monitors": mons,
             "active_streams": active,
+            "h264_supported": true,
         })
         .to_string();
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+        return;
+    }
+
+
+    if method == "GET" && path_only == "/remote/screen/h264" {
+        let mon_idx = query_param(&query, "monitor")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let max_fps = query_param(&query, "max_fps")
+            .or_else(|| query_param(&query, "fps"))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(60);
+        let max_w = query_param(&query, "w")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1440);
+        let bitrate = query_param(&query, "bitrate")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(4_500_000);
+        crate::widgets::screen_stream::stream_monitor_h264(
+            &mut stream,
+            mon_idx,
+            max_fps,
+            max_w,
+            bitrate,
+            stream_enc_key,
+        );
         return;
     }
 

@@ -838,9 +838,8 @@ mod tests {
 
     #[test]
     fn nonce_replay_cache_enforces_window_and_uniqueness() {
-        clear_replay_cache();
         let now = 2_000_000_000;
-        let n1 = [7u8; 12];
+        let n1 = [0xA7, 0x5B, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA];
         assert!(validate_and_record_v2_replay(&n1, now - 10, now).is_ok());
         assert_eq!(
             validate_and_record_v2_replay(&n1, now - 10, now),

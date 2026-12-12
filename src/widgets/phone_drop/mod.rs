@@ -1121,7 +1121,6 @@ mod tests {
         cfg.receive_dir = recv_dir.to_string_lossy().to_string();
         cfg.strict_lan_encryption = false;
 
-        clear_replay_cache();
         let dm: PhoneDropMailbox = Arc::new(Mutex::new(Vec::new()));
         let pm: PhonePairMailbox = Arc::new(Mutex::new(None));
         let prog = PhoneProgressState::default();
@@ -1240,7 +1239,6 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpStream;
 
-        clear_replay_cache();
         let recv_dir = std::env::temp_dir().join(format!("nens_test_chunked_{}", std::process::id()));
         let _ = fs::remove_dir_all(&recv_dir);
         fs::create_dir_all(&recv_dir).unwrap();
@@ -1521,7 +1519,6 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpStream;
 
-        clear_replay_cache();
         let recv_dir = std::env::temp_dir().join(format!("nens_test_4mb_chunks_{}", std::process::id()));
         let _ = fs::remove_dir_all(&recv_dir);
         fs::create_dir_all(&recv_dir).unwrap();
@@ -1840,5 +1837,45 @@ mod tests {
     fn wave5_shutdown_timer_rejects_out_of_range_minutes() {
         assert!(routes_remote::schedule_shutdown_timer(0).is_err());
         assert!(routes_remote::schedule_shutdown_timer(481).is_err());
+    }
+
+    #[test]
+    fn wave6b_screen_health_reports_h264_supported() {
+        let recv_dir = std::env::temp_dir().join(format!("nens_test_h264_health_{}", std::process::id()));
+        let _ = fs::create_dir_all(&recv_dir);
+        let test_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let tok = "wave6b_health_token_64chars_0123456789abcdef0123456789abcdef0123";
+        let cfg = PhoneDropConfig {
+            listen_port: test_port,
+            pair_token: tok.to_string(),
+            receive_dir: recv_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let drop_mb = Arc::new(Mutex::new(Vec::new()));
+        let pair_mb = Arc::new(Mutex::new(None));
+        let prog = Arc::new(Mutex::new(PhoneTransferProgress::default()));
+        let cont_mb = Arc::new(Mutex::new(Vec::new()));
+        let rem_st = Arc::new(Mutex::new(RemotePcStatusSnapshot::default()));
+        let mut daemon = PhoneDropDaemon::start(HWND::default(), &cfg, drop_mb, pair_mb, prog, cont_mb, rem_st)
+            .expect("daemon start");
+
+        let mut s = TcpStream::connect(format!("127.0.0.1:{test_port}")).expect("connect");
+        let req = format!(
+            "GET /remote/screen/health HTTP/1.1\r\nHost: 127.0.0.1:{test_port}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("200 OK"), "unexpected response: {raw}");
+        let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+        let v: serde_json::Value = serde_json::from_str(body).expect("valid json");
+        assert_eq!(v.get("h264_supported").and_then(|x| x.as_bool()), Some(true));
+
+        daemon.stop_now();
+        let _ = fs::remove_dir_all(&recv_dir);
     }
 }

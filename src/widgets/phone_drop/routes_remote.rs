@@ -53,6 +53,7 @@ use crate::logger;
 use super::*;
 
 pub(super) fn dispatch_remote_trackpad_input(v: &serde_json::Value) {
+    crate::widgets::screen_stream::notify_remote_input_activity();
     let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
     match kind {
         "move" => {

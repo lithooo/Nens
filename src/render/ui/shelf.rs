@@ -480,14 +480,18 @@ pub(super) unsafe fn draw_page_shelf(
                 .map(|(orig_idx, i)| (orig_idx, i.path.clone(), i.name.clone(), i.ext.clone(), i.pinned))
                 .collect();
 
+            let ft = smooth_step(0.0, 1.0, app.shelf_filter_trans_t.value.clamp(0.0, 1.0));
+            let filter_fade = fade * lerp(0.18, 1.0, ft);
+            let filter_dy = (1.0 - ft) * 4.5;
+
             if paths_snapshot.is_empty() {
                 app.shelf_max_scroll = 0.0;
                 draw_text_aligned(
                     dc,
                     &gpu.styles.body,
                     &format!("No {} files in Shelf.", app.shelf_file_filter.label()),
-                    rect(gx + 16.0, gy, gx + gw - 16.0, gy + gh),
-                    rgba(255, 255, 255, 0.44 * fade),
+                    rect(gx + 16.0, gy + filter_dy, gx + gw - 16.0, gy + gh + filter_dy),
+                    rgba(255, 255, 255, 0.44 * filter_fade),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     true,
                 );
@@ -508,7 +512,7 @@ pub(super) unsafe fn draw_page_shelf(
                 let row = slot_idx / cols;
                 let col = slot_idx % cols;
                 let cx_c = gx + col as f32 * (card_w + gap);
-                let cy_c = gy + row as f32 * (card_h + 6.0) - app.shelf_scroll - app.shelf_scroll_overscroll;
+                let cy_c = gy + filter_dy + row as f32 * (card_h + 6.0) - app.shelf_scroll - app.shelf_scroll_overscroll;
                 if cy_c + card_h < list_r.top || cy_c > list_r.bottom {
                     continue;
                 }
@@ -524,7 +528,7 @@ pub(super) unsafe fn draw_page_shelf(
                     .get(&path)
                     .map(|da| da.slide_t.value.clamp(0.0, 1.0))
                     .unwrap_or(0.0);
-                let card_fade = fade * (1.0 - dismiss_t).clamp(0.0, 1.0);
+                let card_fade = filter_fade * (1.0 - dismiss_t).clamp(0.0, 1.0);
                 let dismiss_sc = lerp(1.0, 0.78, dismiss_t);
                 if card_fade <= 0.02 {
                     continue;
@@ -548,7 +552,6 @@ pub(super) unsafe fn draw_page_shelf(
                         },
                     );
                 }
-                draw_card_cursor_spotlight(dc, cr, 14.0, app, cx, sc, card_fade);
 
                 let icon_sz = 40.0;
                 let icon_x = cx_c + (card_w - icon_sz) * 0.5;
@@ -943,7 +946,6 @@ pub(super) unsafe fn draw_page_shelf(
                     rgba(18 + (8.0 * hov.max(rh)) as u8, 18 + (8.0 * hov.max(rh)) as u8, 20 + (10.0 * hov.max(rh)) as u8, fade)
                 };
                 fill_rounded(dc, cr, 14.0, fill_col);
-                draw_card_cursor_spotlight(dc, cr, 14.0, app, cx, sc, fade);
 
                 let smart = item.smart_kind();
                 let is_img = matches!(&item.payload, ClipboardPayload::Image(_));
@@ -1397,7 +1399,6 @@ pub(super) unsafe fn draw_page_shelf(
 
                     let cr = rect(cx_c, cy_c, cx_c + card_w, cy_c + card_h);
                     fill_rounded(dc, cr, 12.0, rgba(255, 255, 255, lerp(0.06, 0.13, hov) * fade));
-                    draw_card_cursor_spotlight(dc, cr, 12.0, app, cx, sc, fade);
                     if let Some(bmp) = gpu.get_or_load_phone_gallery_thumb(item.id, &item.thumb_bytes) {
                         draw_fitted_bitmap(dc, &bmp, cr, 12.0, fade, false);
                     }

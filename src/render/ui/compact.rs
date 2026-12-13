@@ -984,40 +984,16 @@ pub(super) unsafe fn draw_mascot_eyes(
     } else {
         MascotContextOverride::None
     };
-    let (eff_expr, eff_tint, eff_squint) = match ctx_ov {
-        MascotContextOverride::DragTrack => (
-            MascotExpression::SurprisedWide,
-            [110, 220, 255],
-            0.0,
-        ),
-        MascotContextOverride::TransferJoy => (
-            MascotExpression::SparkleStarry,
-            [110, 231, 183],
-            0.0,
-        ),
-        MascotContextOverride::LowBatteryAlert => (
-            MascotExpression::SoftBlink,
-            [251, 191, 36],
-            0.0,
-        ),
-        MascotContextOverride::PomodoroFocused => (
-            MascotExpression::SoftBlink,
-            app.config.mascot_eye_tint,
-            0.0,
-        ),
-        MascotContextOverride::NotificationPeek => (
-            MascotExpression::CuriousLook,
-            [125, 211, 252],
-            0.0,
-        ),
-        MascotContextOverride::LateNightSleepy => (
-            MascotExpression::SleepyDoze,
-            app.config.mascot_eye_tint,
-            0.0,
-        ),
+    let eff_tint = app.config.mascot_eye_tint;
+    let (eff_expr, eff_squint) = match ctx_ov {
+        MascotContextOverride::DragTrack => (MascotExpression::SurprisedWide, 0.0),
+        MascotContextOverride::TransferJoy => (MascotExpression::SparkleStarry, 0.0),
+        MascotContextOverride::LowBatteryAlert => (MascotExpression::SoftBlink, 0.0),
+        MascotContextOverride::PomodoroFocused => (MascotExpression::SoftBlink, 0.0),
+        MascotContextOverride::NotificationPeek => (MascotExpression::CuriousLook, 0.0),
+        MascotContextOverride::LateNightSleepy => (MascotExpression::SleepyDoze, 0.0),
         MascotContextOverride::None => (
             app.mascot_eyes.active_expr,
-            app.config.mascot_eye_tint,
             app.mascot_eyes.happy_squint_t.value,
         ),
     };
@@ -1053,29 +1029,13 @@ pub(super) unsafe fn draw_mascot_eyes(
         app.mascot_eyes.wake_perk_t.value.max(hover_curious_perk),
     );
 
-    // Subtle glint dot for Notification Peek (attentive corner ping, zero headphones)
-    if ctx_ov == MascotContextOverride::NotificationPeek {
-        let dot_x = ex_cx + 15.5 * eye_scale;
-        let dot_y = ex_cy - 6.8 * eye_scale;
-        paint_radial_glow(dc, dot_x, dot_y, 4.5 * eye_scale, 4.5 * eye_scale, rgba(56, 189, 248, 0.42 * fade));
-        fill_rounded(
-            dc,
-            rect(dot_x - 1.8 * eye_scale, dot_y - 1.8 * eye_scale, dot_x + 1.8 * eye_scale, dot_y + 1.8 * eye_scale),
-            1.8 * eye_scale,
-            rgba(125, 211, 252, 0.96 * fade),
-        );
-    }
-
-    // Subtle brow cues for Focused Pomodoro (determined inward slant) or Low Battery (<15% worried slant)
+    // Subtle brow cues strictly matching user's Mascot Eye Glow Tint
     if matches!(ctx_ov, MascotContextOverride::PomodoroFocused | MascotContextOverride::LowBatteryAlert) {
         let spacing = 14.0 * eye_scale;
         let eye_w = 7.4 * eye_scale;
         let is_bat = ctx_ov == MascotContextOverride::LowBatteryAlert;
-        let brow_col = if is_bat {
-            rgba(251, 191, 36, 0.90 * fade)
-        } else {
-            rgba(56, 189, 248, 0.85 * fade)
-        };
+        let [tr, tg, tb] = eff_tint;
+        let brow_col = rgba(tr, tg, tb, if is_bat { 0.84 } else { 0.88 } * fade);
         if let Ok(br) = dc.CreateSolidColorBrush(&brow_col, None) {
             for side in [-1.0_f32, 1.0_f32] {
                 let ex = ex_cx + side * (spacing * 0.5);
@@ -1131,81 +1091,110 @@ pub unsafe fn draw_mascot_eyes_expr(
     let gaze_amp_x = 3.2 * eye_scale * (1.0 - sleep * 0.85);
     let gaze_amp_y = 2.0 * eye_scale * (1.0 - sleep * 0.85);
     let offset_x = gx * gaze_amp_x;
+    let breath_scale = 1.0 + 0.025 * (phase * 1.4).sin();
     let bounce_dy = if expr == MascotExpression::BouncyJoy {
         -((phase * 3.8).sin().abs()) * 2.2 * eye_scale
+    } else if expr == MascotExpression::HappyBounce {
+        let s = (phase * 4.4).sin().abs();
+        -(s * s) * 2.8 * eye_scale
+    } else if expr == MascotExpression::ZenCalm {
+        (phase * 1.2).sin() * 0.65 * eye_scale
     } else {
         0.0
     };
     let offset_y = gy * gaze_amp_y - perk * 1.1 * eye_scale + bounce_dy;
 
-    let glow_col = rgba(tr, tg, tb, lerp(0.22, 0.08, sleep) * fade);
-    let cozy_u = expr == MascotExpression::CozySquint && squint > 0.35;
+    let glow_col = rgba(tr, tg, tb, lerp(0.20, 0.07, sleep) * fade);
+    let cozy_u = matches!(expr, MascotExpression::CozySquint | MascotExpression::ZenCalm) && squint > 0.35;
 
     for side in [-1.0_f32, 1.0_f32] {
         let is_right = side > 0.0;
         let eye_wink = if is_right == wink_right { wink_val } else { 0.0 };
-        let other_perk = if is_right != wink_right { wink_val * 0.12 } else { 0.0 };
+        let other_perk = if is_right != wink_right { wink_val * 0.10 } else { 0.0 };
 
-        let curious_boost = if expr == MascotExpression::CuriousLook
-            && ((gx >= 0.0 && is_right) || (gx < 0.0 && !is_right))
-        {
-            0.18
-        } else {
-            0.0
-        };
-        let wide_boost = if expr == MascotExpression::SurprisedWide {
-            0.28
-        } else if expr == MascotExpression::SparkleStarry {
-            0.16
-        } else {
-            0.0
+        // Strictly symmetric eyes across all curious / peek states (zero rogue asymmetry)
+        let wide_boost = match expr {
+            MascotExpression::SurprisedWide => 0.28,
+            MascotExpression::SparkleStarry | MascotExpression::StarburstJoy => 0.16,
+            MascotExpression::CuriousLookAround | MascotExpression::CuriousLook => 0.08,
+            MascotExpression::HeartGlow => 0.10 + 0.08 * (phase * 3.6).sin().abs(),
+            _ => 0.0,
         };
 
         let ex = cx + side * (spacing * 0.5) + offset_x;
         let ey = cy + offset_y;
 
-        paint_radial_glow(dc, ex, ey, base_w * 1.35, base_h * 1.15, glow_col);
-
-        // Shy cheek blush ovals glowing softly below outer corners
-        if expr == MascotExpression::ShyGlance {
-            paint_radial_glow(
-                dc,
-                ex + side * 4.5 * eye_scale,
-                ey + base_h * 0.56,
-                5.4 * eye_scale,
-                3.0 * eye_scale,
-                rgba(255, 118, 158, 0.45 * fade),
-            );
-        }
+        paint_radial_glow(dc, ex, ey, base_w * 1.32, base_h * 1.12, glow_col);
 
         let arc_amt = eye_wink.max(squint);
         let capsule_alpha = (1.0 - ((arc_amt - 0.15) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
         let arc_alpha = ((arc_amt - 0.12) / 0.48).clamp(0.0, 1.0);
 
         if capsule_alpha > 0.02 {
-            let side_eye_squash = if expr == MascotExpression::CheekySideEye { 0.62 } else { 1.0 };
-            let effective_sleep = if expr == MascotExpression::SleepyDoze { sleep * 0.35 } else { sleep };
+            let side_eye_squash = match expr {
+                MascotExpression::CheekySideEye => 0.64,
+                MascotExpression::ShyPeek => 0.72,
+                _ => 1.0,
+            };
+            let effective_sleep = if matches!(expr, MascotExpression::SleepyDoze | MascotExpression::CozyDrowsy) {
+                sleep * 0.38
+            } else {
+                sleep
+            };
             let openness = ((1.0 - blink)
-                * (1.0 - effective_sleep * 0.80)
+                * (1.0 - effective_sleep * 0.78)
                 * (1.0 - arc_amt * 0.72)
                 * side_eye_squash
+                * breath_scale
                 + perk * 0.14
                 + other_perk
-                + curious_boost
                 + wide_boost)
                 .clamp(0.10, 1.32);
-            let cur_w = base_w * (1.0 + blink * 0.10 + perk * 0.06 + wide_boost * 0.65);
+            let cur_w = base_w * (1.0 + blink * 0.10 + perk * 0.06 + wide_boost * 0.60);
             let cur_h = (base_h * openness).max(1.9 * eye_scale);
             let corner_r = if expr == MascotExpression::CheekySideEye {
-                (cur_w * 0.25).min(cur_h * 0.45)
+                (cur_w * 0.28).min(cur_h * 0.46)
             } else {
-                (cur_w * 0.48).min(cur_h * 0.49)
+                (cur_w * 0.49).min(cur_h * 0.49)
             };
-            let eye_col = rgba(tr, tg, tb, lerp(0.96, 0.78, sleep) * fade * capsule_alpha);
+            let eye_col = rgba(tr, tg, tb, lerp(0.97, 0.78, sleep) * fade * capsule_alpha);
             let er = rect(ex - cur_w * 0.5, ey - cur_h * 0.5, ex + cur_w * 0.5, ey + cur_h * 0.5);
-            fill_rounded(dc, er, corner_r, eye_col);
+            if expr != MascotExpression::HeartGlow {
+                fill_rounded(dc, er, corner_r, eye_col);
+            } else {
+                // Cute plump heart silhouette strictly in user's mascot_eye_tint
+                let hr = cur_w * 0.64;
+                if let (Ok(path), Ok(hbr)) = (
+                    d2d_factory.CreatePathGeometry(),
+                    dc.CreateSolidColorBrush(&eye_col, None),
+                ) {
+                    if let Ok(sink) = path.Open() {
+                        sink.BeginFigure(Vector2::new(ex, ey + hr * 0.88), D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                            point1: Vector2::new(ex - hr * 1.12, ey + hr * 0.20),
+                            point2: Vector2::new(ex - hr * 1.10, ey - hr * 0.90),
+                            point3: Vector2::new(ex, ey - hr * 0.32),
+                        });
+                        sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                            point1: Vector2::new(ex + hr * 1.10, ey - hr * 0.90),
+                            point2: Vector2::new(ex + hr * 1.12, ey + hr * 0.20),
+                            point3: Vector2::new(ex, ey + hr * 0.88),
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        dc.FillGeometry(&path, &hbr, None);
+                    }
+                }
+                let hgl = (1.65 * eye_scale).max(1.1);
+                fill_rounded(
+                    dc,
+                    rect(ex - hr * 0.42 - hgl * 0.5, ey - hr * 0.34 - hgl * 0.5, ex - hr * 0.42 + hgl * 0.5, ey - hr * 0.34 + hgl * 0.5),
+                    hgl * 0.5,
+                    rgba(255, 255, 255, 0.95 * fade * capsule_alpha),
+                );
+            }
 
-            // Sly straight flat upper lid slice for Cheeky Side-Eye, or heavy calm lid for SleepyDoze
+            // Lid contours for cheeky, sleepy, drowsy, and shy-peek states
             if expr == MascotExpression::CheekySideEye {
                 let lid_r = rect(er.left - 0.6, er.top - 0.6, er.right + 0.6, er.top + cur_h * 0.30);
                 fill_rounded(dc, lid_r, 1.5, rgba(0, 0, 0, 0.94 * fade));
@@ -1213,11 +1202,21 @@ pub unsafe fn draw_mascot_eyes_expr(
                 let lid_h = cur_h * (0.48 + 0.14 * sleep).clamp(0.45, 0.66);
                 let lid_r = rect(er.left - 0.8, er.top - 0.8, er.right + 0.8, er.top + lid_h);
                 fill_rounded(dc, lid_r, 2.5, rgba(0, 0, 0, 0.96 * fade));
+            } else if expr == MascotExpression::CozyDrowsy {
+                let lid_h = cur_h * (0.38 + 0.16 * (0.5 + 0.5 * (phase * 1.4).sin()));
+                let lid_r = rect(er.left - 0.8, er.top - 0.8, er.right + 0.8, er.top + lid_h);
+                fill_rounded(dc, lid_r, 3.0, rgba(0, 0, 0, 0.94 * fade));
+            } else if expr == MascotExpression::ShyPeek {
+                let bot_lid_h = cur_h * 0.24;
+                let lid_r = rect(er.left - 0.6, er.bottom - bot_lid_h, er.right + 0.6, er.bottom + 0.6);
+                fill_rounded(dc, lid_r, 2.5, rgba(0, 0, 0, 0.92 * fade));
             }
 
-            if openness > 0.42 && expr != MascotExpression::SleepyDoze {
-                if expr == MascotExpression::SparkleStarry {
-                    // Rich dark iris center + golden-white twinkling 4-point star sparkle
+            if openness > 0.42
+                && !matches!(expr, MascotExpression::SleepyDoze | MascotExpression::CozyDrowsy | MascotExpression::HeartGlow)
+            {
+                if matches!(expr, MascotExpression::SparkleStarry | MascotExpression::StarburstJoy) {
+                    // Rich dark iris contrast center + crisp starlet strictly harmonized with user's eye tint
                     let iris_r = rect(
                         ex - cur_w * 0.34,
                         ey - cur_h * 0.30,
@@ -1228,15 +1227,26 @@ pub unsafe fn draw_mascot_eyes_expr(
                         dc,
                         iris_r,
                         cur_w * 0.34,
-                        rgba(18, 22, 44, 0.82 * fade * capsule_alpha),
+                        rgba(16, 16, 20, 0.84 * fade * capsule_alpha),
                     );
-                    let pulse = 0.84 + 0.26 * (phase * 4.2 + side).sin();
+                    let pulse = 0.84 + 0.24 * (phase * 4.2 + side).sin();
                     let arm = 2.9 * eye_scale * pulse;
                     let sx = ex + gx * 0.4 * eye_scale;
-                    let sy = ey - 0.3 * eye_scale + gy * 0.4 * eye_scale;
-                    if let Ok(sb) = dc.CreateSolidColorBrush(&rgba(255, 226, 98, fade * capsule_alpha), None) {
-                        dc.DrawLine(Vector2::new(sx - arm, sy), Vector2::new(sx + arm, sy), &sb, (1.45 * eye_scale).max(1.1), round_stroke);
-                        dc.DrawLine(Vector2::new(sx, sy - arm), Vector2::new(sx, sy + arm), &sb, (1.45 * eye_scale).max(1.1), round_stroke);
+                    let sy = ey - 0.2 * eye_scale + gy * 0.4 * eye_scale;
+                    let star_col = rgba(
+                        lerp(tr as f32, 255.0, 0.45) as u8,
+                        lerp(tg as f32, 255.0, 0.45) as u8,
+                        lerp(tb as f32, 255.0, 0.45) as u8,
+                        fade * capsule_alpha,
+                    );
+                    if let Ok(sb) = dc.CreateSolidColorBrush(&star_col, None) {
+                        dc.DrawLine(Vector2::new(sx - arm, sy), Vector2::new(sx + arm, sy), &sb, (1.4 * eye_scale).max(1.1), round_stroke);
+                        dc.DrawLine(Vector2::new(sx, sy - arm), Vector2::new(sx, sy + arm), &sb, (1.4 * eye_scale).max(1.1), round_stroke);
+                        if expr == MascotExpression::StarburstJoy {
+                            let d_arm = arm * 0.68;
+                            dc.DrawLine(Vector2::new(sx - d_arm, sy - d_arm), Vector2::new(sx + d_arm, sy + d_arm), &sb, (1.15 * eye_scale).max(0.95), round_stroke);
+                            dc.DrawLine(Vector2::new(sx + d_arm, sy - d_arm), Vector2::new(sx - d_arm, sy + d_arm), &sb, (1.15 * eye_scale).max(0.95), round_stroke);
+                        }
                     }
                     let gem_sz = (1.65 * eye_scale).max(1.1);
                     let gx2 = ex + cur_w * 0.16;
@@ -1254,7 +1264,7 @@ pub unsafe fn draw_mascot_eyes_expr(
                         dc,
                         rect(ex - pup_r, ey - pup_r, ex + pup_r, ey + pup_r),
                         pup_r,
-                        rgba(20, 22, 34, 0.72 * fade * capsule_alpha),
+                        rgba(18, 18, 22, 0.74 * fade * capsule_alpha),
                     );
                     let gl_sz = (1.8 * eye_scale).max(1.2);
                     let gx2 = ex - cur_w * 0.14;
@@ -1266,7 +1276,7 @@ pub unsafe fn draw_mascot_eyes_expr(
                         rgba(255, 255, 255, 0.98 * fade * capsule_alpha),
                     );
                 } else {
-                    let gl_sz = (if expr == MascotExpression::SurprisedWide { 2.5 } else { 2.1 } * eye_scale).max(1.4);
+                    let gl_sz = (2.1 * eye_scale).max(1.4);
                     let glint_x = ex - cur_w * 0.18 + gx * 0.9 * eye_scale;
                     let glint_y = ey - cur_h * 0.23 + gy * 0.5 * eye_scale;
                     fill_rounded(
@@ -1289,10 +1299,22 @@ pub unsafe fn draw_mascot_eyes_expr(
             }
         }
 
-        // Smooth cute curved smile (`^` / wink) OR Cozy Serene Crescent (`◡`)
+        // Smooth cute curved smile (`^` / wink) OR Cozy / Zen crescent (`◡`)
         if arc_alpha > 0.02 {
-            let arc_w = base_w * 1.14;
-            let lift = (if cozy_u { -3.2 } else { 3.8 }) * eye_scale * arc_alpha;
+            let arc_w = if expr == MascotExpression::ZenCalm {
+                base_w * 1.30
+            } else {
+                base_w * 1.16
+            };
+            let is_cheeky_wink = expr == MascotExpression::CheekyWink && eye_wink > 0.2;
+            let lift = if cozy_u {
+                if expr == MascotExpression::ZenCalm { -2.7 } else { -3.3 }
+            } else if is_cheeky_wink {
+                4.2
+            } else {
+                3.8
+            } * eye_scale
+                * arc_alpha;
             if let (Ok(path), Ok(br)) = (
                 d2d_factory.CreatePathGeometry(),
                 dc.CreateSolidColorBrush(&rgba(tr, tg, tb, 0.98 * fade * arc_alpha), None),
@@ -1576,6 +1598,182 @@ pub unsafe fn draw_floating_lyrics_styled(
                     let wy = (1.0 - wt) * 12.5 - (wt * std::f32::consts::PI).sin() * 3.4;
                     let r_w = rect(x_cur, tx_rect.top + wy, tx_rect.right, tx_rect.bottom + wy);
                     draw_text_aligned(dc, f_body, w, r_w, rgba(255, 255, 255, 0.98 * wt * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                }
+                x_cur += w_adv + sp_w;
+            }
+        }
+        FloatingLyricsStyle::AppleGlowCascade => {
+            if lt < 0.20 && !prev_line.is_empty() {
+                let y_out = -8.0 * (lt / 0.20);
+                draw_dir(
+                    prev_line,
+                    rect(tx_rect.left, tx_rect.top + y_out, tx_rect.right, tx_rect.bottom + y_out),
+                    rgba(255, 255, 255, 0.35 * (1.0 - lt / 0.20) * fade),
+                    f_body,
+                );
+            }
+            if rtl {
+                let p = (anim_s / 0.72).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - p) * (1.0 - p);
+                let dy = (1.0 - ease) * 5.0;
+                draw_text_aligned_rtl(
+                    dc,
+                    f_body,
+                    cur_line,
+                    rect(tx_rect.left, tx_rect.top + dy, tx_rect.right, tx_rect.bottom + dy),
+                    rgba(255, 255, 255, lerp(0.30, 0.98, ease) * fade),
+                    align,
+                    true,
+                );
+                return;
+            }
+            let words: Vec<&str> = cur_line.split_whitespace().collect();
+            if words.is_empty() {
+                return;
+            }
+            let dur = (0.64 + words.len() as f32 * 0.05).clamp(0.68, 0.98);
+            let p = (anim_s / dur).clamp(0.0, 1.0);
+            let sp_w = measure_single_line_w(dwrite, f_body, " ", h).max(4.5);
+            let mut x_cur = tx_rect.left;
+            let count = words.len().max(1) as f32;
+            for (i, w) in words.iter().enumerate() {
+                let w_adv = measure_single_line_w(dwrite, f_body, w, h);
+                let t0 = (i as f32 / count) * 0.58;
+                let wt = ((p - t0) / 0.42).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - wt).powi(3);
+                if x_cur < tx_rect.right {
+                    let dy = (1.0 - ease) * 4.2;
+                    let crest = (wt * std::f32::consts::PI).sin() * 0.28;
+                    let col = rgba_f(
+                        lerp(1.0, accent.0, crest * 0.5),
+                        lerp(1.0, accent.1, crest * 0.5),
+                        lerp(1.0, accent.2, crest * 0.5),
+                        lerp(0.24, 0.98, ease) * fade,
+                    );
+                    draw_text_aligned(
+                        dc,
+                        f_body,
+                        w,
+                        rect(x_cur, tx_rect.top + dy, tx_rect.right, tx_rect.bottom + dy),
+                        col,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
+                }
+                x_cur += w_adv + sp_w;
+            }
+        }
+        FloatingLyricsStyle::ElasticSpringRise => {
+            if lt < 0.14 && !prev_line.is_empty() {
+                let k = lt / 0.14;
+                draw_dir(
+                    prev_line,
+                    rect(tx_rect.left, tx_rect.top - 13.0 * k, tx_rect.right, tx_rect.bottom - 13.0 * k),
+                    rgba(255, 255, 255, 0.28 * (1.0 - k) * fade),
+                    f_body,
+                );
+            }
+            if rtl {
+                let u = (anim_s / 0.58).clamp(0.0, 1.0);
+                let dy = (1.0 - u) * 11.0 - (u * 2.2 * std::f32::consts::PI).sin() * 2.2 * (1.0 - u);
+                draw_text_aligned_rtl(
+                    dc,
+                    f_body,
+                    cur_line,
+                    rect(tx_rect.left, tx_rect.top + dy, tx_rect.right, tx_rect.bottom + dy),
+                    rgba(255, 255, 255, (u / 0.25).clamp(0.0, 1.0) * fade),
+                    align,
+                    true,
+                );
+                return;
+            }
+            let words: Vec<&str> = cur_line.split_whitespace().collect();
+            if words.is_empty() {
+                return;
+            }
+            let sp_w = measure_single_line_w(dwrite, f_body, " ", h).max(4.5);
+            let mut x_cur = tx_rect.left;
+            for (i, w) in words.iter().enumerate() {
+                let w_adv = measure_single_line_w(dwrite, f_body, w, h);
+                let start_s = i as f32 * 0.08;
+                if anim_s >= start_s && x_cur < tx_rect.right {
+                    let u = ((anim_s - start_s) / 0.46).clamp(0.0, 1.0);
+                    let spring_dy = if u < 0.45 {
+                        lerp(13.0, -2.6, u / 0.45)
+                    } else if u < 0.78 {
+                        lerp(-2.6, 0.8, (u - 0.45) / 0.33)
+                    } else {
+                        lerp(0.8, 0.0, (u - 0.78) / 0.22)
+                    };
+                    let wa = (u / 0.18).clamp(0.0, 1.0) * fade;
+                    draw_text_aligned(
+                        dc,
+                        f_body,
+                        w,
+                        rect(x_cur, tx_rect.top + spring_dy, tx_rect.right, tx_rect.bottom + spring_dy),
+                        rgba(255, 255, 255, 0.98 * wa),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
+                }
+                x_cur += w_adv + sp_w;
+            }
+        }
+        FloatingLyricsStyle::CrispTypewriterReveal => {
+            let chars: Vec<char> = cur_line.chars().collect();
+            let total_c = chars.len().max(1);
+            let dur = (0.48 + total_c as f32 * 0.011).clamp(0.48, 0.88);
+            let p = (anim_s / dur).clamp(0.0, 1.0);
+            let shown_c = ((p * total_c as f32).ceil() as usize).clamp(1, total_c);
+            let slice_str: String = chars[..shown_c].iter().collect();
+            draw_dir(&slice_str, tx_rect, rgba(255, 255, 255, 0.98 * fade), f_body);
+            if p < 0.98 {
+                let w_shown = measure_single_line_w(dwrite, f_body, &slice_str, h);
+                let caret_x = if rtl {
+                    (tx_rect.right - w_shown - 3.0).max(tx_rect.left)
+                } else {
+                    (tx_rect.left + w_shown + 2.5).min(tx_rect.right - 3.0)
+                };
+                let cy = (tx_rect.top + tx_rect.bottom) * 0.5;
+                let ca = (1.0 - p).clamp(0.35, 1.0) * fade;
+                fill_rounded(dc, rect(caret_x, cy - 6.5, caret_x + 2.0, cy + 6.5), 1.0, rgba(255, 255, 255, ca));
+            }
+        }
+        FloatingLyricsStyle::BeatSpotlightPulse => {
+            if rtl {
+                let focus_a = (0.55 + 0.45 * (line_prog * std::f32::consts::PI).sin()) * fade;
+                draw_text_aligned_rtl(dc, f_body, cur_line, tx_rect, rgba(255, 255, 255, focus_a), align, true);
+                return;
+            }
+            let words: Vec<&str> = cur_line.split_whitespace().collect();
+            if words.is_empty() {
+                return;
+            }
+            let sp_w = measure_single_line_w(dwrite, f_body, " ", h).max(4.5);
+            let count = words.len();
+            let focal = line_prog.clamp(0.0, 1.0) * (count.saturating_sub(1) as f32);
+            let mut x_cur = tx_rect.left;
+            for (i, w) in words.iter().enumerate() {
+                let w_adv = measure_single_line_w(dwrite, f_body, w, h);
+                let dist = (i as f32 - focal).abs();
+                let spot = (-dist * dist * 0.95).exp().clamp(0.0, 1.0);
+                if x_cur < tx_rect.right {
+                    let dy = -spot * 1.8;
+                    let col = rgba_f(
+                        lerp(1.0, accent.0, spot * 0.25),
+                        lerp(1.0, accent.1, spot * 0.25),
+                        lerp(1.0, accent.2, spot * 0.25),
+                        lerp(0.36, 0.99, spot) * fade,
+                    );
+                    draw_text_aligned(
+                        dc,
+                        f_body,
+                        w,
+                        rect(x_cur, tx_rect.top + dy, tx_rect.right, tx_rect.bottom + dy),
+                        col,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
                 }
                 x_cur += w_adv + sp_w;
             }

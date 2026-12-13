@@ -970,10 +970,10 @@ fn create_text_styles(
         hero: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_BOLD, 22.0)?,
         display: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_BOLD, 25.0)?,
         lyric_active: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5 * lfs)?,
-        ar_hero: make("Sakkal Majalla", "ar-eg", DWRITE_FONT_WEIGHT_BOLD, 35.0)?,
-        ar_title: make("Sakkal Majalla", "ar-eg", DWRITE_FONT_WEIGHT_BOLD, 22.0)?,
-        ar_body: make("Segoe UI Variable", "ar-eg", DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0)?,
-        ar_caption: make("Segoe UI Variable", "ar-eg", DWRITE_FONT_WEIGHT_REGULAR, 11.2)?,
+        ar_hero: make("Sakkal Majalla", "ar-eg", DWRITE_FONT_WEIGHT_BOLD, 34.0)?,
+        ar_title: make("Sakkal Majalla", "ar-eg", DWRITE_FONT_WEIGHT_BOLD, 21.0)?,
+        ar_body: make("Sakkal Majalla", "ar-eg", DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.5)?,
+        ar_caption: make("Sakkal Majalla", "ar-eg", DWRITE_FONT_WEIGHT_REGULAR, 15.5)?,
     })
 }
 

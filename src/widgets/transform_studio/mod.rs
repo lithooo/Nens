@@ -419,39 +419,52 @@ impl ConvertFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveTarget {
-    NextToOriginal,
     Desktop,
     Downloads,
     Shelf,
+    NextToOriginal,
     SendToPhone,
+    CustomFolder,
 }
 
 impl SaveTarget {
-    pub const ALL: [SaveTarget; 5] = [
-        SaveTarget::NextToOriginal,
+    #[allow(dead_code)]
+    pub const ALL: [SaveTarget; 6] = [
         SaveTarget::Desktop,
         SaveTarget::Downloads,
         SaveTarget::Shelf,
+        SaveTarget::NextToOriginal,
+        SaveTarget::SendToPhone,
+        SaveTarget::CustomFolder,
+    ];
+
+    pub const PRESET_TARGETS: [SaveTarget; 5] = [
+        SaveTarget::Desktop,
+        SaveTarget::Downloads,
+        SaveTarget::Shelf,
+        SaveTarget::NextToOriginal,
         SaveTarget::SendToPhone,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::NextToOriginal => "Next to original",
             Self::Desktop => "Desktop",
             Self::Downloads => "Downloads",
             Self::Shelf => "Shelf",
+            Self::NextToOriginal => "Next to Original",
             Self::SendToPhone => "Send to Phone",
+            Self::CustomFolder => "Custom Folder",
         }
     }
 
     pub fn from_label(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "next to original" | "original" => Self::NextToOriginal,
-            "desktop" => Self::Desktop,
+            "downloads" => Self::Downloads,
             "shelf" => Self::Shelf,
             "send to phone" | "phone" => Self::SendToPhone,
-            _ => Self::Downloads,
+            "custom folder" | "custom" => Self::CustomFolder,
+            _ => Self::Desktop,
         }
     }
 }
@@ -667,6 +680,7 @@ pub struct TransformOptions {
     pub tool: TransformTool,
     pub format: ConvertFormat,
     pub save_target: SaveTarget,
+    pub custom_output_dir: Option<PathBuf>,
     pub quality: u8,
     pub max_target_mb: Option<f32>,
     pub resize_pct: u32,
@@ -696,7 +710,8 @@ impl Default for TransformOptions {
         Self {
             tool: TransformTool::Compress,
             format: ConvertFormat::Jpeg,
-            save_target: SaveTarget::Downloads,
+            save_target: SaveTarget::Desktop,
+            custom_output_dir: None,
             quality: 78,
             max_target_mb: None,
             resize_pct: 100,
@@ -723,6 +738,26 @@ impl Default for TransformOptions {
 }
 
 impl TransformOptions {
+    pub fn display_save_target(&self) -> String {
+        if self.save_target == SaveTarget::CustomFolder {
+            if let Some(ref p) = self.custom_output_dir {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(n) = name {
+                    return n.to_string();
+                }
+                let raw = p.to_string_lossy();
+                if !raw.trim().is_empty() {
+                    return raw.into_owned();
+                }
+            }
+        }
+        self.save_target.label().to_string()
+    }
+
     pub fn apply_preset(&mut self, p: &TransformPreset) {
         self.tool = TransformTool::from_name(&p.tool);
         self.format = ConvertFormat::from_label(&p.format);
@@ -876,8 +911,8 @@ pub fn estimate_output_size(files: &[PathBuf], opts: &TransformOptions) -> (u64,
     (orig, est.max(1))
 }
 
-fn resolve_output_dir(first_file: &Path, target: SaveTarget) -> PathBuf {
-    match target {
+fn resolve_output_dir(first_file: &Path, opts: &TransformOptions) -> PathBuf {
+    match opts.save_target {
         SaveTarget::NextToOriginal | SaveTarget::SendToPhone => first_file
             .parent()
             .map(Path::to_path_buf)
@@ -885,10 +920,28 @@ fn resolve_output_dir(first_file: &Path, target: SaveTarget) -> PathBuf {
         SaveTarget::Desktop => std::env::var("USERPROFILE")
             .map(|h| PathBuf::from(h).join("Desktop"))
             .unwrap_or_else(|_| std::env::temp_dir()),
-        SaveTarget::Downloads | SaveTarget::Shelf => {
+        SaveTarget::Downloads => std::env::var("USERPROFILE")
+            .map(|h| {
+                let p = PathBuf::from(h).join("Downloads");
+                let _ = fs::create_dir_all(&p);
+                p
+            })
+            .unwrap_or_else(|_| crate::config::default_phone_drop_receive_dir()),
+        SaveTarget::Shelf => {
             let p = crate::config::default_phone_drop_receive_dir();
             let _ = fs::create_dir_all(&p);
             p
+        }
+        SaveTarget::CustomFolder => {
+            if let Some(ref custom) = opts.custom_output_dir {
+                if !custom.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(custom);
+                    return custom.clone();
+                }
+            }
+            std::env::var("USERPROFILE")
+                .map(|h| PathBuf::from(h).join("Desktop"))
+                .unwrap_or_else(|_| std::env::temp_dir())
         }
     }
 }
@@ -979,7 +1032,7 @@ pub fn execute_transform_job_with_batch(
         match opts.tool {
             TransformTool::CombinePdf => {
                 on_progress(0.15, "Building multi-page PDF...");
-                let dir = resolve_output_dir(&files[0], opts.save_target);
+                let dir = resolve_output_dir(&files[0], opts);
                 let out = unique_out_path(&dir, &opts.pdf_name, "", "pdf");
                 let mut pages = Vec::new();
                 for (i, p) in files.iter().enumerate() {
@@ -1035,7 +1088,7 @@ pub fn execute_transform_job_with_batch(
             }
             TransformTool::Zip => {
                 on_progress(0.15, "Packaging ZIP archive...");
-                let dir = resolve_output_dir(&files[0], opts.save_target);
+                let dir = resolve_output_dir(&files[0], opts);
                 let out = unique_out_path(&dir, &opts.zip_name, "", "zip");
                 let zip_bytes = build_zip_archive(files, &on_progress)?;
                 if cancel.load(Ordering::Relaxed) {
@@ -1072,7 +1125,7 @@ pub fn execute_transform_job_with_batch(
                         overall_fraction: (i as f32 + 0.4) / total as f32,
                         message: format!("Renaming {}/{total}...", i + 1),
                     });
-                    let dir = resolve_output_dir(p, opts.save_target);
+                    let dir = resolve_output_dir(p, opts);
                     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
                     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("bin");
                     let new_stem = if files.len() > 1 {
@@ -1173,7 +1226,7 @@ pub fn execute_transform_job_with_batch(
                             return Err(e);
                         }
                     };
-                    let dir = resolve_output_dir(p, opts.save_target);
+                    let dir = resolve_output_dir(p, opts);
                     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
 
                     let (bytes, ext, suf) = match opts.tool {
@@ -1461,7 +1514,7 @@ fn execute_unzip_tool(
     let mut total_out = 0u64;
     for (i, p) in files.iter().enumerate() {
         on_progress(0.15 + 0.7 * (i as f32 / files.len().max(1) as f32), "Extracting archive...");
-        let dir = resolve_output_dir(p, opts.save_target);
+        let dir = resolve_output_dir(p, opts);
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("extracted");
         let out_dir = dir.join(format!("{stem}_extracted"));
         let _ = fs::create_dir_all(&out_dir);

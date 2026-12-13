@@ -35,15 +35,23 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
     draw_text_aligned(&dc, &r.f_small, "Control Studio", rect(20.0, 40.0, sidebar_w - 16.0, 58.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
 
     let (cur_x, cur_y) = g.cursor_dip;
+    let active_idx = SettingsSection::ALL.iter().position(|&s| s == g.section).unwrap_or(0);
+    let target_pill_y = 72.0 + active_idx as f32 * 38.0;
+    if (g.sidebar_pill_y.target - target_pill_y).abs() > 0.5 {
+        g.sidebar_pill_y.target = target_pill_y;
+        if g.config.motion_preset == MotionPreset::ReducedMotion {
+            g.sidebar_pill_y.snap(target_pill_y);
+        }
+    }
+    let pill_y = g.sidebar_pill_y.value.clamp(70.0, 72.0 + (SettingsSection::ALL.len() as f32 - 1.0) * 38.0);
+    fill_rounded(&dc, rect(12.0, pill_y, sidebar_w - 12.0, pill_y + 35.0), 10.0, rgba(28, 30, 38, 1.0));
+
     let mut sy = 72.0;
     for sec in SettingsSection::ALL {
         let row_r = rect(12.0, sy, sidebar_w - 12.0, sy + 35.0);
         let active = g.section == sec;
         let hovered = cur_x >= row_r.left && cur_x <= row_r.right && cur_y >= row_r.top && cur_y <= row_r.bottom;
-        if active {
-            fill_rounded(&dc, row_r, 10.0, rgba(28, 30, 38, 1.0));
-            stroke_rounded(&dc, row_r, 10.0, rgba(255, 255, 255, 0.08), 1.0);
-        } else if hovered {
+        if !active && hovered {
             fill_rounded(&dc, row_r, 10.0, rgba(255, 255, 255, 0.045));
         }
         // Colored rounded squircle icon badge (24x24)
@@ -118,7 +126,9 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
     // Section Body (clipped) with dynamic scroll height — no heavy footer bar (instant auto-save)
     let view_h = (body_bot - body_top).max(120.0);
     dc.PushAxisAlignedClip(&rect(px - 2.0, body_top, px + pw + 8.0, body_bot), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    let cy = body_top - g.scroll_y;
+    let sec_u = g.section_trans_t.value.clamp(0.0, 1.0);
+    let sec_ease = sec_u * sec_u * (3.0 - 2.0 * sec_u);
+    let cy = body_top - g.scroll_y + (1.0 - sec_ease) * 7.0;
     let end_y = draw_active_section(&dc, &r, g, px, cy, pw - 4.0);
     dc.PopAxisAlignedClip();
 
@@ -887,10 +897,13 @@ pub(super) unsafe fn draw_active_section(
                 r,
                 x,
                 y,
-                &format!("Mascot Eye Expressions · Live Preview ({enabled_count}/12 Enabled — Click to Toggle)"),
+                &format!(
+                    "Mascot Eye Expressions · Live Preview ({enabled_count}/{} Enabled — Click to Toggle)",
+                    MascotExpression::ALL.len()
+                ),
             );
             let cols = 4usize;
-            let rows = 3usize;
+            let rows = MascotExpression::ALL.len().div_ceil(cols);
             let gap_x = 8.0_f32;
             let gap_y = 8.0_f32;
             let pad_x = 10.0_f32;
@@ -986,6 +999,37 @@ pub(super) unsafe fn draw_active_section(
                     }
                     MascotExpression::CozySquint => {
                         let sq = 0.78 + 0.16 * (anim_s * 1.9).sin();
+                        (0.0, 0.0, 0.0, 0.0, 0.0, sq, 0.0)
+                    }
+                    MascotExpression::HeartGlow => {
+                        let pk = 0.20 + 0.32 * (anim_s * 3.6).sin().abs();
+                        (0.0, -0.04, 0.0, 0.0, 0.0, 0.0, pk)
+                    }
+                    MascotExpression::CozyDrowsy => {
+                        let sl = 0.56 + 0.12 * (anim_s * 1.3).sin();
+                        (0.0, 0.05, 0.0, sl, 0.0, 0.0, 0.0)
+                    }
+                    MascotExpression::HappyBounce => {
+                        let pk = 0.28 + 0.32 * (anim_s * 4.4).sin().abs();
+                        (0.0, -0.10, 0.0, 0.0, 0.0, 0.0, pk)
+                    }
+                    MascotExpression::CheekyWink => {
+                        let wv = ((anim_s * 2.1).sin() * 0.65 + 0.55).clamp(0.0, 1.0);
+                        (0.24, -0.04, 0.0, 0.0, wv, 0.0, 0.0)
+                    }
+                    MascotExpression::CuriousLookAround => {
+                        let s = (anim_s * 1.9).sin();
+                        (s * 0.88, (anim_s * 3.2).cos() * 0.24, 0.0, 0.0, 0.0, 0.0, 0.18)
+                    }
+                    MascotExpression::StarburstJoy => {
+                        let tw = 0.24 + 0.36 * (anim_s * 3.5).sin().abs();
+                        (0.0, -0.06 * (anim_s * 2.4).sin(), 0.0, 0.0, 0.0, 0.0, tw)
+                    }
+                    MascotExpression::ShyPeek => {
+                        (-0.48 + 0.14 * (anim_s * 1.4).sin(), 0.48, 0.0, 0.0, 0.0, 0.0, 0.0)
+                    }
+                    MascotExpression::ZenCalm => {
+                        let sq = 0.84 + 0.10 * (anim_s * 1.4).sin();
                         (0.0, 0.0, 0.0, 0.0, 0.0, sq, 0.0)
                     }
                 };
@@ -1526,6 +1570,37 @@ pub(super) unsafe fn draw_active_section(
             draw_card_box(dc, rect(x, y, x + w, y + 48.0));
             draw_button_row(dc, r, g, x, y, w, "Restore Default Page Order & Enable All", "Reset Pages", SettingsAction::ResetPageOrder, false);
             y += 64.0;
+
+            let dock_anim_s = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;
+            y = draw_card_header(dc, r, x, y, "Redesigned Minimal Bottom Dock & Focus Sub-Tabs · Live Preview");
+            draw_card_box(dc, rect(x, y, x + w, y + 92.0));
+            let pill_shell = rect(x + 14.0, y + 12.0, x + w - 14.0, y + 80.0);
+            fill_rounded(dc, pill_shell, 18.0, rgba(0, 0, 0, 1.0));
+            let active_slot = ((dock_anim_s / 1.8) as usize) % enabled_pages.len().max(1);
+            let mut dx = x + 30.0;
+            let dock_cy = y + 34.0;
+            let empty_spec = [0.4_f32; 5];
+            let id_tx = Matrix3x2::identity();
+            for (slot_i, pc) in enabled_pages.iter().take(7).enumerate() {
+                let page = crate::app::CarouselPage::from_page_id(pc.id);
+                let is_act = slot_i == active_slot;
+                let slot_w = if is_act { 74.0 } else { 26.0 };
+                if is_act {
+                    fill_rounded(dc, rect(dx, dock_cy - 11.0, dx + slot_w, dock_cy + 11.0), 11.0, rgba(28, 28, 32, 0.98));
+                    draw_page_dock_icon(dc, &id_tx, page, dx + 13.0, dock_cy, rgba(248, 250, 252, 0.98), true, 0.0, &empty_spec, false);
+                    draw_text_aligned(dc, &r.f_small, page.label(), rect(dx + 22.0, dock_cy - 9.0, dx + slot_w - 6.0, dock_cy + 9.0), rgba(248, 250, 252, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                } else {
+                    draw_page_dock_icon(dc, &id_tx, page, dx + slot_w * 0.5, dock_cy, rgba(255, 255, 255, 0.54), false, 0.0, &empty_spec, false);
+                }
+                dx += slot_w + 6.0;
+            }
+            let ft_r = rect(x + 30.0, y + 54.0, x + 178.0, y + 73.0);
+            fill_rounded(dc, ft_r, 9.5, rgba(255, 255, 255, 0.06));
+            fill_rounded(dc, rect(ft_r.left + 2.0, ft_r.top + 2.0, ft_r.left + 72.0, ft_r.bottom - 2.0), 7.5, rgba(52, 211, 153, 0.26));
+            draw_text_aligned(dc, &r.f_small, "Timer", rect(ft_r.left, ft_r.top, ft_r.left + 74.0, ft_r.bottom), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            draw_text_aligned(dc, &r.f_small, "Sounds", rect(ft_r.left + 74.0, ft_r.top, ft_r.right, ft_r.bottom), rgba(255, 255, 255, 0.62), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            draw_text_aligned(dc, &r.f_small, "Inline dock capsule + split Focus Timer & Sounds sub-tabs", rect(ft_r.right + 12.0, y + 54.0, x + w - 24.0, y + 73.0), rgba(156, 164, 184, 0.88), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            y += 108.0;
         }
         SettingsSection::MusicLyrics => {
             y = draw_card_header(dc, r, x, y, "Media Player & Audio Visualizer");
@@ -1551,7 +1626,7 @@ pub(super) unsafe fn draw_active_section(
                 "Floating Collapsed Lyrics Pill Style · Live Animated Gallery",
             );
             let cols = 2usize;
-            let rows = 3usize;
+            let rows = FloatingLyricsStyle::ALL.len().div_ceil(cols);
             let pad_x = 12.0_f32;
             let pad_y = 12.0_f32;
             let gap_x = 10.0_f32;
@@ -1994,47 +2069,11 @@ pub(super) unsafe fn draw_active_section(
                 y += local_card_h + 16.0;
             }
 
-            // Search Grounding, Auto-Fallback & Customizable Personas
-            y = draw_card_header(dc, r, x, y, "Reliability, Web Grounding & Personas");
-            let p_card_h = 204.0;
+            // Reliability & Auto-Fallback (Persona & Web Search removed in v0.88.0)
+            y = draw_card_header(dc, r, x, y, "Reliability & Auto-Fallback");
+            let p_card_h = 52.0;
             draw_card_box(dc, rect(x, y, x + w, y + p_card_h));
-            draw_toggle_row(dc, r, g, x, y, w, "Auto-Fallback to Working Model on Quota / Busy (429 / 503)", g.config.ai_auto_fallback, SettingsAction::ToggleAutoFallbackSetting, true);
-            draw_toggle_row(dc, r, g, x, y + 46.0, w, "Enable Google Search Grounding (Web) by Default", g.config.ai_web_search, SettingsAction::ToggleWebSearchSetting, true);
-
-            let ps_y = y + 102.0;
-            let personas = g.config.ai_personas.clone();
-            let pw_p = (w - 36.0) / (personas.len().max(1) as f32);
-            for (pi, p) in personas.into_iter().enumerate() {
-                let bx = x + 12.0 + pi as f32 * (pw_p + 3.0);
-                let br = rect(bx, ps_y, bx + pw_p, ps_y + 28.0);
-                let active = g.config.ai_active_persona == p.id;
-                fill_rounded(dc, br, 8.0, if active { rgba(94, 92, 230, 0.86) } else { rgba(255, 255, 255, 0.06) });
-                draw_text_aligned(dc, &r.f_small, &p.name, br, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                g.hit_boxes.push(HitBox { x: br.left, y: br.top, w: pw_p, h: 28.0, action: SettingsAction::SelectPersona(p.id), slider: None });
-            }
-
-            let inst_y = ps_y + 38.0;
-            let inst_focused = g.focused == EditField::PersonaInstruction;
-            let inst_r = rect(x + 12.0, inst_y, x + w - 12.0, y + p_card_h - 12.0);
-            fill_rounded(dc, inst_r, 8.0, rgba(12, 14, 20, 1.0));
-            stroke_rounded(dc, inst_r, 8.0, if inst_focused { rgba(10, 132, 255, 0.9) } else { rgba(255, 255, 255, 0.12) }, 1.1);
-            let inst_disp = if g.persona_inst_buf.is_empty() {
-                if inst_focused { "|".into() } else { "(Optional) Click to edit systemInstruction for selected persona...".into() }
-            } else if inst_focused {
-                format!("{}|", g.persona_inst_buf)
-            } else {
-                g.persona_inst_buf.clone()
-            };
-            draw_text_aligned(
-                dc,
-                &r.f_small,
-                &inst_disp,
-                rect(inst_r.left + 8.0, inst_r.top + 6.0, inst_r.right - 8.0, inst_r.bottom - 6.0),
-                if g.persona_inst_buf.is_empty() && !inst_focused { rgba(130, 136, 154, 1.0) } else { rgba(235, 240, 250, 0.95) },
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
-            g.hit_boxes.push(HitBox { x: inst_r.left, y: inst_r.top, w: inst_r.right - inst_r.left, h: inst_r.bottom - inst_r.top, action: SettingsAction::FocusField(EditField::PersonaInstruction), slider: None });
+            draw_toggle_row(dc, r, g, x, y, w, "Auto-Fallback to Working Model on Quota / Busy (429 / 503)", g.config.ai_auto_fallback, SettingsAction::ToggleAutoFallbackSetting, false);
             y += p_card_h + 16.0;
 
             // Neural Read Aloud (Arabic + English TTS)
@@ -2097,6 +2136,24 @@ pub(super) unsafe fn draw_active_section(
             draw_toggle_row(dc, r, g, x, y + 102.0, w, "Play Soft Chime When Prayer Time Arrives", g.config.prayer.chime_enabled, SettingsAction::TogglePrayerChime, true);
             draw_toggle_row(dc, r, g, x, y + 150.0, w, "Show Next Prayer Countdown in Collapsed Pill", g.config.show_prayer_in_idle_pill, SettingsAction::TogglePrayerIdlePill, false);
             y += 210.0;
+
+            y = draw_card_header(dc, r, x, y, "OLED Arabic Typography · Live Unified Preview (Sakkal Majalla)");
+            draw_card_box(dc, rect(x, y, x + w, y + 114.0));
+            let pv_shell = rect(x + 12.0, y + 10.0, x + w - 12.0, y + 104.0);
+            fill_rounded(dc, pv_shell, 16.0, rgba(0, 0, 0, 1.0));
+            let pv_mid = pv_shell.left + (pv_shell.right - pv_shell.left) * 0.56;
+            fill_rounded(dc, rect(pv_mid + 8.0, pv_shell.top + 8.0, pv_shell.right - 10.0, pv_shell.bottom - 8.0), 12.0, rgba(18, 18, 20, 1.0));
+            draw_text_aligned_rtl(dc, &r.f_ar_title, "العشاء", rect(pv_mid + 16.0, pv_shell.top + 14.0, pv_shell.right - 20.0, pv_shell.top + 46.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            draw_text_aligned_rtl(dc, &r.f_ar_body, "٠٧:٢٨ م  ·  بعد ٤٢ دقيقة", rect(pv_mid + 16.0, pv_shell.top + 48.0, pv_shell.right - 20.0, pv_shell.top + 76.0), rgba(52, 211, 153, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            let rows_ar = [("الفجر", "٠٥:٠٤ ص", false), ("العصر", "٠٣:٢٢ م", false), ("المغرب", "٠٦:٠٠ م", true)];
+            for (ri, (pnm, ptm, nxt)) in rows_ar.iter().enumerate() {
+                let ry = pv_shell.top + 10.0 + ri as f32 * 25.0;
+                let rr = rect(pv_shell.left + 10.0, ry, pv_mid - 6.0, ry + 21.0);
+                fill_rounded(dc, rr, 8.0, if *nxt { rgba(26, 26, 29, 1.0) } else { rgba(18, 18, 20, 0.92) });
+                draw_text_aligned_rtl(dc, &r.f_ar_body, pnm, rect(rr.left + 68.0, ry, rr.right - 10.0, ry + 21.0), rgba(244, 244, 248, if *nxt { 0.98 } else { 0.85 }), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                draw_text_aligned_rtl(dc, &r.f_ar_body, ptm, rect(rr.left + 10.0, ry, rr.left + 74.0, ry + 21.0), rgba(167, 243, 208, if *nxt { 0.98 } else { 0.65 }), DWRITE_TEXT_ALIGNMENT_TRAILING, true);
+            }
+            y += 128.0;
         }
         SettingsSection::ShelfClipboard => {
             let anim_s = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;

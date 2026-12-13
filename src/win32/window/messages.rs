@@ -1709,6 +1709,10 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.config.transform_presets = presets;
                         let _ = crate::config::save_config(&c.app.config);
                     }
+                    if let Some(custom_dir) = res.updated_custom_dir {
+                        c.app.config.transform_custom_dir = custom_dir;
+                        let _ = crate::config::save_config(&c.app.config);
+                    }
                     match res.outcome {
                         Ok(out) => {
                             c.app.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);

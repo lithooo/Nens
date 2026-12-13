@@ -907,8 +907,6 @@ mod visual_verify {
             g.app.process_monitor.active = None;
             g.app.config.process_monitor_enabled = false;
             g.app.media.has_session = false;
-            g.app.cursor_glow_x = 610.0;
-            g.app.cursor_glow_y = 22.0;
             g.app.recompute_targets();
             g.sync_window_geometry();
         }
@@ -996,9 +994,6 @@ mod visual_verify {
             g.app.pinned = true;
             g.app.mouse_inside_notch = true;
             g.app.hovered = true;
-            g.app.cursor_glow_x = 410.0;
-            g.app.cursor_glow_y = 65.0;
-            g.app.cursor_glow_t.snap(1.0);
             g.app.expand_page(crate::app::CarouselPage::Music);
             g.app.page_pos.snap(0.0);
             g.sync_window_geometry();
@@ -1017,8 +1012,6 @@ mod visual_verify {
             g.app.dock_hover = true;
             g.app.vol_popover_open = true;
             g.app.vol_popover_hover = true;
-            g.app.cursor_glow_x = 560.0;
-            g.app.cursor_glow_y = 205.0;
             g.app.dirty = true;
         }
         settle_frames(35);

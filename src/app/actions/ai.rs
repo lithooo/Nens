@@ -37,6 +37,7 @@ impl AppState {
         self.dirty = true;
     }
 
+    #[allow(dead_code)]
     pub fn active_persona_instruction(&self) -> String {
         self.config
             .ai_personas
@@ -95,8 +96,8 @@ impl AppState {
             .iter()
             .any(|a| a.kind == crate::widgets::gemini::AttachmentKind::Image);
         let prior_turns: Vec<AiTurn> = self.ai_history.iter().cloned().collect();
-        let web_search = self.config.ai_web_search;
-        let sys_inst = self.active_persona_instruction();
+        let web_search = false;
+        let sys_inst = String::new();
 
         let active_model_label = match self.config.ai_provider {
             crate::config::AiProvider::GeminiCloud => self.config.ai_model.clone(),

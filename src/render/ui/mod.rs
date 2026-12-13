@@ -71,10 +71,10 @@ mod side_islands;
 
 pub use compact::{draw_floating_lyrics_styled, draw_mascot_eyes_expr};
 pub use overlays::compute_metaball_neck;
-pub use primitives::{
-    button_magnetic_offset, draw_media_bg_backdrop_custom, draw_rounded_bitmap,
-    draw_text_aligned, draw_text_aligned_rtl, draw_text_bi, draw_text_tabular, fill_rounded,
-    mirror_rect_x, rect, resolve_media_bg_palette, stroke_rounded,
+pub(crate) use primitives::{
+    button_magnetic_offset, draw_media_bg_backdrop_custom, draw_page_dock_icon,
+    draw_rounded_bitmap, draw_text_aligned, draw_text_aligned_rtl, draw_text_bi, draw_text_tabular,
+    fill_rounded, mirror_rect_x, rect, resolve_media_bg_palette, stroke_rounded,
 };
 
 use ai::*;
@@ -1231,9 +1231,22 @@ unsafe fn draw_expanded_content(
     let total_dots_w: f32 =
         dot_widths.iter().sum::<f32>() + dot_gap * (page_count.saturating_sub(1) as f32);
 
-    let icon_step = 24.0;
-    let dock_span = (page_count.saturating_sub(1) as f32) * icon_step;
-    let hover_w = dock_span + 56.0;
+    let dock_gap = 4.0;
+    let mut slot_widths = Vec::with_capacity(page_count);
+    let mut slot_labels: Vec<&'static str> = Vec::with_capacity(page_count);
+    for &p in &enabled_pages {
+        let lbl = crate::i18n::tr(app.config.language, p.label());
+        slot_labels.push(lbl);
+        if p == app.active_page {
+            let active_w = (lbl.chars().count() as f32 * 5.8 + 30.0).clamp(58.0, 92.0);
+            slot_widths.push(active_w);
+        } else {
+            slot_widths.push(24.0);
+        }
+    }
+    let total_dock_w: f32 =
+        slot_widths.iter().sum::<f32>() + dock_gap * (page_count.saturating_sub(1) as f32);
+    let hover_w = total_dock_w + 48.0;
     app.dock_bounds_dip = Some(scale_bounds_dip(
         app.notch_top_y_dip,
         cx,
@@ -1256,60 +1269,65 @@ unsafe fn draw_expanded_content(
         }
     }
 
-    let dock_start_x = cx - dock_span * 0.5;
+    let mut slot_centers = Vec::with_capacity(page_count);
+    {
+        let mut sx = cx - total_dock_w * 0.5;
+        for sw in &slot_widths {
+            slot_centers.push(sx + sw * 0.5);
+            sx += sw + dock_gap;
+        }
+    }
+
     let dot_fade = (1.0 - smooth_step(0.05, 0.48, dt_clamped)) * fade;
     let icon_alpha = smooth_step(0.14, 0.72, dt_clamped) * fade;
     let base_tx = notch_base_tx(app, cx, sc);
 
-    // Free-floating bottom dock icons (zero pill background / zero box container)
+    // Pure Apple / iOS / Phantom minimalist dock (zero glow, zero harsh box borders, zero floating tooltip)
     let mut item_ts = Vec::with_capacity(page_count);
     let mut item_xs = Vec::with_capacity(page_count);
     let mut item_ys = Vec::with_capacity(page_count);
     for (idx, _) in enabled_pages.iter().enumerate() {
-        let wave_delay = idx as f32 * 0.028;
-        let raw_t = ((dt - wave_delay) / (1.0 - (page_count as f32 * 0.022)).max(0.58)).clamp(0.0, 1.06);
-        let ease_t = smooth_step(0.0, 1.0, raw_t.clamp(0.0, 1.0)) + (raw_t - 1.0).max(0.0) * 0.55;
-        let float_lift = lerp(3.2, 0.0, ease_t.clamp(0.0, 1.05));
-        let base_ix = lerp(dot_centers[idx], dock_start_x + idx as f32 * icon_step, ease_t);
+        let wave_delay = idx as f32 * 0.025;
+        let raw_t = ((dt - wave_delay) / (1.0 - (page_count as f32 * 0.020)).max(0.60)).clamp(0.0, 1.05);
+        let ease_t = smooth_step(0.0, 1.0, raw_t.clamp(0.0, 1.0)) + (raw_t - 1.0).max(0.0) * 0.45;
+        let float_lift = lerp(2.8, 0.0, ease_t.clamp(0.0, 1.05));
+        let base_ix = lerp(dot_centers[idx], slot_centers[idx], ease_t);
         let (mag_prox, nudge_x) = if cursor_over_dock {
             let d = base_ix - cursor_log_x;
             let norm = d / 26.0;
             let prox = (-norm * norm).exp() * dt_clamped;
-            let nudge = norm * (-norm * norm * 0.72).exp() * 7.2 * dt_clamped;
+            let nudge = norm * (-norm * norm * 0.72).exp() * 4.5 * dt_clamped;
             (prox, nudge)
         } else {
             (0.0, 0.0)
         };
         let ix = base_ix + nudge_x;
-        let iy = dot_y + float_lift - mag_prox * 2.6;
+        let iy = dot_y + float_lift - mag_prox * 1.4;
         item_ts.push((ease_t, mag_prox));
         item_xs.push(ix);
         item_ys.push(iy);
     }
 
-    let mut hovered_tooltip: Option<(CarouselPage, f32, f32, f32)> = None;
-
-    // Sliding Spring Active Capsule behind active dock icon
+    // Borderless inline-expanding #1C1C20 active pill (`Icon + concise inline label`, zero glow)
+    let mut active_pill_reveal = 1.0;
     if icon_alpha > 0.015 {
         if let Some(active_slot) = enabled_pages.iter().position(|&p| p == app.active_page) {
-            let target_ix = item_xs[active_slot];
+            let target_ix = slot_centers[active_slot];
+            let target_w = slot_widths[active_slot];
             let target_iy = item_ys[active_slot];
             if !app.dock_capsule_initialized {
                 app.dock_capsule_x.snap(target_ix);
+                app.dock_pill_w.snap(target_w);
                 app.dock_capsule_initialized = true;
             } else {
                 app.dock_capsule_x.set_target(target_ix);
+                app.dock_pill_w.set_target(target_w);
             }
             let cap_x = app.dock_capsule_x.value.clamp(left + 20.0, left + pw - 20.0);
-            let cap_r = rect(cap_x - 12.0, target_iy - 10.5, cap_x + 12.0, target_iy + 10.5);
-            fill_rounded(dc, cap_r, 9.5, rgba(26, 26, 29, 0.96 * icon_alpha));
-            stroke_rounded(
-                dc,
-                cap_r,
-                9.5,
-                rgba_f(acc_r, acc_g, acc_b, 0.24 * icon_alpha),
-                0.9,
-            );
+            let cap_w = app.dock_pill_w.value.clamp(24.0, 108.0);
+            let cap_r = rect(cap_x - cap_w * 0.5, target_iy - 10.5, cap_x + cap_w * 0.5, target_iy + 10.5);
+            fill_rounded(dc, cap_r, 10.5, rgba(28, 28, 32, 0.96 * icon_alpha));
+            active_pill_reveal = (1.0 - (cap_x - target_ix).abs() / 34.0).clamp(0.0, 1.0);
         }
     }
 
@@ -1352,29 +1370,24 @@ unsafe fn draw_expanded_content(
             let pid = action_control_id(&UiAction::SelectPage(p));
             let (ihov, iprs) = app.control_anim(pid);
             let focus_p = mag_prox.max(ihov);
-            let mag_scale = 1.0 + 0.34 * mag_prox;
-
-            // Subtle radial glow behind ONLY the hovered free-floating icon (no box/pill border)
-            if focus_p > 0.08 {
-                let glow_r = 12.5 * lerp(1.0, 1.18, mag_prox);
-                let g_col = if active {
-                    rgba_f(acc_r, acc_g, acc_b, 0.24 * focus_p * icon_alpha)
-                } else {
-                    rgba(255, 255, 255, 0.16 * focus_p * icon_alpha)
-                };
-                paint_radial_glow(dc, ix, iy, glow_r, glow_r, g_col);
-            }
+            let sw = slot_widths[idx];
+            let icon_draw_x = if active {
+                ix - sw * 0.5 + 13.0
+            } else {
+                ix
+            };
+            let mag_scale = 1.0 + if active { 0.08 * focus_p } else { 0.20 * mag_prox };
 
             let ic_col = if active {
-                rgba_f(lerp(acc_r, 1.0, 0.28), lerp(acc_g, 1.0, 0.28), lerp(acc_b, 1.0, 0.28), 0.98 * icon_alpha)
+                rgba(248, 250, 252, 0.98 * icon_alpha)
             } else {
-                rgba(255, 255, 255, lerp(0.54, 0.98, focus_p) * icon_alpha)
+                rgba(255, 255, 255, lerp(0.50, 0.94, focus_p) * icon_alpha)
             };
-            let sc_eff = 0.78
-                * lerp(0.68, 1.0, ease_t.clamp(0.0, 1.05))
+            let sc_eff = 0.80
+                * lerp(0.72, 1.0, ease_t.clamp(0.0, 1.05))
                 * mag_scale
-                * button_tactile_scale_bounce(app, pid, ihov * 0.4, iprs);
-            let icon_tx = scale_around_point(ix, iy, sc_eff) * base_tx;
+                * button_tactile_scale_bounce(app, pid, ihov * 0.35, iprs);
+            let icon_tx = scale_around_point(icon_draw_x, iy, sc_eff) * base_tx;
             dc.SetTransform(&icon_tx);
             let anim_enabled = app.config.animated_tab_icons_enabled
                 && app.config.motion_preset != MotionPreset::ReducedMotion;
@@ -1383,7 +1396,7 @@ unsafe fn draw_expanded_content(
                 dc,
                 &icon_tx,
                 p,
-                ix,
+                icon_draw_x,
                 iy,
                 ic_col,
                 anim_enabled,
@@ -1393,26 +1406,29 @@ unsafe fn draw_expanded_content(
             );
             dc.SetTransform(&base_tx);
 
-            if active && dt_clamped > 0.45 {
-                fill_rounded(
-                    dc,
-                    rect(ix - 1.5, iy + 9.2, ix + 1.5, iy + 12.2),
-                    1.5,
-                    rgba_f(acc_r, acc_g, acc_b, 0.92 * icon_alpha),
+            if active && dt_clamped > 0.40 && active_pill_reveal > 0.05 {
+                let lbl_r = rect(
+                    ix - sw * 0.5 + 22.0,
+                    iy - 8.0,
+                    ix + sw * 0.5 - 6.0,
+                    iy + 8.0,
                 );
-            }
-
-            if cursor_over_dock && dt_clamped > 0.45 && (mag_prox > 0.45 || ihov > 0.45) {
-                let score = mag_prox.max(ihov);
-                if hovered_tooltip.is_none_or(|(_, _, _, best_s)| score > best_s) {
-                    hovered_tooltip = Some((p, ix, iy, score));
-                }
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    slot_labels[idx],
+                    lbl_r,
+                    rgba(248, 250, 252, 0.95 * icon_alpha * active_pill_reveal),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
             }
         }
 
         if !inbox_blocking {
             if dt_clamped > 0.45 {
-                push_hit(app, cx, sc, ix - 11.5, dot_y - 12.0, 23.0, 22.0, UiAction::SelectPage(p));
+                let sw = slot_widths[idx] + dock_gap * 0.8;
+                push_hit(app, cx, sc, ix - sw * 0.5, dot_y - 12.0, sw, 22.0, UiAction::SelectPage(p));
             } else {
                 push_hit(
                     app,
@@ -1425,27 +1441,6 @@ unsafe fn draw_expanded_content(
                     UiAction::SelectPage(p),
                 );
             }
-        }
-    }
-
-    // Minimal borderless floating label above hovered free-floating icon
-    if let Some((tip_page, tip_x, tip_y, tip_score)) = hovered_tooltip {
-        let tip_a = (smooth_step(0.45, 0.85, tip_score) * icon_alpha).clamp(0.0, 1.0);
-        if tip_a > 0.04 {
-            let tip_lbl = crate::i18n::tr(app.config.language, tip_page.label());
-            let tip_w = (tip_lbl.chars().count() as f32 * 6.2 + 16.0).clamp(48.0, 118.0);
-            let tip_cx = tip_x.clamp(left + tip_w * 0.5 + 10.0, left + pw - tip_w * 0.5 - 10.0);
-            let tip_r = rect(tip_cx - tip_w * 0.5, tip_y - 30.0, tip_cx + tip_w * 0.5, tip_y - 12.0);
-            fill_rounded(dc, tip_r, 8.0, rgba(18, 18, 20, 0.96 * tip_a));
-            draw_text_aligned(
-                dc,
-                &gpu.styles.caption,
-                tip_lbl,
-                tip_r,
-                rgba(248, 250, 252, 0.95 * tip_a),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
         }
     }
 
@@ -1651,37 +1646,24 @@ unsafe fn draw_page_prayer(
     let qibla_ar = qibla_dir_ar(qibla_dir);
 
     // Calm poetic RTL split: Right Column (RTL Start) Hero Next Prayer, Left Column (RTL End) 5-Prayer Timeline
-    let hero_w = (w * 0.44).clamp(210.0, 265.0);
+    let hero_w = (w * 0.44).clamp(215.0, 270.0);
     let hero_x = x + w - hero_w - 4.0;
-    let list_w = (hero_x - x - 22.0).max(190.0);
+    let list_w = (hero_x - x - 18.0).max(196.0);
     let list_x = x + 4.0;
 
     let emerald = rgba(52, 211, 153, fade);
-    let mint = rgba(167, 243, 208, 0.90 * fade);
-
-    // Soft nocturnal moonlight / emerald ambient glow anchored behind Arabic RTL Hero side
-    paint_radial_glow(
-        dc,
-        hero_x + hero_w * 0.58,
-        y_in + h * 0.44,
-        hero_w * 0.72,
-        h * 0.62,
-        rgba(16, 185, 129, 0.14 * fade),
-    );
-    paint_radial_glow(
-        dc,
-        hero_x + hero_w * 0.42,
-        y_in + h * 0.34,
-        hero_w * 0.45,
-        h * 0.40,
-        rgba(167, 243, 208, 0.06 * fade),
-    );
+    let mint = rgba(167, 243, 208, 0.92 * fade);
 
     // =========================================================================
-    // RTL RIGHT COLUMN: Graceful Arabic Hero Next Prayer + Hijri + Countdown + Qibla
+    // RTL RIGHT COLUMN: Elevated #121214 OLED Card — Celestial Arc + Hero Prayer
     // =========================================================================
     let hero_h = 186.0_f32.min(h);
-    let y = y_in + ((h - hero_h) * 0.46).max(2.0);
+    let y = y_in + ((h - hero_h) * 0.48).max(2.0);
+    let hero_card = rect(hero_x, y, hero_x + hero_w, y + hero_h);
+    fill_rounded(dc, hero_card, 18.0, rgba(18, 18, 20, fade));
+
+    let inner_l = hero_x + 14.0;
+    let inner_r = hero_x + hero_w - 14.0;
 
     let hdr_txt = if snap.next_is_tomorrow {
         format!("{city_ar}  ·  {} (غداً)", hijri.format_short_ar())
@@ -1692,19 +1674,81 @@ unsafe fn draw_page_prayer(
         dc,
         &gpu.styles.ar_caption,
         &hdr_txt,
-        rect(hero_x, y + 4.0, hero_x + hero_w, y + 23.0),
+        rect(inner_l, y + 6.0, inner_r, y + 27.0),
         mint,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
 
+    // Subtle Celestial Day-Progression Arc (Fajr -> Sunrise -> Dhuhr -> Asr -> Maghrib -> Isha)
+    let arc_y = y + 60.0;
+    let arc_l = inner_l + 10.0;
+    let arc_r = inner_r - 10.0;
+    let arc_lift = 22.0;
+    let arc_mid_x = (arc_l + arc_r) * 0.5;
+    let day_t = {
+        let fajr = snap.schedule.entries[0].seconds_since_midnight as f32;
+        let isha = snap.schedule.entries[5].seconds_since_midnight as f32;
+        let span = (isha - fajr).max(3600.0);
+        ((now_secs as f32 - fajr) / span).clamp(0.0, 1.0)
+    };
+    // Subtle sky-phase tint on celestial orb: Fajr twilight blue-mint, Midday gold, Maghrib amber, Night silver-emerald
+    let orb_col = if day_t < 0.18 {
+        rgba(125, 211, 252, 0.96 * fade)
+    } else if day_t < 0.62 {
+        rgba(253, 224, 71, 0.96 * fade)
+    } else if day_t < 0.85 {
+        rgba(251, 146, 60, 0.96 * fade)
+    } else {
+        rgba(167, 243, 208, 0.96 * fade)
+    };
+    if let Ok(path) = gpu.d2d_factory.CreatePathGeometry() {
+        if let Ok(sink) = path.Open() {
+            sink.BeginFigure(Vector2::new(arc_r, arc_y), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddQuadraticBezier(
+                &windows::Win32::Graphics::Direct2D::D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: Vector2::new(arc_mid_x, arc_y - arc_lift * 1.45),
+                    point2: Vector2::new(arc_l, arc_y),
+                },
+            );
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+            if let Ok(track_br) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.14 * fade), None) {
+                dc.DrawGeometry(&path, &track_br, 1.8, None);
+            }
+        }
+    }
+    // Eval quadratic bezier right->left for RTL day flow + subtle progression fill
+    let u = day_t;
+    let omt = 1.0 - u;
+    let orb_x = omt * omt * arc_r + 2.0 * omt * u * arc_mid_x + u * u * arc_l;
+    let orb_y = omt * omt * arc_y + 2.0 * omt * u * (arc_y - arc_lift * 1.45) + u * u * arc_y;
+    if let Ok(prog_path) = gpu.d2d_factory.CreatePathGeometry() {
+        if let Ok(psink) = prog_path.Open() {
+            psink.BeginFigure(Vector2::new(arc_r, arc_y), D2D1_FIGURE_BEGIN_HOLLOW);
+            let steps = 12usize;
+            for s in 1..=steps {
+                let st_u = day_t * (s as f32 / steps as f32);
+                let o = 1.0 - st_u;
+                let px = o * o * arc_r + 2.0 * o * st_u * arc_mid_x + st_u * st_u * arc_l;
+                let py = o * o * arc_y + 2.0 * o * st_u * (arc_y - arc_lift * 1.45) + st_u * st_u * arc_y;
+                psink.AddLine(Vector2::new(px, py));
+            }
+            psink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = psink.Close();
+            if let Ok(pbr) = dc.CreateSolidColorBrush(&rgba(52, 211, 153, 0.86 * fade), None) {
+                dc.DrawGeometry(&prog_path, &pbr, 2.2, None);
+            }
+        }
+    }
+    fill_rounded(dc, rect(orb_x - 4.0, orb_y - 4.0, orb_x + 4.0, orb_y + 4.0), 4.0, orb_col);
     draw_text_aligned_rtl(
         dc,
         &gpu.styles.ar_caption,
         "الصلاة القادمة",
-        rect(hero_x, y + 23.0, hero_x + hero_w, y + 40.0),
+        rect(inner_l, arc_y - 16.0, inner_r, arc_y + 6.0),
         rgba(255, 255, 255, 0.48 * fade),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
 
@@ -1713,7 +1757,7 @@ unsafe fn draw_page_prayer(
         dc,
         &gpu.styles.ar_hero,
         snap.next_prayer.label_ar(),
-        rect(hero_x, y + 36.0, hero_x + hero_w, y + 84.0),
+        rect(inner_l, y + 66.0, inner_r, y + 112.0),
         rgba(255, 255, 255, 0.99 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
@@ -1725,7 +1769,7 @@ unsafe fn draw_page_prayer(
         dc,
         &gpu.styles.ar_body,
         &next_time_ar,
-        rect(hero_x + hero_w * 0.50, y + 88.0, hero_x + hero_w, y + 110.0),
+        rect(inner_l + (inner_r - inner_l) * 0.52, y + 112.0, inner_r, y + 135.0),
         rgba(255, 255, 255, 0.92 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
@@ -1734,80 +1778,60 @@ unsafe fn draw_page_prayer(
         dc,
         &gpu.styles.ar_caption,
         &cd_ar,
-        rect(hero_x, y + 88.0, hero_x + hero_w * 0.56, y + 110.0),
+        rect(inner_l, y + 112.0, inner_l + (inner_r - inner_l) * 0.54, y + 135.0),
         emerald,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
         true,
     );
 
-    // Serene RTL progress filament (fills from Right -> Left)
+    // Thin OLED progress filament (Fills from Right -> Left)
     let progress = snap.interval_progress(now_secs);
-    let pb_y = y + 123.0;
-    let pb_w = (hero_w - 4.0).max(80.0);
-    let pb_r = hero_x + hero_w;
+    let pb_y = y + 141.0;
+    let pb_w = (inner_r - inner_l).max(80.0);
     let fill_w = (pb_w * progress).max(6.0);
     fill_rounded(
         dc,
-        rect(pb_r - pb_w, pb_y, pb_r, pb_y + 3.2),
-        1.6,
-        rgba(255, 255, 255, 0.11 * fade),
+        rect(inner_r - pb_w, pb_y, inner_r, pb_y + 3.0),
+        1.5,
+        rgba(255, 255, 255, 0.10 * fade),
     );
     fill_rounded(
         dc,
-        rect(pb_r - fill_w, pb_y, pb_r, pb_y + 3.2),
-        1.6,
-        rgba(52, 211, 153, 0.95 * fade),
-    );
-    paint_radial_glow(
-        dc,
-        pb_r - fill_w,
-        pb_y + 1.6,
-        8.0,
-        6.0,
-        rgba(110, 231, 183, 0.50 * fade),
+        rect(inner_r - fill_w, pb_y, inner_r, pb_y + 3.0),
+        1.5,
+        rgba(52, 211, 153, 0.92 * fade),
     );
 
-    // Poetic calm Arabic footer: Sunrise & Qibla angle
+    // Unified Arabic Footer inside OLED card: Sunrise & Qibla angle (Sakkal Majalla)
     let sunrise_entry = snap.schedule.entries[1];
-    let info_y = y + 144.0;
+    let info_y = y + 152.0;
+    let footer_w = inner_r - inner_l;
     let sun_txt = format!("الشروق {}", sunrise_entry.format_12h_ar());
-    draw_vector_sun(dc, hero_x + hero_w - 7.0, info_y + 9.0, rgba(253, 224, 71, 0.80 * fade));
+    draw_vector_sun(dc, inner_r - 7.0, info_y + 11.0, rgba(253, 224, 71, 0.84 * fade));
     draw_text_aligned_rtl(
         dc,
         &gpu.styles.ar_caption,
         &sun_txt,
-        rect(hero_x + hero_w * 0.44, info_y, hero_x + hero_w - 18.0, info_y + 19.0),
-        rgba(255, 255, 255, 0.62 * fade),
+        rect(inner_l + footer_w * 0.51, info_y, inner_r - 17.0, info_y + 23.0),
+        rgba(255, 255, 255, 0.68 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
 
-    let q_txt = to_arabic_digits(&format!("{:.0} درجة · {qibla_ar}", qibla_deg.round()));
-    draw_vector_qibla(dc, hero_x + 7.0, info_y + 9.0, qibla_deg as f32, mint);
+    let q_txt = to_arabic_digits(&format!("{}° {qibla_ar}", qibla_deg.round()));
+    draw_vector_qibla(dc, inner_l + 7.0, info_y + 11.0, qibla_deg as f32, mint);
     draw_text_aligned_rtl(
         dc,
         &gpu.styles.ar_caption,
         &q_txt,
-        rect(hero_x + 17.0, info_y, hero_x + hero_w * 0.54, info_y + 19.0),
-        rgba(255, 255, 255, 0.70 * fade),
+        rect(inner_l + 17.0, info_y, inner_l + footer_w * 0.49, info_y + 23.0),
+        rgba(255, 255, 255, 0.72 * fade),
         DWRITE_TEXT_ALIGNMENT_TRAILING,
         true,
     );
 
-    // Whisper-thin vertical hairline divider
-    if let Ok(div) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.065 * fade), None) {
-        let div_x = hero_x - 12.0;
-        dc.DrawLine(
-            Vector2::new(div_x, y_in + 16.0),
-            Vector2::new(div_x, y_in + h - 16.0),
-            &div,
-            0.9,
-            None,
-        );
-    }
-
     // =========================================================================
-    // RTL LEFT COLUMN: Serene Minimal 5-Prayer Arabic Schedule
+    // RTL LEFT COLUMN: Pure #000000 OLED / Borderless #121214 5-Prayer Rows
     // =========================================================================
     let fard: [PrayerEntry; 5] = [
         snap.schedule.entries[0], // الفجر
@@ -1816,8 +1840,8 @@ unsafe fn draw_page_prayer(
         snap.schedule.entries[4], // المغرب
         snap.schedule.entries[5], // العشاء
     ];
-    let row_h = 31.0_f32;
-    let row_gap = 5.5_f32;
+    let row_h = 32.0_f32;
+    let row_gap = 5.0_f32;
     let list_h = 5.0 * row_h + 4.0 * row_gap;
     let list_y = y_in + ((h - list_h) * 0.5).max(4.0);
     let pulse = 0.55 + 0.45 * (app.spinner_radians * 1.4).sin();
@@ -1829,21 +1853,19 @@ unsafe fn draw_page_prayer(
         let is_passed = !snap.next_is_tomorrow && entry.seconds_since_midnight <= now_secs;
 
         if is_next {
-            paint_radial_glow(
+            fill_rounded(dc, row_r, 12.0, rgba(26, 26, 29, fade));
+            fill_rounded(
                 dc,
-                list_x + list_w * 0.5,
-                ry + row_h * 0.5,
-                list_w * 0.55,
-                row_h * 0.9,
-                rgba(16, 185, 129, (0.14 + 0.05 * pulse) * fade),
+                row_r,
+                12.0,
+                rgba(16, 185, 129, (0.12 + 0.04 * pulse) * fade),
             );
-            fill_rounded(dc, row_r, 12.0, rgba(16, 185, 129, (0.16 + 0.05 * pulse) * fade));
         } else {
             fill_rounded(
                 dc,
                 row_r,
-                11.0,
-                rgba(255, 255, 255, if is_passed { 0.014 } else { 0.032 } * fade),
+                12.0,
+                rgba(18, 18, 20, if is_passed { 0.65 } else { 0.96 } * fade),
             );
         }
 
@@ -1853,22 +1875,22 @@ unsafe fn draw_page_prayer(
         } else if is_passed {
             rgba(255, 255, 255, 0.30 * fade)
         } else {
-            rgba(255, 255, 255, 0.74 * fade)
+            rgba(255, 255, 255, 0.78 * fade)
         };
         draw_prayer_kind_icon(dc, entry.kind, list_x + list_w - 17.0, ry + row_h * 0.5, icon_col);
 
         let name_col = if is_next {
-            rgba(236, 253, 245, 0.98 * fade)
+            rgba(236, 253, 245, 0.99 * fade)
         } else if is_passed {
-            rgba(255, 255, 255, 0.38 * fade)
+            rgba(255, 255, 255, 0.40 * fade)
         } else {
-            rgba(255, 255, 255, 0.88 * fade)
+            rgba(255, 255, 255, 0.90 * fade)
         };
         draw_text_aligned_rtl(
             dc,
             if is_next { &gpu.styles.ar_title } else { &gpu.styles.ar_body },
             entry.kind.label_ar(),
-            rect(list_x + 76.0, ry, list_x + list_w - 30.0, ry + row_h),
+            rect(list_x + 84.0, ry, list_x + list_w - 30.0, ry + row_h),
             name_col,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
@@ -1877,9 +1899,9 @@ unsafe fn draw_page_prayer(
         let time_col = if is_next {
             rgba(167, 243, 208, fade)
         } else if is_passed {
-            rgba(255, 255, 255, 0.34 * fade)
+            rgba(255, 255, 255, 0.36 * fade)
         } else {
-            rgba(255, 255, 255, 0.76 * fade)
+            rgba(255, 255, 255, 0.78 * fade)
         };
         let tm_ar = entry.format_12h_ar();
         let time_left = if is_next { list_x + 22.0 } else { list_x + 12.0 };
@@ -1887,7 +1909,7 @@ unsafe fn draw_page_prayer(
             dc,
             &gpu.styles.ar_body,
             &tm_ar,
-            rect(time_left, ry, list_x + 92.0, ry + row_h),
+            rect(time_left, ry, list_x + 98.0, ry + row_h),
             time_col,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
             true,
@@ -1896,12 +1918,11 @@ unsafe fn draw_page_prayer(
         if is_next {
             let dot_x = list_x + 12.0;
             let dot_y = ry + row_h * 0.5;
-            paint_radial_glow(dc, dot_x, dot_y, 7.0, 7.0, rgba(52, 211, 153, 0.55 * pulse * fade));
             fill_rounded(
                 dc,
                 rect(dot_x - 3.0, dot_y - 3.0, dot_x + 3.0, dot_y + 3.0),
                 3.0,
-                rgba(110, 231, 183, (0.78 + 0.22 * pulse) * fade),
+                rgba(52, 211, 153, (0.82 + 0.18 * pulse) * fade),
             );
         }
     }

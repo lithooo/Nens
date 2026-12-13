@@ -1,16 +1,19 @@
 #![allow(unused_imports, dead_code)]
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows_core::Interface;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_HIT_TEST_METRICS,
@@ -1457,7 +1460,21 @@ pub(super) unsafe fn draw_vector_refresh(dc: &ID2D1DeviceContext, cx: f32, cy: f
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn draw_page_dock_icon(
+unsafe fn sf_round_stroke_style(dc: &ID2D1DeviceContext) -> Option<ID2D1StrokeStyle> {
+    let factory = dc.GetFactory().ok()?;
+    let props = D2D1_STROKE_STYLE_PROPERTIES {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        dashCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        miterLimit: 2.0,
+        dashStyle: D2D1_DASH_STYLE_SOLID,
+        dashOffset: 0.0,
+    };
+    factory.CreateStrokeStyle(&props, None).ok()
+}
+
+pub(crate) unsafe fn draw_page_dock_icon(
     dc: &ID2D1DeviceContext,
     icon_tx: &Matrix3x2,
     page: CarouselPage,
@@ -1469,41 +1486,71 @@ pub(super) unsafe fn draw_page_dock_icon(
     spectrum: &[f32; 5],
     playing: bool,
 ) {
-    let k = if anim_enabled { kick.clamp(-1.2, 1.5) } else { 0.0 };
+    let k = if anim_enabled { kick.clamp(-1.2, 1.8) } else { 0.0 };
+    let round_style = sf_round_stroke_style(dc);
+    let ss = round_style.as_ref();
+    let Ok(factory) = dc.GetFactory() else { return };
+    let Ok(brush) = dc.CreateSolidColorBrush(&color, None) else { return };
+
     match page {
         CarouselPage::Music => {
             if anim_enabled && playing {
-                // Live 3-bar EQ reflecting real WASAPI loopback audio telemetry
+                // Crisp 3-bar SF-style audio visualizer with rounded capsule ends
+                let hop = -k.abs() * 0.9;
                 for (i, xoff) in [-3.8_f32, 0.0, 3.8].iter().enumerate() {
-                    let level = spectrum[(i + 1) % 5].clamp(0.25, 1.0);
-                    let bh = lerp(4.0, 10.5, level);
+                    let level = spectrum[(i + 1) % 5].clamp(0.28, 1.0);
+                    let bh = lerp(4.2, 10.6, level);
                     fill_rounded(
                         dc,
-                        rect(cx + xoff - 1.2, cy + 5.0 - bh, cx + xoff + 1.2, cy + 5.0),
-                        1.0,
+                        rect(cx + xoff - 1.15, cy + 5.2 - bh + hop, cx + xoff + 1.15, cy + 5.2 + hop),
+                        1.15,
                         color,
                     );
                 }
             } else {
-                let tilt = k * 0.16;
-                let hop = -k.max(0.0) * 1.8;
+                // Balanced SF-Symbols double eighth-note glyph with spring hop + gentle tilt
+                let tilt = k * 0.14;
+                let hop = -k.abs() * 1.45;
                 if tilt.abs() > 0.005 {
                     dc.SetTransform(&(rotate_around_point(cx, cy + hop, tilt) * *icon_tx));
                 }
-                draw_vector_note(dc, rect(cx - 7.0, cy - 7.0 + hop, cx + 7.0, cy + 7.0 + hop), color);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx - 3.6, cy + 3.6 + hop), radiusX: 2.2, radiusY: 1.65 }, &brush);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx + 3.4, cy + 2.4 + hop), radiusX: 2.2, radiusY: 1.65 }, &brush);
+                dc.DrawLine(Vector2::new(cx - 1.8, cy + 3.4 + hop), Vector2::new(cx - 1.8, cy - 4.4 + hop), &brush, 1.4, ss);
+                dc.DrawLine(Vector2::new(cx + 5.2, cy + 2.2 + hop), Vector2::new(cx + 5.2, cy - 5.6 + hop), &brush, 1.4, ss);
+                dc.DrawLine(Vector2::new(cx - 1.8, cy - 4.4 + hop), Vector2::new(cx + 5.2, cy - 5.6 + hop), &brush, 1.65, ss);
                 dc.SetTransform(icon_tx);
             }
         }
         CarouselPage::Shelf => {
-            // Folder tab flap lifts cleanly on selection
-            let lift = k.max(0.0) * 2.1;
-            stroke_rounded(dc, rect(cx - 5.4, cy - 4.6 - lift, cx - 0.8, cy - 2.6 - lift * 0.6), 1.0, color, 1.35);
-            stroke_rounded(dc, rect(cx - 5.4, cy - 2.8, cx + 5.4, cy + 4.4), 1.6, color, 1.35);
+            // Crisp unified SF folder outline; tab shoulder pops open cleanly on selection
+            let lift = k.abs() * 1.4;
+            if let (Ok(path), Ok(lid)) = (factory.CreatePathGeometry(), factory.CreatePathGeometry()) {
+                if let Ok(sink) = path.Open() {
+                    sink.BeginFigure(Vector2::new(cx - 5.8, cy - 2.6), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(Vector2::new(cx - 5.8, cy - 4.3));
+                    sink.AddLine(Vector2::new(cx - 1.4, cy - 4.3));
+                    sink.AddLine(Vector2::new(cx + 0.3, cy - 2.6));
+                    sink.AddLine(Vector2::new(cx + 5.8, cy - 2.6));
+                    sink.AddLine(Vector2::new(cx + 5.8, cy + 4.4));
+                    sink.AddLine(Vector2::new(cx - 5.8, cy + 4.4));
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    dc.DrawGeometry(&path, &brush, 1.38, ss);
+                }
+                if let Ok(lsink) = lid.Open() {
+                    lsink.BeginFigure(Vector2::new(cx - 5.6, cy - 1.0 - lift * 0.5), D2D1_FIGURE_BEGIN_HOLLOW);
+                    lsink.AddLine(Vector2::new(cx + 5.6, cy - 1.0 - lift * 0.5));
+                    lsink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = lsink.Close();
+                    dc.DrawGeometry(&lid, &brush, 1.2, ss);
+                }
+            }
         }
         CarouselPage::Ai => {
-            // Granola/Phantom-style crisp one-shot 45deg bloom on selection (ZERO continuous idle spin)
-            let rot = k * 0.58;
-            let bloom = 1.0 + k.abs() * 0.18;
+            // Concave 4-point sparkle with subtle companion starlet (one-shot bloom + 25deg tilt)
+            let rot = k * 0.45;
+            let bloom = 1.0 + k.abs() * 0.19;
             if rot.abs() > 0.005 || (bloom - 1.0).abs() > 0.005 {
                 dc.SetTransform(
                     &(scale_around_point(cx, cy, bloom)
@@ -1515,8 +1562,8 @@ pub(super) unsafe fn draw_page_dock_icon(
             dc.SetTransform(icon_tx);
         }
         CarouselPage::Prayer => {
-            // Gentle celestial rock on selection
-            let tilt = k * 0.30;
+            // Crisp geometric crescent moon + subtle starlet rocking on selection
+            let tilt = k * 0.28;
             if tilt.abs() > 0.005 {
                 dc.SetTransform(&(rotate_around_point(cx, cy, tilt) * *icon_tx));
             }
@@ -1524,9 +1571,9 @@ pub(super) unsafe fn draw_page_dock_icon(
             dc.SetTransform(icon_tx);
         }
         CarouselPage::Focus => {
-            // Tactile headphone bounce + micro scale pop
-            let hop = -k.max(0.0) * 1.6;
-            let pop = 1.0 + k.abs() * 0.12;
+            // Sleek semicircular SF-style headphones arch + spring bounce
+            let hop = -k.abs() * 1.4;
+            let pop = 1.0 + k.abs() * 0.13;
             if (pop - 1.0).abs() > 0.005 {
                 dc.SetTransform(&(scale_around_point(cx, cy + hop, pop) * *icon_tx));
             }
@@ -1534,79 +1581,186 @@ pub(super) unsafe fn draw_page_dock_icon(
             dc.SetTransform(icon_tx);
         }
         CarouselPage::Record => {
-            // Crisp shutter/record core rebound (ZERO continuous idle pulse)
-            stroke_rounded(dc, rect(cx - 5.6, cy - 5.6, cx + 5.6, cy + 5.6), 5.6, color, 1.35);
-            let core_r = (2.2 + k * 0.85).clamp(1.4, 3.6);
-            fill_rounded(dc, rect(cx - core_r, cy - core_r, cx + core_r, cy + core_r), core_r, color);
+            // Crisp minimalist concentric shutter-record ring (one-shot core squeeze)
+            dc.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx, cy),
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                },
+                &brush,
+                1.38,
+                ss,
+            );
+            let core_r = (2.45 + k * 0.72).clamp(1.5, 3.6);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx, cy),
+                    radiusX: core_r,
+                    radiusY: core_r,
+                },
+                &brush,
+            );
         }
         CarouselPage::Mirror => {
-            // Camera aperture snap on selection
-            stroke_rounded(dc, rect(cx - 5.8, cy - 3.8, cx + 5.8, cy + 4.4), 1.8, color, 1.35);
-            let lens_r = (2.1 * (1.0 - k.abs() * 0.28)).clamp(1.2, 2.4);
-            if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-                dc.DrawEllipse(
-                    &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                        point: Vector2::new(cx, cy + 0.3),
-                        radiusX: lens_r,
-                        radiusY: lens_r,
-                    },
-                    &b,
-                    1.35,
-                    None,
-                );
-                dc.DrawLine(Vector2::new(cx - 2.0, cy - 4.0), Vector2::new(cx + 2.0, cy - 4.0), &b, 1.35, None);
+            // Sleek SF camera silhouette + responsive aperture pulse on selection
+            let lens_r = (2.15 * (1.0 - k.abs() * 0.24)).clamp(1.25, 2.35);
+            if let Ok(path) = factory.CreatePathGeometry() {
+                if let Ok(sink) = path.Open() {
+                    sink.BeginFigure(Vector2::new(cx - 5.8, cy - 1.6), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(Vector2::new(cx - 5.8, cy + 4.3));
+                    sink.AddLine(Vector2::new(cx + 5.8, cy + 4.3));
+                    sink.AddLine(Vector2::new(cx + 5.8, cy - 1.6));
+                    sink.AddLine(Vector2::new(cx + 3.0, cy - 1.6));
+                    sink.AddLine(Vector2::new(cx + 1.8, cy - 3.8));
+                    sink.AddLine(Vector2::new(cx - 1.8, cy - 3.8));
+                    sink.AddLine(Vector2::new(cx - 3.0, cy - 1.6));
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    dc.DrawGeometry(&path, &brush, 1.35, ss);
+                }
             }
+            dc.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx, cy + 1.2),
+                    radiusX: lens_r,
+                    radiusY: lens_r,
+                },
+                &brush,
+                1.35,
+                ss,
+            );
         }
     }
 }
 
 pub(super) unsafe fn draw_vector_camera(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    stroke_rounded(dc, rect(cx - 5.8, cy - 3.8, cx + 5.8, cy + 4.4), 1.8, color, 1.35);
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawEllipse(
-            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                point: Vector2::new(cx, cy + 0.3),
-                radiusX: 2.1,
-                radiusY: 2.1,
-            },
-            &b,
-            1.35,
-            None,
-        );
-        dc.DrawLine(Vector2::new(cx - 2.0, cy - 4.0), Vector2::new(cx + 2.0, cy - 4.0), &b, 1.35, None);
+    let round_style = sf_round_stroke_style(dc);
+    let ss = round_style.as_ref();
+    let Ok(factory) = dc.GetFactory() else { return };
+    let Ok(b) = dc.CreateSolidColorBrush(&color, None) else { return };
+    if let Ok(path) = factory.CreatePathGeometry() {
+        if let Ok(sink) = path.Open() {
+            sink.BeginFigure(Vector2::new(cx - 5.8, cy - 1.6), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(Vector2::new(cx - 5.8, cy + 4.3));
+            sink.AddLine(Vector2::new(cx + 5.8, cy + 4.3));
+            sink.AddLine(Vector2::new(cx + 5.8, cy - 1.6));
+            sink.AddLine(Vector2::new(cx + 3.0, cy - 1.6));
+            sink.AddLine(Vector2::new(cx + 1.8, cy - 3.8));
+            sink.AddLine(Vector2::new(cx - 1.8, cy - 3.8));
+            sink.AddLine(Vector2::new(cx - 3.0, cy - 1.6));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            dc.DrawGeometry(&path, &b, 1.35, ss);
+        }
     }
+    dc.DrawEllipse(
+        &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+            point: Vector2::new(cx, cy + 1.2),
+            radiusX: 2.1,
+            radiusY: 2.1,
+        },
+        &b,
+        1.35,
+        ss,
+    );
 }
 
 pub(super) unsafe fn draw_vector_sparkle(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx, cy - 5.6), Vector2::new(cx, cy + 5.6), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 5.6, cy), Vector2::new(cx + 5.6, cy), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 3.0, cy - 3.0), Vector2::new(cx + 3.0, cy + 3.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx + 3.0, cy - 3.0), Vector2::new(cx - 3.0, cy + 3.0), &b, 1.35, None);
+    let Ok(factory) = dc.GetFactory() else { return };
+    let Ok(b) = dc.CreateSolidColorBrush(&color, None) else { return };
+    // Smooth concave 4-point Apple Intelligence / Gemini star
+    if let Ok(path) = factory.CreatePathGeometry() {
+        if let Ok(sink) = path.Open() {
+            let sx = cx - 0.6;
+            let sy = cy + 0.4;
+            let r = 5.4;
+            sink.BeginFigure(Vector2::new(sx, sy - r), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(sx, sy),
+                point2: Vector2::new(sx + r, sy),
+            });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(sx, sy),
+                point2: Vector2::new(sx, sy + r),
+            });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(sx, sy),
+                point2: Vector2::new(sx - r, sy),
+            });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(sx, sy),
+                point2: Vector2::new(sx, sy - r),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            dc.FillGeometry(&path, &b, None);
+        }
+    }
+    // Crisp companion mini-starlet at top-right
+    if let Ok(mini) = factory.CreatePathGeometry() {
+        if let Ok(sink) = mini.Open() {
+            let mx = cx + 4.3;
+            let my = cy - 4.1;
+            let mr = 2.0;
+            sink.BeginFigure(Vector2::new(mx, my - mr), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(mx, my),
+                point2: Vector2::new(mx + mr, my),
+            });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(mx, my),
+                point2: Vector2::new(mx, my + mr),
+            });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(mx, my),
+                point2: Vector2::new(mx - mr, my),
+            });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: Vector2::new(mx, my),
+                point2: Vector2::new(mx, my - mr),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            dc.FillGeometry(&mini, &b, None);
+        }
     }
 }
 
 pub(super) unsafe fn draw_vector_crescent(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawEllipse(
-            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                point: Vector2::new(cx, cy),
-                radiusX: 5.0,
-                radiusY: 5.0,
-            },
-            &b,
-            1.35,
-            None,
-        );
-        dc.FillEllipse(
-            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                point: Vector2::new(cx + 2.0, cy - 1.2),
-                radiusX: 2.0,
-                radiusY: 2.0,
-            },
-            &b,
-        );
+    let Ok(factory) = dc.GetFactory() else { return };
+    let Ok(b) = dc.CreateSolidColorBrush(&color, None) else { return };
+    // Crisp crescent formed by two opposing arcs + companion star dot
+    if let Ok(path) = factory.CreatePathGeometry() {
+        if let Ok(sink) = path.Open() {
+            sink.BeginFigure(Vector2::new(cx + 0.6, cy - 5.3), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2::new(cx + 4.8, cy + 3.2),
+                size: D2D_SIZE_F { width: 5.5, height: 5.5 },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2::new(cx + 0.6, cy - 5.3),
+                size: D2D_SIZE_F { width: 4.5, height: 4.5 },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            dc.FillGeometry(&path, &b, None);
+        }
     }
+    dc.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: Vector2::new(cx + 3.7, cy - 3.3),
+            radiusX: 1.05,
+            radiusY: 1.05,
+        },
+        &b,
+    );
 }
 
 /// Soft OLED Skeleton Shimmer: subtle diagonal `#141418 -> #24242B -> #141418` sheen sweep.
@@ -1680,15 +1834,27 @@ pub(super) unsafe fn draw_vector_bell(
 }
 
 pub(super) unsafe fn draw_vector_headphones(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx - 5.2, cy + 2.5), Vector2::new(cx - 5.2, cy - 2.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 5.2, cy - 2.0), Vector2::new(cx - 2.2, cy - 5.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 2.2, cy - 5.0), Vector2::new(cx + 2.2, cy - 5.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx + 2.2, cy - 5.0), Vector2::new(cx + 5.2, cy - 2.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx + 5.2, cy - 2.0), Vector2::new(cx + 5.2, cy + 2.5), &b, 1.35, None);
+    let round_style = sf_round_stroke_style(dc);
+    let ss = round_style.as_ref();
+    if let (Ok(factory), Ok(b)) = (dc.GetFactory(), dc.CreateSolidColorBrush(&color, None)) {
+        if let Ok(path) = factory.CreatePathGeometry() {
+            if let Ok(sink) = path.Open() {
+                sink.BeginFigure(Vector2::new(cx - 5.2, cy + 1.8), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: Vector2::new(cx + 5.2, cy + 1.8),
+                    size: D2D_SIZE_F { width: 5.2, height: 5.2 },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+                dc.DrawGeometry(&path, &b, 1.38, ss);
+            }
+        }
     }
-    fill_rounded(dc, rect(cx - 6.6, cy + 0.5, cx - 3.6, cy + 5.2), 1.4, color);
-    fill_rounded(dc, rect(cx + 3.6, cy + 0.5, cx + 6.6, cy + 5.2), 1.4, color);
+    fill_rounded(dc, rect(cx - 6.5, cy + 0.5, cx - 3.9, cy + 5.1), 1.3, color);
+    fill_rounded(dc, rect(cx + 3.9, cy + 0.5, cx + 6.5, cy + 5.1), 1.3, color);
 }
 
 pub unsafe fn draw_text_aligned_rtl(
@@ -1849,71 +2015,6 @@ pub(super) unsafe fn draw_ios_segmented_control_n(
 pub(super) fn smooth_step(e0: f32, e1: f32, x: f32) -> f32 {
     let u = ((x - e0) / (e1 - e0).max(0.0001)).clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
-}
-
-/// Subtle cursor-tracked OLED radial sheen (`rgba(255,255,255,0.045)`) strictly bounded
-/// inside the hovered interactive card's rounded-rectangle silhouette.
-pub(super) unsafe fn draw_card_cursor_spotlight(
-    dc: &ID2D1DeviceContext,
-    card_r: D2D_RECT_F,
-    radius: f32,
-    app: &AppState,
-    cx: f32,
-    sc: f32,
-    fade: f32,
-) {
-    let glow = app.cursor_glow_t.value.clamp(0.0, 1.0);
-    if glow <= 0.02 || !app.mouse_inside_notch || app.cursor_pos.0 < 0.0 {
-        return;
-    }
-    let sc_safe = sc.max(0.25);
-    let cur_x = cx + (app.cursor_glow_x - cx) / sc_safe;
-    let cur_y = (app.cursor_glow_y - app.notch_top_y_dip) / sc_safe;
-    if cur_x < card_r.left - 36.0
-        || cur_x > card_r.right + 36.0
-        || cur_y < card_r.top - 36.0
-        || cur_y > card_r.bottom + 36.0
-    {
-        return;
-    }
-    let w = (card_r.right - card_r.left).max(24.0);
-    let h = (card_r.bottom - card_r.top).max(24.0);
-    let r_x = (w * 0.65).max(52.0);
-    let r_y = (h * 0.65).max(52.0);
-    let stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: rgba(255, 255, 255, 0.045 * fade * glow),
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: rgba(255, 255, 255, 0.0),
-        },
-    ];
-    let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(
-        dc,
-        &stops,
-        D2D1_GAMMA_2_2,
-        D2D1_EXTEND_MODE_CLAMP,
-    ) else {
-        return;
-    };
-    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-        center: Vector2::new(cur_x, cur_y),
-        gradientOriginOffset: Vector2::new(0.0, 0.0),
-        radiusX: r_x,
-        radiusY: r_y,
-    };
-    if let Ok(brush) = dc.CreateRadialGradientBrush(&props, None, &col) {
-        dc.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: card_r,
-                radiusX: radius,
-                radiusY: radius,
-            },
-            &brush,
-        );
-    }
 }
 
 pub(super) unsafe fn draw_vector_trash(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {

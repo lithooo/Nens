@@ -432,7 +432,7 @@ pub(super) fn execute_pdf_tool(
             message: msg.to_string(),
         });
     };
-    let dir = resolve_output_dir(&files[0], opts.save_target);
+    let dir = resolve_output_dir(&files[0], opts);
     match opts.tool {
         TransformTool::PdfMerge => {
             on_progress(0, BatchItemStatus::Processing, 0.12, "Merging PDFs...");
@@ -727,7 +727,7 @@ pub(super) fn execute_av_tool(
             0.12 + 0.78 * (i as f32 / total as f32),
             &format!("Processing {}/{total}...", i + 1),
         );
-        let dir = resolve_output_dir(p, opts.save_target);
+        let dir = resolve_output_dir(p, opts);
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("media");
         let in_ext = p.extension().and_then(|s| s.to_str()).unwrap_or("mp4").to_ascii_lowercase();
 

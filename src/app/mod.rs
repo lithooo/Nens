@@ -597,7 +597,7 @@ mod tests {
         assert_eq!(app.default_open_page(), CarouselPage::Prayer);
 
         // Enable only SparkleStarry (7) and CozySquint (11)
-        let mut mask = [false; 12];
+        let mut mask = [false; 20];
         mask[MascotExpression::SparkleStarry.index()] = true;
         mask[MascotExpression::CozySquint.index()] = true;
         for s in 0..32u64 {

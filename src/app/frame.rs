@@ -54,14 +54,20 @@ impl AppState {
         self.mascot_eyes.last_activity_ms = now;
         self.mascot_eyes.wink_t = 0.0;
         self.mascot_eyes.happy_squint_t.set_target(0.0);
-        let picked = pick_enabled_mascot_expression(
+        let (picked, next_count) = pick_enabled_mascot_expression_anti_repeat(
             &self.config.mascot_expr_enabled,
             now,
-            self.mascot_eyes.active_expr,
+            self.mascot_eyes.last_picked_expr,
+            self.mascot_eyes.consecutive_expr_count,
         );
+        self.mascot_eyes.last_picked_expr = Some(picked);
+        self.mascot_eyes.consecutive_expr_count = next_count;
         self.mascot_eyes.active_expr = picked;
         self.mascot_eyes.expr_phase = 0.0;
-        self.mascot_eyes.sleep_t.set_target(if picked == MascotExpression::SleepyDoze {
+        self.mascot_eyes.sleep_t.set_target(if matches!(
+            picked,
+            MascotExpression::SleepyDoze | MascotExpression::CozyDrowsy
+        ) {
             0.78
         } else {
             0.0
@@ -499,7 +505,7 @@ impl AppState {
             } else {
                 self.content_sharpness_t.snap(0.0);
                 self.content_sharpness_t.set_target(1.0);
-                self.dock_icon_kicks[resolved as usize].impulse(8.5);
+                self.dock_icon_kicks[resolved as usize].impulse(11.5);
             }
         }
         if !was_expanded && (self.mouse_inside_notch || self.hovered) {
@@ -614,7 +620,7 @@ impl AppState {
             if self.config.motion_preset != MotionPreset::ReducedMotion {
                 self.content_sharpness_t.snap(0.0);
                 self.content_sharpness_t.set_target(1.0);
-                self.dock_icon_kicks[target_page as usize].impulse(8.5);
+                self.dock_icon_kicks[target_page as usize].impulse(11.5);
             }
         }
         self.page_pos.set_target(raw_target as f32);
@@ -1205,13 +1211,6 @@ impl AppState {
         } else {
             0.92
         });
-        self.cursor_glow_t.set_target(
-            if self.mouse_inside_notch && self.lifecycle == NotchLifecycle::Expanded {
-                1.0
-            } else {
-                0.0
-            },
-        );
 
         self.visibility_t.set_target(vis);
         self.pill_w.set_target(tw);
@@ -1328,8 +1327,9 @@ impl AppState {
             || !self.seg_rec_format_t.is_settled()
             || !self.seg_ai_mode_t.is_settled()
             || !self.lightbox_t.is_settled()
-            || !self.cursor_glow_t.is_settled()
             || !self.expanded_sub_trans_t.is_settled()
+            || !self.focus_sub_trans_t.is_settled()
+            || !self.shelf_filter_trans_t.is_settled()
             || !self.content_sharpness_t.is_settled()
             || self.page_worm_vel.abs() > 0.004
             || self.page_worm_stretch > 0.004
@@ -1337,6 +1337,7 @@ impl AppState {
             || !self.drag_overlay_t.is_settled()
             || !self.shelf_drop_bounce_t.is_settled()
             || !self.seg_focus_mode_t.is_settled()
+            || !self.seg_focus_tab_t.is_settled()
             || self.focus_timer_running
             || self.quick_timer_running
             || self.stopwatch_running
@@ -1351,12 +1352,12 @@ impl AppState {
             || !self.droplet_y_scale.is_settled()
             || !self.dock_t.is_settled()
             || !self.dock_capsule_x.is_settled()
+            || !self.dock_pill_w.is_settled()
             || self.dock_icon_kicks.iter().any(|s| !s.is_settled())
             || !self.gear_nudge_spring.is_settled()
             || !self.bell_swing_spring.is_settled()
             || !self.vol_popover_t.is_settled()
             || !self.art_scale.is_settled()
-            || !self.cursor_glow_t.is_settled()
             || !self.split_gap_t.is_settled()
             || !self.mag_pull_x.is_settled()
             || !self.mag_pull_y.is_settled()
@@ -1526,6 +1527,7 @@ impl AppState {
             || !self.lyrics_morph_t.is_settled()
             || !self.dock_t.is_settled()
             || !self.dock_capsule_x.is_settled()
+            || !self.dock_pill_w.is_settled()
             || self.dock_icon_kicks.iter().any(|s| !s.is_settled())
             || !self.gear_nudge_spring.is_settled()
             || !self.bell_swing_spring.is_settled()
@@ -1547,8 +1549,9 @@ impl AppState {
             || !self.seg_rec_format_t.is_settled()
             || !self.seg_ai_mode_t.is_settled()
             || !self.lightbox_t.is_settled()
-            || !self.cursor_glow_t.is_settled()
             || !self.expanded_sub_trans_t.is_settled()
+            || !self.focus_sub_trans_t.is_settled()
+            || !self.shelf_filter_trans_t.is_settled()
             || !self.content_sharpness_t.is_settled()
             || self.page_worm_vel.abs() > 0.004
             || self.page_worm_stretch > 0.004
@@ -1556,6 +1559,7 @@ impl AppState {
             || !self.drag_overlay_t.is_settled()
             || !self.shelf_drop_bounce_t.is_settled()
             || !self.seg_focus_mode_t.is_settled()
+            || !self.seg_focus_tab_t.is_settled()
             || self.focus_timer_running
             || self.quick_timer_running
             || self.stopwatch_running
@@ -1796,6 +1800,7 @@ impl AppState {
         moved |= self.droplet_y_scale.step(dt);
         moved |= self.dock_t.step(dt);
         moved |= self.dock_capsule_x.step(dt);
+        moved |= self.dock_pill_w.step(dt);
         for kick in &mut self.dock_icon_kicks {
             moved |= kick.step(dt);
         }
@@ -1803,7 +1808,6 @@ impl AppState {
         moved |= self.bell_swing_spring.step(dt);
         moved |= self.vol_popover_t.step(dt);
         moved |= self.art_scale.step(dt);
-        moved |= self.cursor_glow_t.step(dt);
         moved |= self.split_gap_t.step(dt);
         moved |= self.mag_pull_x.step(dt);
         moved |= self.mag_pull_y.step(dt);
@@ -1815,6 +1819,9 @@ impl AppState {
         moved |= self.seg_rec_format_t.step(dt);
         moved |= self.seg_ai_mode_t.step(dt);
         moved |= self.seg_focus_mode_t.step(dt);
+        moved |= self.seg_focus_tab_t.step(dt);
+        moved |= self.focus_sub_trans_t.step(dt);
+        moved |= self.shelf_filter_trans_t.step(dt);
         moved |= self.toast_pill_t.step(dt);
         self.update_side_island_targets();
         moved |= self.side_rec.step(dt);
@@ -2093,16 +2100,7 @@ impl AppState {
             moved = true;
         }
 
-        // Smoothly follow cursor for Liquid Specular Cursor Glow
-        if self.mouse_inside_notch && self.cursor_pos.0 >= 0.0 {
-            let (gx, mx) = exp_lerp(self.cursor_glow_x, self.cursor_pos.0, 22.0, dt);
-            let (gy, my) = exp_lerp(self.cursor_glow_y, self.cursor_pos.1, 22.0, dt);
-            self.cursor_glow_x = gx;
-            self.cursor_glow_y = gy;
-            moved |= mx || my;
-        }
-
-        // Mascot eyes: 12 smooth animated expressions with non-rushed neutral settling bridge
+        // Mascot eyes: 20 smooth animated expressions with non-rushed neutral settling bridge
         if (self.lifecycle == NotchLifecycle::Collapsed || self.lifecycle == NotchLifecycle::EyesPeek)
             && self.config.mascot_eyes_enabled
         {
@@ -2124,14 +2122,21 @@ impl AppState {
                 // Smooth neutral resting gap before seamlessly starting next expression
                 if now >= self.mascot_eyes.expr_settle_until_ms {
                     self.mascot_eyes.expr_settle_until_ms = 0;
-                    let next_expr = pick_enabled_mascot_expression(
+                    let (next_expr, next_count) = pick_enabled_mascot_expression_anti_repeat(
                         &self.config.mascot_expr_enabled,
                         now ^ self.peek_started_ms,
-                        self.mascot_eyes.active_expr,
+                        self.mascot_eyes.last_picked_expr,
+                        self.mascot_eyes.consecutive_expr_count,
                     );
-                    if next_expr == MascotExpression::PlayfulWink
-                        && self.mascot_eyes.active_expr != MascotExpression::PlayfulWink
-                    {
+                    self.mascot_eyes.last_picked_expr = Some(next_expr);
+                    self.mascot_eyes.consecutive_expr_count = next_count;
+                    if matches!(
+                        next_expr,
+                        MascotExpression::PlayfulWink | MascotExpression::CheekyWink
+                    ) && !matches!(
+                        self.mascot_eyes.active_expr,
+                        MascotExpression::PlayfulWink | MascotExpression::CheekyWink
+                    ) {
                         self.mascot_eyes.wink_right = !self.mascot_eyes.wink_right;
                     }
                     self.mascot_eyes.active_expr = next_expr;
@@ -2207,13 +2212,22 @@ impl AppState {
                 || (!self.mouse_inside_notch
                     && !drag_near
                     && (midnight_drowsy
-                        || cur_expr == MascotExpression::SleepyDoze
+                        || matches!(
+                            cur_expr,
+                            MascotExpression::SleepyDoze | MascotExpression::CozyDrowsy
+                        )
                         || (now.saturating_sub(self.mascot_eyes.last_activity_ms) >= 18_000
                             && self.config.mascot_expr_enabled[MascotExpression::SleepyDoze.index()])));
             self.mascot_eyes.sleep_t.set_target(if idle_sleep_now {
                 1.0
             } else if want_sleep {
-                if midnight_drowsy { 0.62 } else { 0.85 }
+                if cur_expr == MascotExpression::CozyDrowsy {
+                    0.56
+                } else if midnight_drowsy {
+                    0.62
+                } else {
+                    0.85
+                }
             } else {
                 0.0
             });
@@ -2231,17 +2245,23 @@ impl AppState {
                 let (gx_t, gy_t) = match cur_expr {
                     MascotExpression::CuriousLook => {
                         if (phase * 0.5) as u32 % 2 == 0 {
-                            (-0.80, -0.18)
+                            (-0.78, -0.16)
                         } else {
-                            (0.80, 0.14)
+                            (0.78, 0.12)
                         }
                     }
-                    MascotExpression::ShyGlance => (-0.52, 0.52),
+                    MascotExpression::CuriousLookAround => {
+                        let sweep = (phase * 1.15).sin();
+                        (sweep * 0.88, (phase * 2.3).cos() * 0.24)
+                    }
+                    MascotExpression::ShyGlance | MascotExpression::ShyPeek => (-0.54, 0.48),
                     MascotExpression::CheekySideEye => {
                         let s = (phase * 1.4).sin().signum();
-                        (0.88 * s, -0.06)
+                        (0.86 * s, -0.06)
                     }
-                    MascotExpression::BouncyJoy => (0.0, -(phase * 3.8).sin().abs() * 0.45),
+                    MascotExpression::BouncyJoy | MascotExpression::HappyBounce => {
+                        (0.0, -(phase * 3.8).sin().abs() * 0.45)
+                    }
                     _ => (0.0, 0.0),
                 };
                 self.mascot_eyes.gaze_x.set_target(gx_t);
@@ -2250,7 +2270,11 @@ impl AppState {
             moved |= self.mascot_eyes.gaze_x.step(dt);
             moved |= self.mascot_eyes.gaze_y.step(dt);
 
-            let want_wink = if !want_sleep && cur_expr == MascotExpression::PlayfulWink {
+            let want_wink = if !want_sleep
+                && matches!(
+                    cur_expr,
+                    MascotExpression::PlayfulWink | MascotExpression::CheekyWink
+                ) {
                 let rem = self.mascot_eyes.expression_timer_ms.saturating_sub(now);
                 if rem > 160 { 1.0 } else { 0.0 }
             } else {
@@ -2263,7 +2287,9 @@ impl AppState {
             let want_squint = if !want_sleep
                 && matches!(
                     cur_expr,
-                    MascotExpression::HappyArcs | MascotExpression::CozySquint
+                    MascotExpression::HappyArcs
+                        | MascotExpression::CozySquint
+                        | MascotExpression::ZenCalm
                 ) {
                 1.0
             } else {

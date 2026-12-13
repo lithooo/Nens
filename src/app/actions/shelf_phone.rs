@@ -1295,12 +1295,19 @@ impl AppState {
             }
             UiAction::SetShelfFileFilter(filter) => {
                 if self.shelf_file_filter != filter {
+                    self.play_ui_sound_kind(UiSoundKind::TabSwitch);
                     self.shelf_file_filter = filter;
                     let idx = ShelfFileFilter::ALL
                         .iter()
                         .position(|f| *f == filter)
                         .unwrap_or(0) as f32;
                     self.seg_shelf_filter_t.set_target(idx);
+                    if self.config.motion_preset == MotionPreset::ReducedMotion {
+                        self.shelf_filter_trans_t.snap(1.0);
+                    } else {
+                        self.shelf_filter_trans_t.snap(0.0);
+                        self.shelf_filter_trans_t.set_target(1.0);
+                    }
                     self.shelf_scroll = 0.0;
                     self.selected_shelf_idx = None;
                     self.dirty = true;

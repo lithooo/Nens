@@ -149,6 +149,8 @@ pub struct MascotEyeState {
     pub current_expression: u8,
     pub active_expr: MascotExpression,
     pub expr_phase: f32,
+    pub last_picked_expr: Option<MascotExpression>,
+    pub consecutive_expr_count: u8,
 }
 
 impl MascotEyeState {
@@ -173,6 +175,8 @@ impl MascotEyeState {
             current_expression: 0,
             active_expr: MascotExpression::SoftBlink,
             expr_phase: 0.0,
+            last_picked_expr: None,
+            consecutive_expr_count: 0,
         }
     }
 }
@@ -180,25 +184,34 @@ impl MascotEyeState {
 pub fn mascot_expr_duration_ms(e: MascotExpression) -> u64 {
     match e {
         MascotExpression::SoftBlink => 1_800,
-        MascotExpression::DoubleBlink => 1_600,
-        MascotExpression::PlayfulWink => 1_800,
+        MascotExpression::DoubleBlink => 1_650,
+        MascotExpression::PlayfulWink => 1_850,
         MascotExpression::HappyArcs => 2_000,
         MascotExpression::CuriousLook => 2_100,
         MascotExpression::SleepyDoze => 2_400,
-        MascotExpression::SurprisedWide => 1_750,
+        MascotExpression::SurprisedWide => 1_800,
         MascotExpression::SparkleStarry => 2_100,
         MascotExpression::ShyGlance => 2_000,
         MascotExpression::CheekySideEye => 2_000,
-        MascotExpression::BouncyJoy => 1_900,
-        MascotExpression::CozySquint => 2_000,
+        MascotExpression::BouncyJoy => 1_950,
+        MascotExpression::CozySquint => 2_050,
+        MascotExpression::HeartGlow => 2_150,
+        MascotExpression::CozyDrowsy => 2_350,
+        MascotExpression::HappyBounce => 1_950,
+        MascotExpression::CheekyWink => 1_900,
+        MascotExpression::CuriousLookAround => 2_250,
+        MascotExpression::StarburstJoy => 2_150,
+        MascotExpression::ShyPeek => 2_050,
+        MascotExpression::ZenCalm => 2_300,
     }
 }
 
-pub fn pick_enabled_mascot_expression(
-    enabled: &[bool; 12],
+pub fn pick_enabled_mascot_expression_anti_repeat(
+    enabled: &[bool; 20],
     seed: u64,
-    prev: MascotExpression,
-) -> MascotExpression {
+    last: Option<MascotExpression>,
+    consecutive_count: u8,
+) -> (MascotExpression, u8) {
     let mut avail: Vec<MascotExpression> = MascotExpression::ALL
         .iter()
         .copied()
@@ -207,15 +220,33 @@ pub fn pick_enabled_mascot_expression(
         .map(|(_, e)| e)
         .collect();
     if avail.is_empty() {
-        return MascotExpression::SoftBlink;
+        return (MascotExpression::SoftBlink, 1);
     }
-    if avail.len() > 1 {
-        avail.retain(|&e| e != prev);
+    if avail.len() >= 2 && consecutive_count >= 2 {
+        if let Some(prev_expr) = last {
+            avail.retain(|&e| e != prev_expr);
+        }
     }
     let idx = ((seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) >> 24)
         as usize
         % avail.len();
-    avail[idx]
+    let picked = avail[idx];
+    let next_count = if Some(picked) == last {
+        consecutive_count.saturating_add(1)
+    } else {
+        1
+    };
+    (picked, next_count)
+}
+
+#[allow(dead_code)]
+pub fn pick_enabled_mascot_expression(
+    enabled: &[bool; 20],
+    seed: u64,
+    prev: MascotExpression,
+) -> MascotExpression {
+    let (picked, _) = pick_enabled_mascot_expression_anti_repeat(enabled, seed, Some(prev), 2);
+    picked
 }
 
 #[derive(Debug, Clone, Default)]
@@ -457,6 +488,29 @@ pub fn normalized_notif_conversation_key(
     }
     let norm_sbn = sbn_key.trim().to_ascii_lowercase();
     format!("{source:?}|{norm_app}|sbn:{norm_sbn}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusSubTab {
+    #[default]
+    Timer,
+    Sounds,
+}
+
+impl FocusSubTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Timer => "Timer",
+            Self::Sounds => "Sounds",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Timer => 0,
+            Self::Sounds => 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -740,6 +794,7 @@ pub enum UiAction {
     FocusTimerToggle,
     FocusTimerReset,
     FocusSetMode(FocusTimerMode),
+    FocusSetSubTab(FocusSubTab),
     FocusCustomDurationFocus,
     FocusCustomDurationApply,
     QuickTimerPreset(u32),
@@ -1007,6 +1062,7 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::FocusTimerToggle => 2860,
         UiAction::FocusTimerReset => 2861,
         UiAction::FocusSetMode(m) => 2862 + (*m as u32),
+        UiAction::FocusSetSubTab(t) => 2894 + (*t as u32),
         UiAction::FocusCustomDurationFocus => 2882,
         UiAction::FocusCustomDurationApply => 2883,
         UiAction::QuickTimerPreset(m) => 2865 + (*m % 10),
@@ -1297,6 +1353,10 @@ pub struct AppState {
     pub focus_is_break: bool,
     pub focus_timer_mode: FocusTimerMode,
     pub seg_focus_mode_t: Spring,
+    pub focus_sub_tab: FocusSubTab,
+    pub seg_focus_tab_t: Spring,
+    pub focus_sub_trans_t: Spring,
+    pub shelf_filter_trans_t: Spring,
     pub quick_timer_total_secs: u32,
     pub quick_timer_rem_secs: f32,
     pub quick_timer_running: bool,
@@ -1338,9 +1398,6 @@ pub struct AppState {
     pub vol_popover_t: Spring,
     pub vol_popover_bounds_dip: Option<(f32, f32, f32, f32)>,
     pub art_scale: Spring,
-    pub cursor_glow_x: f32,
-    pub cursor_glow_y: f32,
-    pub cursor_glow_t: Spring,
     pub split_gap_t: Spring,
     pub eyes_peek_isolated: bool,
     pub mag_pull_x: Spring,
@@ -1588,6 +1645,7 @@ pub struct AppState {
     pub page_worm_stretch: f32,
     pub tab_swipe_tracker: TabSwipeVelocityTracker,
     pub dock_capsule_x: Spring,
+    pub dock_pill_w: Spring,
     pub dock_capsule_initialized: bool,
     pub dock_icon_kicks: [Spring; 7],
     pub gear_nudge_spring: Spring,
@@ -1788,6 +1846,10 @@ impl AppState {
             focus_is_break: false,
             focus_timer_mode: FocusTimerMode::Pomodoro,
             seg_focus_mode_t: Spring::from_freq_damping(0.0, 21.0, 0.76),
+            focus_sub_tab: FocusSubTab::Timer,
+            seg_focus_tab_t: Spring::from_freq_damping(0.0, 22.0, 0.78),
+            focus_sub_trans_t: Spring::from_freq_damping(1.0, 26.0, 0.88),
+            shelf_filter_trans_t: Spring::from_freq_damping(1.0, 26.0, 0.88),
             quick_timer_total_secs: 5 * 60,
             quick_timer_rem_secs: (5 * 60) as f32,
             quick_timer_running: false,
@@ -1829,9 +1891,6 @@ impl AppState {
             vol_popover_t: Spring::from_freq_damping(0.0, 18.0, 0.74),
             vol_popover_bounds_dip: None,
             art_scale: Spring::from_freq_damping(1.0, 16.5, 0.72),
-            cursor_glow_x: CANVAS_LOGICAL_W * 0.5,
-            cursor_glow_y: 20.0,
-            cursor_glow_t: Spring::new(0.0, 240.0, 24.0),
             split_gap_t: Spring::from_freq_damping(0.0, 17.0, 0.68),
             eyes_peek_isolated: false,
             mag_pull_x: Spring::from_freq_damping(0.0, 16.5, 0.62),
@@ -2081,6 +2140,7 @@ impl AppState {
             page_worm_stretch: 0.0,
             tab_swipe_tracker: TabSwipeVelocityTracker::default(),
             dock_capsule_x: Spring::from_freq_damping(CANVAS_LOGICAL_W * 0.5, 24.0, 0.80),
+            dock_pill_w: Spring::from_freq_damping(78.0, 24.0, 0.82),
             dock_capsule_initialized: false,
             dock_icon_kicks: std::array::from_fn(|_| Spring::from_freq_damping(0.0, 26.0, 0.52)),
             gear_nudge_spring: Spring::from_freq_damping(0.0, 22.0, 0.62),
@@ -3499,22 +3559,23 @@ impl AppState {
             s.stiffness = base_k * stiff_mul;
             s.damping = base_d * damp_mul;
         };
-        tune(&mut self.pill_w, 290.0, 26.0);
-        tune(&mut self.pill_h, 290.0, 26.0);
-        tune(&mut self.expand_t, 280.0, 25.0);
-        tune(&mut self.visibility_t, 240.0, 24.0);
-        tune(&mut self.page_pos, 324.0, 36.0);
-        tune(&mut self.lyrics_morph_t, 260.0, 25.0);
-        tune(&mut self.ear_r, 290.0, 26.0);
-        tune(&mut self.bottom_r, 290.0, 26.0);
-        tune(&mut self.hover_t, 360.0, 28.0);
-        tune(&mut self.droplet_stretch, 320.0, 22.0);
-        tune(&mut self.droplet_y_scale, 320.0, 16.0);
-        tune(&mut self.dock_t, 144.0, 19.2);
-        tune(&mut self.vol_popover_t, 360.0, 24.0);
-        tune(&mut self.art_scale, 260.0, 22.0);
-        tune(&mut self.cursor_glow_t, 240.0, 24.0);
-        tune(&mut self.split_gap_t, 260.0, 17.0);
+        tune(&mut self.pill_w, 300.0, 29.0);
+        tune(&mut self.pill_h, 300.0, 29.0);
+        tune(&mut self.expand_t, 295.0, 28.5);
+        tune(&mut self.visibility_t, 250.0, 25.5);
+        tune(&mut self.page_pos, 340.0, 36.8);
+        tune(&mut self.lyrics_morph_t, 270.0, 26.5);
+        tune(&mut self.ear_r, 300.0, 29.0);
+        tune(&mut self.bottom_r, 300.0, 29.0);
+        tune(&mut self.hover_t, 360.0, 29.5);
+        tune(&mut self.droplet_stretch, 320.0, 23.0);
+        tune(&mut self.droplet_y_scale, 320.0, 18.0);
+        tune(&mut self.dock_t, 180.0, 22.0);
+        tune(&mut self.dock_capsule_x, 380.0, 32.0);
+        tune(&mut self.dock_pill_w, 380.0, 32.0);
+        tune(&mut self.vol_popover_t, 360.0, 26.0);
+        tune(&mut self.art_scale, 270.0, 24.0);
+        tune(&mut self.split_gap_t, 260.0, 19.0);
         tune(&mut self.hover_edge_pull_x, 210.0, 18.8);
         tune(&mut self.hover_edge_pull_y, 210.0, 18.8);
         tune(&mut self.edge_bulge_x, 484.0, 24.2);
@@ -3535,13 +3596,16 @@ impl AppState {
         tune(&mut self.mascot_eyes.gaze_x, 185.0, 21.0);
         tune(&mut self.mascot_eyes.gaze_y, 185.0, 21.0);
         tune(&mut self.mascot_eyes.wake_perk_t, 240.0, 18.0);
-        tune(&mut self.seg_shelf_t, 360.0, 28.0);
-        tune(&mut self.seg_shelf_filter_t, 440.0, 31.8);
-        tune(&mut self.seg_mirror_t, 440.0, 31.8);
-        tune(&mut self.seg_rec_target_t, 440.0, 31.8);
-        tune(&mut self.seg_rec_format_t, 440.0, 31.8);
-        tune(&mut self.seg_ai_mode_t, 440.0, 31.8);
-        tune(&mut self.seg_focus_mode_t, 440.0, 31.8);
+        tune(&mut self.seg_shelf_t, 380.0, 31.5);
+        tune(&mut self.seg_shelf_filter_t, 440.0, 34.0);
+        tune(&mut self.seg_mirror_t, 440.0, 34.0);
+        tune(&mut self.seg_rec_target_t, 440.0, 34.0);
+        tune(&mut self.seg_rec_format_t, 440.0, 34.0);
+        tune(&mut self.seg_ai_mode_t, 440.0, 34.0);
+        tune(&mut self.seg_focus_mode_t, 440.0, 34.0);
+        tune(&mut self.seg_focus_tab_t, 440.0, 34.0);
+        tune(&mut self.focus_sub_trans_t, 420.0, 35.0);
+        tune(&mut self.shelf_filter_trans_t, 420.0, 35.0);
         tune(&mut self.lightbox_t, 340.0, 26.0);
         tune(&mut self.mascot_eyes.happy_squint_t, 170.0, 20.0);
     }

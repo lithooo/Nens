@@ -6,17 +6,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -26,6 +25,9 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -33,17 +35,16 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, PtInRect, ScreenToClient,
-    SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, PtInRect, ScreenToClient, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
@@ -53,11 +54,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowRect,
-    KillTimer, PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_SHOWNA, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEACTIVATE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNA, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -77,7 +77,7 @@ const BASKET_PAD: f32 = 12.0;
 const BASKET_GAP: f32 = 8.0;
 const BASKET_TOP_Y: f32 = 28.0;
 const TIMER_BASKET_ANIM: usize = 9102;
-const BASKET_ANIM_INTERVAL_MS: u32 = 8;
+const BASKET_ANIM_INTERVAL_MS: u32 = 16;
 const BASKET_WATCHDOG_MS: u32 = 55;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +96,9 @@ pub struct BasketDropPayload {
 
 struct BasketRenderer {
     _d3d: ID3D11Device,
+    _dcomp_device: IDCompositionDevice,
+    _dcomp_target: IDCompositionTarget,
+    _dcomp_visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
     d2d_factory: ID2D1Factory1,
     dc: ID2D1DeviceContext,
@@ -120,9 +123,6 @@ struct BasketBridge {
     tile_hover: [Spring; 4],
     tile_enter: [Spring; 4],
     window_anim: SymmetricWindowAnim,
-    sheen_x: Spring,
-    sheen_y: Spring,
-    sheen_intensity: Spring,
     opened_ms: u64,
     lbtn_released_ms: Option<u64>,
     prev_lbtn_down: bool,
@@ -162,9 +162,6 @@ fn bridge() -> &'static Arc<Mutex<BasketBridge>> {
                 Spring::from_freq_damping(0.0, 23.0, 0.94),
             ],
             window_anim: SymmetricWindowAnim::new_opening(),
-            sheen_x: Spring::from_freq_damping(BASKET_W * 0.5, 18.0, 0.92),
-            sheen_y: Spring::from_freq_damping(BASKET_H * 0.3, 18.0, 0.92),
-            sheen_intensity: Spring::from_freq_damping(0.0, 14.0, 0.94),
             opened_ms: 0,
             lbtn_released_ms: None,
             prev_lbtn_down: true,
@@ -230,7 +227,6 @@ pub fn snap_open_for_audit() {
         let h = HWND(g.hwnd as _);
         if !h.is_invalid() {
             unsafe {
-                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
                 let _ = InvalidateRect(Some(h), None, false);
             }
         }
@@ -277,20 +273,12 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
         g.prev_lbtn_down = true;
         g.opened_ms = crate::app::get_tick_ms();
         g.window_anim.begin_open();
-        g.sheen_x.snap(BASKET_W * 0.5);
-        g.sheen_x.target = BASKET_W * 0.5;
-        g.sheen_y.snap(BASKET_H * 0.2);
-        g.sheen_y.target = BASKET_H * 0.35;
-        g.sheen_intensity.snap(0.0);
-        g.sheen_intensity.target = 0.45;
 
         let existing = HWND(g.hwnd as _);
         if g.hwnd != 0 && !existing.is_invalid() {
             unsafe {
                 let dpi = g.dpi.max(1.0);
                 let (wx, wy) = clamp_basket_origin(cursor_x, cursor_y, (BASKET_W * dpi).round() as i32, (BASKET_H * dpi).round() as i32, dpi);
-                let a_u8 = (g.window_anim.alpha() * 255.0).round().clamp(16.0, 255.0) as u8;
-                let _ = SetLayeredWindowAttributes(existing, COLORREF(0), a_u8, LWA_ALPHA);
                 let _ = SetWindowPos(
                     existing,
                     Some(HWND_TOPMOST),
@@ -327,7 +315,7 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
 
         let title_w = w("Nens Basket");
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
             PCWSTR(cls_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_POPUP,
@@ -342,30 +330,12 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
         ) else {
             return;
         };
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 20, LWA_ALPHA);
 
         let dpi = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let adj_w = (BASKET_W * dpi).round() as i32;
         let adj_h = (BASKET_H * dpi).round() as i32;
         let (adj_x, adj_y) = clamp_basket_origin(cursor_x, cursor_y, adj_w, adj_h, dpi);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), adj_x, adj_y, adj_w, adj_h, SWP_NOACTIVATE);
-
-        let rgn = CreateRoundRectRgn(
-            0,
-            0,
-            adj_w + 1,
-            adj_h + 1,
-            (BASKET_RADIUS * 2.0 * dpi) as i32,
-            (BASKET_RADIUS * 2.0 * dpi) as i32,
-        );
-        let _ = SetWindowRgn(hwnd, Some(rgn), true);
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            4,
-        );
 
         let mut cr = RECT::default();
         let _ = GetClientRect(hwnd, &mut cr);
@@ -434,9 +404,6 @@ unsafe extern "system" fn basket_wnd_proc(
             if let Ok(mut g) = bridge().lock() {
                 let dt = (g.timer_interval_ms.max(BASKET_ANIM_INTERVAL_MS) as f32 / 1000.0).min(0.05);
                 let (anim_moving, finished_closing) = g.window_anim.step(dt);
-                g.sheen_x.step(dt);
-                g.sheen_y.step(dt);
-                g.sheen_intensity.step(dt);
                 let active_idx = g.hovered_tile.map(|it| match it {
                     BasketTileIntent::ShelfDrop => 0,
                     BasketTileIntent::TransformStudio => 1,
@@ -481,14 +448,9 @@ unsafe extern "system" fn basket_wnd_proc(
                 if finished_closing {
                     destroy = true;
                 } else {
-                    let a_u8 = (g.window_anim.alpha() * 255.0).round().clamp(4.0, 255.0) as u8;
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a_u8, LWA_ALPHA);
                     let settled = !g.window_anim.closing
                         && !anim_moving
                         && g.window_anim.is_settled_open()
-                        && g.sheen_x.is_settled()
-                        && g.sheen_y.is_settled()
-                        && g.sheen_intensity.is_settled()
                         && g.tile_hover.iter().all(|s| s.is_settled())
                         && g.tile_enter.iter().all(|s| s.is_settled());
                     if settled {
@@ -526,9 +488,6 @@ unsafe extern "system" fn basket_wnd_proc(
                 g.drag_seen = true;
                 g.window_anim.begin_open();
                 g.drag_pt = (lx, ly);
-                g.sheen_x.target = lx.clamp(0.0, BASKET_W);
-                g.sheen_y.target = ly.clamp(0.0, BASKET_H);
-                g.sheen_intensity.target = 1.0;
                 let tile_changed = g.hovered_tile != next_tile;
                 g.hovered_tile = next_tile;
                 if tile_changed || moved {
@@ -541,7 +500,6 @@ unsafe extern "system" fn basket_wnd_proc(
         WM_APP_DRAG_LEAVE => {
             if let Ok(mut g) = bridge().lock() {
                 g.hovered_tile = None;
-                g.sheen_intensity.target = 0.30;
                 ensure_basket_timer(hwnd, &mut g);
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -601,7 +559,7 @@ unsafe fn render_basket(g: &mut BasketBridge) {
 
     dc.BeginDraw();
     dc.SetTransform(&Matrix3x2::identity());
-    dc.Clear(Some(&rgba(0, 0, 0, 1.0)));
+    dc.Clear(Some(&rgba(0, 0, 0, 0.0)));
 
     let cx_win = BASKET_W * 0.5;
     let cy_win = BASKET_H * 0.5;
@@ -610,80 +568,20 @@ unsafe fn render_basket(g: &mut BasketBridge) {
         * Matrix3x2::translation(cx_win, cy_win + y_off);
     dc.SetTransform(&scale_tx);
 
-    // Pure #000000 OLED Floating Bubble with subtle cursor-reactive outer rim sheen
-    let sheen_i = g.sheen_intensity.value.clamp(0.0, 1.0);
-    let active_accent = match g.hovered_tile {
-        Some(BasketTileIntent::ShelfDrop) => rgba(56, 189, 248, 1.0),
-        Some(BasketTileIntent::TransformStudio) => rgba(129, 140, 248, 1.0),
-        Some(BasketTileIntent::SendToPhone) => rgba(52, 211, 153, 1.0),
-        Some(BasketTileIntent::AskAi) => rgba(192, 132, 252, 1.0),
-        None => rgba(210, 224, 255, 1.0),
-    };
-    if let Ok(outer_rim) = create_squircle_rect_path(
+    // Pure #000000 OLED Borderless Rounded Surface via DirectComposition Premultiplied Alpha
+    if let Ok(outer_path) = create_squircle_rect_path(
         &r.d2d_factory,
-        0.75,
-        0.75,
-        BASKET_W - 0.75,
-        BASKET_H - 0.75,
+        1.0,
+        1.0,
+        BASKET_W - 1.0,
+        BASKET_H - 1.0,
         BASKET_RADIUS,
     ) {
-        let rim_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: D2D1_COLOR_F {
-                    r: 0.72 + active_accent.r * 0.28,
-                    g: 0.72 + active_accent.g * 0.28,
-                    b: 0.76 + active_accent.b * 0.24,
-                    a: (0.14 + 0.20 * sheen_i) * fade,
-                },
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.55,
-                color: D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: (0.07 + 0.06 * sheen_i) * fade,
-                },
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.055 * fade,
-                },
-            },
-        ];
-        if let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(
-            dc,
-            &rim_stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        ) {
-            let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                center: Vector2 {
-                    X: g.sheen_x.value.clamp(0.0, BASKET_W),
-                    Y: g.sheen_y.value.clamp(0.0, BASKET_H),
-                },
-                gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
-                radiusX: 132.0,
-                radiusY: 96.0,
-            };
-            if let Ok(sheen_br) = dc.CreateRadialGradientBrush(&rprops, None, &col) {
-                dc.DrawGeometry(&outer_rim, &sheen_br, 1.15, None);
-            }
-        }
+        r.br_tile_rest.SetColor(&rgba(0, 0, 0, 0.98 * fade));
+        dc.FillGeometry(&outer_path, &r.br_tile_rest, None);
+        r.br_sub.SetColor(&rgba(255, 255, 255, 0.075 * fade));
+        dc.DrawGeometry(&outer_path, &r.br_sub, 0.75, None);
     }
-    r.br_sub.SetColor(&rgba(255, 255, 255, (0.08 + 0.06 * sheen_i) * fade));
-    dc.DrawLine(
-        Vector2 { X: 36.0, Y: 1.0 },
-        Vector2 { X: BASKET_W - 36.0, Y: 1.0 },
-        &r.br_sub,
-        0.9,
-        None,
-    );
 
     r.br_tile_rest.SetOpacity(fade);
 
@@ -735,39 +633,8 @@ unsafe fn render_basket(g: &mut BasketBridge) {
         if let Ok(p) = create_squircle_rect_path(&r.d2d_factory, tr.left, tr.top, tr.right, tr.bottom, 15.0) {
             dc.FillGeometry(&p, &r.br_tile_rest, None);
             if hv > 0.02 {
-                let stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F { a: 0.22 * hv * fade, ..*accent },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.65,
-                        color: D2D1_COLOR_F { a: 0.08 * hv * fade, ..*accent },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F { a: 0.0, ..*accent },
-                    },
-                ];
-                if let Ok(col) = ID2D1RenderTarget::CreateGradientStopCollection(
-                    dc,
-                    &stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                        center: Vector2 { X: t_cx, Y: t_cy },
-                        gradientOriginOffset: Vector2 {
-                            X: (g.drag_pt.0 - t_cx).clamp(-tw * 0.3, tw * 0.3),
-                            Y: (g.drag_pt.1 - t_cy).clamp(-th * 0.3, th * 0.3),
-                        },
-                        radiusX: tw * 0.78,
-                        radiusY: th * 0.85,
-                    };
-                    if let Ok(glow) = dc.CreateRadialGradientBrush(&rprops, None, &col) {
-                        dc.FillGeometry(&p, &glow, None);
-                    }
-                }
+                r.br_tile_rest.SetColor(&D2D1_COLOR_F { a: 0.16 * hv * fade, ..*accent });
+                dc.FillGeometry(&p, &r.br_tile_rest, None);
             }
         } else {
             dc.FillRoundedRectangle(
@@ -833,7 +700,7 @@ unsafe fn render_basket(g: &mut BasketBridge) {
 
     dc.SetTransform(&Matrix3x2::identity());
     let _ = dc.EndDraw(None, None);
-    let _ = r.swap_chain.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+    let _ = r.swap_chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
     g.renderer = Some(r);
 }
 
@@ -865,12 +732,21 @@ impl BasketRenderer {
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
             let swap_chain = factory
-                .CreateSwapChainForHwnd(&d3d, hwnd, &desc, None, None)
+                .CreateSwapChainForComposition(&d3d, &desc, None)
                 .map_err(|e| e.to_string())?;
+            let dcomp_device: IDCompositionDevice =
+                DCompositionCreateDevice(&dxgi_dev).map_err(|e| e.to_string())?;
+            let dcomp_target = dcomp_device
+                .CreateTargetForHwnd(hwnd, true)
+                .map_err(|e| e.to_string())?;
+            let dcomp_visual = dcomp_device.CreateVisual().map_err(|e| e.to_string())?;
+            dcomp_visual.SetContent(&swap_chain).map_err(|e| e.to_string())?;
+            dcomp_target.SetRoot(&dcomp_visual).map_err(|e| e.to_string())?;
+            dcomp_device.Commit().map_err(|e| e.to_string())?;
             let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(
                 D2D1_FACTORY_TYPE_SINGLE_THREADED,
                 Some(&D2D1_FACTORY_OPTIONS::default()),
@@ -923,6 +799,9 @@ impl BasketRenderer {
             let br_tile_rest = dc.CreateSolidColorBrush(&rgba(16, 16, 20, 0.68), None).map_err(|e| e.to_string())?;
             Ok(Self {
                 _d3d: d3d,
+                _dcomp_device: dcomp_device,
+                _dcomp_target: dcomp_target,
+                _dcomp_visual: dcomp_visual,
                 swap_chain,
                 d2d_factory,
                 dc,

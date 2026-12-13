@@ -68,10 +68,6 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                     EditField::LocalAiModel => {
                         g.local_ai_model_buf = txt.trim().to_string();
                     }
-                    EditField::PersonaInstruction => {
-                        let clean = txt.trim().chars().take(600).collect::<String>();
-                        g.persona_inst_buf.push_str(&clean);
-                    }
                     EditField::ShelfCleanCustom => {
                         g.shelf_clean_buf = txt.trim().chars().take(12).collect();
                     }
@@ -102,7 +98,6 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 EditField::CustomModel => { g.custom_model_buf.pop(); }
                 EditField::LocalAiBaseUrl => { g.local_ai_base_url_buf.pop(); }
                 EditField::LocalAiModel => { g.local_ai_model_buf.pop(); }
-                EditField::PersonaInstruction => { g.persona_inst_buf.pop(); }
                 EditField::ShelfCleanCustom => { g.shelf_clean_buf.pop(); }
                 EditField::CloudflareTunnelUrl => { g.cf_tunnel_url_buf.pop(); }
                 EditField::CloudflareTunnelToken => { g.cf_tunnel_token_buf.pop(); }
@@ -187,11 +182,6 @@ pub(super) fn handle_char_input(code: u32) {
                     g.local_ai_model_buf.push(ch);
                 }
             }
-            EditField::PersonaInstruction => {
-                if g.persona_inst_buf.chars().count() < 600 {
-                    g.persona_inst_buf.push(ch);
-                }
-            }
             EditField::ShelfCleanCustom => {
                 if g.shelf_clean_buf.len() < 12 && (ch.is_ascii_digit() || matches!(ch, 'm' | 'M' | 'h' | 'H')) {
                     g.shelf_clean_buf.push(ch);
@@ -232,6 +222,18 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
         }
         match act {
             SettingsAction::SelectSection(s) => {
+                if g.section != s {
+                    let idx = SettingsSection::ALL.iter().position(|&x| x == s).unwrap_or(0);
+                    let target_y = 72.0 + idx as f32 * 38.0;
+                    g.sidebar_pill_y.target = target_y;
+                    if g.config.motion_preset == MotionPreset::ReducedMotion {
+                        g.sidebar_pill_y.snap(target_y);
+                        g.section_trans_t.snap(1.0);
+                    } else {
+                        g.section_trans_t.snap(0.0);
+                        g.section_trans_t.target = 1.0;
+                    }
+                }
                 g.section = s;
                 g.scroll_y = 0.0;
                 g.dragging_page = None;
@@ -538,7 +540,7 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 should_save_immediate = true;
             }
             SettingsAction::ToggleMascotExpression(idx) => {
-                if idx < 12 {
+                if idx < MascotExpression::ALL.len() {
                     let next_val = !g.config.mascot_expr_enabled[idx];
                     if !next_val && g.config.mascot_expr_enabled.iter().filter(|&&v| v).count() <= 1 {
                         g.status_msg = "Keep at least 1 mascot expression enabled".into();
@@ -641,27 +643,6 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                     }
                     should_save_immediate = true;
                 }
-            }
-            SettingsAction::SelectPersona(pid) => {
-                // Save current persona instruction edits before switching
-                let cur_id = g.config.ai_active_persona.clone();
-                let cur_inst = g.persona_inst_buf.clone();
-                if let Some(cur) = g.config.ai_personas.iter_mut().find(|p| p.id == cur_id) {
-                    cur.instruction = cur_inst;
-                }
-                g.config.ai_active_persona = pid.clone();
-                g.persona_inst_buf = g
-                    .config
-                    .ai_personas
-                    .iter()
-                    .find(|p| p.id == pid)
-                    .map(|p| p.instruction.clone())
-                    .unwrap_or_default();
-                should_save_immediate = true;
-            }
-            SettingsAction::ToggleWebSearchSetting => {
-                g.config.ai_web_search = !g.config.ai_web_search;
-                should_save_immediate = true;
             }
             SettingsAction::ToggleAutoFallbackSetting => {
                 g.config.ai_auto_fallback = !g.config.ai_auto_fallback;
@@ -1307,9 +1288,6 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                                 g.lat_buf = format!("{:.4}", imported.prayer.latitude);
                                 g.lng_buf = format!("{:.4}", imported.prayer.longitude);
                                 g.custom_model_buf = imported.ai_model.clone();
-                                if let Some(p) = imported.ai_personas.iter().find(|p| p.id == imported.ai_active_persona) {
-                                    g.persona_inst_buf = p.instruction.clone();
-                                }
                                 g.pending_update = Some(PendingSettingsUpdate {
                                     config: imported,
                                     api_key: g.api_key.clone(),
@@ -1398,7 +1376,6 @@ pub(super) fn save_and_apply(hwnd: HWND) {
         custom_m,
         local_url_s,
         local_model_s,
-        persona_inst,
         cf_url_s,
         cf_tok_s,
         _focused,
@@ -1414,7 +1391,6 @@ pub(super) fn save_and_apply(hwnd: HWND) {
             g.custom_model_buf.clone(),
             g.local_ai_base_url_buf.clone(),
             g.local_ai_model_buf.clone(),
-            g.persona_inst_buf.clone(),
             g.cf_tunnel_url_buf.clone(),
             g.cf_tunnel_token_buf.clone(),
             g.focused,
@@ -1458,10 +1434,6 @@ pub(super) fn save_and_apply(hwnd: HWND) {
         cfg.effective_local_ai_base_url(),
         cfg.local_ai_model.clone(),
     );
-    let active_pid = cfg.ai_active_persona.clone();
-    if let Some(p) = cfg.ai_personas.iter_mut().find(|p| p.id == active_pid) {
-        p.instruction = persona_inst.trim().to_string();
-    }
 
     if let (Ok(lat), Ok(lng)) = (lat_s.trim().parse::<f64>(), lng_s.trim().parse::<f64>()) {
         cfg.prayer.latitude = lat.clamp(-89.9, 89.9);
@@ -1539,7 +1511,7 @@ pub(super) fn search_settings_matches(query: &str) -> Vec<(&'static str, &'stati
         ("Accent Colors, Fonts & Media Ambient Glow", "color theme font scale album liquid beat glow media ambient animations", SettingsSection::Appearance),
         ("Reorder or Hide Notch Pages", "pages tabs order music shelf ai prayer focus record mirror", SettingsSection::Pages),
         ("Lyrics Mode, Font Scale & Music", "lyrics floating style media music volume mixer app", SettingsSection::MusicLyrics),
-        ("Ask AI Provider (Gemini / Ollama / LM Studio)", "gemini ollama lm studio local offline ai api key model persona web search", SettingsSection::Ai),
+        ("Ask AI Provider (Gemini / Ollama / LM Studio)", "gemini ollama lm studio local offline ai api key model", SettingsSection::Ai),
         ("Prayer Times, Qibla, Hijri & Adhan", "prayer adhan chime qibla hijri cairo location coordinates", SettingsSection::Prayer),
         ("Downloads Auto-Shelf & Clipboard History", "shelf clipboard downloads watcher auto clean prune ttl history", SettingsSection::ShelfClipboard),
         ("Screen & Video Recorder Defaults", "record video mp4 gif fps resolution microphone audio", SettingsSection::Recorder),

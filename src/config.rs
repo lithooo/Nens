@@ -805,6 +805,14 @@ pub enum MascotExpression {
     CheekySideEye,
     BouncyJoy,
     CozySquint,
+    HeartGlow,
+    CozyDrowsy,
+    HappyBounce,
+    CheekyWink,
+    CuriousLookAround,
+    StarburstJoy,
+    ShyPeek,
+    ZenCalm,
 }
 
 impl Default for MascotExpression {
@@ -814,7 +822,7 @@ impl Default for MascotExpression {
 }
 
 impl MascotExpression {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 20] = [
         Self::SoftBlink,
         Self::DoubleBlink,
         Self::PlayfulWink,
@@ -827,6 +835,14 @@ impl MascotExpression {
         Self::CheekySideEye,
         Self::BouncyJoy,
         Self::CozySquint,
+        Self::HeartGlow,
+        Self::CozyDrowsy,
+        Self::HappyBounce,
+        Self::CheekyWink,
+        Self::CuriousLookAround,
+        Self::StarburstJoy,
+        Self::ShyPeek,
+        Self::ZenCalm,
     ];
 
     pub fn index(self) -> usize {
@@ -843,6 +859,14 @@ impl MascotExpression {
             Self::CheekySideEye => 9,
             Self::BouncyJoy => 10,
             Self::CozySquint => 11,
+            Self::HeartGlow => 12,
+            Self::CozyDrowsy => 13,
+            Self::HappyBounce => 14,
+            Self::CheekyWink => 15,
+            Self::CuriousLookAround => 16,
+            Self::StarburstJoy => 17,
+            Self::ShyPeek => 18,
+            Self::ZenCalm => 19,
         }
     }
 
@@ -860,12 +884,32 @@ impl MascotExpression {
             Self::CheekySideEye => "Cheeky Side-Eye",
             Self::BouncyJoy => "Bouncy Joy",
             Self::CozySquint => "Cozy Squint",
+            Self::HeartGlow => "Heart Glow",
+            Self::CozyDrowsy => "Cozy Drowsy",
+            Self::HappyBounce => "Happy Bounce",
+            Self::CheekyWink => "Cheeky Wink",
+            Self::CuriousLookAround => "Look Around",
+            Self::StarburstJoy => "Starburst Joy",
+            Self::ShyPeek => "Shy Peek",
+            Self::ZenCalm => "Zen Calm",
         }
     }
 }
 
-pub fn default_mascot_expr_enabled() -> [bool; 12] {
-    [true; 12]
+pub fn default_mascot_expr_enabled() -> [bool; 20] {
+    [true; 20]
+}
+
+fn deserialize_mascot_expr_enabled<'de, D>(deserializer: D) -> Result<[bool; 20], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items: Vec<bool> = Vec::deserialize(deserializer)?;
+    let mut out = [true; 20];
+    for (i, val) in items.into_iter().take(20).enumerate() {
+        out[i] = val;
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -877,16 +921,24 @@ pub enum FloatingLyricsStyle {
     BlurMaterialize,
     #[default]
     KineticWavePop,
+    AppleGlowCascade,
+    ElasticSpringRise,
+    CrispTypewriterReveal,
+    BeatSpotlightPulse,
 }
 
 impl FloatingLyricsStyle {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::ClassicGlide,
         Self::RetroArcadePixelPop,
         Self::LeftToRightSweep,
         Self::KaraokeSpotlightFill,
         Self::BlurMaterialize,
         Self::KineticWavePop,
+        Self::AppleGlowCascade,
+        Self::ElasticSpringRise,
+        Self::CrispTypewriterReveal,
+        Self::BeatSpotlightPulse,
     ];
 
     pub fn label(self) -> &'static str {
@@ -897,6 +949,10 @@ impl FloatingLyricsStyle {
             Self::KaraokeSpotlightFill => "Karaoke Spotlight Fill",
             Self::BlurMaterialize => "Blur Dissolve",
             Self::KineticWavePop => "Kinetic Wave Pop",
+            Self::AppleGlowCascade => "Apple Glow Cascade",
+            Self::ElasticSpringRise => "Elastic Spring Rise",
+            Self::CrispTypewriterReveal => "Crisp Typewriter Reveal",
+            Self::BeatSpotlightPulse => "Beat Spotlight Pulse",
         }
     }
 
@@ -908,6 +964,10 @@ impl FloatingLyricsStyle {
             Self::KaraokeSpotlightFill => "Progressive highlight lyric fill",
             Self::BlurMaterialize => "Soft ghost haze sharpening to crisp",
             Self::KineticWavePop => "Staggered elastic word-by-word wave",
+            Self::AppleGlowCascade => "Soft luminous word-by-word bloom",
+            Self::ElasticSpringRise => "Buoyant iOS spring rise per word",
+            Self::CrispTypewriterReveal => "Paced razor-sharp character reveal",
+            Self::BeatSpotlightPulse => "Harmonic pulse sweep synced to line",
         }
     }
 }
@@ -1689,8 +1749,8 @@ pub struct AppConfig {
     pub mascot_peek_interval_secs: f32,
     #[serde(default = "default_peek_duration")]
     pub mascot_peek_duration_secs: f32,
-    #[serde(default = "default_mascot_expr_enabled")]
-    pub mascot_expr_enabled: [bool; 12],
+    #[serde(default = "default_mascot_expr_enabled", deserialize_with = "deserialize_mascot_expr_enabled")]
+    pub mascot_expr_enabled: [bool; 20],
     #[serde(default = "default_true")]
     pub mascot_cursor_tracking: bool,
     #[serde(default = "default_one")]
@@ -1820,6 +1880,8 @@ pub struct AppConfig {
     pub local_ai_model: String,
     #[serde(default = "default_transform_presets")]
     pub transform_presets: Vec<TransformPreset>,
+    #[serde(default)]
+    pub transform_custom_dir: String,
     #[serde(default)]
     pub island_custom_x_frac: Option<f32>,
     #[serde(default)]
@@ -1975,6 +2037,7 @@ impl Default for AppConfig {
             local_ai_base_url: String::new(),
             local_ai_model: String::new(),
             transform_presets: default_transform_presets(),
+            transform_custom_dir: String::new(),
             island_custom_x_frac: None,
             island_custom_y_px: None,
             gooey_liquid_merge_enabled: true,
@@ -2794,7 +2857,7 @@ mod tests {
         assert!(cfg.show_network_in_monitor);
         assert_eq!(cfg.phone_drop.listen_port, 47821);
         assert_eq!(generate_pairing_token_256().len(), 64);
-        assert_eq!(MascotExpression::ALL.len(), 12);
+        assert_eq!(MascotExpression::ALL.len(), 20);
         assert!(cfg.mascot_expr_enabled.iter().all(|&v| v));
         assert!(cfg.effective_models().iter().all(|m| !is_deprecated_model(m)));
     }

@@ -155,57 +155,7 @@ pub(super) unsafe fn draw_page_ai(
         allow_ui_hits,
     );
 
-    // Quiet single-chip Persona cycler tucked gracefully in Chat mode when space fits
-    if active_mode == AiMode::Chat {
-        let personas = &app.config.ai_personas;
-        if !personas.is_empty() {
-            let cur_idx = personas
-                .iter()
-                .position(|p| p.id == app.config.ai_active_persona)
-                .unwrap_or(0);
-            let cur_p = &personas[cur_idx];
-            let next_p = personas[(cur_idx + 1) % personas.len()].id.clone();
-            let act_p = UiAction::AiSelectPersona(next_p);
-            let (ph_a, _) = app.control_anim(action_control_id(&act_p));
-            let p_lbl = format!("· {}", cur_p.name);
-            let max_pw = (sw_l - mod_r.right - 8.0).max(0.0);
-            if max_pw >= 40.0 {
-                let p_w = (p_lbl.chars().count() as f32 * 5.4 + 10.0).clamp(40.0, max_pw.min(74.0));
-                let px_start = mod_r.right + 4.0;
-                let p_r = rect(px_start, y + 2.0, px_start + p_w, y + 22.0);
-                if ph_a > 0.04 || cur_p.id != "default" {
-                    fill_rounded(
-                        dc,
-                        p_r,
-                        10.0,
-                        if cur_p.id != "default" {
-                            rgba_f(acc_r, acc_g, acc_b, lerp(0.14, 0.24, ph_a) * fade)
-                        } else {
-                            rgba(255, 255, 255, 0.07 * ph_a * fade)
-                        },
-                    );
-                }
-                draw_text_aligned(
-                    dc,
-                    &gpu.styles.caption,
-                    &p_lbl,
-                    p_r,
-                    if cur_p.id != "default" {
-                        rgba(255, 255, 255, 0.92 * fade)
-                    } else {
-                        rgba(255, 255, 255, lerp(0.48, 0.84, ph_a) * fade)
-                    },
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
-                );
-                if allow_ui_hits {
-                    push_hit(app, cx, sc, p_r.left, p_r.top, p_w, 20.0, act_p);
-                }
-            }
-        }
-    }
-
-    // Quiet right utility icons in Chat & Image modes: [Copy] [History] [+ New]
+    // Quiet right utility icons in Chat & Live modes: [Copy] [History] [+ New]
     let base_tx = notch_base_tx(app, cx, sc);
     let plus_cx = inner_r - 12.0;
     let plus_cy = y + 12.0;
@@ -781,29 +731,11 @@ pub(super) unsafe fn draw_page_ai(
         (0u8, UiAction::AiPickAnyFile),
         (1u8, UiAction::AiStartSnip),
         (2u8, UiAction::AiStartOcr),
-        (3u8, UiAction::AiToggleWebSearch),
-        (4u8, UiAction::AiContinuityCamera),
+        (3u8, UiAction::AiContinuityCamera),
     ] {
         let id = action_control_id(&act);
         let (hov, prs) = app.control_anim(id);
-        let is_web_on = kind == 3 && app.config.ai_web_search;
-        if hov > 0.04 || is_web_on {
-            paint_radial_glow(
-                dc,
-                icon_x,
-                cap_cy,
-                11.0,
-                11.0,
-                if is_web_on {
-                    rgba_f(acc_r, acc_g, acc_b, 0.24 * fade)
-                } else {
-                    rgba(255, 255, 255, 0.12 * hov * fade)
-                },
-            );
-        }
-        let col = if is_web_on {
-            rgba_f(acc_r, acc_g, acc_b, 0.98 * fade)
-        } else if kind == 4 && app.config.phone_drop.paired_device.is_some() {
+        let col = if kind == 3 && app.config.phone_drop.paired_device.is_some() {
             rgba(125, 211, 252, lerp(0.68, 0.98, hov) * fade)
         } else {
             rgba(255, 255, 255, lerp(0.56, 0.96, hov) * fade)
@@ -813,7 +745,6 @@ pub(super) unsafe fn draw_page_ai(
             0 => draw_vector_plus(dc, icon_x, cap_cy, col),
             1 => draw_vector_snip(dc, icon_x, cap_cy, col),
             2 => draw_vector_ocr(dc, icon_x, cap_cy, col),
-            3 => draw_vector_globe(dc, icon_x, cap_cy, col),
             _ => draw_vector_camera(dc, icon_x, cap_cy, col),
         }
         dc.SetTransform(&base_tx);

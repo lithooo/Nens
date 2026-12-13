@@ -61,7 +61,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_PATHMUSTEXIST,
-    SIGDN_FILESYSPATH,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, KillTimer, LoadCursorW,
@@ -102,6 +102,7 @@ const WIN_H_DIP: f32 = 560.0;
 pub struct TransformDoneResult {
     pub outcome: Result<TransformOutcome, String>,
     pub updated_presets: Option<Vec<TransformPreset>>,
+    pub updated_custom_dir: Option<String>,
 }
 
 #[derive(Default)]
@@ -125,7 +126,10 @@ enum DragControl {
 enum StudioAct {
     SelectTool(TransformTool),
     SelectFormat(ConvertFormat),
-    CycleSaveTarget,
+    ToggleSaveMenu,
+    CloseSaveMenu,
+    SelectSaveTarget(SaveTarget),
+    PickCustomFolder,
     AdjustQuality(i16),
     AdjustResizePct(i32),
     SelectRotate(RotateOp),
@@ -191,6 +195,10 @@ struct StudioBridge {
     opts: TransformOptions,
     presets: Vec<TransformPreset>,
     presets_dirty: bool,
+    custom_dir_dirty: bool,
+    save_menu_open: bool,
+    save_menu_t: Spring,
+    save_btn_rect: D2D_RECT_F,
     busy: bool,
     ffmpeg_installing: bool,
     needs_ffmpeg_cta: bool,
@@ -255,6 +263,10 @@ fn bridge() -> &'static Arc<Mutex<StudioBridge>> {
             opts: TransformOptions::default(),
             presets: crate::config::default_transform_presets(),
             presets_dirty: false,
+            custom_dir_dirty: false,
+            save_menu_open: false,
+            save_menu_t: Spring::from_freq_damping(0.0, 26.0, 0.84),
+            save_btn_rect: D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
             busy: false,
             ffmpeg_installing: false,
             needs_ffmpeg_cta: false,
@@ -441,6 +453,14 @@ pub fn open_with_files(notch_hwnd: HWND, files: Vec<PathBuf>, presets: Vec<Trans
         if !presets.is_empty() {
             g.presets = presets;
         }
+        if g.opts.custom_output_dir.is_none() {
+            let (cfg, _) = crate::config::load_config_and_key();
+            if !cfg.transform_custom_dir.trim().is_empty() {
+                g.opts.custom_output_dir = Some(PathBuf::from(cfg.transform_custom_dir));
+            }
+        }
+        g.save_menu_open = false;
+        g.save_menu_t.snap(0.0);
         g.progress = 0.0;
         g.progress_anim.snap(0.0);
         g.busy = false;
@@ -688,6 +708,8 @@ unsafe extern "system" fn studio_wnd_proc(
                 g.tool_hl_h.step(dt);
                 g.ctrl_slide_y.step(dt);
                 g.ctrl_fade.step(dt);
+                g.save_menu_t.target = if g.save_menu_open { 1.0 } else { 0.0 };
+                g.save_menu_t.step(dt);
                 g.progress_anim.target = if g.busy || g.ffmpeg_installing {
                     g.progress.clamp(0.04, 1.0)
                 } else {
@@ -719,6 +741,7 @@ unsafe extern "system" fn studio_wnd_proc(
                     || !g.tool_hl_w.is_settled()
                     || !g.ctrl_slide_y.is_settled()
                     || !g.ctrl_fade.is_settled()
+                    || !g.save_menu_t.is_settled()
                     || !g.progress_anim.is_settled()
                 {
                     active_anim = true;
@@ -1093,6 +1116,24 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                 }
             }
         }
+        StudioAct::PickCustomFolder => {
+            if let Some(folder) = pick_custom_folder(hwnd) {
+                let path_str = folder.to_string_lossy().to_string();
+                let (mut cfg, _) = crate::config::load_config_and_key();
+                cfg.transform_custom_dir = path_str;
+                let _ = crate::config::save_config(&cfg);
+                if let Ok(mut g) = bridge().lock() {
+                    g.opts.custom_output_dir = Some(folder);
+                    g.opts.save_target = SaveTarget::CustomFolder;
+                    g.custom_dir_dirty = true;
+                    g.save_menu_open = false;
+                    g.save_menu_t.target = 0.0;
+                    g.status_kind = 0;
+                    g.status_msg = format!("Output folder: {}", g.opts.display_save_target());
+                    unsafe { ensure_studio_timer(hwnd, &mut g); }
+                }
+            }
+        }
         StudioAct::RunSendPhone => {
             if let Ok(mut g) = bridge().lock() {
                 if g.busy || g.ffmpeg_installing {
@@ -1151,7 +1192,7 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
             return;
         }
         StudioAct::RunJob => {
-            let (files, opts, presets_opt, cancel_arc) = {
+            let (files, opts, presets_opt, custom_dir_opt, cancel_arc) = {
                 let mut g = match bridge().lock() {
                     Ok(g) => g,
                     Err(_) => return,
@@ -1190,8 +1231,14 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                 } else {
                     None
                 };
+                let cdo = if g.custom_dir_dirty {
+                    g.custom_dir_dirty = false;
+                    g.opts.custom_output_dir.as_ref().map(|p| p.to_string_lossy().to_string())
+                } else {
+                    None
+                };
                 unsafe { ensure_studio_timer(hwnd, &mut g); }
-                (g.files.clone(), g.opts.clone(), po, cancel_arc)
+                (g.files.clone(), g.opts.clone(), po, cdo, cancel_arc)
             };
             let studio_raw = hwnd.0 as usize;
             std::thread::spawn(move || {
@@ -1216,6 +1263,7 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                     *rb = Some(TransformDoneResult {
                         outcome,
                         updated_presets: presets_opt,
+                        updated_custom_dir: custom_dir_opt,
                     });
                 }
                 unsafe {
@@ -1254,10 +1302,23 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                         g.opts.format = f;
                         need_after_refresh = true;
                     }
-                    StudioAct::CycleSaveTarget => {
-                        let cur = SaveTarget::ALL.iter().position(|&s| s == g.opts.save_target).unwrap_or(0);
-                        g.opts.save_target = SaveTarget::ALL[(cur + 1) % SaveTarget::ALL.len()];
+                    StudioAct::ToggleSaveMenu => {
+                        g.save_menu_open = !g.save_menu_open;
+                        g.save_menu_t.target = if g.save_menu_open { 1.0 } else { 0.0 };
+                        unsafe { ensure_studio_timer(hwnd, &mut g); }
                     }
+                    StudioAct::CloseSaveMenu => {
+                        g.save_menu_open = false;
+                        g.save_menu_t.target = 0.0;
+                        unsafe { ensure_studio_timer(hwnd, &mut g); }
+                    }
+                    StudioAct::SelectSaveTarget(t) => {
+                        g.opts.save_target = t;
+                        g.save_menu_open = false;
+                        g.save_menu_t.target = 0.0;
+                        unsafe { ensure_studio_timer(hwnd, &mut g); }
+                    }
+                    StudioAct::PickCustomFolder => {}
                     StudioAct::AdjustQuality(d) => {
                         let next = (g.opts.quality as i16 + d).clamp(20, 98) as u8;
                         g.opts.quality = next;
@@ -1444,6 +1505,19 @@ fn pick_multiple_files(owner: HWND) -> Vec<PathBuf> {
                 }
             }
         }
+        out
+    }
+}
+
+fn pick_custom_folder(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dlg = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dlg.SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST);
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let out = pw.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(pw.0 as *const _));
         out
     }
 }
@@ -2494,10 +2568,19 @@ unsafe fn render_studio(g: &mut StudioBridge) {
 
     if vis.show_save_target {
         let save_r = rect(rx0, cy, rx1, cy + 28.0);
+        g.save_btn_rect = save_r;
         fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, save_r, 8.0, chip_bg(hit(g.hover_pt, save_r)));
         r.br_text.SetColor(&rgba(226, 232, 240, 0.96 * c_fade));
-        draw_text_brush(&dc, &r.f_small, &format!("Save to: {}", g.opts.save_target.label()), save_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
-        g.hits.push(HitBox { r: save_r, act: StudioAct::CycleSaveTarget });
+        let chev = if g.save_menu_open { "▴" } else { "▾" };
+        draw_text_brush(
+            &dc,
+            &r.f_small,
+            &format!("Save to: {}  {chev}", g.opts.display_save_target()),
+            save_r,
+            &r.br_text,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        g.hits.push(HitBox { r: save_r, act: StudioAct::ToggleSaveMenu });
         cy += 36.0;
     }
 
@@ -2643,6 +2726,111 @@ unsafe fn render_studio(g: &mut StudioBridge) {
         r.br_text.SetColor(&rgba(110, 231, 183, 0.98 * fade));
         draw_text_brush(&dc, &r.f_bold, "Send Phone", send_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
         g.hits.push(HitBox { r: send_r, act: StudioAct::RunSendPhone });
+    }
+
+    // Animated OLED Destination Dropdown Popover (above "Save to:" trigger)
+    let menu_t = g.save_menu_t.value.clamp(0.0, 1.0);
+    if menu_t > 0.02 && g.save_btn_rect.right > g.save_btn_rect.left {
+        let anchor = g.save_btn_rect;
+        let row_h = 26.0f32;
+        let div_h = 7.0f32;
+        let pad_v = 6.0f32;
+        let menu_h = SaveTarget::PRESET_TARGETS.len() as f32 * row_h + div_h + row_h + pad_v * 2.0;
+        let menu_w = (anchor.right - anchor.left).max(206.0);
+        let menu_l = (anchor.right - menu_w).max(pad);
+        let menu_b = (anchor.top - 6.0).max(menu_h + 12.0);
+        let cur_h = menu_h * menu_t;
+        let menu_r = rect(menu_l, menu_b - cur_h, menu_l + menu_w, menu_b);
+        if g.save_menu_open {
+            g.hits.push(HitBox {
+                r: rect(0.0, 0.0, w_dip, h_dip),
+                act: StudioAct::CloseSaveMenu,
+            });
+        }
+        let ma = menu_t * fade;
+        fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, menu_r, 12.0, rgba(14, 14, 18, ma));
+        stroke_squircle_brush(&dc, &r.d2d_factory, &r.br_rim, menu_r, 12.0, rgba(255, 255, 255, 0.14 * ma), 1.0);
+
+        if menu_t > 0.28 {
+            dc.PushAxisAlignedClip(
+                &menu_r,
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+            let mut my = menu_b - menu_h + pad_v;
+            for &target in &SaveTarget::PRESET_TARGETS {
+                let ir = rect(menu_l + 5.0, my, menu_l + menu_w - 5.0, my + row_h - 2.0);
+                let sel = g.opts.save_target == target;
+                let ihov = hit(g.hover_pt, ir);
+                if sel || ihov {
+                    fill_squircle_brush(
+                        &dc,
+                        &r.d2d_factory,
+                        &r.br_fill,
+                        ir,
+                        7.0,
+                        if sel {
+                            rgba(99, 102, 241, 0.24 * ma)
+                        } else {
+                            rgba(255, 255, 255, 0.07 * ma)
+                        },
+                    );
+                }
+                r.br_text.SetColor(&rgba(244, 244, 248, if sel { 0.99 } else { 0.88 } * ma));
+                draw_text_brush(&dc, &r.f_small, target.label(), rect(ir.left + 10.0, ir.top, ir.right - 24.0, ir.bottom), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                if sel {
+                    r.br_text.SetColor(&rgba(165, 180, 252, 0.98 * ma));
+                    draw_text_brush(&dc, &r.f_bold, "✓", rect(ir.right - 22.0, ir.top, ir.right - 6.0, ir.bottom), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+                if g.save_menu_open {
+                    g.hits.push(HitBox { r: ir, act: StudioAct::SelectSaveTarget(target) });
+                }
+                my += row_h;
+            }
+            // Hairline separator before Choose Folder...
+            r.br_rim.SetColor(&rgba(255, 255, 255, 0.08 * ma));
+            dc.DrawLine(
+                Vector2 { X: menu_l + 10.0, Y: my + 3.0 },
+                Vector2 { X: menu_l + menu_w - 10.0, Y: my + 3.0 },
+                &r.br_rim,
+                0.8,
+                None,
+            );
+            my += div_h;
+
+            let pick_r = rect(menu_l + 5.0, my, menu_l + menu_w - 5.0, my + row_h - 2.0);
+            let sel_cust = g.opts.save_target == SaveTarget::CustomFolder;
+            let phov = hit(g.hover_pt, pick_r);
+            if sel_cust || phov {
+                fill_squircle_brush(
+                    &dc,
+                    &r.d2d_factory,
+                    &r.br_fill,
+                    pick_r,
+                    7.0,
+                    if sel_cust {
+                        rgba(99, 102, 241, 0.24 * ma)
+                    } else {
+                        rgba(255, 255, 255, 0.07 * ma)
+                    },
+                );
+            }
+            let folder_lbl = if let Some(ref p) = g.opts.custom_output_dir {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("Custom");
+                format!("Choose Folder... ({n})")
+            } else {
+                "Choose Folder...".into()
+            };
+            r.br_text.SetColor(&rgba(165, 180, 252, 0.96 * ma));
+            draw_text_brush(&dc, &r.f_small, &folder_lbl, rect(pick_r.left + 10.0, pick_r.top, pick_r.right - 22.0, pick_r.bottom), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+            if sel_cust {
+                r.br_text.SetColor(&rgba(165, 180, 252, 0.98 * ma));
+                draw_text_brush(&dc, &r.f_bold, "✓", rect(pick_r.right - 22.0, pick_r.top, pick_r.right - 6.0, pick_r.bottom), &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            if g.save_menu_open {
+                g.hits.push(HitBox { r: pick_r, act: StudioAct::PickCustomFolder });
+            }
+            dc.PopAxisAlignedClip();
+        }
     }
 
     dc.SetTransform(&Matrix3x2::identity());
@@ -2822,6 +3010,35 @@ unsafe fn fill_squircle_brush(
 ) {
     br.SetColor(&col);
     dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, br);
+}
+
+unsafe fn stroke_squircle_brush(
+    dc: &ID2D1DeviceContext,
+    _fac: &ID2D1Factory1,
+    br: &ID2D1SolidColorBrush,
+    r: D2D_RECT_F,
+    radius: f32,
+    col: D2D1_COLOR_F,
+    width: f32,
+) {
+    br.SetColor(&col);
+    dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, br, width, None);
+}
+
+#[cfg(test)]
+pub fn snap_save_menu_for_audit(open: bool) {
+    if let Ok(mut g) = bridge().lock() {
+        g.save_menu_open = open;
+        g.save_menu_t.snap(if open { 1.0 } else { 0.0 });
+        g.window_anim.open_t.snap(1.0);
+        let h = HWND(g.hwnd as _);
+        if !h.is_invalid() {
+            unsafe {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+    }
 }
 
 unsafe fn draw_text_brush(

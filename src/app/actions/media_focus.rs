@@ -614,6 +614,22 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            UiAction::FocusSetSubTab(sub_tab) => {
+                if self.focus_sub_tab != sub_tab {
+                    self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                    self.focus_sub_tab = sub_tab;
+                    self.seg_focus_tab_t.set_target(sub_tab.index() as f32);
+                    if self.config.motion_preset == MotionPreset::ReducedMotion {
+                        self.focus_sub_trans_t.snap(1.0);
+                    } else {
+                        self.focus_sub_trans_t.snap(0.0);
+                        self.focus_sub_trans_t.set_target(1.0);
+                    }
+                    self.focus_mixer_scroll_x = 0.0;
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
             UiAction::FocusCustomDurationFocus => {
                 if self.focus_timer_mode != FocusTimerMode::Stopwatch {
                     self.focused_field = FocusedField::FocusCustomDuration;

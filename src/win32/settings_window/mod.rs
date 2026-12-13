@@ -66,7 +66,8 @@ use crate::logger::{self, redact_secret};
 use crate::render::geometry::{rgba, sample_desktop_wallpaper_palette};
 use crate::render::ui::{
     draw_floating_lyrics_styled, draw_mascot_eyes_expr, draw_media_bg_backdrop_custom,
-    draw_text_aligned, draw_text_bi, fill_rounded, rect, resolve_media_bg_palette, stroke_rounded,
+    draw_page_dock_icon, draw_text_aligned, draw_text_aligned_rtl, draw_text_bi, fill_rounded, rect,
+    resolve_media_bg_palette, stroke_rounded,
 };
 use crate::util::spring::{Spring, SymmetricWindowAnim};
 use crate::widgets::ui_sounds::preview_ui_sound;
@@ -201,7 +202,6 @@ pub(super) enum EditField {
     CustomModel,
     LocalAiBaseUrl,
     LocalAiModel,
-    PersonaInstruction,
     ShelfCleanCustom,
     CloudflareTunnelUrl,
     CloudflareTunnelToken,
@@ -308,8 +308,6 @@ pub(super) enum SettingsAction {
     SetModelName(String),
     ToggleAiModelDropdown,
     ApplyCustomModel,
-    SelectPersona(String),
-    ToggleWebSearchSetting,
     ToggleAutoFallbackSetting,
     RefreshModels,
     StartRecordHotkey(RecordTarget),
@@ -442,6 +440,8 @@ pub(super) struct SettingsRenderer {
     pub(super) f_small: IDWriteTextFormat,
     pub(super) f_mono: IDWriteTextFormat,
     pub(super) f_pixel: IDWriteTextFormat,
+    pub(super) f_ar_title: IDWriteTextFormat,
+    pub(super) f_ar_body: IDWriteTextFormat,
     pub(super) w_px: u32,
     pub(super) h_px: u32,
     pub(super) dpi_scale: f32,
@@ -460,7 +460,6 @@ pub(super) struct SettingsBridge {
     pub(super) local_ai_models: Vec<String>,
     pub(super) local_models_busy: bool,
     pub(super) last_sound_preview_ms: u64,
-    pub(super) persona_inst_buf: String,
     pub(super) shelf_clean_buf: String,
     pub(super) cf_tunnel_url_buf: String,
     pub(super) cf_tunnel_token_buf: String,
@@ -492,6 +491,8 @@ pub(super) struct SettingsBridge {
     pub(super) motion_preview_spring: Spring,
     pub(super) motion_preview_cycle_ms: u64,
     pub(super) motion_preview_target_high: bool,
+    pub(super) sidebar_pill_y: Spring,
+    pub(super) section_trans_t: Spring,
 }
 
 static BRIDGE: OnceLock<Arc<Mutex<SettingsBridge>>> = OnceLock::new();
@@ -538,7 +539,6 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             local_ai_models: Vec::new(),
             local_models_busy: false,
             last_sound_preview_ms: 0,
-            persona_inst_buf: String::new(),
             shelf_clean_buf: "120m".to_string(),
             cf_tunnel_url_buf: String::new(),
             cf_tunnel_token_buf: String::new(),
@@ -570,6 +570,8 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             motion_preview_spring: Spring::from_freq_damping(0.0, 20.0, 0.68),
             motion_preview_cycle_ms: crate::app::get_tick_ms(),
             motion_preview_target_high: true,
+            sidebar_pill_y: Spring::from_freq_damping(72.0, 28.0, 0.84),
+            section_trans_t: Spring::from_freq_damping(1.0, 26.0, 0.88),
         }))
     })
 }
@@ -601,22 +603,32 @@ impl SettingsBridge {
     }
 }
 
+pub(super) fn section_needs_continuous_preview(sec: SettingsSection) -> bool {
+    matches!(
+        sec,
+        SettingsSection::Appearance
+            | SettingsSection::MusicLyrics
+            | SettingsSection::DisplayAutoHide
+            | SettingsSection::HudPopups
+            | SettingsSection::Recorder
+            | SettingsSection::ShelfClipboard
+            | SettingsSection::Pages
+            | SettingsSection::Prayer
+    )
+}
+
 pub(super) fn sync_preview_timer(hwnd: HWND, sec: SettingsSection) {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
             return;
         }
-        if matches!(
-            sec,
-            SettingsSection::Appearance
-                | SettingsSection::MusicLyrics
-                | SettingsSection::DisplayAutoHide
-                | SettingsSection::HudPopups
-                | SettingsSection::Recorder
-                | SettingsSection::ShelfClipboard
-        ) {
-            let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 20, None);
+        let spring_active = get_bridge()
+            .lock()
+            .map(|g| !g.sidebar_pill_y.is_settled() || !g.section_trans_t.is_settled())
+            .unwrap_or(false);
+        if section_needs_continuous_preview(sec) || spring_active {
+            let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 16, None);
         } else {
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
         }
@@ -708,12 +720,6 @@ pub fn open_or_focus(
             g.custom_model_buf = cfg.ai_model.clone();
             g.local_ai_base_url_buf = cfg.effective_local_ai_base_url();
             g.local_ai_model_buf = cfg.local_ai_model.clone();
-            g.persona_inst_buf = cfg
-                .ai_personas
-                .iter()
-                .find(|p| p.id == cfg.ai_active_persona)
-                .map(|p| p.instruction.clone())
-                .unwrap_or_default();
             g.shelf_clean_buf = if cfg.shelf_auto_clean_mins == 0 {
                 "120m".to_string()
             } else {
@@ -905,7 +911,10 @@ unsafe extern "system" fn settings_wnd_proc(
                     let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
                     return LRESULT(0);
                 }
+                let mut kill_preview = false;
                 if let Ok(mut g) = get_bridge().lock() {
+                    g.sidebar_pill_y.step(0.016);
+                    g.section_trans_t.step(0.016);
                     if g.section == SettingsSection::Appearance {
                         let now = crate::app::get_tick_ms();
                         if now.saturating_sub(g.motion_preview_cycle_ms) >= 1450 {
@@ -918,9 +927,18 @@ unsafe extern "system" fn settings_wnd_proc(
                                 g.motion_preview_spring.target = tgt;
                             }
                         } else {
-                            g.motion_preview_spring.step(0.020);
+                            g.motion_preview_spring.step(0.016);
                         }
                     }
+                    if !section_needs_continuous_preview(g.section)
+                        && g.sidebar_pill_y.is_settled()
+                        && g.section_trans_t.is_settled()
+                    {
+                        kill_preview = true;
+                    }
+                }
+                if kill_preview {
+                    let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -1272,6 +1290,16 @@ impl SettingsRenderer {
                 f_small: mk("Segoe UI", DWRITE_FONT_WEIGHT_MEDIUM, 11.2)?,
                 f_mono: mk("Consolas", DWRITE_FONT_WEIGHT_REGULAR, 11.5)?,
                 f_pixel: mk("Consolas", DWRITE_FONT_WEIGHT_BOLD, 12.2)?,
+                f_ar_title: {
+                    let f = w("Sakkal Majalla");
+                    let l = w("ar-eg");
+                    dwrite.CreateTextFormat(PCWSTR(f.as_ptr()), None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 21.0, PCWSTR(l.as_ptr())).map_err(|e| e.to_string())?
+                },
+                f_ar_body: {
+                    let f = w("Sakkal Majalla");
+                    let l = w("ar-eg");
+                    dwrite.CreateTextFormat(PCWSTR(f.as_ptr()), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 17.5, PCWSTR(l.as_ptr())).map_err(|e| e.to_string())?
+                },
                 w_px,
                 h_px,
                 dpi_scale,

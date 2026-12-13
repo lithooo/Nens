@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -295,22 +295,29 @@ pub fn encode_hbitmap_to_png(hbm: HBITMAP) -> Option<ImageAttachment> {
 
 pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let mem = factory.CreateStream().ok()?;
-        mem.InitializeFromMemory(bytes).ok()?;
-        let dec = factory
-            .CreateDecoderFromStream(
-                &mem,
-                std::ptr::null(),
-                windows::Win32::Graphics::Imaging::WICDecodeMetadataCacheOnDemand,
-            )
-            .ok()?;
-        let frame = dec.GetFrame(0).ok()?;
-        let mut w = 0u32;
-        let mut h = 0u32;
-        frame.GetSize(&mut w, &mut h).ok()?;
-        Some((w, h))
+        let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mem = factory.CreateStream().ok()?;
+            mem.InitializeFromMemory(bytes).ok()?;
+            let dec = factory
+                .CreateDecoderFromStream(
+                    &mem,
+                    std::ptr::null(),
+                    windows::Win32::Graphics::Imaging::WICDecodeMetadataCacheOnDemand,
+                )
+                .ok()?;
+            let frame = dec.GetFrame(0).ok()?;
+            let mut w = 0u32;
+            let mut h = 0u32;
+            frame.GetSize(&mut w, &mut h).ok()?;
+            Some((w, h))
+        })();
+        if co_ok {
+            CoUninitialize();
+        }
+        res
     }
 }
 

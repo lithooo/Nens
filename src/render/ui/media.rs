@@ -159,9 +159,6 @@ pub(super) unsafe fn draw_page_music(
             draw_vector_note(dc, art_r, rgba_f(acc_r, acc_g, acc_b, 0.72 * art_dim));
         }
     }
-    if !app.config.lyrics_mode {
-        draw_card_cursor_spotlight(dc, rect(x + 4.0, y + 6.0, x + w - 4.0, y + h - 6.0), 18.0, app, cx, sc, fade);
-    }
     if interactive && app.lightbox_target.is_none() {
         push_hit(app, cx, sc, art_r.left, art_r.top, art_sz, art_sz, UiAction::MediaFocusApp);
     }

@@ -752,4 +752,357 @@ mod visual_wave7a {
         }
         println!("Saved Wave 7A audit PNGs to {}", shot_dir.display());
     }
+
+    #[test]
+    fn wave7c_mascot_anti_repeat_randomizer_never_repeats_more_than_twice() {
+        // Test with all 20 enabled across 1,000 draws
+        let enabled_all = [true; 20];
+        let mut last = None;
+        let mut streak = 0u8;
+        let mut prev_run_expr = None;
+        let mut run_len = 0usize;
+        for step in 0..1000u64 {
+            let seed = step.wrapping_mul(2654435761).wrapping_add(17);
+            let (picked, next_count) = crate::app::pick_enabled_mascot_expression_anti_repeat(
+                &enabled_all,
+                seed,
+                last,
+                streak,
+            );
+            last = Some(picked);
+            streak = next_count;
+            if prev_run_expr == Some(picked) {
+                run_len += 1;
+            } else {
+                prev_run_expr = Some(picked);
+                run_len = 1;
+            }
+            assert!(
+                run_len <= 2,
+                "Expression {picked:?} repeated {run_len} times consecutively at draw {step}"
+            );
+        }
+
+        // Stress test with only 2 expressions enabled and constant seed (worst-case RNG collisions!)
+        let mut enabled_two = [false; 20];
+        enabled_two[crate::config::MascotExpression::HeartGlow.index()] = true;
+        enabled_two[crate::config::MascotExpression::ZenCalm.index()] = true;
+        let mut last2 = None;
+        let mut streak2 = 0u8;
+        let mut prev2 = None;
+        let mut run2 = 0usize;
+        for step in 0..1000u64 {
+            let (picked, next_count) = crate::app::pick_enabled_mascot_expression_anti_repeat(
+                &enabled_two,
+                42,
+                last2,
+                streak2,
+            );
+            last2 = Some(picked);
+            streak2 = next_count;
+            if prev2 == Some(picked) {
+                run2 += 1;
+            } else {
+                prev2 = Some(picked);
+                run2 = 1;
+            }
+            assert!(run2 <= 2, "2-expr stress test exceeded 2 repeats at draw {step}");
+        }
+    }
+
+    #[test]
+    fn wave7c_legacy_mascot_12_bool_migrates_to_20_and_preserves_tint() {
+        let json = r#"{
+            "mascot_eye_tint": [255, 255, 255],
+            "mascot_expr_enabled": [true, false, true, true, false, true, true, true, true, false, true, true]
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(json).expect("legacy 12-bool config should parse");
+        assert_eq!(cfg.mascot_eye_tint, [255, 255, 255]);
+        assert_eq!(cfg.mascot_expr_enabled.len(), 20);
+        assert_eq!(cfg.mascot_expr_enabled[0], true);
+        assert_eq!(cfg.mascot_expr_enabled[1], false);
+        assert_eq!(cfg.mascot_expr_enabled[12], true);
+        assert_eq!(cfg.mascot_expr_enabled[19], true);
+        assert_eq!(crate::config::MascotExpression::ALL.len(), 20);
+        assert_eq!(crate::config::FloatingLyricsStyle::ALL.len(), 10);
+    }
+
+    #[test]
+    fn wave7c_focus_sub_tabs_and_transform_studio_defaults() {
+        let mut app = AppState::new(AppConfig::default(), String::new(), w7_test_monitors(), 1.0);
+        let hwnd = windows::Win32::Foundation::HWND(std::ptr::null_mut());
+        assert_eq!(app.focus_sub_tab, crate::app::FocusSubTab::Timer);
+        app.execute_action(
+            hwnd,
+            crate::app::UiAction::FocusSetSubTab(crate::app::FocusSubTab::Sounds),
+        );
+        assert_eq!(app.focus_sub_tab, crate::app::FocusSubTab::Sounds);
+        assert!((app.seg_focus_tab_t.target - 1.0).abs() < 0.01);
+
+        let mut opts = crate::widgets::transform_studio::TransformOptions::default();
+        assert_eq!(
+            opts.save_target,
+            crate::widgets::transform_studio::SaveTarget::Desktop
+        );
+        assert_eq!(
+            crate::widgets::transform_studio::SaveTarget::ALL.len(),
+            6
+        );
+        opts.save_target = crate::widgets::transform_studio::SaveTarget::CustomFolder;
+        opts.custom_output_dir = Some(std::path::PathBuf::from("C:\\Temp\\Exports"));
+        assert_eq!(opts.display_save_target(), "Exports");
+    }
+
+    #[test]
+    #[ignore]
+    fn visual_wave7c_showcase() {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = OleInitialize(None);
+        }
+
+        let shot_dir = std::env::current_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("target")
+            .join("wave7c_audit");
+        let _ = std::fs::remove_dir_all(&shot_dir);
+        let _ = std::fs::create_dir_all(&shot_dir);
+
+        let mut cfg = AppConfig::default();
+        cfg.scale_auto = false;
+        cfg.notch_scale = 1.0;
+        cfg.daily_glance_enabled = false;
+        cfg.lyrics_mode = false;
+        cfg.mascot_eyes_enabled = true;
+        cfg.mascot_eye_tint = [255, 255, 255];
+
+        let monitors = crate::win32::fullscreen::enumerate_monitors();
+        let app = AppState::new(cfg, String::new(), monitors, 1.0);
+        let ctx = crate::win32::window::register_and_create_window(app).expect("window init");
+        let hwnd = ctx.borrow().hwnd;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
+
+        let settle = |steps: usize| {
+            for _ in 0..steps {
+                let mut g = ctx.borrow_mut();
+                let _ = g.app.step_frame();
+                g.sync_window_geometry();
+                let gr = &mut *g;
+                crate::render::ui::render_app(&mut gr.gpu, &mut gr.app);
+                drop(g);
+                pump_messages(10);
+            }
+        };
+
+        // 1. Redesigned Bottom Dock (Music inline-expanding #1C1C20 active pill, zero glow, zero tooltip)
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.pinned = true;
+            g.app.hovered = true;
+            g.app.media.has_session = true;
+            g.app.media.is_playing = true;
+            g.app.media.title = "Midnight City".into();
+            g.app.media.artist = "M83".into();
+            g.app.media.artwork_revision = 1;
+            g.app.media.thumbnail_bytes = make_test_bmp_bytes();
+            g.app.expand_page(CarouselPage::Music);
+            g.app.expand_t.snap(1.0);
+            g.app.page_pos.snap(0.0);
+            g.app.dock_hover = true;
+            g.app.dock_t.snap(1.0);
+            g.app.dock_capsule_initialized = false;
+            g.app.recompute_targets();
+            let pw = g.app.pill_w.target;
+            let ph = g.app.pill_h.target;
+            g.app.pill_w.snap(pw);
+            g.app.pill_h.snap(ph);
+            g.sync_window_geometry();
+        }
+        settle(22);
+        capture_hwnd_png(hwnd, 1120, 540, shot_dir.join("wave7c_01_dock_redesigned_inline.png"));
+
+        // 2. Focus Sub-Tab 1: Timer
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.dock_hover = false;
+            g.app.dock_t.snap(0.0);
+            g.app.focus_sub_tab = crate::app::FocusSubTab::Timer;
+            g.app.seg_focus_tab_t.snap(0.0);
+            g.app.focus_sub_trans_t.snap(1.0);
+            g.app.expand_page(CarouselPage::Focus);
+            g.app.expand_t.snap(1.0);
+            let idx = g.app.page_slot(g.app.active_page).unwrap_or(0);
+            g.app.page_pos.snap(idx as f32);
+            g.app.recompute_targets();
+            g.sync_window_geometry();
+        }
+        settle(22);
+        capture_hwnd_png(hwnd, 1120, 540, shot_dir.join("wave7c_02_focus_timer_subtab.png"));
+
+        // 3. Focus Sub-Tab 2: Sounds
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.focus_sub_tab = crate::app::FocusSubTab::Sounds;
+            g.app.seg_focus_tab_t.snap(1.0);
+            g.app.focus_sub_trans_t.snap(1.0);
+            g.app.recompute_targets();
+            g.sync_window_geometry();
+        }
+        settle(22);
+        capture_hwnd_png(hwnd, 1120, 540, shot_dir.join("wave7c_03_focus_sounds_subtab.png"));
+
+        // 4. Prayer Times Tab (Unified Sakkal Majalla Arabic + Celestial Day-Progression Arc on OLED)
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.expand_page(CarouselPage::Prayer);
+            g.app.expand_t.snap(1.0);
+            let idx = g.app.page_slot(g.app.active_page).unwrap_or(0);
+            g.app.page_pos.snap(idx as f32);
+            g.app.recompute_targets();
+            g.sync_window_geometry();
+        }
+        settle(22);
+        capture_hwnd_png(hwnd, 1120, 540, shot_dir.join("wave7c_04_prayer_times_arabic_oled.png"));
+
+        // 5. Ask AI Cleaned (no Persona chip, no Web Search globe button)
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.expand_page(CarouselPage::Ai);
+            g.app.expand_t.snap(1.0);
+            let idx = g.app.page_slot(g.app.active_page).unwrap_or(0);
+            g.app.page_pos.snap(idx as f32);
+            g.app.recompute_targets();
+            g.sync_window_geometry();
+        }
+        settle(22);
+        capture_hwnd_png(hwnd, 1120, 540, shot_dir.join("wave7c_05_ask_ai_cleaned.png"));
+
+        // 6. Borderless DirectComposition 4-Tile Basket Overlay
+        crate::win32::basket_window::show_basket_near_cursor(hwnd, Some("Pixel 9"), 400, 400);
+        crate::win32::basket_window::snap_open_for_audit();
+        pump_messages(14);
+        let b_cls: Vec<u16> = "NensFloatingBasketWindow\0".encode_utf16().collect();
+        if let Ok(bhwnd) = unsafe { FindWindowW(PCWSTR(b_cls.as_ptr()), PCWSTR::null()) } {
+            if !bhwnd.is_invalid() {
+                crate::win32::basket_window::snap_open_for_audit();
+                pump_messages(6);
+                let mut br = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(bhwnd, &mut br);
+                }
+                capture_hwnd_png(
+                    bhwnd,
+                    (br.right - br.left).max(1),
+                    (br.bottom - br.top).max(1),
+                    shot_dir.join("wave7c_06_basket_borderless_60fps.png"),
+                );
+                unsafe {
+                    let _ = DestroyWindow(bhwnd);
+                }
+                pump_messages(20);
+            }
+        }
+
+        // 7. Transform Studio with Open Destination Dropdown Popover
+        let att_img = shot_dir.join("sample_studio.bmp");
+        let _ = std::fs::write(&att_img, make_test_bmp_bytes());
+        crate::win32::transform_window::open_with_files(hwnd, vec![att_img.clone()], Vec::new());
+        pump_messages(95);
+        crate::win32::transform_window::snap_save_menu_for_audit(true);
+        pump_messages(20);
+        let t_cls: Vec<u16> = "NensTransformStudioWindow\0".encode_utf16().collect();
+        if let Ok(thwnd) = unsafe { FindWindowW(PCWSTR(t_cls.as_ptr()), PCWSTR::null()) } {
+            if !thwnd.is_invalid() {
+                let mut tr = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(thwnd, &mut tr);
+                }
+                capture_hwnd_png(
+                    thwnd,
+                    (tr.right - tr.left).max(1),
+                    (tr.bottom - tr.top).max(1),
+                    shot_dir.join("wave7c_07_transform_studio_dropdown.png"),
+                );
+                unsafe {
+                    let _ = DestroyWindow(thwnd);
+                }
+                pump_messages(20);
+            }
+        }
+
+        // 8. Settings Appearance (20 Mascot Eyes Grid w/ White Tint Verified)
+        {
+            let g = ctx.borrow();
+            crate::win32::settings_window::open_or_focus(
+                hwnd,
+                &g.app.config,
+                &g.app.api_key,
+                &g.app.monitors,
+                crate::win32::settings_window::SettingsSection::Appearance,
+            );
+        }
+        pump_messages(100);
+        crate::win32::settings_window::set_scroll_for_capture(115.0);
+        pump_messages(15);
+        if let Some(shwnd) = crate::win32::settings_window::active_settings_hwnd() {
+            let mut wr = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                let _ = GetWindowRect(shwnd, &mut wr);
+            }
+            capture_hwnd_png(
+                shwnd,
+                (wr.right - wr.left).max(1),
+                (wr.bottom - wr.top).max(1),
+                shot_dir.join("wave7c_08_settings_20_mascot_eyes.png"),
+            );
+            unsafe {
+                let _ = DestroyWindow(shwnd);
+            }
+            pump_messages(20);
+        }
+
+        // 9. Settings Music & Lyrics (10 Floating Lyrics Styles Grid)
+        {
+            let g = ctx.borrow();
+            crate::win32::settings_window::open_or_focus(
+                hwnd,
+                &g.app.config,
+                &g.app.api_key,
+                &g.app.monitors,
+                crate::win32::settings_window::SettingsSection::MusicLyrics,
+            );
+        }
+        pump_messages(100);
+        crate::win32::settings_window::set_scroll_for_capture(165.0);
+        pump_messages(15);
+        if let Some(shwnd) = crate::win32::settings_window::active_settings_hwnd() {
+            let mut wr = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                let _ = GetWindowRect(shwnd, &mut wr);
+            }
+            capture_hwnd_png(
+                shwnd,
+                (wr.right - wr.left).max(1),
+                (wr.bottom - wr.top).max(1),
+                shot_dir.join("wave7c_09_settings_10_lyrics_styles.png"),
+            );
+            unsafe {
+                let _ = DestroyWindow(shwnd);
+            }
+            pump_messages(20);
+        }
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump_messages(20);
+        drop(ctx);
+        crate::win32::window::clear_tls_context();
+        unsafe {
+            OleUninitialize();
+        }
+        println!("Saved Wave 7C audit PNGs to {}", shot_dir.display());
+    }
 }

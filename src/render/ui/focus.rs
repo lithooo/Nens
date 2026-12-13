@@ -24,9 +24,9 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::app::{
-    action_control_id, get_tick_ms, AppState, CarouselPage, FocusTimerMode, FocusedField,
-    HitTarget, HudKind, LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner,
-    PillContentKey, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusSubTab, FocusTimerMode,
+    FocusedField, HitTarget, HudKind, LightboxTarget, LiveActivity, NotchLifecycle,
+    PhoneContinuityBanner, PillContentKey, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
     AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
@@ -140,32 +140,42 @@ pub(super) unsafe fn draw_page_focus(
             .unwrap_or(0);
         t.saturating_sub(now_ms) / 1000
     });
-    let deep_w = if deep_on { 86.0 } else { 84.0 };
-    let fbadge_w = if focus_playing { 76.0 } else { 66.0 };
+    let deep_w = if deep_on { 82.0 } else { 80.0 };
+    let fbadge_w = if focus_playing { 74.0 } else { 64.0 };
     let deep_r = rect(x + w - deep_w, y_in + 2.0, x + w, y_in + bar_h + 1.0);
     let fbadge_r = rect(deep_r.left - 6.0 - fbadge_w, y_in + 2.0, deep_r.left - 6.0, y_in + bar_h + 1.0);
-    let shut_w = if shutdown_rem_secs.is_some() { 96.0 } else { 0.0 };
+    let shut_w = if shutdown_rem_secs.is_some() { 94.0 } else { 0.0 };
     let shut_r = rect(fbadge_r.left - 6.0 - shut_w, y_in + 2.0, fbadge_r.left - 6.0, y_in + bar_h + 1.0);
-    let seg_l = x + 74.0;
-    let seg_max_w = if shutdown_rem_secs.is_some() { 204.0 } else { 244.0 };
+    let seg_l = x + 66.0;
+    let seg_max_w = 152.0_f32;
     let seg_right_limit = if shutdown_rem_secs.is_some() {
         shut_r.left - 8.0
     } else {
         fbadge_r.left - 10.0
     };
     let seg_r = rect(seg_l, y_in + 2.0, seg_right_limit.min(seg_l + seg_max_w), y_in + bar_h + 1.0);
-    if seg_r.right - seg_r.left >= 120.0 {
-        draw_ios_segmented_control_3(
+    if seg_r.right - seg_r.left >= 96.0 {
+        let timer_lbl = crate::i18n::tr(app.config.language, FocusSubTab::Timer.label());
+        let sounds_lbl = crate::i18n::tr(app.config.language, FocusSubTab::Sounds.label());
+        let sounds_dot = if focus_playing {
+            Some((1usize, rgba(52, 211, 153, fade)))
+        } else {
+            None
+        };
+        draw_ios_segmented_control_n(
             gpu,
             dc,
             app,
             cx,
             sc,
             seg_r,
-            app.seg_focus_mode_t.value,
-            (FocusTimerMode::Pomodoro.label(), UiAction::FocusSetMode(FocusTimerMode::Pomodoro)),
-            (FocusTimerMode::Timer.label(), UiAction::FocusSetMode(FocusTimerMode::Timer)),
-            (FocusTimerMode::Stopwatch.label(), UiAction::FocusSetMode(FocusTimerMode::Stopwatch)),
+            app.seg_focus_tab_t.value,
+            &[
+                (timer_lbl, UiAction::FocusSetSubTab(FocusSubTab::Timer)),
+                (sounds_lbl, UiAction::FocusSetSubTab(FocusSubTab::Sounds)),
+            ],
+            Some((0.20, 0.83, 0.60)),
+            sounds_dot,
             fade,
             interactive,
         );
@@ -255,35 +265,40 @@ pub(super) unsafe fn draw_page_focus(
         push_hit(app, cx, sc, deep_r.left, deep_r.top, deep_w, 25.0, UiAction::FocusToggleDeepMode);
     }
 
-    // Balanced 2-Column Split Layout:
-    // Left = Hero Timer / Pomodoro / Stopwatch + Custom MM:SS Input
-    // Right = Spacious 3x3 Ambient Sound Grid + Active Mixer + Master Volume
-    let body_y = y_in + bar_h + 10.0;
-    let avail_h = (h - bar_h - 14.0).max(168.0);
-    let left_w = (w * 0.435).clamp(218.0, 286.0);
-    let divider_x = x + left_w + 8.0;
-    let right_x = divider_x + 9.0;
-    let right_w = (x + w - right_x).max(200.0);
-
-    if let Ok(div_br) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.065 * fade), None) {
-        dc.DrawLine(
-            Vector2::new(divider_x, body_y + 4.0),
-            Vector2::new(divider_x, body_y + avail_h - 4.0),
-            &div_br,
-            0.9,
-            None,
-        );
-    }
-
-    // =========================================================================
-    // LEFT COLUMN: Spacious Hero Timer / Pomodoro / Stopwatch + Custom MM:SS
-    // =========================================================================
+    // Clean 2-Sub-Tab Architecture (Timer | Sounds) with iOS spring crossfade
+    let body_y = y_in + bar_h + 9.0;
+    let avail_h = (h - bar_h - 12.0).max(168.0);
     let now_ms = get_tick_ms();
-    let hero_y = body_y + ((avail_h - 172.0).max(0.0) * 0.28);
+    let ft = smooth_step(0.0, 1.0, app.focus_sub_trans_t.value.clamp(0.0, 1.0));
+    let fade = fade * lerp(0.18, 1.0, ft);
+    let sub_dx = (1.0 - ft) * 10.0 * if app.focus_sub_tab == FocusSubTab::Sounds { 1.0 } else { -1.0 };
+
+    if app.focus_sub_tab == FocusSubTab::Timer {
+    let left_w = (w - 28.0).clamp(260.0, 396.0);
+    let x = x + (w - left_w) * 0.5 + sub_dx;
+    let mode_r = rect(x, body_y, x + left_w, body_y + 23.0);
+    draw_ios_segmented_control_3(
+        gpu,
+        dc,
+        app,
+        cx,
+        sc,
+        mode_r,
+        app.seg_focus_mode_t.value,
+        (FocusTimerMode::Pomodoro.label(), UiAction::FocusSetMode(FocusTimerMode::Pomodoro)),
+        (FocusTimerMode::Timer.label(), UiAction::FocusSetMode(FocusTimerMode::Timer)),
+        (FocusTimerMode::Stopwatch.label(), UiAction::FocusSetMode(FocusTimerMode::Stopwatch)),
+        fade,
+        interactive,
+    );
+
+    let t_body_y = body_y + 29.0;
+    let t_avail_h = (avail_h - 29.0).max(142.0);
+    let hero_y = t_body_y + ((t_avail_h - 154.0).max(0.0) * 0.25);
     let ring_cx = x + 26.0;
-    let ring_cy = hero_y + 28.0;
+    let ring_cy = hero_y + 26.0;
     let ring_r = 21.0_f32;
-    let btn_y = body_y + avail_h - 34.0;
+    let btn_y = t_body_y + t_avail_h - 31.0;
 
     match app.focus_timer_mode {
         FocusTimerMode::Pomodoro => {
@@ -379,7 +394,7 @@ pub(super) unsafe fn draw_page_focus(
                 cx,
                 sc,
                 x,
-                hero_y + 62.0,
+                hero_y + 57.0,
                 left_w,
                 now_ms,
                 fade,
@@ -387,7 +402,7 @@ pub(super) unsafe fn draw_page_focus(
             );
 
             // Quick Presets (15m, 25m, 45m)
-            let pre_y = hero_y + 98.0;
+            let pre_y = hero_y + 91.0;
             let pre_gap = 6.0_f32;
             let pre_w = (left_w - pre_gap * 2.0) / 3.0;
             for (pi, mins) in [15u32, 25, 45].iter().enumerate() {
@@ -517,7 +532,7 @@ pub(super) unsafe fn draw_page_focus(
                 cx,
                 sc,
                 x,
-                hero_y + 62.0,
+                hero_y + 57.0,
                 left_w,
                 now_ms,
                 fade,
@@ -525,7 +540,7 @@ pub(super) unsafe fn draw_page_focus(
             );
 
             // Quick Presets (30s, 1m, 5m, 10m, 15m)
-            let pre_y = hero_y + 98.0;
+            let pre_y = hero_y + 91.0;
             let pre_gap = 5.0_f32;
             let presets: [(&str, u32, UiAction); 5] = [
                 ("30s", 30, UiAction::QuickTimerPresetSecs(30)),
@@ -715,10 +730,14 @@ pub(super) unsafe fn draw_page_focus(
             }
         }
     }
+    return;
+    }
 
     // =========================================================================
-    // RIGHT COLUMN: Spacious 3x3 Ambient Sound Grid + Active Mixer + Master Vol
+    // SOUNDS SUB-TAB: Spacious Full-Width 3x3 Ambient Grid + Active Mixer + Vol
     // =========================================================================
+    let right_w = (w - 8.0).max(260.0);
+    let right_x = x + 4.0 + sub_dx;
     let use_custom = app.config.focus_custom_audio_enabled
         && !app.config.focus_custom_audio_path.trim().is_empty();
     let active_mask = app.config.focus_mixer_active;

@@ -499,6 +499,7 @@ impl AppState {
             } else {
                 self.content_sharpness_t.snap(0.0);
                 self.content_sharpness_t.set_target(1.0);
+                self.dock_icon_kicks[resolved as usize].impulse(8.5);
             }
         }
         if !was_expanded && (self.mouse_inside_notch || self.hovered) {
@@ -565,6 +566,60 @@ impl AppState {
         let diff = (dst - cur_mod).rem_euclid(n);
         let signed = if diff * 2 > n { diff - n } else { diff };
         self.page_pos.set_target((cur_i + signed) as f32);
+    }
+
+    /// Velocity-sensitive multi-tab step with bounded rubber-band resistance at first/last tab.
+    pub fn step_page_by(&mut self, delta_steps: isize) {
+        let pages = self.enabled_pages();
+        if pages.len() <= 1 || delta_steps == 0 {
+            return;
+        }
+        let max_slot = (pages.len() - 1) as isize;
+        let cur_slot = self.page_slot(self.active_page).unwrap_or(0) as isize;
+        let raw_target = cur_slot + delta_steps;
+
+        if raw_target < 0 || raw_target > max_slot {
+            let boundary = raw_target.clamp(0, max_slot);
+            let overshoot = (raw_target - boundary) as f32;
+            let rb = TabSwipeVelocityTracker::rubber_band_offset(overshoot) * 0.32;
+            if self.config.motion_preset != MotionPreset::ReducedMotion {
+                self.page_pos.value = (boundary as f32 + rb).clamp(-0.42, max_slot as f32 + 0.42);
+            }
+            self.page_pos.set_target(boundary as f32);
+            self.dirty = true;
+            return;
+        }
+
+        let target_page = pages[raw_target as usize];
+        let page_changed = self.active_page != target_page;
+        self.active_page = target_page;
+        self.webcam_overlay_open = false;
+        self.vol_popover_open = false;
+        self.vol_popover_hover = false;
+        self.ai_show_history_menu = false;
+        self.ai_show_model_menu = false;
+        let keep_focus = (target_page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
+            || (target_page == CarouselPage::Focus
+                && self.focused_field == FocusedField::FocusCustomDuration)
+            || (target_page == CarouselPage::Shelf
+                && self.focused_field == FocusedField::ClipSearch);
+        if !keep_focus {
+            self.focused_field = FocusedField::None;
+        }
+        if target_page == CarouselPage::Music {
+            self.maybe_fetch_lyrics(self.notch_hwnd_raw);
+        }
+        if page_changed {
+            self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+            if self.config.motion_preset != MotionPreset::ReducedMotion {
+                self.content_sharpness_t.snap(0.0);
+                self.content_sharpness_t.set_target(1.0);
+                self.dock_icon_kicks[target_page as usize].impulse(8.5);
+            }
+        }
+        self.page_pos.set_target(raw_target as f32);
+        self.recompute_targets();
+        self.dirty = true;
     }
 
     pub fn collapse_to_pill(&mut self) {
@@ -801,7 +856,7 @@ impl AppState {
             Some("active_notification")
         } else if rec_banner_active {
             Some("screen_recording_banner")
-        } else if self.phone_progress_snap.active {
+        } else if self.is_phone_transfer_pill_active(now) {
             Some("phone_transfer_active")
         } else if proc_banner_active {
             Some("process_finished_banner")
@@ -894,6 +949,7 @@ impl AppState {
                     && (lyrics_playing
                         || self.has_prayer_reminder(now)
                         || self.has_active_notification(now)
+                        || self.is_phone_transfer_pill_active(now)
                         || rec_banner_active
                         || self.is_hud_active(now)
                         || self.drag_hover)
@@ -1003,6 +1059,8 @@ impl AppState {
                         } else {
                             (1.0, 392.0 * s * ws, 54.0 * s, 12.0 * s, 20.0 * s * cr, 0.0)
                         }
+                    } else if self.is_phone_transfer_pill_active(now) {
+                        (1.0, 384.0 * s * ws, 46.0 * s, 11.0 * s, 19.0 * s * cr, 0.0)
                     } else if hud_active {
                         let hud_w = match self.hud_kind {
                             Some(HudKind::KeyboardLayout) => 274.0,
@@ -1058,40 +1116,50 @@ impl AppState {
                                     .process_monitor
                                     .finished_banner
                                     .is_some_and(|(_, _, exp)| now < exp));
-                        let base_w = if self.media.has_session && self.media.is_playing {
-                            if self.config.show_prayer_in_idle_pill {
-                                284.0
-                            } else {
-                                248.0
+                        let base_w = match self.main_notch_owner() {
+                            MainNotchOwner::Media => {
+                                if self.config.show_prayer_in_idle_pill {
+                                    284.0
+                                } else {
+                                    248.0
+                                }
                             }
-                        } else if self.rec_countdown_until_ms.is_some() {
-                            236.0
-                        } else if self.rec_state.active {
-                            282.0
-                        } else if self.live_state.active {
-                            304.0
-                        } else if self.media.has_session {
-                            if self.config.show_prayer_in_idle_pill {
-                                284.0
-                            } else {
-                                248.0
+                            MainNotchOwner::Focus => 224.0,
+                            MainNotchOwner::Recording => {
+                                if self.rec_countdown_until_ms.is_some() {
+                                    236.0
+                                } else {
+                                    282.0
+                                }
                             }
-                        } else if proc_active {
-                            246.0
-                        } else if (self.config.show_telemetry_pill || self.config.show_system_monitor)
-                            && self.system_stats.is_some()
-                        {
-                            if self.config.show_telemetry_pill {
-                                352.0
-                            } else if self.config.show_network_in_monitor {
-                                320.0
-                            } else {
-                                256.0
+                            MainNotchOwner::Idle => {
+                                if self.live_state.active {
+                                    304.0
+                                } else if self.media.has_session {
+                                    if self.config.show_prayer_in_idle_pill {
+                                        284.0
+                                    } else {
+                                        248.0
+                                    }
+                                } else if proc_active {
+                                    246.0
+                                } else if (self.config.show_telemetry_pill
+                                    || self.config.show_system_monitor)
+                                    && self.system_stats.is_some()
+                                {
+                                    if self.config.show_telemetry_pill {
+                                        352.0
+                                    } else if self.config.show_network_in_monitor {
+                                        320.0
+                                    } else {
+                                        256.0
+                                    }
+                                } else if self.config.show_prayer_in_idle_pill {
+                                    252.0
+                                } else {
+                                    204.0
+                                }
                             }
-                        } else if self.config.show_prayer_in_idle_pill {
-                            252.0
-                        } else {
-                            204.0
                         };
                         if self.hovered || self.mouse_inside_notch {
                             (1.0, (base_w + 16.0) * s * ws, 38.0 * s, 11.0 * s, 17.0 * s * cr, 0.0)
@@ -1282,6 +1350,10 @@ impl AppState {
             || !self.droplet_stretch.is_settled()
             || !self.droplet_y_scale.is_settled()
             || !self.dock_t.is_settled()
+            || !self.dock_capsule_x.is_settled()
+            || self.dock_icon_kicks.iter().any(|s| !s.is_settled())
+            || !self.gear_nudge_spring.is_settled()
+            || !self.bell_swing_spring.is_settled()
             || !self.vol_popover_t.is_settled()
             || !self.art_scale.is_settled()
             || !self.cursor_glow_t.is_settled()
@@ -1355,9 +1427,13 @@ impl AppState {
             || self.mascot_eyes.wink_t > 0.005
             || self.mascot_eyes.blink_active
             || !self.lightbox_t.is_settled()
+            || !self.phone_progress_smooth.is_settled()
+            || self.is_phone_transfer_pill_active(get_tick_ms())
             || !matches!(self.monitor_switch_phase, MonitorSwitchPhase::Idle)
             || !self.control_anims.is_empty()
             || !self.shelf_card_anims.is_empty()
+            || !self.notif_dismiss_anims.is_empty()
+            || !self.shelf_dismiss_anims.is_empty()
             || self.has_active_odometer()
             || self.live_state.active;
 
@@ -1449,6 +1525,10 @@ impl AppState {
             || !self.page_pos.is_settled()
             || !self.lyrics_morph_t.is_settled()
             || !self.dock_t.is_settled()
+            || !self.dock_capsule_x.is_settled()
+            || self.dock_icon_kicks.iter().any(|s| !s.is_settled())
+            || !self.gear_nudge_spring.is_settled()
+            || !self.bell_swing_spring.is_settled()
             || !self.side_rec.is_settled()
             || !self.side_focus.is_settled()
             || !self.edge_bulge_x.is_settled()
@@ -1486,10 +1566,49 @@ impl AppState {
             || !self.onboarding_step_t.is_settled()
             || !self.focus_mixer_strip_t.is_settled()
             || !self.update_pill_t.is_settled()
+            || !self.phone_progress_smooth.is_settled()
+            || self.is_phone_transfer_pill_active(get_tick_ms())
             || !self.control_anims.is_empty()
             || !self.shelf_card_anims.is_empty()
+            || !self.notif_dismiss_anims.is_empty()
+            || !self.shelf_dismiss_anims.is_empty()
             || !matches!(self.monitor_switch_phase, MonitorSwitchPhase::Idle);
         springs_moving
+    }
+
+    pub fn update_phone_transfer_anim(&mut self, now: u64, dt: f32) -> bool {
+        if self.phone_progress_snap.active {
+            let pct = (self.phone_progress_snap.pct() as f32 / 100.0).clamp(0.0, 1.0);
+            if self.phone_transfer_hold_until_ms != 0 && pct < 0.08 {
+                self.phone_progress_smooth.snap(0.0);
+            }
+            self.phone_transfer_hold_until_ms = 0;
+            self.phone_transfer_last_sending = self.phone_progress_snap.sending;
+            if !self.phone_progress_snap.file_name.is_empty() {
+                self.phone_transfer_last_filename = self.phone_progress_snap.file_name.clone();
+            }
+            self.phone_progress_smooth.set_target(pct);
+        } else if self.phone_progress_snap.finished && self.phone_progress_snap.success {
+            if self.phone_transfer_hold_until_ms == 0 {
+                self.phone_transfer_hold_until_ms = now + 1_200;
+                self.phone_transfer_last_sending = self.phone_progress_snap.sending;
+                if !self.phone_progress_snap.file_name.is_empty() {
+                    self.phone_transfer_last_filename = self.phone_progress_snap.file_name.clone();
+                }
+                self.phone_progress_smooth.set_target(1.0);
+                self.recompute_targets();
+            } else if now >= self.phone_transfer_hold_until_ms {
+                self.phone_progress_snap.finished = false;
+                self.phone_transfer_hold_until_ms = 0;
+                self.phone_progress_smooth.set_target(0.0);
+                self.recompute_targets();
+            }
+        } else if self.phone_transfer_hold_until_ms != 0 {
+            self.phone_transfer_hold_until_ms = 0;
+            self.phone_progress_smooth.set_target(0.0);
+            self.recompute_targets();
+        }
+        self.phone_progress_smooth.step(dt)
     }
 
     pub fn step_frame(&mut self) -> bool {
@@ -1591,6 +1710,7 @@ impl AppState {
         }
 
         let mut moved = false;
+        moved |= self.update_phone_transfer_anim(now, dt);
         moved |= self.pill_w.step(dt);
         moved |= self.pill_h.step(dt);
         moved |= self.expand_t.step(dt);
@@ -1675,6 +1795,12 @@ impl AppState {
         moved |= self.droplet_stretch.step(dt);
         moved |= self.droplet_y_scale.step(dt);
         moved |= self.dock_t.step(dt);
+        moved |= self.dock_capsule_x.step(dt);
+        for kick in &mut self.dock_icon_kicks {
+            moved |= kick.step(dt);
+        }
+        moved |= self.gear_nudge_spring.step(dt);
+        moved |= self.bell_swing_spring.step(dt);
         moved |= self.vol_popover_t.step(dt);
         moved |= self.art_scale.step(dt);
         moved |= self.cursor_glow_t.step(dt);
@@ -1756,6 +1882,59 @@ impl AppState {
 
         self.notif_inbox_t.set_target(if self.notif_inbox_open && self.lifecycle == NotchLifecycle::Expanded { 1.0 } else { 0.0 });
         moved |= self.notif_inbox_t.step(dt);
+
+        if !self.reply_sent_until_ms.is_empty() {
+            let before = self.reply_sent_until_ms.len();
+            self.reply_sent_until_ms.retain(|_, &mut until| now < until);
+            if self.reply_sent_until_ms.len() != before {
+                moved = true;
+            }
+        }
+        if !self.notif_dismiss_anims.is_empty() {
+            let mut finished_ids = Vec::new();
+            for (&id, anim) in &mut self.notif_dismiss_anims {
+                if anim.step(dt) {
+                    finished_ids.push(id);
+                }
+            }
+            if !finished_ids.is_empty() {
+                for id in &finished_ids {
+                    self.notif_dismiss_anims.remove(id);
+                    self.reply_sent_until_ms.remove(id);
+                    if self.inbox_reply_id == Some(*id) {
+                        self.inbox_reply_id = None;
+                        self.inbox_reply_text.clear();
+                        if self.focused_field == FocusedField::NotificationReply {
+                            self.focused_field = FocusedField::None;
+                        }
+                    }
+                }
+                self.notif_inbox.retain(|n| !finished_ids.contains(&n.id));
+            }
+            moved = true;
+        }
+        if !self.shelf_dismiss_anims.is_empty() {
+            let mut finished_paths = Vec::new();
+            for (path, anim) in &mut self.shelf_dismiss_anims {
+                if anim.step(dt) {
+                    finished_paths.push(path.clone());
+                }
+            }
+            if !finished_paths.is_empty() {
+                for p in &finished_paths {
+                    self.shelf_dismiss_anims.remove(p);
+                }
+                let mut idx = self.shelf.items.len();
+                while idx > 0 {
+                    idx -= 1;
+                    if finished_paths.contains(&self.shelf.items[idx].path) {
+                        self.shelf.remove_at(idx);
+                    }
+                }
+                self.selected_shelf_idx = None;
+            }
+            moved = true;
+        }
 
         self.onboarding_step_t.set_target(1.0);
         moved |= self.onboarding_step_t.step(dt);
@@ -2460,8 +2639,11 @@ impl AppState {
             }
             return WheelZone::Ignore;
         }
-        if self.notif_inbox_open && point_in_opt_rect(self.notif_inbox_bounds_dip, lx, ly) {
-            return WheelZone::ScrollNotifInbox;
+        if self.notif_inbox_open {
+            if point_in_opt_rect(self.notif_inbox_bounds_dip, lx, ly) {
+                return WheelZone::ScrollNotifInbox;
+            }
+            return WheelZone::Ignore;
         }
         if self.app_volume_drawer_open
             && self.active_page == CarouselPage::Music

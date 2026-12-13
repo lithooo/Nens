@@ -280,3 +280,6 @@ mod wave4_tests;
 
 #[path = "wave5_tests.rs"]
 mod wave5_tests;
+
+#[path = "wave7_tests.rs"]
+mod wave7_tests;

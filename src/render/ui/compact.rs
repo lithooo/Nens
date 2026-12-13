@@ -24,9 +24,10 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::app::{
-    action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
-    LightboxTarget, LiveActivity, MascotContextOverride, NotchLifecycle, PhoneContinuityBanner,
-    PillContentKey, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusTimerMode, FocusedField,
+    HitTarget, HudKind, LightboxTarget, LiveActivity, MainNotchOwner, MascotContextOverride,
+    NotchLifecycle, PhoneContinuityBanner, PillContentKey, ShelfMode, UiAction, CANVAS_LOGICAL_H,
+    CANVAS_LOGICAL_W,
 };
 use crate::config::{
     AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
@@ -306,6 +307,112 @@ pub(super) unsafe fn draw_compact_content(
         }
     }
 
+    // Zero-Flicker Dedicated Phone Transfer Pill (active progress + 1.2s emerald completion hold)
+    if app.is_phone_transfer_pill_active(now) {
+        let smooth_p = app.phone_progress_smooth.value.clamp(0.0, 1.0);
+        let snap = app.phone_progress_snap.clone();
+        let is_done_hold = !snap.active && snap.finished && snap.success;
+        let file_lbl = if !snap.file_name.is_empty() {
+            snap.file_name.as_str()
+        } else if !app.phone_transfer_last_filename.is_empty() {
+            app.phone_transfer_last_filename.as_str()
+        } else {
+            "File transfer"
+        };
+        let is_sending = if snap.active { snap.sending } else { app.phone_transfer_last_sending };
+        if is_done_hold {
+            let emerald = rgba(52, 211, 153, fade);
+            draw_circular_progress_ring(
+                dc,
+                left + 20.0,
+                ph * 0.5,
+                8.0,
+                1.0,
+                2.2,
+                emerald,
+                rgba(52, 211, 153, 0.22 * fade),
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.bold,
+                if is_sending { "Sent ✓" } else { "Received ✓" },
+                rect(left + 35.0, 0.0, left + 128.0, ph),
+                rgba(110, 231, 183, 0.98 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                file_lbl,
+                rect(left + 128.0, 0.0, left + pw - 16.0, ph),
+                rgba(244, 244, 248, 0.92 * fade),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                true,
+            );
+        } else {
+            let tint = rgba(56, 189, 248, fade);
+            draw_circular_progress_ring(
+                dc,
+                left + 20.0,
+                ph * 0.5,
+                7.5,
+                smooth_p.max(0.03),
+                2.0,
+                tint,
+                rgba(255, 255, 255, 0.16 * fade),
+            );
+            let action_txt = if snap.total_files > 1 {
+                format!(
+                    "{} ({}/{}) · {}",
+                    if is_sending { "Sending" } else { "Receiving" },
+                    snap.file_idx.max(1),
+                    snap.total_files,
+                    file_lbl
+                )
+            } else {
+                format!("{} {}", if is_sending { "Sending" } else { "Receiving" }, file_lbl)
+            };
+            draw_text_tabular(
+                gpu,
+                dc,
+                &gpu.styles.bold,
+                &action_txt,
+                rect(left + 35.0, 0.0, left + pw - 118.0, ph - 4.0),
+                rgba(248, 250, 252, 0.96 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let pct_num = (smooth_p * 100.0).round().clamp(0.0, 100.0) as u32;
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                118,
+                &gpu.styles.bold,
+                &format!("{pct_num}%"),
+                rect(left + pw - 116.0, 0.0, left + pw - 74.0, ph - 4.0),
+                tint,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            );
+            let route_lbl = if snap.via_route.is_empty() { "Phone Drop" } else { snap.via_route.as_str() };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                route_lbl,
+                rect(left + pw - 72.0, 0.0, left + pw - 14.0, ph - 4.0),
+                tint,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                true,
+            );
+            let track = rect(left + 26.0, ph - 5.5, left + pw - 16.0, ph - 3.0);
+            fill_rounded(dc, track, 1.5, rgba(255, 255, 255, 0.12 * fade));
+            let fill_w = ((track.right - track.left) * smooth_p).max(4.0);
+            fill_rounded(dc, rect(track.left, track.top, track.left + fill_w, track.bottom), 1.5, tint);
+        }
+        return;
+    }
+
     if let Some(hud) = app.hud_kind.filter(|_| now < app.hud_until_tick) {
         draw_compact_hud(gpu, dc, app, cx, sc, left, pw, ph, fade, hud);
         return;
@@ -428,86 +535,151 @@ pub(super) unsafe fn draw_compact_content(
         priv_reserve += 11.0;
     }
 
-    // Recorder 3-second Countdown inside compact pill (only when media is not actively playing)
-    if let Some(until) = app.rec_countdown_until_ms.filter(|_| !(app.media.has_session && app.media.is_playing)) {
-        let rem_ms = until.saturating_sub(now);
-        let digit = ((rem_ms + 999) / 1000).clamp(1, 3);
-        let sub_frac = ((rem_ms % 1000) as f32 / 1000.0).clamp(0.0, 1.0);
-        let pulse = 0.75 + 0.35 * sub_frac;
-        paint_radial_glow(dc, art_x + 6.0, ph * 0.5, 10.0, 10.0, rgba(244, 63, 94, 0.45 * fade));
-        fill_rounded(dc, rect(art_x + 2.0, ph * 0.5 - 4.0, art_x + 10.0, ph * 0.5 + 4.0), 4.0, rgba(244, 63, 94, fade));
-        draw_text_aligned(
-            dc,
-            &gpu.styles.small,
-            &format!("Starting {} in", app.config.recorder.format.short_label()),
-            rect(art_x + 16.0, 0.0, left + pw - 96.0, ph),
-            rgba(255, 255, 255, 0.90 * fade),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
-        );
-        let num_r = rect(left + pw - 96.0, 0.0, left + pw - 62.0, ph);
-        draw_per_digit_odometer(
-            gpu,
-            dc,
-            app,
-            105,
-            &gpu.styles.title,
-            &format!("{digit}"),
-            num_r,
-            rgba(251, 113, 133, (0.80 + 0.20 * pulse).min(1.0) * fade),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        );
-        let cancel_r = rect(left + pw - 58.0, ph * 0.5 - 10.0, left + pw - 10.0, ph * 0.5 + 10.0);
-        fill_rounded(dc, cancel_r, 10.0, rgba(255, 255, 255, 0.14 * fade));
-        draw_text_aligned(dc, &gpu.styles.caption, "Cancel", cancel_r, rgba(255, 255, 255, 0.92 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        push_hit(app, cx, sc, cancel_r.left, cancel_r.top, 48.0, 20.0, UiAction::RecorderCancelCountdown);
-        return;
+    // Main Central Closed Notch Ownership: Media > Focus > Recording > Idle
+    let owner = app.main_notch_owner();
+
+    // Recorder 3-second Countdown inside compact pill (only when Recording owns main Notch)
+    if owner == MainNotchOwner::Recording {
+        if let Some(until) = app.rec_countdown_until_ms {
+            let rem_ms = until.saturating_sub(now);
+            let digit = ((rem_ms + 999) / 1000).clamp(1, 3);
+            let sub_frac = ((rem_ms % 1000) as f32 / 1000.0).clamp(0.0, 1.0);
+            let pulse = 0.75 + 0.35 * sub_frac;
+            paint_radial_glow(dc, art_x + 6.0, ph * 0.5, 10.0, 10.0, rgba(244, 63, 94, 0.45 * fade));
+            fill_rounded(dc, rect(art_x + 2.0, ph * 0.5 - 4.0, art_x + 10.0, ph * 0.5 + 4.0), 4.0, rgba(244, 63, 94, fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                &format!("Starting {} in", app.config.recorder.format.short_label()),
+                rect(art_x + 16.0, 0.0, left + pw - 96.0, ph),
+                rgba(255, 255, 255, 0.90 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let num_r = rect(left + pw - 96.0, 0.0, left + pw - 62.0, ph);
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                105,
+                &gpu.styles.title,
+                &format!("{digit}"),
+                num_r,
+                rgba(251, 113, 133, (0.80 + 0.20 * pulse).min(1.0) * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            let cancel_r = rect(left + pw - 58.0, ph * 0.5 - 10.0, left + pw - 10.0, ph * 0.5 + 10.0);
+            fill_rounded(dc, cancel_r, 10.0, rgba(255, 255, 255, 0.14 * fade));
+            draw_text_aligned(dc, &gpu.styles.caption, "Cancel", cancel_r, rgba(255, 255, 255, 0.92 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            push_hit(app, cx, sc, cancel_r.left, cancel_r.top, 48.0, 20.0, UiAction::RecorderCancelCountdown);
+            return;
+        }
+        if app.rec_state.active {
+            let is_paused = app.rec_state.paused;
+            let pulse = if is_paused { 0.85 } else { 0.55 + 0.45 * (app.spinner_radians * 1.1).sin() };
+            let dot_col = if is_paused { rgba(251, 191, 36, fade) } else { rgba(244, 63, 94, fade) };
+            paint_radial_glow(dc, art_x + 5.0, ph * 0.5, 10.0, 10.0, rgba_f(dot_col.r, dot_col.g, dot_col.b, 0.38 * pulse * fade));
+            fill_rounded(dc, rect(art_x + 1.0, ph * 0.5 - 4.0, art_x + 9.0, ph * 0.5 + 4.0), 4.0, dot_col);
+            let secs = app.rec_state.elapsed_secs as u64;
+            let prefix = if is_paused { "PAUSED" } else { app.rec_state.format_label.as_str() };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                prefix,
+                rect(art_x + 15.0, 0.0, art_x + 68.0, ph),
+                rgba(254, 205, 211, fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                106,
+                &gpu.styles.small,
+                &format!("{:02}:{:02}", secs / 60, secs % 60),
+                rect(art_x + 66.0, 0.0, left + pw - 90.0 - priv_reserve, ph),
+                rgba(254, 205, 211, fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+            let pause_r = rect(left + pw - 86.0 - priv_reserve, ph * 0.5 - 10.0, left + pw - 56.0 - priv_reserve, ph * 0.5 + 10.0);
+            fill_rounded(dc, pause_r, 10.0, rgba(255, 255, 255, 0.16 * fade));
+            if is_paused {
+                draw_vector_play(dc, (pause_r.left + pause_r.right) * 0.5, ph * 0.5, rgba(255, 255, 255, fade));
+            } else {
+                draw_vector_pause(dc, (pause_r.left + pause_r.right) * 0.5, ph * 0.5, rgba(255, 255, 255, fade));
+            }
+            push_hit(app, cx, sc, pause_r.left, pause_r.top, 30.0, 20.0, UiAction::RecorderTogglePause);
+
+            let stop_r = rect(left + pw - 52.0 - priv_reserve, ph * 0.5 - 10.0, left + pw - 12.0 - priv_reserve, ph * 0.5 + 10.0);
+            fill_rounded(dc, stop_r, 10.0, rgba(244, 63, 94, 0.88 * fade));
+            draw_text_aligned(dc, &gpu.styles.caption, "Stop", stop_r, rgba(255, 255, 255, fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            push_hit(app, cx, sc, stop_r.left, stop_r.top, 40.0, 20.0, UiAction::RecorderStop);
+            return;
+        }
     }
 
-    // Active Screen Recorder primary pill when not playing music
-    if app.rec_state.active && !(app.media.has_session && app.media.is_playing) {
-        let is_paused = app.rec_state.paused;
-        let pulse = if is_paused { 0.85 } else { 0.55 + 0.45 * (app.spinner_radians * 1.1).sin() };
-        let dot_col = if is_paused { rgba(251, 191, 36, fade) } else { rgba(244, 63, 94, fade) };
-        paint_radial_glow(dc, art_x + 5.0, ph * 0.5, 10.0, 10.0, rgba_f(dot_col.r, dot_col.g, dot_col.b, 0.38 * pulse * fade));
-        fill_rounded(dc, rect(art_x + 1.0, ph * 0.5 - 4.0, art_x + 9.0, ph * 0.5 + 4.0), 4.0, dot_col);
-        let secs = app.rec_state.elapsed_secs as u64;
-        let prefix = if is_paused { "PAUSED" } else { app.rec_state.format_label.as_str() };
-        draw_text_aligned(
-            dc,
-            &gpu.styles.small,
-            prefix,
-            rect(art_x + 15.0, 0.0, art_x + 68.0, ph),
-            rgba(254, 205, 211, fade),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
-        );
-        draw_per_digit_odometer(
-            gpu,
-            dc,
-            app,
-            106,
-            &gpu.styles.small,
-            &format!("{:02}:{:02}", secs / 60, secs % 60),
-            rect(art_x + 66.0, 0.0, left + pw - 90.0 - priv_reserve, ph),
-            rgba(254, 205, 211, fade),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        );
-        // Pause / Resume pill button
-        let pause_r = rect(left + pw - 86.0 - priv_reserve, ph * 0.5 - 10.0, left + pw - 56.0 - priv_reserve, ph * 0.5 + 10.0);
-        fill_rounded(dc, pause_r, 10.0, rgba(255, 255, 255, 0.16 * fade));
-        if is_paused {
-            draw_vector_play(dc, (pause_r.left + pause_r.right) * 0.5, ph * 0.5, rgba(255, 255, 255, fade));
-        } else {
-            draw_vector_pause(dc, (pause_r.left + pause_r.right) * 0.5, ph * 0.5, rgba(255, 255, 255, fade));
+    if owner == MainNotchOwner::Focus {
+        if let Some((t_mode, time_str, is_running, is_break)) = app.left_island_timer_snapshot() {
+            push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::ExpandTo(CarouselPage::Focus));
+            let dot_cy = ph * 0.5;
+            let dot_cx = art_x + 5.0;
+            let accent = if !is_running {
+                rgba(148, 163, 184, 0.88 * fade)
+            } else if is_break {
+                rgba(251, 191, 36, 0.96 * fade)
+            } else if t_mode == FocusTimerMode::Timer {
+                rgba(56, 189, 248, 0.96 * fade)
+            } else {
+                rgba(52, 211, 153, 0.96 * fade)
+            };
+            stroke_rounded(
+                dc,
+                rect(dot_cx - 4.5, dot_cy - 4.5, dot_cx + 4.5, dot_cy + 4.5),
+                4.5,
+                accent,
+                1.6,
+            );
+            if is_running {
+                fill_rounded(
+                    dc,
+                    rect(dot_cx - 2.0, dot_cy - 2.0, dot_cx + 2.0, dot_cy + 2.0),
+                    2.0,
+                    accent,
+                );
+            }
+            let lbl = if is_break { "Break" } else { t_mode.label() };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                lbl,
+                rect(art_x + 15.0, 0.0, left + pw - 96.0 - priv_reserve, ph),
+                rgba(244, 244, 248, 0.92 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let text_col = if !is_running {
+                rgba(203, 213, 225, 0.92 * fade)
+            } else if is_break {
+                rgba(253, 230, 138, 0.98 * fade)
+            } else if t_mode == FocusTimerMode::Timer {
+                rgba(186, 230, 253, 0.98 * fade)
+            } else {
+                rgba(209, 250, 229, 0.98 * fade)
+            };
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                117,
+                &gpu.styles.bold,
+                &time_str,
+                rect(left + pw - 92.0 - priv_reserve, 0.0, left + pw - 14.0 - priv_reserve, ph),
+                text_col,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            );
+            return;
         }
-        push_hit(app, cx, sc, pause_r.left, pause_r.top, 30.0, 20.0, UiAction::RecorderTogglePause);
-
-        let stop_r = rect(left + pw - 52.0 - priv_reserve, ph * 0.5 - 10.0, left + pw - 12.0 - priv_reserve, ph * 0.5 + 10.0);
-        fill_rounded(dc, stop_r, 10.0, rgba(244, 63, 94, 0.88 * fade));
-        draw_text_aligned(dc, &gpu.styles.caption, "Stop", stop_r, rgba(255, 255, 255, fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        push_hit(app, cx, sc, stop_r.left, stop_r.top, 40.0, 20.0, UiAction::RecorderStop);
-        return;
     }
 
     if app.live_state.active {
@@ -732,52 +904,7 @@ pub(super) unsafe fn draw_compact_content(
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
-        if app.phone_progress_snap.active {
-            let p_snap = app.phone_progress_snap.clone();
-            let pct_num = p_snap.pct();
-            let ring_cx = right_lim - 40.0;
-            draw_circular_progress_ring(
-                dc,
-                ring_cx,
-                ph * 0.5,
-                6.5,
-                (pct_num as f32 / 100.0).clamp(0.02, 1.0),
-                1.8,
-                rgba(56, 189, 248, 0.96 * fade),
-                rgba(255, 255, 255, 0.16 * fade),
-            );
-            draw_per_digit_odometer(
-                gpu,
-                dc,
-                app,
-                118,
-                &gpu.styles.small,
-                &format!("{pct_num}%"),
-                rect(right_lim - 32.0, 0.0, right_lim, ph),
-                rgba(125, 211, 252, 0.96 * fade),
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-            );
-        } else if app.focus_timer_running {
-            let secs = app.focus_timer_rem_secs.ceil().max(0.0) as u32;
-            let timer_lbl = format!("{:02}:{:02}", secs / 60, secs % 60);
-            fill_rounded(
-                dc,
-                rect(right_lim - 52.0, ph * 0.5 - 3.0, right_lim - 46.0, ph * 0.5 + 3.0),
-                3.0,
-                rgba(52, 211, 153, fade),
-            );
-            draw_per_digit_odometer(
-                gpu,
-                dc,
-                app,
-                108,
-                &gpu.styles.small,
-                &timer_lbl,
-                rect(left + pw * 0.48, 0.0, right_lim, ph),
-                rgba(167, 243, 208, 0.96 * fade),
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-            );
-        } else if app.config.show_prayer_in_idle_pill {
+        if app.config.show_prayer_in_idle_pill {
             if let Some(snap) = &app.prayer.snapshot {
                 let mins = (snap.seconds_remaining.max(0)) / 60;
                 let label = format!("{} in {}h{:02}m", snap.next_prayer.label(), mins / 60, mins % 60);

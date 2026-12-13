@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
@@ -46,12 +46,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic,
-    IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, SIZE_MINIMIZED, SWP_NOMOVE,
-    SWP_NOSIZE, SW_RESTORE, SW_SHOWNORMAL, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
-    WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_VISIBLE,
+    IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, HWND_TOP, IDC_ARROW, IDC_HAND,
+    IDC_IBEAM, LWA_ALPHA, SIZE_MINIMIZED, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNORMAL,
+    WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -68,7 +68,7 @@ use crate::render::ui::{
     draw_floating_lyrics_styled, draw_mascot_eyes_expr, draw_media_bg_backdrop_custom,
     draw_text_aligned, draw_text_bi, fill_rounded, rect, resolve_media_bg_palette, stroke_rounded,
 };
-use crate::util::spring::Spring;
+use crate::util::spring::{Spring, SymmetricWindowAnim};
 use crate::widgets::ui_sounds::preview_ui_sound;
 use crate::util::clipboard;
 use crate::widgets::phone_drop::{
@@ -112,6 +112,7 @@ pub const WM_APP_SETTINGS_UPDATED: u32 = 0x8000 + 35;
 pub const WM_APP_PREVIEW_DAILY_GLANCE: u32 = 0x8000 + 50;
 pub(super) const WM_APP_LOCAL_MODELS_DONE: u32 = 0x8000 + 82;
 pub(super) const TIMER_SETTINGS_PREVIEW: usize = 9001;
+pub(super) const TIMER_SETTINGS_WIN_ANIM: usize = 2042;
 
 pub(super) static LOCAL_MODELS_MAILBOX: OnceLock<Mutex<Option<Result<Vec<String>, String>>>> =
     OnceLock::new();
@@ -487,6 +488,7 @@ pub(super) struct SettingsBridge {
     pub(super) renderer: Option<SettingsRenderer>,
     pub(super) pending_update: Option<PendingSettingsUpdate>,
     pub(super) anim_start_ms: u64,
+    pub(super) window_anim: SymmetricWindowAnim,
     pub(super) motion_preview_spring: Spring,
     pub(super) motion_preview_cycle_ms: u64,
     pub(super) motion_preview_target_high: bool,
@@ -564,6 +566,7 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             renderer: None,
             pending_update: None,
             anim_start_ms: crate::app::get_tick_ms(),
+            window_anim: SymmetricWindowAnim::new_opening(),
             motion_preview_spring: Spring::from_freq_damping(0.0, 20.0, 0.68),
             motion_preview_cycle_ms: crate::app::get_tick_ms(),
             motion_preview_target_high: true,
@@ -726,6 +729,7 @@ pub fn open_or_focus(
             g.recording = RecordTarget::None;
             g.scroll_y = 0.0;
             g.sync_motion_preview_tuning();
+            g.window_anim.begin_open();
             g.status_msg = format!("Config: {}", config::config_file_path().display());
             if section == SettingsSection::Diagnostics {
                 g.log_tail_lines = read_log_tail(10);
@@ -737,6 +741,12 @@ pub fn open_or_focus(
         logger::event("Bringing Dark Mode Settings window to foreground");
         sync_preview_timer(existing, section);
         unsafe {
+            let a_u8 = get_bridge()
+                .lock()
+                .map(|g| (g.window_anim.alpha() * 255.0).round().clamp(16.0, 255.0) as u8)
+                .unwrap_or(255);
+            let _ = SetLayeredWindowAttributes(existing, COLORREF(0), a_u8, LWA_ALPHA);
+            let _ = SetTimer(Some(existing), TIMER_SETTINGS_WIN_ANIM, 16, None);
             let _ = ShowWindow(existing, SW_RESTORE);
             let _ = ShowWindow(existing, SW_SHOWNORMAL);
             let _ = SetWindowPos(existing, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -766,14 +776,14 @@ pub fn open_or_focus(
         let mon = monitors.get(cfg.monitor_index).or_else(|| monitors.first()).cloned();
         let dpi = GetDpiForWindow(notch_hwnd);
         let scale = if dpi > 0 { (dpi as f32 / 96.0).clamp(1.0, 2.5) } else { 1.0 };
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let mut adj = RECT {
             left: 0,
             top: 0,
             right: (LOGICAL_W * scale).round() as i32,
             bottom: (LOGICAL_H * scale).round() as i32,
         };
-        let _ = AdjustWindowRectEx(&mut adj, style, false, Default::default());
+        let _ = AdjustWindowRectEx(&mut adj, style, false, WS_EX_LAYERED);
         let w_px = adj.right - adj.left;
         let h_px = adj.bottom - adj.top;
 
@@ -787,7 +797,7 @@ pub fn open_or_focus(
 
         let title_w = w("Nens Settings");
         match CreateWindowExW(
-            Default::default(),
+            WS_EX_LAYERED,
             PCWSTR(cls_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             style,
@@ -803,7 +813,10 @@ pub fn open_or_focus(
             Ok(hwnd) => {
                 if let Ok(mut g) = get_bridge().lock() {
                     g.settings_hwnd = hwnd.0 as usize;
+                    g.window_anim.begin_open();
                 }
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 20, LWA_ALPHA);
+                let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM, 16, None);
                 let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -850,8 +863,44 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            if let Ok(mut g) = get_bridge().lock() {
+                if !g.window_anim.closing {
+                    g.window_anim.begin_close();
+                    let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM, 16, None);
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
-            if wparam.0 == TIMER_SETTINGS_PREVIEW {
+            if wparam.0 == TIMER_SETTINGS_WIN_ANIM {
+                let mut destroy = false;
+                let mut kill_anim_timer = false;
+                let mut alpha_u8 = 255u8;
+                if let Ok(mut g) = get_bridge().lock() {
+                    let (_, finished_closing) = g.window_anim.step(0.016);
+                    if finished_closing {
+                        destroy = true;
+                        kill_anim_timer = true;
+                    } else {
+                        alpha_u8 = (g.window_anim.alpha() * 255.0).round().clamp(4.0, 255.0) as u8;
+                        if g.window_anim.is_settled_open() {
+                            alpha_u8 = 255;
+                            kill_anim_timer = true;
+                        }
+                    }
+                }
+                if destroy {
+                    let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM);
+                    let _ = DestroyWindow(hwnd);
+                } else {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha_u8, LWA_ALPHA);
+                    if kill_anim_timer {
+                        let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM);
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if wparam.0 == TIMER_SETTINGS_PREVIEW {
                 if IsIconic(hwnd).as_bool() {
                     let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
                     return LRESULT(0);
@@ -1115,6 +1164,7 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM);
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
             if let Ok(mut g) = get_bridge().lock() {
                 g.settings_hwnd = 0;

@@ -12,8 +12,18 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
     let sidebar_w = 226.0;
 
     dc.BeginDraw();
+    dc.SetTransform(&Matrix3x2::identity());
     // Pure #000000 OLED Studio background
     dc.Clear(Some(&rgba(0, 0, 0, 1.0)));
+
+    let win_sc = g.window_anim.scale(0.94);
+    let win_dy = g.window_anim.y_offset(8.0);
+    if (win_sc - 1.0).abs() > 0.001 || win_dy.abs() > 0.1 {
+        let win_tx = Matrix3x2::translation(-w * 0.5, -h * 0.5)
+            * Matrix3x2::scale(win_sc, win_sc)
+            * Matrix3x2::translation(w * 0.5, h * 0.5 + win_dy);
+        dc.SetTransform(&win_tx);
+    }
 
     // Left frameless OLED Sidebar with crisp colored rounded icon badges
     fill_rounded(&dc, rect(0.0, 0.0, sidebar_w, h), 0.0, rgba(10, 10, 13, 1.0));
@@ -203,6 +213,7 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
         fill_rounded(&dc, rect(tx, ty, tx + 4.0, ty + thumb_h), 2.0, rgba(255, 255, 255, 0.24));
     }
 
+    dc.SetTransform(&Matrix3x2::identity());
     let _ = dc.EndDraw(None, None);
     let _ = r.swap_chain.Present(1, Default::default());
     g.renderer = Some(r);

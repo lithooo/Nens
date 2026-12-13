@@ -753,20 +753,31 @@ mod tests {
         let hwnd = windows::Win32::Foundation::HWND(std::ptr::null_mut());
         assert!(!app.side_rec_active());
         assert!(!app.side_focus_active());
+        assert_eq!(app.main_notch_owner(), MainNotchOwner::Idle);
 
-        // Start Focus timer while collapsed -> Focus island sits level with main Notch
+        // Start Focus timer while collapsed & idle media -> Focus owns main Notch (NO duplicate side island)
         app.lifecycle = NotchLifecycle::Collapsed;
         app.notch_top_y_dip = 8.0;
         app.execute_action(hwnd, UiAction::FocusTimerToggle);
-        assert!(app.side_focus_active());
-        assert!((app.side_focus.vis_t.target - 1.0).abs() < 0.01);
-        assert!((app.side_focus.slot_y.target - 8.0).abs() < 0.1);
+        assert_eq!(app.main_notch_owner(), MainNotchOwner::Focus);
+        assert!(!app.side_focus_active());
 
-        // Recording active stays horizontal on same Y level (no vertical stacking)
+        // Recording active while Focus owns main Notch -> Recording moves to RIGHT Side Island
         app.rec_state.active = true;
         app.recompute_targets();
+        assert_eq!(app.main_notch_owner(), MainNotchOwner::Focus);
+        assert!(app.side_rec_active());
+        assert!(!app.side_focus_active());
+        assert!((app.side_rec.slot_y.target - 8.0).abs() < 0.1);
+
+        // Media playing -> Media owns main Notch, promoting BOTH Focus (LEFT) and Recording (RIGHT) islands
+        app.media.has_session = true;
+        app.media.is_playing = true;
+        app.recompute_targets();
+        assert_eq!(app.main_notch_owner(), MainNotchOwner::Media);
         assert!(app.side_rec_active());
         assert!(app.side_focus_active());
+        assert!((app.side_focus.vis_t.target - 1.0).abs() < 0.01);
         assert!((app.side_rec.slot_y.target - 8.0).abs() < 0.1);
         assert!((app.side_focus.slot_y.target - 8.0).abs() < 0.1);
 
@@ -790,7 +801,7 @@ mod tests {
         app.expand_page(CarouselPage::Focus);
         assert!(!app.side_focus_active());
 
-        // Pausing from Focus Side Island keeps Focus island visible until Stop
+        // Pausing from Focus Side Island (while Media owns collapsed Notch) keeps Focus island visible until Stop
         app.lifecycle = NotchLifecycle::Collapsed;
         app.execute_action(hwnd, UiAction::FocusIslandTogglePause);
         assert!(!app.focus_timer_running);
@@ -807,6 +818,8 @@ mod tests {
         let hwnd = windows::Win32::Foundation::HWND(std::ptr::null_mut());
         app.lifecycle = NotchLifecycle::Collapsed;
         app.last_tick_ms = 1000;
+        app.media.has_session = true;
+        app.media.is_playing = true;
 
         // Switch Focus mode to Quick Timer and configure 60s
         app.execute_action(hwnd, UiAction::FocusSetMode(FocusTimerMode::Timer));
@@ -815,9 +828,10 @@ mod tests {
         assert_eq!(app.quick_timer_total_secs, 60);
         assert!((app.quick_timer_rem_secs - 60.0).abs() < 0.01);
 
-        // Start timer -> Left Side Dynamic Island activates with running snapshot
+        // Start timer while Media owns main Notch -> Left Side Dynamic Island activates with running snapshot
         app.execute_action(hwnd, UiAction::QuickTimerToggle);
         assert!(app.quick_timer_running);
+        assert_eq!(app.main_notch_owner(), MainNotchOwner::Media);
         assert!(app.side_focus_active());
         let (mode, time_str, running, is_break) =
             app.left_island_timer_snapshot().expect("timer snapshot");

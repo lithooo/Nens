@@ -58,10 +58,17 @@ use windows_numerics::{Vector2, Vector3};
 use crate::logger;
 use crate::render::geometry::{
     create_elastic_notch_path, create_floating_island_path, create_notch_path,
-    create_squircle_rect_path, decode_bitmap_from_bytes, decode_scaled_thumbnail_file,
-    extract_album_palette, extract_dominant_ambient_color, is_image_extension,
-    load_shell_icon_bitmap, ElasticNotchDeform,
+    create_squircle_rect_path, decode_animated_image_file, decode_bitmap_from_bytes,
+    decode_scaled_thumbnail_file, extract_album_palette, extract_dominant_ambient_color,
+    is_animated_image_extension, is_image_extension, load_shell_icon_bitmap,
+    select_animated_frame_index, ElasticNotchDeform,
 };
+
+struct CachedAnimatedImage {
+    frames: Vec<ID2D1Bitmap>,
+    delays_ms: Vec<u32>,
+    started_ms: u64,
+}
 
 #[allow(dead_code)]
 pub struct TextStyles {
@@ -125,6 +132,7 @@ pub struct GpuRenderer {
     phone_gallery_thumbs: HashMap<u64, Option<ID2D1Bitmap>>,
     phone_clip_thumbs: HashMap<u64, Option<ID2D1Bitmap>>,
     attachment_thumbs: HashMap<u64, Option<ID2D1Bitmap>>,
+    animated_images: HashMap<PathBuf, Option<CachedAnimatedImage>>,
     lightbox_file_cache: Option<(PathBuf, Option<ID2D1Bitmap>)>,
     webcam_rev: u64,
     webcam_size: (u32, u32),
@@ -367,6 +375,7 @@ impl GpuRenderer {
             phone_gallery_thumbs: HashMap::new(),
             phone_clip_thumbs: HashMap::new(),
             attachment_thumbs: HashMap::new(),
+            animated_images: HashMap::new(),
             lightbox_file_cache: None,
             webcam_rev: 0,
             webcam_size: (0, 0),
@@ -616,6 +625,71 @@ impl GpuRenderer {
         bmp
     }
 
+    pub fn get_or_load_animated_frame(&mut self, path: &PathBuf, now_ms: u64) -> Option<(ID2D1Bitmap, bool)> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if !is_animated_image_extension(ext) {
+            return None;
+        }
+        if !self.animated_images.contains_key(path) {
+            if self.animated_images.len() >= 8 {
+                self.animated_images.clear();
+            }
+            let decoded = decode_animated_image_file(path, 160, 48).and_then(|frames| {
+                let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let rt: ID2D1RenderTarget = self.dc.cast().unwrap();
+                let mut bitmaps: Vec<ID2D1Bitmap> = Vec::with_capacity(frames.len());
+                let mut delays_ms = Vec::with_capacity(frames.len());
+                for fr in frames {
+                    let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                        width: fr.width,
+                        height: fr.height,
+                    };
+                    let bmp = unsafe {
+                        ID2D1RenderTarget::CreateBitmap(
+                            &rt,
+                            sz,
+                            Some(fr.bgra.as_ptr() as *const _),
+                            fr.width * 4,
+                            &props,
+                        )
+                        .ok()
+                    };
+                    if let Some(b) = bmp {
+                        bitmaps.push(b);
+                        delays_ms.push(fr.delay_ms);
+                    }
+                }
+                if bitmaps.is_empty() {
+                    None
+                } else {
+                    Some(CachedAnimatedImage {
+                        frames: bitmaps,
+                        delays_ms,
+                        started_ms: now_ms,
+                    })
+                }
+            });
+            self.animated_images.insert(path.clone(), decoded);
+        }
+        if let Some(Some(cached)) = self.animated_images.get(path) {
+            let elapsed = now_ms.saturating_sub(cached.started_ms);
+            let idx = select_animated_frame_index(&cached.delays_ms, elapsed);
+            let is_multi = cached.frames.len() > 1;
+            return cached.frames.get(idx).cloned().map(|b| (b, is_multi));
+        }
+        None
+    }
+
     pub fn get_or_load_lightbox_file_image(&mut self, path: &PathBuf) -> Option<ID2D1Bitmap> {
         if let Some((cached_p, cached_b)) = &self.lightbox_file_cache {
             if cached_p == path {
@@ -643,6 +717,7 @@ impl GpuRenderer {
         self.phone_gallery_thumbs.clear();
         self.phone_clip_thumbs.clear();
         self.attachment_thumbs.clear();
+        self.animated_images.clear();
         self.ai_img_bmp = None;
         if !keep_lightbox {
             self.lightbox_file_cache = None;

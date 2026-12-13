@@ -102,6 +102,69 @@ pub fn exp_lerp(current: f32, target: f32, speed: f32, dt: f32) -> (f32, bool) {
     (current + diff * alpha, true)
 }
 
+/// Unified symmetric open/close spring animation state for floating/secondary windows.
+/// Interruptible mid-flight while preserving position and velocity momentum.
+#[derive(Debug, Clone, Copy)]
+pub struct SymmetricWindowAnim {
+    pub open_t: Spring,
+    pub closing: bool,
+}
+
+impl SymmetricWindowAnim {
+    pub fn new_opening() -> Self {
+        let mut open_t = Spring::from_freq_damping(0.0, 24.0, 0.82);
+        open_t.set_target(1.0);
+        Self {
+            open_t,
+            closing: false,
+        }
+    }
+
+    /// Starts or reverses into an opening spring, preserving current value & velocity.
+    pub fn begin_open(&mut self) {
+        self.closing = false;
+        self.open_t.tune_freq_damping(24.0, 0.82);
+        self.open_t.set_target(1.0);
+    }
+
+    /// Starts or reverses into a clean symmetric closing spring (zero bounce).
+    pub fn begin_close(&mut self) {
+        self.closing = true;
+        self.open_t.tune_freq_damping(28.0, 0.92);
+        self.open_t.set_target(0.0);
+    }
+
+    /// Advances the spring and returns `(still_animating, finished_closing)`.
+    pub fn step(&mut self, dt_secs: f32) -> (bool, bool) {
+        let active = self.open_t.step(dt_secs);
+        let finished_closing = self.closing && self.open_t.value <= 0.018;
+        if finished_closing {
+            self.open_t.snap(0.0);
+        }
+        (active && !finished_closing, finished_closing)
+    }
+
+    #[inline]
+    pub fn scale(&self, min_scale: f32) -> f32 {
+        lerp(min_scale, 1.0, self.open_t.value.clamp(0.0, 1.04))
+    }
+
+    #[inline]
+    pub fn alpha(&self) -> f32 {
+        self.open_t.value.clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn y_offset(&self, max_px: f32) -> f32 {
+        (1.0 - self.open_t.value.clamp(0.0, 1.0)) * max_px
+    }
+
+    #[inline]
+    pub fn is_settled_open(&self) -> bool {
+        !self.closing && self.open_t.is_settled()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

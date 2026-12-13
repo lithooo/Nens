@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F,
 };
@@ -53,15 +53,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowRect,
-    KillTimer, PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNA, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_SHOWNA, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEACTIVATE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::render::geometry::create_squircle_rect_path;
-use crate::util::spring::Spring;
+use crate::util::spring::{Spring, SymmetricWindowAnim};
 use crate::win32::drag_drop::{
     DropMailbox, NotchDropTarget, WM_APP_DRAG_ENTER, WM_APP_DRAG_LEAVE, WM_APP_DRAG_OVER,
     WM_APP_FILES_DROPPED,
@@ -118,11 +119,10 @@ struct BasketBridge {
     drag_pt: (f32, f32),
     tile_hover: [Spring; 4],
     tile_enter: [Spring; 4],
-    scale_t: Spring,
+    window_anim: SymmetricWindowAnim,
     sheen_x: Spring,
     sheen_y: Spring,
     sheen_intensity: Spring,
-    closing: bool,
     opened_ms: u64,
     lbtn_released_ms: Option<u64>,
     prev_lbtn_down: bool,
@@ -161,11 +161,10 @@ fn bridge() -> &'static Arc<Mutex<BasketBridge>> {
                 Spring::from_freq_damping(0.0, 25.0, 0.94),
                 Spring::from_freq_damping(0.0, 23.0, 0.94),
             ],
-            scale_t: Spring::from_freq_damping(0.90, 28.0, 0.92),
+            window_anim: SymmetricWindowAnim::new_opening(),
             sheen_x: Spring::from_freq_damping(BASKET_W * 0.5, 18.0, 0.92),
             sheen_y: Spring::from_freq_damping(BASKET_H * 0.3, 18.0, 0.92),
             sheen_intensity: Spring::from_freq_damping(0.0, 14.0, 0.94),
-            closing: false,
             opened_ms: 0,
             lbtn_released_ms: None,
             prev_lbtn_down: true,
@@ -218,6 +217,26 @@ pub fn is_basket_open() -> bool {
     bridge().lock().map(|g| g.hwnd != 0).unwrap_or(false)
 }
 
+#[cfg(test)]
+pub fn snap_open_for_audit() {
+    if let Ok(mut g) = bridge().lock() {
+        g.window_anim.closing = false;
+        g.window_anim.open_t.snap(1.0);
+        g.drag_seen = true;
+        g.lbtn_released_ms = None;
+        for i in 0..4 {
+            g.tile_enter[i].snap(0.0);
+        }
+        let h = HWND(g.hwnd as _);
+        if !h.is_invalid() {
+            unsafe {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+    }
+}
+
 unsafe fn clamp_basket_origin(cursor_x: i32, cursor_y: i32, win_w: i32, win_h: i32, dpi: f32) -> (i32, i32) {
     let pt = POINT { x: cursor_x, y: cursor_y };
     let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -253,13 +272,11 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
             g.tile_enter[i].snap(6.0 + i as f32 * 1.5);
             g.tile_enter[i].target = 0.0;
         }
-        g.closing = false;
         g.drag_seen = false;
         g.lbtn_released_ms = None;
         g.prev_lbtn_down = true;
         g.opened_ms = crate::app::get_tick_ms();
-        g.scale_t.snap(0.90);
-        g.scale_t.target = 1.0;
+        g.window_anim.begin_open();
         g.sheen_x.snap(BASKET_W * 0.5);
         g.sheen_x.target = BASKET_W * 0.5;
         g.sheen_y.snap(BASKET_H * 0.2);
@@ -272,6 +289,8 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
             unsafe {
                 let dpi = g.dpi.max(1.0);
                 let (wx, wy) = clamp_basket_origin(cursor_x, cursor_y, (BASKET_W * dpi).round() as i32, (BASKET_H * dpi).round() as i32, dpi);
+                let a_u8 = (g.window_anim.alpha() * 255.0).round().clamp(16.0, 255.0) as u8;
+                let _ = SetLayeredWindowAttributes(existing, COLORREF(0), a_u8, LWA_ALPHA);
                 let _ = SetWindowPos(
                     existing,
                     Some(HWND_TOPMOST),
@@ -308,7 +327,7 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
 
         let title_w = w("Nens Basket");
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             PCWSTR(cls_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_POPUP,
@@ -323,6 +342,7 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
         ) else {
             return;
         };
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 20, LWA_ALPHA);
 
         let dpi = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let adj_w = (BASKET_W * dpi).round() as i32;
@@ -372,8 +392,7 @@ pub fn show_basket_near_cursor(notch_hwnd: HWND, phone_name: Option<&str>, curso
 #[allow(dead_code)]
 pub fn close_basket() {
     if let Ok(mut g) = bridge().lock() {
-        g.closing = true;
-        g.scale_t.target = 0.65;
+        g.window_anim.begin_close();
         let hwnd = HWND(g.hwnd as _);
         unsafe { ensure_basket_timer(hwnd, &mut g); }
     }
@@ -414,7 +433,7 @@ unsafe extern "system" fn basket_wnd_proc(
             let mut should_repaint = false;
             if let Ok(mut g) = bridge().lock() {
                 let dt = (g.timer_interval_ms.max(BASKET_ANIM_INTERVAL_MS) as f32 / 1000.0).min(0.05);
-                g.scale_t.step(dt);
+                let (anim_moving, finished_closing) = g.window_anim.step(dt);
                 g.sheen_x.step(dt);
                 g.sheen_y.step(dt);
                 g.sheen_intensity.step(dt);
@@ -446,27 +465,27 @@ unsafe extern "system" fn basket_wnd_proc(
                 }
                 g.prev_lbtn_down = lbtn_down;
 
-                if !g.closing && (esc_down || rbtn_down || outside_click) {
-                    g.closing = true;
-                    g.scale_t.target = 0.65;
+                if !g.window_anim.closing && (esc_down || rbtn_down || outside_click) {
+                    g.window_anim.begin_close();
                 } else if should_auto_close_after_lbtn_release(
                     lbtn_down,
-                    g.closing,
+                    g.window_anim.closing,
                     &mut g.lbtn_released_ms,
                     now,
                 ) {
-                    g.closing = true;
-                    g.scale_t.target = 0.65;
-                } else if !g.closing && !g.drag_seen && now.saturating_sub(g.opened_ms) > 3800 {
-                    g.closing = true;
-                    g.scale_t.target = 0.65;
+                    g.window_anim.begin_close();
+                } else if !g.window_anim.closing && !g.drag_seen && now.saturating_sub(g.opened_ms) > 3800 {
+                    g.window_anim.begin_close();
                 }
 
-                if g.closing && g.scale_t.value <= 0.72 {
+                if finished_closing {
                     destroy = true;
                 } else {
-                    let settled = !g.closing
-                        && g.scale_t.is_settled()
+                    let a_u8 = (g.window_anim.alpha() * 255.0).round().clamp(4.0, 255.0) as u8;
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a_u8, LWA_ALPHA);
+                    let settled = !g.window_anim.closing
+                        && !anim_moving
+                        && g.window_anim.is_settled_open()
                         && g.sheen_x.is_settled()
                         && g.sheen_y.is_settled()
                         && g.sheen_intensity.is_settled()
@@ -505,8 +524,7 @@ unsafe extern "system" fn basket_wnd_proc(
                 let next_tile = Some(tile_for_point(lx, ly));
                 let moved = (g.drag_pt.0 - lx).abs() >= 2.0 || (g.drag_pt.1 - ly).abs() >= 2.0;
                 g.drag_seen = true;
-                g.closing = false;
-                g.scale_t.target = 1.0;
+                g.window_anim.begin_open();
                 g.drag_pt = (lx, ly);
                 g.sheen_x.target = lx.clamp(0.0, BASKET_W);
                 g.sheen_y.target = ly.clamp(0.0, BASKET_H);
@@ -541,8 +559,7 @@ unsafe extern "system" fn basket_wnd_proc(
                     .lock()
                     .map(|mut m| std::mem::take(&mut m.paths))
                     .unwrap_or_default();
-                g.closing = true;
-                g.scale_t.target = 0.65;
+                g.window_anim.begin_close();
                 ensure_basket_timer(hwnd, &mut g);
                 (paths, g.notch_hwnd)
             } else {
@@ -578,8 +595,9 @@ unsafe extern "system" fn basket_wnd_proc(
 unsafe fn render_basket(g: &mut BasketBridge) {
     let Some(r) = g.renderer.take() else { return };
     let dc = &r.dc;
-    let sc = g.scale_t.value.clamp(0.65, 1.08);
-    let fade = ((sc - 0.65) / 0.35).clamp(0.0, 1.0);
+    let sc = g.window_anim.scale(0.86);
+    let fade = g.window_anim.alpha();
+    let y_off = g.window_anim.y_offset(10.0);
 
     dc.BeginDraw();
     dc.SetTransform(&Matrix3x2::identity());
@@ -589,7 +607,7 @@ unsafe fn render_basket(g: &mut BasketBridge) {
     let cy_win = BASKET_H * 0.5;
     let scale_tx = Matrix3x2::translation(-cx_win, -cy_win)
         * Matrix3x2::scale(sc, sc)
-        * Matrix3x2::translation(cx_win, cy_win);
+        * Matrix3x2::translation(cx_win, cy_win + y_off);
     dc.SetTransform(&scale_tx);
 
     // Pure #000000 OLED Floating Bubble with subtle cursor-reactive outer rim sheen

@@ -546,10 +546,9 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
 
             if ex > 0.16 {
                 let sharp = app.content_sharpness_t.value.clamp(0.0, 1.0);
-                let sharp_tx = scale_around_point(center_x, base_h * 0.35, lerp(0.975, 1.0, sharp)) * content_tx;
-                dc.SetTransform(&sharp_tx);
-                let fade = ((ex - 0.16) / 0.65).clamp(0.0, 1.0) * (vis / 0.15).clamp(0.0, 1.0) * (1.0 - ds * 1.8).max(0.0) * (0.76 + 0.24 * sharp);
-                draw_expanded_content(gpu, &dc, app, center_x, sc, base_left, base_w, base_h, fade);
+                dc.SetTransform(&content_tx);
+                let fade = ((ex - 0.16) / 0.65).clamp(0.0, 1.0) * (vis / 0.15).clamp(0.0, 1.0) * (1.0 - ds * 1.8).max(0.0);
+                draw_expanded_content(gpu, &dc, app, center_x, sc, base_left, base_w, base_h, fade, sharp);
             }
 
             // Matched-Geometry Album Art glide when expanding/collapsing Music tab
@@ -910,6 +909,7 @@ unsafe fn draw_expanded_content(
     pw: f32,
     ph: f32,
     fade: f32,
+    sharp: f32,
 ) {
     let pad = 20.0;
     let inner_x = left + pad;
@@ -996,7 +996,12 @@ unsafe fn draw_expanded_content(
         fill_rounded(dc, rect(gear_cx - 12.0, gear_cy - 11.0, gear_cx + 12.0, gear_cy + 11.0), 11.0, rgba(26, 26, 29, 0.92 * g_hov * fade));
     }
     let gear_col = rgba(255, 255, 255, lerp(0.50, 0.96, g_hov) * fade);
-    dc.SetTransform(&(scale_around_point(gear_cx, gear_cy, button_tactile_scale_bounce(app, gear_id, g_hov, g_prs)) * notch_base_tx(app, cx, sc)));
+    let gear_rot = (app.gear_nudge_spring.value * 0.55).clamp(-0.65, 0.65);
+    dc.SetTransform(
+        &(scale_around_point(gear_cx, gear_cy, button_tactile_scale_bounce(app, gear_id, g_hov, g_prs))
+            * rotate_around_point(gear_cx, gear_cy, gear_rot)
+            * notch_base_tx(app, cx, sc)),
+    );
     draw_vector_gear(dc, gear_cx, gear_cy, gear_col);
     dc.SetTransform(&notch_base_tx(app, cx, sc));
     push_hit(app, cx, sc, gear_cx - 12.0, hdr_y - 1.0, 24.0, 22.0, UiAction::OpenSettingsSection(SettingsSection::General));
@@ -1059,7 +1064,12 @@ unsafe fn draw_expanded_content(
     } else {
         rgba(255, 255, 255, lerp(0.46, 0.92, b_hov) * fade)
     };
-    dc.SetTransform(&(scale_around_point(bell_cx, bell_cy, button_tactile_scale_bounce(app, bell_id, b_hov, b_prs)) * notch_base_tx(app, cx, sc)));
+    let bell_rot = (app.bell_swing_spring.value * 0.42).clamp(-0.55, 0.55);
+    dc.SetTransform(
+        &(scale_around_point(bell_cx, bell_cy, button_tactile_scale_bounce(app, bell_id, b_hov, b_prs))
+            * rotate_around_point(bell_cx, bell_cy - 5.0, bell_rot)
+            * notch_base_tx(app, cx, sc)),
+    );
     draw_vector_bell(dc, bell_cx, bell_cy, bell_col);
     if unread_cnt > 0 && !app.notif_inbox_open {
         let bx = bell_cx + 4.8;
@@ -1111,7 +1121,8 @@ unsafe fn draw_expanded_content(
         }
     }
 
-    // 2. Frameless Modular Infinite-Loop Carousel Viewport (or Instant Webcam Overlay)
+    // 2. Frameless Modular Carousel Viewport (or Instant Webcam Overlay) — subtle sharp scale ONLY inside viewport
+    let inbox_blocking = app.notif_inbox_open || app.notif_inbox_t.value > 0.12;
     let content_y = 38.0;
     let content_h = (ph - content_y - 26.0).max(110.0);
     let clip_r = rect(left + 4.0, content_y, left + pw - 4.0, content_y + content_h);
@@ -1121,16 +1132,25 @@ unsafe fn draw_expanded_content(
     let pos = app.page_pos.value;
     let enabled_pages = app.enabled_pages();
     let page_count = enabled_pages.len().max(1);
+    let base_tx = notch_base_tx(app, cx, sc);
+    let vp_tx = scale_around_point(cx, content_y + content_h * 0.45, lerp(0.985, 1.0, sharp)) * base_tx;
+    let vp_fade = fade * (0.76 + 0.24 * sharp);
 
     if app.webcam_overlay_open {
         dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        draw_webcam_mirror_panel(gpu, dc, app, cx, sc, page_x_base, content_y, page_w, content_h + 10.0, fade, true);
+        dc.SetTransform(&vp_tx);
+        draw_webcam_mirror_panel(gpu, dc, app, cx, sc, page_x_base, content_y, page_w, content_h + 10.0, vp_fade, !inbox_blocking);
+        dc.SetTransform(&base_tx);
         dc.PopAxisAlignedClip();
+        if app.notif_inbox_t.value > 0.015 {
+            draw_notif_inbox_drawer(gpu, dc, app, cx, sc, left, pw, ph, fade, acc_r, acc_g, acc_b);
+        }
         return;
     }
 
     {
         dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dc.SetTransform(&vp_tx);
         for (slot_idx, &page) in enabled_pages.iter().enumerate() {
             let delta = wrapped_page_delta_n(slot_idx, pos, page_count);
             let dist = delta.abs();
@@ -1139,8 +1159,8 @@ unsafe fn draw_expanded_content(
             }
             let px = page_x_base + delta * stride * 0.92;
             let ease_dist = smooth_step(0.0, 0.92, dist);
-            let p_fade = fade * (1.0 - ease_dist).clamp(0.0, 1.0);
-            let interactive = page == app.active_page && dist < 0.25;
+            let p_fade = vp_fade * (1.0 - ease_dist).clamp(0.0, 1.0);
+            let interactive = !inbox_blocking && page == app.active_page && dist < 0.25;
             match page {
                 CarouselPage::Music => draw_page_music(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
                 CarouselPage::Shelf => draw_page_shelf(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
@@ -1151,6 +1171,7 @@ unsafe fn draw_expanded_content(
                 CarouselPage::Mirror => draw_webcam_mirror_panel(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
             }
         }
+        dc.SetTransform(&base_tx);
         dc.PopAxisAlignedClip();
     }
 
@@ -1187,8 +1208,10 @@ unsafe fn draw_expanded_content(
     }
     dc.SetTransform(&notch_base_tx(app, cx, sc));
 
-    push_hit(app, cx, sc, left + 2.0, arrow_cy - 18.0, 22.0, 36.0, UiAction::PrevPage);
-    push_hit(app, cx, sc, left + pw - 24.0, arrow_cy - 18.0, 22.0, 36.0, UiAction::NextPage);
+    if !inbox_blocking {
+        push_hit(app, cx, sc, left + 2.0, arrow_cy - 18.0, 22.0, 36.0, UiAction::PrevPage);
+        push_hit(app, cx, sc, left + pw - 24.0, arrow_cy - 18.0, 22.0, 36.0, UiAction::NextPage);
+    }
 
     // 4. Minimal Bottom Pagination Dots -> Fluid Floating Pill Dock w/ Neighbor Nudge & Tooltip
     let dt = app.dock_t.value.clamp(0.0, 1.08);
@@ -1266,6 +1289,30 @@ unsafe fn draw_expanded_content(
 
     let mut hovered_tooltip: Option<(CarouselPage, f32, f32, f32)> = None;
 
+    // Sliding Spring Active Capsule behind active dock icon
+    if icon_alpha > 0.015 {
+        if let Some(active_slot) = enabled_pages.iter().position(|&p| p == app.active_page) {
+            let target_ix = item_xs[active_slot];
+            let target_iy = item_ys[active_slot];
+            if !app.dock_capsule_initialized {
+                app.dock_capsule_x.snap(target_ix);
+                app.dock_capsule_initialized = true;
+            } else {
+                app.dock_capsule_x.set_target(target_ix);
+            }
+            let cap_x = app.dock_capsule_x.value.clamp(left + 20.0, left + pw - 20.0);
+            let cap_r = rect(cap_x - 12.0, target_iy - 10.5, cap_x + 12.0, target_iy + 10.5);
+            fill_rounded(dc, cap_r, 9.5, rgba(26, 26, 29, 0.96 * icon_alpha));
+            stroke_rounded(
+                dc,
+                cap_r,
+                9.5,
+                rgba_f(acc_r, acc_g, acc_b, 0.24 * icon_alpha),
+                0.9,
+            );
+        }
+    }
+
     for (idx, &p) in enabled_pages.iter().enumerate() {
         let dist = wrapped_page_delta_n(idx, pos, page_count).abs();
         let closeness = (1.0 - dist).clamp(0.0, 1.0);
@@ -1323,24 +1370,24 @@ unsafe fn draw_expanded_content(
             } else {
                 rgba(255, 255, 255, lerp(0.54, 0.98, focus_p) * icon_alpha)
             };
-            let anim_t = if app.config.animated_tab_icons_enabled {
-                if active { 1.0 } else { focus_p }
-            } else {
-                0.0
-            };
             let sc_eff = 0.78
                 * lerp(0.68, 1.0, ease_t.clamp(0.0, 1.05))
                 * mag_scale
                 * button_tactile_scale_bounce(app, pid, ihov * 0.4, iprs);
-            dc.SetTransform(&(scale_around_point(ix, iy, sc_eff) * base_tx));
+            let icon_tx = scale_around_point(ix, iy, sc_eff) * base_tx;
+            dc.SetTransform(&icon_tx);
+            let anim_enabled = app.config.animated_tab_icons_enabled
+                && app.config.motion_preset != MotionPreset::ReducedMotion;
+            let kick = app.dock_icon_kicks[p as usize].value;
             draw_page_dock_icon(
                 dc,
+                &icon_tx,
                 p,
                 ix,
                 iy,
                 ic_col,
-                anim_t,
-                app.spinner_radians,
+                anim_enabled,
+                kick,
                 &app.spectrum,
                 app.media.is_playing,
             );
@@ -1363,19 +1410,21 @@ unsafe fn draw_expanded_content(
             }
         }
 
-        if dt_clamped > 0.45 {
-            push_hit(app, cx, sc, ix - 11.5, dot_y - 12.0, 23.0, 22.0, UiAction::SelectPage(p));
-        } else {
-            push_hit(
-                app,
-                cx,
-                sc,
-                dot_cx - dot_widths[idx] * 0.5 - 3.0,
-                dot_y - 8.0,
-                dot_widths[idx] + 6.0,
-                16.0,
-                UiAction::SelectPage(p),
-            );
+        if !inbox_blocking {
+            if dt_clamped > 0.45 {
+                push_hit(app, cx, sc, ix - 11.5, dot_y - 12.0, 23.0, 22.0, UiAction::SelectPage(p));
+            } else {
+                push_hit(
+                    app,
+                    cx,
+                    sc,
+                    dot_cx - dot_widths[idx] * 0.5 - 3.0,
+                    dot_y - 8.0,
+                    dot_widths[idx] + 6.0,
+                    16.0,
+                    UiAction::SelectPage(p),
+                );
+            }
         }
     }
 

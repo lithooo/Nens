@@ -93,14 +93,17 @@ pub(super) unsafe fn draw_side_dynamic_islands(
     let h = 34.0 * sc;
     let aligned_top = notch_top_y_dip + ((closed_notch_h - h) * 0.5).max(0.0);
 
-    // 1. Recording Side Dynamic Island -> strictly horizontally RIGHT of main Notch, level on Y
+    // 1. Recording Side Dynamic Island -> strictly horizontally RIGHT of main Notch, exact Y baseline
     let rec_vis = (app.side_rec.vis_t.value.clamp(0.0, 1.0)) * main_vis.clamp(0.0, 1.0);
     if rec_vis > 0.015 {
         let exp = app.side_rec.expand_t.value.clamp(0.0, 1.0);
         let w = lerp(104.0 * sc, 168.0 * sc, exp);
-        let top = aligned_top - (1.0 - rec_vis) * 10.0 * sc;
-        let left = (main_right_dip + 14.0 * sc).min(CANVAS_LOGICAL_W - 10.0 * sc - w);
-        app.side_rec.base_bounds_dip = Some((left, top, left + w, top + h));
+        let top = aligned_top;
+        let target_left = (main_right_dip + 14.0 * sc).min(CANVAS_LOGICAL_W - 10.0 * sc - w);
+        let emerge_left = (main_right_dip - w * 0.55).max(10.0 * sc);
+        let left = lerp(emerge_left, target_left, rec_vis);
+        let isl_sc = lerp(0.86, 1.0, rec_vis);
+        app.side_rec.base_bounds_dip = Some((target_left, top, target_left + w, top + h));
         let deform = crate::render::geometry::ElasticNotchDeform {
             anchor_x: app.side_rec.edge_anchor.0,
             anchor_y: app.side_rec.edge_anchor.1,
@@ -113,6 +116,9 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             ripple_phase: 0.0,
         };
         let icx = left + w * 0.5;
+        let icy = top + h * 0.5;
+        let isl_tx = scale_around_point(icx, icy, isl_sc);
+        dc.SetTransform(&isl_tx);
         let rad = h * 0.49;
         paint_radial_glow(
             dc,
@@ -193,10 +199,10 @@ pub(super) unsafe fn draw_side_dynamic_islands(
                 let cid = action_control_id(&UiAction::RecorderCancelCountdown);
                 let (bh, bp) = app.control_anim(cid);
                 let b_sc = button_tactile_scale_bounce(app, cid, bh, bp);
-                dc.SetTransform(&scale_around_point(cx_b, btn_y + btn_sz * 0.5, b_sc));
+                dc.SetTransform(&(scale_around_point(cx_b, btn_y + btn_sz * 0.5, b_sc) * isl_tx));
                 fill_rounded(dc, r_b, btn_sz * 0.5, rgba(26, 26, 29, lerp(0.88, 1.0, bh) * a));
                 draw_vector_close_x(dc, cx_b, btn_y + btn_sz * 0.5, rgba(248, 250, 252, 0.94 * a));
-                dc.SetTransform(&Matrix3x2::identity());
+                dc.SetTransform(&isl_tx);
                 push_side_hit(app, r_b.left, r_b.top, btn_sz, btn_sz, UiAction::RecorderCancelCountdown);
             } else {
                 let stop_x = left + w - 10.0 * sc - btn_sz;
@@ -207,14 +213,14 @@ pub(super) unsafe fn draw_side_dynamic_islands(
                 let p_sc = button_tactile_scale_bounce(app, pid, ph, pp);
                 let p_cx = pause_x + btn_sz * 0.5;
                 let p_cy = btn_y + btn_sz * 0.5;
-                dc.SetTransform(&scale_around_point(p_cx, p_cy, p_sc));
+                dc.SetTransform(&(scale_around_point(p_cx, p_cy, p_sc) * isl_tx));
                 fill_rounded(dc, r_pause, btn_sz * 0.5, rgba(26, 26, 29, lerp(0.88, 1.0, ph) * a));
                 if app.rec_state.paused {
                     draw_vector_play(dc, p_cx, p_cy, rgba(248, 250, 252, 0.96 * a));
                 } else {
                     draw_vector_pause(dc, p_cx, p_cy, rgba(248, 250, 252, 0.96 * a));
                 }
-                dc.SetTransform(&Matrix3x2::identity());
+                dc.SetTransform(&isl_tx);
                 push_side_hit(app, r_pause.left, r_pause.top, btn_sz, btn_sz, UiAction::RecorderTogglePause);
 
                 let r_stop = rect(stop_x, btn_y, stop_x + btn_sz, btn_y + btn_sz);
@@ -223,7 +229,7 @@ pub(super) unsafe fn draw_side_dynamic_islands(
                 let s_sc = button_tactile_scale_bounce(app, sid, sh, sp);
                 let s_cx = stop_x + btn_sz * 0.5;
                 let s_cy = btn_y + btn_sz * 0.5;
-                dc.SetTransform(&scale_around_point(s_cx, s_cy, s_sc));
+                dc.SetTransform(&(scale_around_point(s_cx, s_cy, s_sc) * isl_tx));
                 fill_rounded(dc, r_stop, btn_sz * 0.5, rgba(244, 63, 94, lerp(0.22, 0.34, sh) * a));
                 fill_rounded(
                     dc,
@@ -236,20 +242,26 @@ pub(super) unsafe fn draw_side_dynamic_islands(
                     2.0,
                     rgba(251, 113, 133, 0.98 * a),
                 );
-                dc.SetTransform(&Matrix3x2::identity());
+                dc.SetTransform(&isl_tx);
                 push_side_hit(app, r_stop.left, r_stop.top, btn_sz, btn_sz, UiAction::RecorderStop);
             }
         }
+        dc.SetTransform(&Matrix3x2::identity());
+    } else {
+        app.side_rec.base_bounds_dip = None;
     }
 
-    // 2. Focus Timer Side Dynamic Island -> strictly horizontally LEFT of main Notch, level on Y
+    // 2. Focus Timer Side Dynamic Island -> strictly horizontally LEFT of main Notch, exact Y baseline
     let foc_vis = (app.side_focus.vis_t.value.clamp(0.0, 1.0)) * main_vis.clamp(0.0, 1.0);
     if foc_vis > 0.015 {
         let exp = app.side_focus.expand_t.value.clamp(0.0, 1.0);
         let w = lerp(104.0 * sc, 168.0 * sc, exp);
-        let top = aligned_top - (1.0 - foc_vis) * 10.0 * sc;
-        let left = (main_left_dip - 14.0 * sc - w).max(10.0 * sc);
-        app.side_focus.base_bounds_dip = Some((left, top, left + w, top + h));
+        let top = aligned_top;
+        let target_left = (main_left_dip - 14.0 * sc - w).max(10.0 * sc);
+        let emerge_left = (main_left_dip - w * 0.45).max(10.0 * sc);
+        let left = lerp(emerge_left, target_left, foc_vis);
+        let isl_sc = lerp(0.86, 1.0, foc_vis);
+        app.side_focus.base_bounds_dip = Some((target_left, top, target_left + w, top + h));
         let deform = crate::render::geometry::ElasticNotchDeform {
             anchor_x: app.side_focus.edge_anchor.0,
             anchor_y: app.side_focus.edge_anchor.1,
@@ -262,6 +274,9 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             ripple_phase: 0.0,
         };
         let icx = left + w * 0.5;
+        let icy = top + h * 0.5;
+        let isl_tx = scale_around_point(icx, icy, isl_sc);
+        dc.SetTransform(&isl_tx);
         let rad = h * 0.49;
         paint_radial_glow(
             dc,
@@ -355,14 +370,14 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             let p_sc = button_tactile_scale_bounce(app, pid, ph, pp);
             let p_cx = pause_x + btn_sz * 0.5;
             let p_cy = btn_y + btn_sz * 0.5;
-            dc.SetTransform(&scale_around_point(p_cx, p_cy, p_sc));
+            dc.SetTransform(&(scale_around_point(p_cx, p_cy, p_sc) * isl_tx));
             fill_rounded(dc, r_pause, btn_sz * 0.5, rgba(26, 26, 29, lerp(0.88, 1.0, ph) * a));
             if is_running {
                 draw_vector_pause(dc, p_cx, p_cy, rgba(248, 250, 252, 0.96 * a));
             } else {
                 draw_vector_play(dc, p_cx, p_cy, rgba(248, 250, 252, 0.96 * a));
             }
-            dc.SetTransform(&Matrix3x2::identity());
+            dc.SetTransform(&isl_tx);
             push_side_hit(app, r_pause.left, r_pause.top, btn_sz, btn_sz, UiAction::FocusIslandTogglePause);
 
             let r_stop = rect(stop_x, btn_y, stop_x + btn_sz, btn_y + btn_sz);
@@ -371,7 +386,7 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             let s_sc = button_tactile_scale_bounce(app, sid, sh, sp);
             let s_cx = stop_x + btn_sz * 0.5;
             let s_cy = btn_y + btn_sz * 0.5;
-            dc.SetTransform(&scale_around_point(s_cx, s_cy, s_sc));
+            dc.SetTransform(&(scale_around_point(s_cx, s_cy, s_sc) * isl_tx));
             fill_rounded(dc, r_stop, btn_sz * 0.5, rgba(52, 211, 153, lerp(0.18, 0.30, sh) * a));
             fill_rounded(
                 dc,
@@ -384,9 +399,12 @@ pub(super) unsafe fn draw_side_dynamic_islands(
                 2.0,
                 rgba(110, 231, 183, 0.98 * a),
             );
-            dc.SetTransform(&Matrix3x2::identity());
+            dc.SetTransform(&isl_tx);
             push_side_hit(app, r_stop.left, r_stop.top, btn_sz, btn_sz, UiAction::FocusIslandStop);
         }
+        dc.SetTransform(&Matrix3x2::identity());
+    } else {
+        app.side_focus.base_bounds_dip = None;
     }
 }
 

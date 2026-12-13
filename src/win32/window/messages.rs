@@ -1107,24 +1107,36 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
         }
         WM_APP_PHONE_PROGRESS => {
             with_ctx(|c| {
+                let now = get_tick_ms();
                 if let Ok(pg) = c.app.phone_progress.lock() {
                     c.app.phone_progress_snap = pg.clone();
                 }
                 let snap = c.app.phone_progress_snap.clone();
-                let dur = if snap.active { 60_000 } else { 4_200 };
                 if !c.app.fullscreen_hidden {
                     c.app.fullscreen_hidden = false;
                     let _ = ShowWindow(c.hwnd, SW_SHOWNA);
-                    c.app.show_hud(HudKind::PhoneTransfer, dur);
+                    if c.app.lifecycle == NotchLifecycle::Hidden
+                        || c.app.lifecycle == NotchLifecycle::EyesPeek
+                    {
+                        c.app.wake_collapsed();
+                    } else {
+                        c.app.recompute_targets();
+                    }
                     c.sync_window_geometry();
                 }
-                if snap.finished && !snap.success {
+                if snap.active {
+                    let _ = c.app.update_phone_transfer_anim(now, 0.0);
+                } else if snap.finished && !snap.success {
+                    c.app.phone_transfer_hold_until_ms = 0;
                     if let Some(ref e) = snap.error {
                         c.app.set_status(format!("Phone transfer failed: {e}"));
                     }
-                } else if snap.finished && snap.success && snap.sending {
-                    c.app.mascot_transfer_joy_until_ms = get_tick_ms() + 2_600;
-                    c.app.set_status(snap.pill_text());
+                } else if snap.finished && snap.success {
+                    let _ = c.app.update_phone_transfer_anim(now, 0.0);
+                    if snap.sending {
+                        c.app.mascot_transfer_joy_until_ms = now + 2_600;
+                        c.app.set_status(snap.pill_text());
+                    }
                 }
                 c.app.dirty = true;
             });

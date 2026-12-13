@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
@@ -1103,6 +1104,144 @@ pub fn decode_scaled_thumbnail_file(
         )
         .ok()?;
         rt.CreateBitmapFromWicBitmap(&conv, None).ok()
+    }
+}
+
+/// Decoded BGRA frame from a multi-frame animated GIF or WebP file.
+#[derive(Debug, Clone)]
+pub struct DecodedAnimFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+#[must_use]
+pub fn is_animated_image_extension(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "gif" | "webp"
+    )
+}
+
+/// Selects the active frame index for an animated image given per-frame delays and elapsed ms.
+#[must_use]
+pub fn select_animated_frame_index(delays_ms: &[u32], elapsed_ms: u64) -> usize {
+    if delays_ms.is_empty() {
+        return 0;
+    }
+    let total: u64 = delays_ms.iter().map(|&d| (d.max(20)) as u64).sum();
+    if total == 0 {
+        return 0;
+    }
+    let mut pos = elapsed_ms % total;
+    for (idx, &d) in delays_ms.iter().enumerate() {
+        let dur = (d.max(20)) as u64;
+        if pos < dur {
+            return idx;
+        }
+        pos -= dur;
+    }
+    delays_ms.len().saturating_sub(1)
+}
+
+/// Decodes up to `max_frames` frames of an animated GIF/WebP image scaled to `max_dim` via WIC.
+/// Falls back gracefully to a `100ms` frame delay when frame delay metadata is absent or invalid.
+pub fn decode_animated_image_file(
+    path: &std::path::Path,
+    max_dim: u32,
+    max_frames: usize,
+) -> Option<Vec<DecodedAnimFrame>> {
+    let wpath: Vec<u16> = format!("{}\0", path.display()).encode_utf16().collect();
+    let frame_cap = max_frames.clamp(1, 48);
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wpath.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let count = decoder.GetFrameCount().ok()?.min(frame_cap as u32);
+        if count == 0 || max_dim == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let Ok(frame) = decoder.GetFrame(idx) else {
+                continue;
+            };
+            let mut orig_w = 0u32;
+            let mut orig_h = 0u32;
+            if frame.GetSize(&mut orig_w, &mut orig_h).is_err() || orig_w == 0 || orig_h == 0 {
+                continue;
+            }
+            let scale = (max_dim as f32 / orig_w.max(orig_h) as f32).min(1.0);
+            let dst_w = ((orig_w as f32 * scale).round() as u32).max(16);
+            let dst_h = ((orig_h as f32 * scale).round() as u32).max(16);
+
+            let Ok(scaler) = wic.CreateBitmapScaler() else {
+                continue;
+            };
+            if scaler
+                .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(conv) = wic.CreateFormatConverter() else {
+                continue;
+            };
+            if conv
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeMedianCut,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let stride = dst_w.saturating_mul(4);
+            let mut buf = vec![0u8; (stride as usize).saturating_mul(dst_h as usize)];
+            if conv.CopyPixels(std::ptr::null(), stride, &mut buf).is_err() {
+                continue;
+            }
+
+            let mut delay_ms = 100u32;
+            if let Ok(meta) = frame.GetMetadataQueryReader() {
+                let mut pv = PROPVARIANT::default();
+                if meta.GetMetadataByName(w!("/grctlext/Delay"), &mut pv).is_ok() {
+                    let ticks = u16::try_from(&pv)
+                        .map(|v| v as u32)
+                        .or_else(|_| u32::try_from(&pv))
+                        .or_else(|_| i32::try_from(&pv).map(|v| v.max(0) as u32))
+                        .unwrap_or(10);
+                    let ms = ticks.saturating_mul(10);
+                    if ms >= 20 {
+                        delay_ms = ms.min(2000);
+                    }
+                    let _ = PropVariantClear(&mut pv);
+                }
+            }
+            out.push(DecodedAnimFrame {
+                width: dst_w,
+                height: dst_h,
+                bgra: buf,
+                delay_ms,
+            });
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
     }
 }
 

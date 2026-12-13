@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainNotchOwner {
+    Media,
+    Focus,
+    Recording,
+    Idle,
+}
+
 #[derive(Debug, Clone)]
 pub struct SideIslandState {
     pub vis_t: Spring,
@@ -45,12 +53,28 @@ impl SideIslandState {
 }
 
 impl AppState {
+    /// Authoritative priority resolver for which activity owns the main central closed Notch:
+    /// `Media > Focus > Recording > Idle`.
+    pub fn main_notch_owner(&self) -> MainNotchOwner {
+        if self.media.has_session && self.media.is_playing {
+            MainNotchOwner::Media
+        } else if self.left_island_timer_snapshot().is_some() {
+            MainNotchOwner::Focus
+        } else if self.rec_state.active || self.rec_countdown_until_ms.is_some() {
+            MainNotchOwner::Recording
+        } else {
+            MainNotchOwner::Idle
+        }
+    }
+
     pub fn side_rec_active(&self) -> bool {
         (self.rec_state.active || self.rec_countdown_until_ms.is_some())
             && !self.fullscreen_hidden
             && !matches!(self.lifecycle, NotchLifecycle::Hidden | NotchLifecycle::EyesPeek)
             && !matches!(self.monitor_switch_phase, MonitorSwitchPhase::PullingUp { .. })
             && !(self.lifecycle == NotchLifecycle::Expanded && self.active_page == CarouselPage::Record)
+            && !(self.lifecycle == NotchLifecycle::Collapsed
+                && self.main_notch_owner() == MainNotchOwner::Recording)
     }
 
     /// Returns active or paused timer snapshot for the left Side Dynamic Island:
@@ -92,6 +116,8 @@ impl AppState {
             && !matches!(self.lifecycle, NotchLifecycle::Hidden | NotchLifecycle::EyesPeek)
             && !matches!(self.monitor_switch_phase, MonitorSwitchPhase::PullingUp { .. })
             && !(self.lifecycle == NotchLifecycle::Expanded && self.active_page == CarouselPage::Focus)
+            && !(self.lifecycle == NotchLifecycle::Collapsed
+                && self.main_notch_owner() == MainNotchOwner::Focus)
     }
 
     pub fn update_side_island_targets(&mut self) {

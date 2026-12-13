@@ -954,7 +954,7 @@ pub(super) unsafe fn draw_ai_history_popover(
 ) {
     let hist_bloom = app.history_menu_t.value.clamp(0.0, 1.0);
     let show_chat = active_mode == AiMode::Chat && app.ai_show_history_menu;
-    if !interactive || app.lightbox_target.is_some() || (!show_chat && hist_bloom <= 0.04) {
+    if !interactive || app.lightbox_target.is_some() || (!show_chat && hist_bloom <= 0.015) {
         return;
     }
 
@@ -1030,7 +1030,7 @@ pub(super) unsafe fn draw_ai_model_popover(
     let (acc_r, acc_g, acc_b) = accent;
     let inner_l = x + 6.0;
     let model_bloom = app.model_menu_t.value.clamp(0.0, 1.0);
-    if interactive && app.lightbox_target.is_none() && (app.ai_show_model_menu || model_bloom > 0.04) {
+    if interactive && app.lightbox_target.is_none() && (app.ai_show_model_menu || model_bloom > 0.015) {
         let (models, active_id) = match app.ai_mode {
             AiMode::Chat => (app.config.effective_chat_models(), app.config.ai_model.clone()),
             AiMode::Live => (app.config.effective_live_models(), app.config.ai_live_model.clone()),

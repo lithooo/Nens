@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
     D2D_RECT_F, D2D_SIZE_U,
@@ -65,17 +65,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, HTCAPTION, IDC_ARROW, SW_MINIMIZE, SW_SHOW, WM_CAPTURECHANGED,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_MINIMIZEBOX,
-    WS_POPUP, WS_VISIBLE,
+    PostMessageW, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCAPTION, IDC_ARROW, LWA_ALPHA, SW_MINIMIZE,
+    SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_TIMER,
+    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::config::TransformPreset;
 use crate::render::geometry::create_squircle_rect_path;
-use crate::util::spring::Spring;
+use crate::util::spring::{Spring, SymmetricWindowAnim};
 use crate::widgets::transform_studio::{
     build_batch_queue, classify_files, estimate_output_size, execute_transform_job_with_batch,
     format_human_size, generate_live_image_preview_bgra, install_portable_ffmpeg,
@@ -201,7 +201,7 @@ struct StudioBridge {
     hover_pt: (f32, f32),
     last_hover_hit_idx: Option<usize>,
     hits: Vec<HitBox>,
-    scale_t: Spring,
+    window_anim: SymmetricWindowAnim,
     tool_hl_x: Spring,
     tool_hl_y: Spring,
     tool_hl_w: Spring,
@@ -265,7 +265,7 @@ fn bridge() -> &'static Arc<Mutex<StudioBridge>> {
             hover_pt: (-1.0, -1.0),
             last_hover_hit_idx: None,
             hits: Vec::new(),
-            scale_t: Spring::from_freq_damping(0.90, 26.0, 0.78),
+            window_anim: SymmetricWindowAnim::new_opening(),
             tool_hl_x: Spring::from_freq_damping(18.0, 26.0, 0.76),
             tool_hl_y: Spring::from_freq_damping(106.0, 26.0, 0.76),
             tool_hl_w: Spring::from_freq_damping(140.0, 26.0, 0.76),
@@ -447,12 +447,13 @@ pub fn open_with_files(notch_hwnd: HWND, files: Vec<PathBuf>, presets: Vec<Trans
         g.ffmpeg_installing = false;
         g.needs_ffmpeg_cta = false;
         g.status_kind = 0;
-        g.scale_t.snap(0.90);
-        g.scale_t.target = 1.0;
+        g.window_anim.begin_open();
         let existing = HWND(g.hwnd as _);
         if g.hwnd != 0 && !existing.is_invalid() {
             schedule_full_preview_probe(existing, &mut g);
             unsafe {
+                let a_u8 = (g.window_anim.alpha() * 255.0).round().clamp(16.0, 255.0) as u8;
+                let _ = SetLayeredWindowAttributes(existing, COLORREF(0), a_u8, LWA_ALPHA);
                 ensure_studio_timer(existing, &mut g);
                 let _ = ShowWindow(existing, SW_SHOW);
                 let _ = SetForegroundWindow(existing);
@@ -501,10 +502,10 @@ pub fn open_with_files(notch_hwnd: HWND, files: Vec<PathBuf>, presets: Vec<Trans
 
         let title_w = w("Nens Transform Studio");
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_APPWINDOW,
+            WS_EX_APPWINDOW | WS_EX_LAYERED,
             PCWSTR(cls_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
-            WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE,
+            WS_POPUP | WS_MINIMIZEBOX,
             wx,
             wy,
             ww,
@@ -516,6 +517,8 @@ pub fn open_with_files(notch_hwnd: HWND, files: Vec<PathBuf>, presets: Vec<Trans
         ) else {
             return;
         };
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 20, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_SHOW);
 
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -634,6 +637,15 @@ unsafe extern "system" fn studio_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_CLOSE => {
+            if let Ok(mut g) = bridge().lock() {
+                if !g.window_anim.closing {
+                    g.window_anim.begin_close();
+                    ensure_studio_timer(hwnd, &mut g);
+                }
+            }
+            LRESULT(0)
+        }
         WM_NCHITTEST => {
             let mut pt = POINT {
                 x: (lparam.0 & 0xFFFF) as i16 as i32,
@@ -656,9 +668,20 @@ unsafe extern "system" fn studio_wnd_proc(
         }
         WM_TIMER if wparam.0 == TIMER_STUDIO_ANIM => {
             let mut active_anim = false;
+            let mut destroy = false;
             let dt = STUDIO_ANIM_INTERVAL_MS as f32 / 1000.0;
             if let Ok(mut g) = bridge().lock() {
-                g.scale_t.step(dt);
+                let (win_moving, finished_closing) = g.window_anim.step(dt);
+                if finished_closing {
+                    destroy = true;
+                    g.timer_running = false;
+                } else {
+                    let a_u8 = (g.window_anim.alpha() * 255.0).round().clamp(4.0, 255.0) as u8;
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a_u8, LWA_ALPHA);
+                    if win_moving || g.window_anim.closing {
+                        active_anim = true;
+                    }
+                }
                 g.tool_hl_x.step(dt);
                 g.tool_hl_y.step(dt);
                 g.tool_hl_w.step(dt);
@@ -690,7 +713,7 @@ unsafe extern "system" fn studio_wnd_proc(
                 if g.busy
                     || g.ffmpeg_installing
                     || g.drag_ctrl.is_some()
-                    || !g.scale_t.is_settled()
+                    || !g.window_anim.is_settled_open()
                     || !g.tool_hl_x.is_settled()
                     || !g.tool_hl_y.is_settled()
                     || !g.tool_hl_w.is_settled()
@@ -700,11 +723,14 @@ unsafe extern "system" fn studio_wnd_proc(
                 {
                     active_anim = true;
                 }
-                if !active_anim {
+                if !active_anim || destroy {
                     g.timer_running = false;
                 }
             }
-            if active_anim {
+            if destroy {
+                let _ = KillTimer(Some(hwnd), TIMER_STUDIO_ANIM);
+                let _ = DestroyWindow(hwnd);
+            } else if active_anim {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else {
                 let _ = KillTimer(Some(hwnd), TIMER_STUDIO_ANIM);
@@ -1021,7 +1047,12 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
             return;
         }
         StudioAct::CloseWin => {
-            let _ = unsafe { DestroyWindow(hwnd) };
+            if let Ok(mut g) = bridge().lock() {
+                if !g.window_anim.closing {
+                    g.window_anim.begin_close();
+                    unsafe { ensure_studio_timer(hwnd, &mut g); }
+                }
+            }
             return;
         }
         StudioAct::CancelJob => {
@@ -1771,8 +1802,9 @@ unsafe fn render_studio(g: &mut StudioBridge) {
     let h_dip = (r.h_px as f32 / r.dpi_scale).max(420.0);
     let pad = 16.0f32;
     let cw = w_dip - pad * 2.0;
-    let sc = g.scale_t.value.clamp(0.84, 1.04);
-    let fade = ((sc - 0.86) / 0.14).clamp(0.0, 1.0);
+    let sc = g.window_anim.scale(0.92);
+    let fade = g.window_anim.alpha();
+    let y_off = g.window_anim.y_offset(10.0);
 
     dc.BeginDraw();
     dc.SetTransform(&Matrix3x2::identity());
@@ -1780,7 +1812,7 @@ unsafe fn render_studio(g: &mut StudioBridge) {
 
     let win_tx = Matrix3x2::translation(-w_dip * 0.5, -h_dip * 0.5)
         * Matrix3x2::scale(sc, sc)
-        * Matrix3x2::translation(w_dip * 0.5, h_dip * 0.5);
+        * Matrix3x2::translation(w_dip * 0.5, h_dip * 0.5 + y_off);
     dc.SetTransform(&win_tx);
 
     // Pure OLED rim + subtle top specular rim-light

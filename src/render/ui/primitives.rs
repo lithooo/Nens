@@ -82,6 +82,20 @@ pub(super) fn scale_around_point(cx: f32, cy: f32, sc: f32) -> Matrix3x2 {
 }
 
 #[inline]
+pub(super) fn rotate_around_point(cx: f32, cy: f32, angle_rad: f32) -> Matrix3x2 {
+    let c = angle_rad.cos();
+    let s = angle_rad.sin();
+    Matrix3x2 {
+        M11: c,
+        M12: s,
+        M21: -s,
+        M22: c,
+        M31: cx - c * cx + s * cy,
+        M32: cy - s * cx - c * cy,
+    }
+}
+
+#[inline]
 pub fn button_magnetic_offset(
     app: &AppState,
     cx: f32,
@@ -107,7 +121,7 @@ pub fn button_magnetic_offset(
 }
 
 pub(super) fn button_tactile_scale(hover: f32, press: f32) -> f32 {
-    1.0 + hover * 0.015 - press * 0.032
+    1.0 + hover * 0.015 - press * 0.05
 }
 
 #[allow(dead_code)]
@@ -1442,29 +1456,27 @@ pub(super) unsafe fn draw_vector_refresh(dc: &ID2D1DeviceContext, cx: f32, cy: f
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_page_dock_icon(
     dc: &ID2D1DeviceContext,
+    icon_tx: &Matrix3x2,
     page: CarouselPage,
     cx: f32,
     cy: f32,
     color: D2D1_COLOR_F,
-    anim: f32,
-    phase: f32,
+    anim_enabled: bool,
+    kick: f32,
     spectrum: &[f32; 5],
     playing: bool,
 ) {
-    let a = anim.clamp(0.0, 1.0);
+    let k = if anim_enabled { kick.clamp(-1.2, 1.5) } else { 0.0 };
     match page {
         CarouselPage::Music => {
-            if a > 0.05 {
-                // Animated micro EQ bars bouncing cleanly
+            if anim_enabled && playing {
+                // Live 3-bar EQ reflecting real WASAPI loopback audio telemetry
                 for (i, xoff) in [-3.8_f32, 0.0, 3.8].iter().enumerate() {
-                    let level = if playing {
-                        spectrum[(i + 1) % 5].clamp(0.25, 1.0)
-                    } else {
-                        0.45 + 0.35 * (phase * 3.0 + i as f32 * 1.4).sin().abs()
-                    };
-                    let bh = lerp(4.0, 10.5, level * a);
+                    let level = spectrum[(i + 1) % 5].clamp(0.25, 1.0);
+                    let bh = lerp(4.0, 10.5, level);
                     fill_rounded(
                         dc,
                         rect(cx + xoff - 1.2, cy + 5.0 - bh, cx + xoff + 1.2, cy + 5.0),
@@ -1473,45 +1485,77 @@ pub(super) unsafe fn draw_page_dock_icon(
                     );
                 }
             } else {
-                draw_vector_note(dc, rect(cx - 7.0, cy - 7.0, cx + 7.0, cy + 7.0), color);
+                let tilt = k * 0.16;
+                let hop = -k.max(0.0) * 1.8;
+                if tilt.abs() > 0.005 {
+                    dc.SetTransform(&(rotate_around_point(cx, cy + hop, tilt) * *icon_tx));
+                }
+                draw_vector_note(dc, rect(cx - 7.0, cy - 7.0 + hop, cx + 7.0, cy + 7.0 + hop), color);
+                dc.SetTransform(icon_tx);
             }
         }
         CarouselPage::Shelf => {
-            // Uniform 1.35 stroke monochrome folder outline
-            let lift = a * 1.4;
-            stroke_rounded(dc, rect(cx - 5.4, cy - 4.6 - lift * 0.35, cx - 0.8, cy - 2.6 - lift * 0.35), 1.0, color, 1.35);
+            // Folder tab flap lifts cleanly on selection
+            let lift = k.max(0.0) * 2.1;
+            stroke_rounded(dc, rect(cx - 5.4, cy - 4.6 - lift, cx - 0.8, cy - 2.6 - lift * 0.6), 1.0, color, 1.35);
             stroke_rounded(dc, rect(cx - 5.4, cy - 2.8, cx + 5.4, cy + 4.4), 1.6, color, 1.35);
         }
         CarouselPage::Ai => {
-            let rot = a * 0.35 * (phase * 1.8).sin();
-            if rot.abs() > 0.005 {
-                let c = rot.cos();
-                let s = rot.sin();
-                if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-                    let len = 5.6 * (1.0 + a * 0.10);
-                    dc.DrawLine(Vector2::new(cx - s * len, cy - c * len), Vector2::new(cx + s * len, cy + c * len), &b, 1.35, None);
-                    dc.DrawLine(Vector2::new(cx - c * len, cy + s * len), Vector2::new(cx + c * len, cy - s * len), &b, 1.35, None);
-                    let diag = 3.0;
-                    dc.DrawLine(Vector2::new(cx - diag, cy - diag), Vector2::new(cx + diag, cy + diag), &b, 1.35, None);
-                    dc.DrawLine(Vector2::new(cx + diag, cy - diag), Vector2::new(cx - diag, cy + diag), &b, 1.35, None);
-                }
-            } else {
-                draw_vector_sparkle(dc, cx, cy, color);
+            // Granola/Phantom-style crisp one-shot 45deg bloom on selection (ZERO continuous idle spin)
+            let rot = k * 0.58;
+            let bloom = 1.0 + k.abs() * 0.18;
+            if rot.abs() > 0.005 || (bloom - 1.0).abs() > 0.005 {
+                dc.SetTransform(
+                    &(scale_around_point(cx, cy, bloom)
+                        * rotate_around_point(cx, cy, rot)
+                        * *icon_tx),
+                );
             }
+            draw_vector_sparkle(dc, cx, cy, color);
+            dc.SetTransform(icon_tx);
         }
         CarouselPage::Prayer => {
+            // Gentle celestial rock on selection
+            let tilt = k * 0.30;
+            if tilt.abs() > 0.005 {
+                dc.SetTransform(&(rotate_around_point(cx, cy, tilt) * *icon_tx));
+            }
             draw_vector_crescent(dc, cx, cy, color);
+            dc.SetTransform(icon_tx);
         }
         CarouselPage::Focus => {
-            draw_vector_headphones(dc, cx, cy, color);
+            // Tactile headphone bounce + micro scale pop
+            let hop = -k.max(0.0) * 1.6;
+            let pop = 1.0 + k.abs() * 0.12;
+            if (pop - 1.0).abs() > 0.005 {
+                dc.SetTransform(&(scale_around_point(cx, cy + hop, pop) * *icon_tx));
+            }
+            draw_vector_headphones(dc, cx, cy + hop, color);
+            dc.SetTransform(icon_tx);
         }
         CarouselPage::Record => {
+            // Crisp shutter/record core rebound (ZERO continuous idle pulse)
             stroke_rounded(dc, rect(cx - 5.6, cy - 5.6, cx + 5.6, cy + 5.6), 5.6, color, 1.35);
-            let pulse = 2.2 + a * 0.45 * (0.5 + 0.5 * (phase * 3.2).sin());
-            fill_rounded(dc, rect(cx - pulse, cy - pulse, cx + pulse, cy + pulse), pulse, color);
+            let core_r = (2.2 + k * 0.85).clamp(1.4, 3.6);
+            fill_rounded(dc, rect(cx - core_r, cy - core_r, cx + core_r, cy + core_r), core_r, color);
         }
         CarouselPage::Mirror => {
-            draw_vector_camera(dc, cx, cy, color);
+            // Camera aperture snap on selection
+            stroke_rounded(dc, rect(cx - 5.8, cy - 3.8, cx + 5.8, cy + 4.4), 1.8, color, 1.35);
+            let lens_r = (2.1 * (1.0 - k.abs() * 0.28)).clamp(1.2, 2.4);
+            if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+                dc.DrawEllipse(
+                    &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                        point: Vector2::new(cx, cy + 0.3),
+                        radiusX: lens_r,
+                        radiusY: lens_r,
+                    },
+                    &b,
+                    1.35,
+                    None,
+                );
+                dc.DrawLine(Vector2::new(cx - 2.0, cy - 4.0), Vector2::new(cx + 2.0, cy - 4.0), &b, 1.35, None);
+            }
         }
     }
 }

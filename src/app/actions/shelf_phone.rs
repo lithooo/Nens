@@ -613,7 +613,13 @@ impl AppState {
                 if self.selected_shelf_idx == Some(idx) {
                     self.selected_shelf_idx = None;
                 }
-                self.shelf.remove_at(idx);
+                if self.config.motion_preset == MotionPreset::ReducedMotion {
+                    self.shelf.remove_at(idx);
+                } else if let Some(item) = self.shelf.items.get(idx) {
+                    self.shelf_dismiss_anims
+                        .entry(item.path.clone())
+                        .or_insert_with(DismissAnim::new);
+                }
                 self.dirty = true;
             }
             UiAction::ShelfTogglePin(idx) => {
@@ -1083,12 +1089,16 @@ impl AppState {
             }
             UiAction::ToggleNotifInbox => {
                 self.notif_inbox_open = !self.notif_inbox_open;
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.bell_swing_spring.impulse(8.0);
+                }
                 if self.notif_inbox_open {
                     self.app_volume_drawer_open = false;
                     self.audio_output_popover_open = false;
                     self.notif_inbox_scroll = 0.0;
                     for item in &mut self.notif_inbox {
                         item.is_read = true;
+                        item.unread_count = 0;
                     }
                 } else {
                     self.inbox_reply_id = None;
@@ -1102,11 +1112,14 @@ impl AppState {
             UiAction::NotifInboxMarkAllRead => {
                 for item in &mut self.notif_inbox {
                     item.is_read = true;
+                    item.unread_count = 0;
                 }
                 self.dirty = true;
             }
             UiAction::NotifInboxClearAll => {
                 self.notif_inbox.clear();
+                self.notif_dismiss_anims.clear();
+                self.reply_sent_until_ms.clear();
                 self.notif_inbox_scroll = 0.0;
                 self.inbox_reply_id = None;
                 self.inbox_reply_text.clear();
@@ -1127,11 +1140,18 @@ impl AppState {
                         }
                     }
                 }
-                self.notif_inbox.retain(|n| n.id != id);
-                if self.inbox_reply_id == Some(id) {
-                    self.inbox_reply_id = None;
-                    self.inbox_reply_text.clear();
-                    self.focused_field = FocusedField::None;
+                if self.config.motion_preset == MotionPreset::ReducedMotion {
+                    self.notif_inbox.retain(|n| n.id != id);
+                    self.reply_sent_until_ms.remove(&id);
+                    if self.inbox_reply_id == Some(id) {
+                        self.inbox_reply_id = None;
+                        self.inbox_reply_text.clear();
+                        self.focused_field = FocusedField::None;
+                    }
+                } else {
+                    self.notif_dismiss_anims
+                        .entry(id)
+                        .or_insert_with(DismissAnim::new);
                 }
                 self.dirty = true;
             }
@@ -1203,13 +1223,15 @@ impl AppState {
                                         reply.clone(),
                                         self.phone_reply_mailbox.clone(),
                                     );
+                                    let now = get_tick_ms();
                                     if let Some(m) = self.notif_inbox.iter_mut().find(|n| n.id == id) {
                                         m.replied = true;
                                         m.is_read = true;
+                                        m.unread_count = 0;
                                         m.messages.push(crate::widgets::phone_drop::NotifThreadMsg {
                                             sender: "You".to_string(),
                                             text: reply,
-                                            ts_ms: get_tick_ms(),
+                                            ts_ms: now,
                                             is_self: true,
                                         });
                                         if m.messages.len() > 8 {
@@ -1217,9 +1239,11 @@ impl AppState {
                                             m.messages = m.messages.split_off(start);
                                         }
                                     }
-                                    self.inbox_reply_id = None;
+                                    self.reply_sent_until_ms.insert(id, now + 1_800);
+                                    self.inbox_reply_id = Some(id);
                                     self.inbox_reply_text.clear();
-                                    self.focused_field = FocusedField::None;
+                                    self.focused_field = FocusedField::NotificationReply;
+                                    *wants_focus = true;
                                     self.set_status(format!("Replied to {} ✓", item.title));
                                 }
                             } else {
@@ -1242,13 +1266,15 @@ impl AppState {
                                     );
                                 })
                                 .ok();
+                            let now = get_tick_ms();
                             if let Some(m) = self.notif_inbox.iter_mut().find(|n| n.id == id) {
                                 m.replied = true;
                                 m.is_read = true;
+                                m.unread_count = 0;
                                 m.messages.push(crate::widgets::phone_drop::NotifThreadMsg {
                                     sender: "You".to_string(),
                                     text: reply_for_thread,
-                                    ts_ms: get_tick_ms(),
+                                    ts_ms: now,
                                     is_self: true,
                                 });
                                 if m.messages.len() > 8 {
@@ -1256,9 +1282,11 @@ impl AppState {
                                     m.messages = m.messages.split_off(start);
                                 }
                             }
-                            self.inbox_reply_id = None;
+                            self.reply_sent_until_ms.insert(id, now + 1_800);
+                            self.inbox_reply_id = Some(id);
                             self.inbox_reply_text.clear();
-                            self.focused_field = FocusedField::None;
+                            self.focused_field = FocusedField::NotificationReply;
+                            *wants_focus = true;
                             self.set_status(format!("Replied to {}", item.title));
                         }
                     }

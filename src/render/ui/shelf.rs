@@ -519,10 +519,20 @@ pub(super) unsafe fn draw_page_shelf(
                     app.shelf_card_bounds_dip.push((card_key, dl, dt, dr, db));
                 }
 
+                let dismiss_t = app
+                    .shelf_dismiss_anims
+                    .get(&path)
+                    .map(|da| da.slide_t.value.clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let card_fade = fade * (1.0 - dismiss_t).clamp(0.0, 1.0);
+                let dismiss_sc = lerp(1.0, 0.78, dismiss_t);
+                if card_fade <= 0.02 {
+                    continue;
+                }
                 let hov = app.shelf_card_hover(card_key).clamp(0.0, 1.0);
                 let is_sel = app.selected_shelf_idx == Some(idx);
                 let pop_s = if idx == 0 { drop_pop } else { 1.0 };
-                let lift_tx = scale_around_point(cx_c + card_w * 0.5, cy_c + card_h * 0.5, lerp(1.0, 1.022, hov) * pop_s) * base_tx;
+                let lift_tx = scale_around_point(cx_c + card_w * 0.5, cy_c + card_h * 0.5, lerp(1.0, 1.022, hov) * pop_s * dismiss_sc) * base_tx;
                 dc.SetTransform(&lift_tx);
 
                 let cr = rect(cx_c, cy_c, cx_c + card_w, cy_c + card_h);
@@ -532,24 +542,43 @@ pub(super) unsafe fn draw_page_shelf(
                         cr,
                         14.0,
                         if is_sel {
-                            rgba_f(acc_r, acc_g, acc_b, 0.16 * fade)
+                            rgba_f(acc_r, acc_g, acc_b, 0.16 * card_fade)
                         } else {
-                            rgba(18, 18, 20, hov * fade)
+                            rgba(18, 18, 20, hov * card_fade)
                         },
                     );
                 }
-                draw_card_cursor_spotlight(dc, cr, 14.0, app, cx, sc, fade);
+                draw_card_cursor_spotlight(dc, cr, 14.0, app, cx, sc, card_fade);
 
                 let icon_sz = 40.0;
                 let icon_x = cx_c + (card_w - icon_sz) * 0.5;
                 let icon_y = cy_c + 7.0;
                 let thumb_r = rect(icon_x, icon_y, icon_x + icon_sz, icon_y + icon_sz);
-                if let Some(thumb) = gpu.get_or_load_shelf_thumb(&path, &ext) {
-                    draw_rounded_bitmap(dc, &thumb, thumb_r, 8.0, fade);
+                let now_ms = get_tick_ms();
+                let preview_kind = classify_preview_path(&path);
+                if preview_kind == PreviewKind::Video {
+                    fill_rounded(dc, thumb_r, 8.0, rgba(26, 26, 29, card_fade));
+                    draw_vector_play(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5 - 3.0, rgba(248, 250, 252, 0.94 * card_fade));
+                    draw_text_aligned(
+                        dc,
+                        &gpu.styles.caption,
+                        "VID",
+                        rect(thumb_r.left, thumb_r.bottom - 13.0, thumb_r.right, thumb_r.bottom - 1.0),
+                        rgba(161, 161, 175, 0.88 * card_fade),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        true,
+                    );
+                } else if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&path, now_ms) {
+                    draw_rounded_bitmap(dc, &anim_bmp, thumb_r, 8.0, card_fade);
+                    if is_multi {
+                        app.dirty = true;
+                    }
+                } else if let Some(thumb) = gpu.get_or_load_shelf_thumb(&path, &ext) {
+                    draw_rounded_bitmap(dc, &thumb, thumb_r, 8.0, card_fade);
                 } else if let Some(bmp) = gpu.get_or_load_file_icon(&path) {
-                    draw_fitted_bitmap(dc, &bmp, thumb_r, 4.0, fade, false);
+                    draw_fitted_bitmap(dc, &bmp, thumb_r, 4.0, card_fade, false);
                 } else {
-                    draw_vector_folder(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5, rgba(255, 255, 255, 0.72 * fade));
+                    draw_vector_folder(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5, rgba(255, 255, 255, 0.72 * card_fade));
                 }
 
                 // Neat 2-line centered filename below the large icon
@@ -559,12 +588,12 @@ pub(super) unsafe fn draw_page_shelf(
                     &gpu.styles.caption,
                     &name,
                     rect(cx_c + 4.0, icon_y + icon_sz + 3.0, cx_c + card_w - 4.0, lbl_bot),
-                    rgba(255, 255, 255, lerp(0.86, 0.98, hov) * fade),
+                    rgba(255, 255, 255, lerp(0.86, 0.98, hov) * card_fade),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     false,
                 );
 
-                if allow_hits {
+                if allow_hits && dismiss_t <= 0.05 {
                     let hit_h = if hov > 0.30 { card_h - 20.0 } else { card_h };
                     push_hit_special_dblclick(
                         app,
@@ -586,12 +615,12 @@ pub(super) unsafe fn draw_page_shelf(
                         cx_c + 11.0,
                         cy_c + 11.0,
                         true,
-                        rgba_f(acc_r, acc_g, acc_b, 0.90 * fade),
+                        rgba_f(acc_r, acc_g, acc_b, 0.90 * card_fade),
                     );
                 }
 
-                if hov > 0.04 {
-                    let tray_a = hov * fade;
+                if hov > 0.04 && dismiss_t <= 0.05 {
+                    let tray_a = hov * card_fade;
                     draw_shelf_borderless_icon(
                         dc,
                         app,

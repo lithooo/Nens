@@ -218,6 +218,97 @@ pub fn pick_enabled_mascot_expression(
     avail[idx]
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TabSwipeVelocityTracker {
+    pub samples: Vec<(u64, f32)>,
+    pub accum: f32,
+    pub last_event_ms: u64,
+    pub last_commit_ms: u64,
+}
+
+impl TabSwipeVelocityTracker {
+    /// Records a normalized wheel/trackpad delta (`1.0` = one standard wheel notch) and
+    /// returns the current swipe velocity in notches/second.
+    pub fn push_delta(&mut self, delta: f32, now_ms: u64) -> f32 {
+        if now_ms.saturating_sub(self.last_event_ms) > 160 {
+            self.samples.clear();
+            self.accum = 0.0;
+        }
+        self.last_event_ms = now_ms;
+        self.samples.retain(|&(ts, _)| now_ms.saturating_sub(ts) <= 160);
+        if self.samples.len() >= 12 {
+            let excess = self.samples.len() - 11;
+            self.samples.drain(0..excess);
+        }
+        self.samples.push((now_ms, delta));
+        self.accum += delta;
+
+        if self.samples.len() >= 2 {
+            let span_ms = now_ms.saturating_sub(self.samples[0].0).max(25);
+            let total: f32 = self.samples.iter().map(|s| s.1).sum();
+            total / (span_ms as f32 / 1000.0)
+        } else {
+            delta * 8.0
+        }
+    }
+
+    /// Maps swipe velocity (notches/s) and accumulated delta to discrete page steps (`[-max_steps, max_steps]`).
+    #[must_use]
+    pub fn compute_flick_steps(velocity: f32, accum: f32, max_steps: isize) -> isize {
+        let v = velocity.abs();
+        let mag = if v >= 32.0 {
+            3
+        } else if v >= 18.0 {
+            2
+        } else if v >= 6.0 || accum.abs() >= 0.85 {
+            1
+        } else {
+            0
+        };
+        if mag == 0 {
+            return 0;
+        }
+        let dir = if velocity.abs() > 0.05 {
+            velocity.signum() as isize
+        } else if accum.abs() > 0.01 {
+            accum.signum() as isize
+        } else {
+            0
+        };
+        (dir * mag).clamp(-max_steps, max_steps)
+    }
+
+    /// Smooth asymptotic rubber-band resistance at first/last tab boundaries.
+    #[must_use]
+    pub fn rubber_band_offset(overshoot: f32) -> f32 {
+        overshoot / (1.0 + overshoot.abs() * 0.65)
+    }
+
+    pub fn consume_wheel_event(
+        &mut self,
+        delta_notches: f32,
+        now_ms: u64,
+        max_steps: isize,
+    ) -> Option<isize> {
+        if delta_notches.abs() < 0.001 {
+            return None;
+        }
+        if self.last_commit_ms != 0 && now_ms.saturating_sub(self.last_commit_ms) < 110 {
+            return None;
+        }
+        let vel = self.push_delta(delta_notches, now_ms);
+        let steps = Self::compute_flick_steps(vel, self.accum, max_steps);
+        if steps != 0 {
+            self.accum = 0.0;
+            self.samples.clear();
+            self.last_commit_ms = now_ms;
+            Some(steps)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShelfMode {
     Files,
@@ -239,11 +330,13 @@ pub enum PillContentKey {
     DragHover,
     PrayerReminder,
     WindowsNotif(u32),
+    PhoneTransfer,
     Hud(HudKind, u64),
     FloatingLyrics,
     VoiceListening,
     RecCountdown,
     Recording,
+    FocusTimer,
     GeminiLive,
     MediaTrack(u64),
     ProcessMonitor,
@@ -265,6 +358,7 @@ pub struct StoredNotification {
     pub body: String,
     pub received_at_ms: u64,
     pub is_read: bool,
+    pub unread_count: u32,
     pub replied: bool,
     pub can_reply: bool,
     pub reply_key: String,
@@ -276,6 +370,93 @@ pub struct StoredNotification {
     pub messages: Vec<crate::widgets::phone_drop::NotifThreadMsg>,
     pub audio_path: Option<PathBuf>,
     pub is_voice_note: bool,
+}
+
+/// Spring-driven slide-out + height-collapse animation for dismissed rows/cards.
+#[derive(Debug, Clone)]
+pub struct DismissAnim {
+    pub slide_t: Spring,
+    pub collapse_t: Spring,
+}
+
+impl DismissAnim {
+    pub fn new() -> Self {
+        let mut slide_t = Spring::from_freq_damping(0.0, 24.0, 0.85);
+        slide_t.set_target(1.0);
+        let mut collapse_t = Spring::from_freq_damping(1.0, 20.0, 0.90);
+        collapse_t.set_target(0.0);
+        Self {
+            slide_t,
+            collapse_t,
+        }
+    }
+
+    /// Advances slide-out and height-collapse springs. Returns `true` when dismissal is complete.
+    pub fn step(&mut self, dt_secs: f32) -> bool {
+        self.slide_t.step(dt_secs);
+        if self.slide_t.value > 0.25 {
+            self.collapse_t.step(dt_secs);
+        }
+        self.collapse_t.value <= 0.02
+    }
+}
+
+/// Strips trailing count suffixes (`"(3 messages)"`, `"(2)"`, `"· 4 new"`) and builds a stable
+/// conversation key for Notification Inbox deduplication.
+#[must_use]
+pub fn normalized_notif_conversation_key(
+    source: StoredNotificationSource,
+    app_name: &str,
+    title: &str,
+    group_key: &str,
+    sbn_key: &str,
+) -> String {
+    fn clean_title_suffixes(raw: &str) -> String {
+        let mut s = raw.trim().to_string();
+        loop {
+            let trimmed = s.trim_end();
+            if let Some(open) = trimmed.rfind('(') {
+                if trimmed.ends_with(')') && open > 0 {
+                    let inner = trimmed[open + 1..trimmed.len() - 1].trim().to_ascii_lowercase();
+                    let is_count = inner.chars().all(|c| c.is_ascii_digit())
+                        || inner.ends_with("messages")
+                        || inner.ends_with("message")
+                        || inner.ends_with("msgs")
+                        || inner.ends_with("new")
+                        || inner.ends_with("unread");
+                    if is_count {
+                        s = trimmed[..open].trim().to_string();
+                        continue;
+                    }
+                }
+            }
+            if let Some(dot) = trimmed.rfind('·') {
+                let tail = trimmed[dot + '·'.len_utf8()..].trim().to_ascii_lowercase();
+                if tail.ends_with("new") || tail.ends_with("messages") || tail.chars().all(|c| c.is_ascii_digit()) {
+                    s = trimmed[..dot].trim().to_string();
+                    continue;
+                }
+            }
+            break;
+        }
+        s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    }
+
+    let norm_app = app_name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let norm_group = group_key.trim().to_ascii_lowercase();
+    if !norm_group.is_empty() {
+        return format!("{source:?}|{norm_app}|grp:{norm_group}");
+    }
+    let norm_title = clean_title_suffixes(title);
+    if !norm_title.is_empty() {
+        return format!("{source:?}|{norm_app}|t:{norm_title}");
+    }
+    let norm_sbn = sbn_key.trim().to_ascii_lowercase();
+    format!("{source:?}|{norm_app}|sbn:{norm_sbn}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -747,6 +928,7 @@ pub enum UiAction {
     NotesSyncNow,
     NotesScrollDelta(f32),
     CancelShutdownTimer,
+    NoOp,
 }
 
 #[derive(Debug, Clone)]
@@ -794,6 +976,7 @@ impl Default for ControlAnim {
 
 pub fn action_control_id(act: &UiAction) -> u32 {
     match act {
+        UiAction::NoOp => 0,
         UiAction::ExpandTo(_) => 1,
         UiAction::CollapseToPill => 2,
         UiAction::TogglePin => 3,
@@ -1250,6 +1433,10 @@ pub struct AppState {
     pub phone_remote_status: SharedRemotePcStatus,
     pub phone_progress: PhoneProgressState,
     pub phone_progress_snap: PhoneTransferProgress,
+    pub phone_progress_smooth: Spring,
+    pub phone_transfer_hold_until_ms: u64,
+    pub phone_transfer_last_sending: bool,
+    pub phone_transfer_last_filename: String,
     pub phone_live_route: PhoneConnectionRoute,
     pub phone_battery_pct: Option<u8>,
     pub phone_charging: bool,
@@ -1399,6 +1586,12 @@ pub struct AppState {
     pub page_worm_pos: f32,
     pub page_worm_vel: f32,
     pub page_worm_stretch: f32,
+    pub tab_swipe_tracker: TabSwipeVelocityTracker,
+    pub dock_capsule_x: Spring,
+    pub dock_capsule_initialized: bool,
+    pub dock_icon_kicks: [Spring; 7],
+    pub gear_nudge_spring: Spring,
+    pub bell_swing_spring: Spring,
     pub mirror_use_phone_cam: bool,
     pub last_compact_art_rect: Option<(f32, f32, f32, f32, f32)>,
     pub last_expanded_art_rect: Option<(f32, f32, f32, f32, f32)>,
@@ -1427,6 +1620,9 @@ pub struct AppState {
     pub notif_inbox_open: bool,
     pub notif_inbox_t: Spring,
     pub notif_inbox: VecDeque<StoredNotification>,
+    pub notif_dismiss_anims: HashMap<u64, DismissAnim>,
+    pub shelf_dismiss_anims: HashMap<PathBuf, DismissAnim>,
+    pub reply_sent_until_ms: HashMap<u64, u64>,
     pub next_notif_inbox_id: u64,
     pub notif_inbox_scroll: f32,
     pub notif_inbox_max_scroll: f32,
@@ -1729,6 +1925,10 @@ impl AppState {
             })),
             phone_progress: Arc::new(Mutex::new(PhoneTransferProgress::default())),
             phone_progress_snap: PhoneTransferProgress::default(),
+            phone_progress_smooth: Spring::from_freq_damping(0.0, 18.0, 0.92),
+            phone_transfer_hold_until_ms: 0,
+            phone_transfer_last_sending: false,
+            phone_transfer_last_filename: String::new(),
             phone_live_route: if is_paired {
                 PhoneConnectionRoute::Offline
             } else {
@@ -1879,6 +2079,12 @@ impl AppState {
             page_worm_pos: 0.0,
             page_worm_vel: 0.0,
             page_worm_stretch: 0.0,
+            tab_swipe_tracker: TabSwipeVelocityTracker::default(),
+            dock_capsule_x: Spring::from_freq_damping(CANVAS_LOGICAL_W * 0.5, 24.0, 0.80),
+            dock_capsule_initialized: false,
+            dock_icon_kicks: std::array::from_fn(|_| Spring::from_freq_damping(0.0, 26.0, 0.52)),
+            gear_nudge_spring: Spring::from_freq_damping(0.0, 22.0, 0.62),
+            bell_swing_spring: Spring::from_freq_damping(0.0, 18.0, 0.38),
             mirror_use_phone_cam: false,
             last_compact_art_rect: None,
             last_expanded_art_rect: None,
@@ -1906,6 +2112,9 @@ impl AppState {
             notif_inbox_open: false,
             notif_inbox_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
             notif_inbox: VecDeque::with_capacity(28),
+            notif_dismiss_anims: HashMap::new(),
+            shelf_dismiss_anims: HashMap::new(),
+            reply_sent_until_ms: HashMap::new(),
             next_notif_inbox_id: 1,
             notif_inbox_scroll: 0.0,
             notif_inbox_max_scroll: 0.0,
@@ -2015,7 +2224,11 @@ impl AppState {
     }
 
     pub fn unread_inbox_count(&self) -> usize {
-        self.notif_inbox.iter().filter(|n| !n.is_read).count()
+        self.notif_inbox
+            .iter()
+            .filter(|n| !n.is_read)
+            .map(|n| n.unread_count.max(1) as usize)
+            .sum()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2080,19 +2293,11 @@ impl AppState {
             return;
         }
 
-        // If a card with the same non-empty conversation group_key (or sbn_key) already exists,
-        // merge and promote it to the top instead of spawning duplicate cards.
-        let match_idx = if !group_key.is_empty() {
-            self.notif_inbox
-                .iter()
-                .position(|n| n.source == source && n.group_key == group_key)
-        } else if !sbn_key.is_empty() {
-            self.notif_inbox
-                .iter()
-                .position(|n| n.source == source && n.sbn_key == sbn_key)
-        } else {
-            None
-        };
+        let conv_key = normalized_notif_conversation_key(source, &app_name, &title, &group_key, &sbn_key);
+        let match_idx = self.notif_inbox.iter().position(|n| {
+            normalized_notif_conversation_key(n.source, &n.app_name, &n.title, &n.group_key, &n.sbn_key)
+                == conv_key
+        });
 
         if let Some(idx) = match_idx {
             if let Some(mut existing) = self.notif_inbox.remove(idx) {
@@ -2107,12 +2312,20 @@ impl AppState {
                 }
                 existing.received_at_ms = now;
                 existing.is_read = self.notif_inbox_open;
+                if self.notif_inbox_open {
+                    existing.unread_count = 0;
+                } else {
+                    existing.unread_count = existing.unread_count.saturating_add(1);
+                }
                 existing.can_reply = existing.can_reply || can_reply || source == StoredNotificationSource::Windows;
                 if !reply_key.is_empty() {
                     existing.reply_key = reply_key;
                 }
                 if !sbn_key.is_empty() {
                     existing.sbn_key = sbn_key;
+                }
+                if !group_key.is_empty() {
+                    existing.group_key = group_key;
                 }
                 existing.is_call = is_call;
                 if let Some(img) = image_path {
@@ -2149,6 +2362,9 @@ impl AppState {
                     }
                 }
                 self.notif_inbox.push_front(existing);
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.bell_swing_spring.impulse(9.5);
+                }
                 self.dirty = true;
                 return;
             }
@@ -2169,6 +2385,7 @@ impl AppState {
             body,
             received_at_ms: now,
             is_read,
+            unread_count: if is_read { 0 } else { 1 },
             replied: false,
             can_reply: can_reply || source == StoredNotificationSource::Windows,
             reply_key,
@@ -2183,6 +2400,9 @@ impl AppState {
         });
         while self.notif_inbox.len() > 25 {
             self.notif_inbox.pop_back();
+        }
+        if self.config.motion_preset != MotionPreset::ReducedMotion {
+            self.bell_swing_spring.impulse(9.5);
         }
         self.dirty = true;
     }
@@ -2283,6 +2503,13 @@ impl AppState {
         play_ui_sound_profile(kind, profile, self.config.ui_sound_volume);
     }
 
+    pub fn is_phone_transfer_pill_active(&self, now: u64) -> bool {
+        self.phone_progress_snap.active
+            || (self.phone_progress_snap.finished
+                && self.phone_progress_snap.success
+                && now < self.phone_transfer_hold_until_ms)
+    }
+
     pub fn current_pill_content_key(&self, now: u64) -> PillContentKey {
         let is_eyes_isolated = self.lifecycle == NotchLifecycle::EyesPeek
             || (self.lifecycle == NotchLifecycle::Hidden && self.eyes_peek_isolated);
@@ -2300,6 +2527,9 @@ impl AppState {
                 return PillContentKey::WindowsNotif(n.id);
             }
         }
+        if self.is_phone_transfer_pill_active(now) {
+            return PillContentKey::PhoneTransfer;
+        }
         if let Some(hud) = self.hud_kind.filter(|_| now < self.hud_until_tick) {
             return PillContentKey::Hud(hud, self.hud_event_rev);
         }
@@ -2309,11 +2539,20 @@ impl AppState {
         if self.voice_visual.active {
             return PillContentKey::VoiceListening;
         }
-        if self.rec_countdown_until_ms.is_some() {
-            return PillContentKey::RecCountdown;
-        }
-        if self.rec_state.active && !(self.media.has_session && self.media.is_playing) {
-            return PillContentKey::Recording;
+        match self.main_notch_owner() {
+            MainNotchOwner::Media => {
+                return PillContentKey::MediaTrack(self.media.artwork_revision);
+            }
+            MainNotchOwner::Focus => {
+                return PillContentKey::FocusTimer;
+            }
+            MainNotchOwner::Recording => {
+                if self.rec_countdown_until_ms.is_some() {
+                    return PillContentKey::RecCountdown;
+                }
+                return PillContentKey::Recording;
+            }
+            MainNotchOwner::Idle => {}
         }
         if self.live_state.active {
             return PillContentKey::GeminiLive;

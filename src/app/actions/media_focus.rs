@@ -260,6 +260,7 @@ impl AppState {
                 if page_changed && self.config.motion_preset != MotionPreset::ReducedMotion {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
+                    self.dock_icon_kicks[page as usize].impulse(8.5);
                 }
                 if page_changed {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
@@ -304,6 +305,7 @@ impl AppState {
                 if self.config.motion_preset != MotionPreset::ReducedMotion {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
+                    self.dock_icon_kicks[page as usize].impulse(8.5);
                 }
                 let next_target = self.page_pos.target.round() - 1.0;
                 self.page_pos.set_target(next_target);
@@ -336,6 +338,7 @@ impl AppState {
                 if self.config.motion_preset != MotionPreset::ReducedMotion {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
+                    self.dock_icon_kicks[page as usize].impulse(8.5);
                 }
                 let next_target = self.page_pos.target.round() + 1.0;
                 self.page_pos.set_target(next_target);
@@ -344,6 +347,9 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::OpenSettingsSection(sec) => {
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.gear_nudge_spring.impulse(6.0);
+                }
                 crate::win32::settings_window::open_or_focus(
                     hwnd,
                     &self.config,

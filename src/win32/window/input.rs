@@ -156,6 +156,14 @@ pub(super) unsafe fn try_handle_input_msg(
                 let new_hov = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).map(|t| t.control_id);
                 if new_hov != c.app.hovered_control_id {
                     c.app.hovered_control_id = new_hov;
+                    let gear_id = crate::app::action_control_id(&UiAction::OpenSettingsSection(
+                        crate::win32::settings_window::SettingsSection::General,
+                    ));
+                    if new_hov == Some(gear_id)
+                        && c.app.config.motion_preset != crate::config::MotionPreset::ReducedMotion
+                    {
+                        c.app.gear_nudge_spring.impulse(4.8);
+                    }
                     c.app.dirty = true;
                 }
                 let new_shelf_hov = c
@@ -874,12 +882,11 @@ pub(super) unsafe fn try_handle_input_msg(
                             c.handle_action(UiAction::LyricsScrollDelta(-delta * 26.0));
                         }
                         WheelZone::SwitchTab => {
-                            if now.saturating_sub(c.last_wheel_tab_tick) >= 150 {
-                                c.last_wheel_tab_tick = now;
-                                if delta > 0.0 {
-                                    c.handle_action(UiAction::PrevPage);
-                                } else if delta < 0.0 {
-                                    c.handle_action(UiAction::NextPage);
+                            if !c.app.notif_inbox_open && c.app.lightbox_target.is_none() {
+                                if let Some(steps) = c.app.tab_swipe_tracker.consume_wheel_event(-delta, now, 3) {
+                                    c.app.step_page_by(steps);
+                                    c.app.sync_webcam_activation(hwnd);
+                                    c.sync_window_geometry();
                                 }
                             }
                         }
@@ -958,15 +965,17 @@ pub(super) unsafe fn try_handle_input_msg(
             LRESULT(0)
         }
         WM_MOUSEHWHEEL => {
-            let delta = ((wparam.0 >> 16) as i16) as f32;
+            let raw_delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
             with_ctx(|c| {
                 let now = get_tick_ms();
-                if c.app.lifecycle == NotchLifecycle::Expanded && now.saturating_sub(c.last_hwheel_tick) >= 220 {
-                    c.last_hwheel_tick = now;
-                    if delta > 0.0 {
-                        c.handle_action(UiAction::NextPage);
-                    } else if delta < 0.0 {
-                        c.handle_action(UiAction::PrevPage);
+                if c.app.lifecycle == NotchLifecycle::Expanded
+                    && !c.app.notif_inbox_open
+                    && c.app.lightbox_target.is_none()
+                {
+                    if let Some(steps) = c.app.tab_swipe_tracker.consume_wheel_event(raw_delta, now, 3) {
+                        c.app.step_page_by(steps);
+                        c.app.sync_webcam_activation(hwnd);
+                        c.sync_window_geometry();
                     }
                 }
             });

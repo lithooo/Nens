@@ -1,129 +1,142 @@
 <div align="center">
 
-<img src="docs/media/nens_icon_oled.png" alt="Nens OLED Icon" width="96" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/nens_banner_dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/nens_banner_light.png" />
+  <img alt="Nens" src="docs/media/nens_banner_light.png" width="380" />
+</picture>
+
+<br />
+<br />
+
+**A native OLED Dynamic Island & desktop productivity hub for Windows 10/11.**
+
+[![Release](https://img.shields.io/badge/Download-v1.0.0-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases/tag/v1.0.0)
+[![CI](https://img.shields.io/github/actions/workflow/status/lithooo/Nens/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/lithooo/Nens/actions/workflows/ci.yml)
+[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows)](https://github.com/lithooo/Nens/releases/latest)
+[![Companion](https://img.shields.io/badge/Android-Nens%20Companion%20v5.3.0-34D399?style=for-the-badge&logo=android)](https://github.com/lithooo/Nens-Companion)
+[![License: MIT](https://img.shields.io/badge/License-MIT-94A3B8?style=for-the-badge)](LICENSE)
 
 <br />
 
-<img src="docs/media/nens_banner.png" alt="Nens Banner" width="340" />
-
-**A native Rust + Direct2D OLED Dynamic Island & productivity hub for Windows 10/11.**
-
-[![Release](https://img.shields.io/badge/Release-v1.0.0-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases/tag/v1.0.0)
-[![CI](https://img.shields.io/badge/CI-Passing-22C55E?style=for-the-badge)](https://github.com/lithooo/Nens/actions/workflows/ci.yml)
-[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows)](https://github.com/lithooo/Nens/releases)
-[![Rust](https://img.shields.io/badge/Desktop-Rust%20%2B%20Direct2D-F97316?style=for-the-badge&logo=rust)](#build-from-source)
-[![Companion](https://img.shields.io/badge/Android%20Companion-Nens--Companion-34D399?style=for-the-badge&logo=android)](https://github.com/lithooo/Nens-Companion)
-[![License: MIT](https://img.shields.io/badge/License-MIT-94A3B8?style=for-the-badge)](LICENSE)
+<a href="https://github.com/lithooo/Nens/releases/download/v1.0.0/Nens-v1.0.0-Setup.exe"><img src="https://img.shields.io/badge/Download_Installer-Nens_v1.0.0_Setup-0EA5E9?style=for-the-badge&logo=windows" alt="Download Windows Installer" /></a>&nbsp;
+<a href="https://github.com/lithooo/Nens/releases/download/v1.0.0/Nens-v1.0.0-Windows-Portable.zip"><img src="https://img.shields.io/badge/Portable_ZIP-Standalone_EXE-1E293B?style=for-the-badge" alt="Download Portable ZIP" /></a>&nbsp;
+<a href="https://github.com/lithooo/Nens-Companion/releases/latest"><img src="https://img.shields.io/badge/Android_Companion-v5.3.0_APK-10B981?style=for-the-badge&logo=android" alt="Get Android Companion" /></a>
 
 </div>
 
 ---
 
-**Nens** brings GPU-accelerated DirectComposition critically damped spring physics to the top edge of your Windows desktop in pure `#000000` OLED style — uniting live SMTC media controls, synced lyrics, WASAPI per-app volume mixing with live VU peak meters & output switching, a drag-and-drop Shelf & Phone Received file grid with horizontal Clipboard history, Lightshot-style annotation & offline OCR, a persistent Notification Inbox with inline Quick Reply, a 9-channel Focus soundscapes mixer + Pomodoro/Timer/Stopwatch, Ask AI (`Chat` & `Live`) with local Ollama/LM Studio support, native Media Foundation screen/GIF recording & file transforms, a Bento Widgets dashboard, celestial Egyptian Prayer times, and encrypted 4-route continuity with **[Nens Companion for Android](https://github.com/lithooo/Nens-Companion)**.
+**Nens** brings GPU-accelerated, spring-animated Dynamic Island controls to the top edge of your Windows desktop in pure `#000000` OLED style — uniting live media & synced lyrics, per-app volume mixing, a drag-and-drop file shelf & smart clipboard, Ask AI (`Chat` & `Live`), a 9-channel Focus sound mixer, native screen/GIF recording, system vitals widgets, and encrypted 4-route continuity with **[Nens Companion for Android](https://github.com/lithooo/Nens-Companion)**.
 
-> **Looking for the Android Companion app?** Download the signed APK from **[github.com/lithooo/Nens-Companion](https://github.com/lithooo/Nens-Companion)**.
+> [!TIP]
+> Pair **Nens** with **[Nens Companion (`v5.3.0`)](https://github.com/lithooo/Nens-Companion)** to stream your desktop screen with 3-finger trackpad control, route PC audio to your phone, mirror notifications with inline reply, and transfer files over USB, Wi-Fi, Tailscale, or Cloudflare Tunnel.
 
 ---
 
-## Live `v1.0.0` Showcase
+## Showcase
 
 <div align="center">
 
-| Media Player + Synced Lyrics Split View | Smart Shelf & Phone Received Files Grid |
+| Media Player & Instant Audio Output | Smart Shelf & Clipboard History |
 | :---: | :---: |
-| ![Nens Media & Synced Lyrics](docs/media/showcase_media_lyrics.gif) | ![Nens Shelf & Phone](docs/media/showcase_shelf_phone.gif) |
+| ![Nens Media and Audio Output](docs/media/showcase_media_lyrics.gif) | ![Nens Shelf and Clipboard](docs/media/showcase_shelf_phone.gif) |
+| *Live playback controls, reactive album glow & 1-click output switching* | *Category-filtered file tray, quick previews & color/link clipboard cards* |
 
-| Widgets Bento (Weather · Clock · System Vitals) | Ask AI (Markdown · Code · Local & Gemini) |
+| Ask AI (`Chat` & `Live` Screen Share) | Focus Studio & 9-Channel Sound Mixer |
 | :---: | :---: |
-| ![Nens Widgets](docs/media/showcase_widgets.gif) | ![Nens Ask AI](docs/media/showcase_ask_ai.gif) |
+| ![Nens Ask AI](docs/media/showcase_ask_ai.gif) | ![Nens Focus Studio](docs/media/showcase_focus.gif) |
+| *Streaming Gemini & local Ollama/LM Studio with Markdown, code & OCR* | *Pomodoro, custom timers, stopwatch & equal-power ambient soundscapes* |
 
-| Screen & GIF Recorder + Audio Dropdowns | Celestial Prayer Arc (Arabic RTL & Hijri) |
+| Screen & GIF Recorder | Widgets Bento & Quick Actions |
 | :---: | :---: |
-| ![Nens Recorder](docs/media/showcase_recorder.gif) | ![Nens Prayer](docs/media/showcase_prayer.gif) |
+| ![Nens Recorder](docs/media/showcase_recorder.gif) | ![Nens Widgets](docs/media/showcase_widgets.gif) |
+| *Region, window & full-screen MP4/GIF capture with loopback + mic mix* | *Weather, tabular clock, live CPU/RAM/GPU vitals & 1-tap PC toggles* |
 
 </div>
 
 ---
 
-## Key Features (`v1.0.0`)
+## Highlights
 
-### Pure OLED Dynamic Notch & Liquid Motion
-- **Pure `#000000` OLED & Borderless Squircles**: Built natively in Rust on D3D11 + Direct2D + DirectComposition with `#121214` / `#1A1A1D` borderless surfaces, subtle specular rim-light, and zero heavy box borders.
-- **Rock-Solid Carousel & Spring Choreography**: Wrap-around horizontal tab carousel with parallax + `0.96 → 1.0` scale crossfades, locked bottom border during horizontal swipes, bottom-edge drag-to-resize height (`Compact` / `Standard` / `Wide`), strict `WM_NCHITTEST` click-through outside unstretched borders, and lockstep fullscreen / Gaming Mode suppression.
-- **Living Mascot Eyes & Side Dynamic Islands**: Context-aware mascot expressions (cursor drag tracking, low-battery alert, Pomodoro focus, late-night drowsy, transfer joy) and detached horizontal Side Dynamic Islands (Focus / Timer / Stopwatch on the **Left**, Screen Recording on the **Right**).
-- **Bilingual English & Arabic (`العربية`) RTL**: Full UI localization with automatic horizontal coordinate mirroring and *Sakkal Majalla* Arabic typography.
-
-### Media, Synced Lyrics & System Audio
-- **SMTC Multi-Session Player & Synced Lyrics**: Switch active media sources, scrub with hover timestamp tooltips, enjoy Media-only optional reactive album-art glow, and view synced LRC lyrics in a split pane or floating collapsed capsule (`Ctrl+Wheel` font scaling, Arabic RTL padding).
-- **Per-App WASAPI Mixer & Output Switcher**: Adjust per-app playback volumes with live `IAudioMeterInformation` VU peak meters (cleanly deduplicated with background system/helper processes filtered out) and switch Windows default audio outputs inline or remotely from Android.
-- **Seamless PC Audio → Phone Loopback Streaming**: Active-only 48 kHz stereo IMA-ADPCM (`NENS_ADPCM_48K_V1`) streaming with `WasapiDefaultDeviceWatcher` + keepalive frames during output switchover so audio handoff never drops or times out.
-
-### Smart Shelf, Phone Continuity & Transform Studio
-- **Unified Shelf & Phone Received Grid**: Both `Shelf → Files` and `Shelf → Phone` share the fast category filter bar (`All | Images | Videos | PDFs | Audio`, plus `Pinned` on Files), multi-select `ZIP` packing, real image/video/PDF thumbnails, Quick Look lightbox (`Space` / double-click), and drag-out ghost thumbnails.
-- **Horizontal Smart Clipboard**: Detects `#HEX`/`RGB`/`HSL` colors with swatches, inline math/unit expressions, rich URL previews, code/JSON, and file paths, with `Ctrl+F` search, 1-tap QR share, and AR↔EN translation.
-- **Floating Mouse-Jiggle Basket & Transform Studio**: Shake your cursor while dragging files to reveal the `328×204` OLED drop basket (`Files Tray`, `Transform`, `Send to Phone`, `Ask AI`), plus native Media Foundation video/audio compression, trimming, muting, GIF conversion, PDF page tools, and image resizing/conversion.
-
-### Ask AI, Focus Studio, Widgets, Recorder & Prayer
-- **Ask AI (`Chat` & `Live`)**: Streaming Gemini SSE chat + full-duplex WebSocket Gemini Live screen share, Markdown/LaTeX/code rendering, Lightshot-style Snip annotation, offline EN/AR OCR, and local **Ollama / LM Studio** provider support.
-- **Focus Studio**: `Pomodoro | Timer | Stopwatch` with lap splits, custom `MM:SS` timers, DND sync, and a 9-channel equal-power crossfaded ambient sound mixer (`Cafe`, `Fireplace`, `Ocean`, `Rain Light/Heavy/Indoor/Forest`, `Thunder`, `Wind`).
-- **Widgets Bento**: Live Open-Meteo local weather, tabular clock & date, System Vitals (`CPU`, `RAM`, `GPU`, `BAT` + Nens process footprint), and Quick Actions (`Mute Mic`, `Lock PC`, `DND`, `Bluetooth`).
-- **Screen & GIF Recorder**: Region, Window, or Full-Screen capture in H.264 MP4 or 232-color GIF89a with WASAPI loopback + mic mixing, OLED **System Audio Output** & **Microphone** dropdown menus, optional Notch exclusion, and post-recording Quick Trim.
-- **Celestial Prayer Times**: Offline Egyptian General Authority calculation, Kuwaiti Hijri date, Qibla bearing, celestial sun/moon arc, and gentle reminders.
+| Area | What You Get |
+| :--- | :--- |
+| **Pure OLED Motion** | Attached Notch or floating Dynamic Island, critically damped spring physics, bottom-edge resize, fullscreen/Gaming Mode auto-hide, living mascot eyes, and English / Arabic (`العربية`) RTL mirroring. |
+| **Media & System Audio** | Multi-player media switching, synced lyrics (split view or floating capsule), per-app volume sliders with live peak meters, instant output switching, and 48 kHz PC-to-phone audio streaming. |
+| **Smart Shelf & Basket** | Unified `Files`, `Clipboard`, and `Phone` views with category filters, real image/video/PDF thumbnails, drag-out previews, mouse-jiggle drop basket, and built-in media/PDF Transform tools. |
+| **Ask AI & Annotation** | Streaming chat & full-duplex Live screen share with Google Gemini or local Ollama / LM Studio, Lightshot-style region snipping, and offline English / Arabic OCR. |
+| **Focus, Widgets & Prayer** | Pomodoro/Timer/Stopwatch with DND sync, 9 embedded ambient soundscapes, live weather & system vitals, screen/GIF recorder with Quick Trim, and offline Prayer times with celestial arc. |
+| **Encrypted Continuity** | Zero-trust authenticated sync (`AES-256-GCM`) with Android notifications + inline reply, bidirectional clipboard, PC file browsing, and automatic failover across 4 network routes. |
 
 ---
 
-## Quick Start & Installation
+## Encrypted 4-Route Continuity
 
-### Option 1: Windows Installer (Recommended)
-1. Download **`Nens-v1.0.0-Setup.exe`** from **[GitHub Releases](https://github.com/lithooo/Nens/releases/tag/v1.0.0)**.
-2. Run the installer (optional **Launch at Windows login** and **Allow Nens Phone Drop in Windows Firewall (Port 47821)** tasks are built in).
+```mermaid
+flowchart LR
+    PC["Windows PC (Nens v1.0.0)"]
+    R1["USB ADB · Wired"]
+    R2["Local Wi-Fi · LAN"]
+    R3["Tailscale · Mesh"]
+    R4["Cloudflare · HTTPS 443"]
+    PH["Android (Nens Companion v5.3.0)"]
 
-### Option 2: Standalone Portable ZIP
-1. Download **`Nens-v1.0.0-Windows-Portable.zip`** from **[GitHub Releases](https://github.com/lithooo/Nens/releases/tag/v1.0.0)**.
-2. Extract and run **`Nens.exe`** anywhere — all 9 ambient audio tracks and brand assets are embedded inside `Nens.exe` (`assets/` folder not required).
-3. Follow the 3-step onboarding wizard to pick Notch vs. Dynamic Island style, optionally enter a **[Google Gemini API Key](https://aistudio.google.com/apikey)** (stored encrypted via Windows DPAPI) or local Ollama endpoint, and pair your Android phone.
+    PC <-->|"AES-256-GCM"| R1 <--> PH
+    PC <-->|"AES-256-GCM"| R2 <--> PH
+    PC <-->|"AES-256-GCM"| R3 <--> PH
+    PC <-->|"AES-256-GCM"| R4 <--> PH
+```
 
----
-
-## Android Companion Pairing Guide (4 Seamless Routes)
-
-`Nens` and **[Nens Companion](https://github.com/lithooo/Nens-Companion)** communicate over authenticated HTTP/1.1 (`Bearer <256-bit-token>`) with `X-Nens-Enc: aes256gcm-v2` (AAD + replay guard + chunked stream encryption) and automatically select the best route:
-
-1. **Local Wi-Fi + UDP Auto-Discovery (Instant, Lowest Latency)**
-   - Connect PC and Android to the same Wi-Fi.
-   - In **Nens Settings → Phone Drop**, click **Allow Port** (*Allow Nens in Windows Firewall (Port 47821)*) once.
-   - Open **Nens Companion**, tap **Scan QR**, and scan the QR code in Nens Settings. `MYNOTCH_DISCOVER` / `MYNOTCH_ANNOUNCE` UDP beacons automatically track router DHCP IP changes.
-2. **Tailscale Mesh (`100.64.0.0/10`)**
-   - Install **[Tailscale](https://tailscale.com/download)** on Windows and Android under the same account and rescan the pairing QR code so Nens Companion stores your PC's Tailscale IP for direct encrypted access off-LAN.
-3. **Cloudflare Quick Tunnel (HTTPS 443 Mobile Data Failover)**
-   - Place `cloudflared.exe` in `%LOCALAPPDATA%\MyNotch\bin\cloudflared.exe` (or beside `Nens.exe`) and toggle **Cloudflare Tunnel** in **Nens Settings → Phone Drop** for an automatic `*.trycloudflare.com` endpoint.
-4. **Named Cloudflare Tunnel (Fixed Custom Domain + DPAPI Token)**
-   - Enter your fixed Cloudflare Tunnel hostname and tunnel token in **Nens Settings → Phone Drop** (the token is encrypted at rest via Windows DPAPI and never logged or written to `config.json`).
+> [!NOTE]
+> All 9 ambient audio tracks and brand assets are embedded inside the single `Nens.exe` executable — no external asset folder is required for portable use.
 
 ---
 
-## Build from Source
+<details>
+<summary><strong>Quick Start & 4-Route Pairing Guide</strong></summary>
 
-1. Install **Visual Studio 2022+** (Desktop development with C++ + Windows 10/11 SDK) and **[Rust (`rustup`)](https://rustup.rs/)**.
-2. From an MSVC `x64` Developer Command Prompt (`vcvars64.bat`):
+### Install on Windows
+1. **Installer (Recommended):** Download **`Nens-v1.0.0-Setup.exe`** from **[GitHub Releases](https://github.com/lithooo/Nens/releases/tag/v1.0.0)** and run it (includes optional Windows startup and Port `47821` firewall rules).
+2. **Portable ZIP:** Download **`Nens-v1.0.0-Windows-Portable.zip`**, extract, and launch **`Nens.exe`**.
+3. Complete the 3-step onboarding to choose Notch or Dynamic Island style and optionally connect a **[Google Gemini API key](https://aistudio.google.com/apikey)** (stored encrypted via Windows DPAPI) or a local Ollama / LM Studio endpoint.
+
+### Pair Android Companion
+1. **Local Wi-Fi (Instant LAN):** Connect PC and phone to the same Wi-Fi, allow Port `47821` in **Nens Settings → Phone Drop** (automatic with the installer), and scan the pairing QR code in **Nens Companion**.
+2. **USB ADB (Zero-Latency Wired):** Connect over USB-C with `adb reverse tcp:47821 tcp:47821` for wired transfers and desktop streaming.
+3. **Tailscale Mesh:** Sign into **[Tailscale](https://tailscale.com/download)** on both devices and rescan the pairing QR to unlock direct encrypted access off-LAN.
+4. **Cloudflare Tunnel (Mobile Data Failover):** Place `cloudflared.exe` beside `Nens.exe` (or in `%LOCALAPPDATA%\MyNotch\bin\`) and enable **Cloudflare Tunnel** (Quick or Named custom domain) in **Nens Settings → Phone Drop**.
+
+</details>
+
+<details>
+<summary><strong>Build from Source</strong></summary>
+
+1. Install **Visual Studio 2022+** (*Desktop development with C++* + Windows 10/11 SDK) and **[Rust (`rustup`)](https://rustup.rs/)**.
+2. From an MSVC `x64` Developer Command Prompt:
    ```powershell
    cargo test --locked -- --skip visual_
    cargo build --release --locked
    ```
-3. Release binary output: **`target\release\Nens.exe`** (standalone single-file executable with embedded `assets/nens.ico` and `VS_VERSION_INFO`).
+3. Standalone output binary: **`target\release\Nens.exe`**.
 
----
+</details>
 
-## Repository Layout
+<details>
+<summary><strong>Technical Architecture & Repository Layout</strong></summary>
+
+- **Rendering & Windowing:** Native Win32 (`x86_64`), Direct3D 11, Direct2D, DirectWrite, and DirectComposition swapchain with strict click-through hit-testing outside unstretched bounds.
+- **Audio, Video & Platform APIs:** Windows SMTC media control, WASAPI per-app volume/peak metering & loopback capture, Media Foundation H.264/GIF encoding & transforms, WinRT OCR, and Windows DPAPI secret encryption.
 
 ```text
 Nens/
-├── .github/workflows/   # ci.yml (check + unit tests) & release.yml (Portable ZIP + Inno Setup + SHA256SUMS)
-├── assets/              # nens.ico multi-res icon & 9 embedded Focus ambient MP3s
-├── docs/media/          # Official brand marks & animated v1.0.0 showcase GIFs
-├── installer/           # NensSetup.iss (Inno Setup 6) & WinGet manifests (lithooo.Nens)
-├── src/                 # Modular Win32, Direct2D/DComp, WASAPI, Media Foundation, WinRT & widget sources
-├── build.rs             # Embeds PE VS_VERSION_INFO (Nens 1.0.0.0) & multi-res RT_ICON / RT_GROUP_ICON
+├── .github/workflows/   # CI checks & automated Portable ZIP + Inno Setup releases
+├── assets/              # Multi-resolution icon & 9 embedded Focus ambient tracks
+├── docs/media/          # Theme-adaptive brand marks & showcase GIFs
+├── installer/           # Inno Setup 6 script & WinGet manifests
+├── src/                 # Modular Win32, Direct2D/DComp, WASAPI, Media Foundation & widget code
+├── build.rs             # Embeds PE version metadata & application icons
 ├── Cargo.toml
 └── Cargo.lock
 ```
+
+</details>

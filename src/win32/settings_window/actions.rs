@@ -811,6 +811,10 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.show_telemetry_pill = !g.config.show_telemetry_pill;
                 should_save_immediate = true;
             }
+            SettingsAction::ToggleHeaderSystemStats => {
+                g.config.show_header_system_stats = !g.config.show_header_system_stats;
+                should_save_immediate = true;
+            }
             SettingsAction::ToggleFocusDeepSyncDnd => {
                 g.config.focus_deep_sync_dnd = !g.config.focus_deep_sync_dnd;
                 should_save_immediate = true;

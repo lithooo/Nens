@@ -1762,6 +1762,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub show_telemetry_pill: bool,
     #[serde(default = "default_true")]
+    pub show_header_system_stats: bool,
+    #[serde(default = "default_true")]
     pub mascot_eyes_enabled: bool,
     #[serde(default = "default_true")]
     pub mascot_peek_enabled: bool,
@@ -1991,6 +1993,7 @@ impl Default for AppConfig {
             show_system_monitor: true,
             show_network_in_monitor: true,
             show_telemetry_pill: true,
+            show_header_system_stats: true,
             mascot_eyes_enabled: true,
             mascot_peek_enabled: true,
             mascot_peek_interval_secs: default_peek_interval(),

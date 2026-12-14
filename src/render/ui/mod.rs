@@ -956,7 +956,10 @@ unsafe fn draw_expanded_content(
         true,
     );
 
-    if (app.config.show_telemetry_pill || app.config.show_system_monitor) && app.system_stats.is_some() {
+    if app.config.show_header_system_stats
+        && (app.config.show_telemetry_pill || app.config.show_system_monitor)
+        && app.system_stats.is_some()
+    {
         if let Some(st) = app.system_stats {
             let ram_disp = (if app.tele_ram_anim > 0.5 { app.tele_ram_anim.round() as u32 } else { st.ram_mb }).max(1);
             let cpu_disp = format!("{:.1}%", (st.cpu_tenths as f32 / 10.0).max(0.0));

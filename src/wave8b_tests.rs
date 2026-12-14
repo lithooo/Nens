@@ -8,7 +8,7 @@ use crate::widgets::hud_monitors::{
 };
 use crate::widgets::transform_studio::build_zip_from_entries;
 use crate::win32::fullscreen::MonitorRect;
-use crate::win32::window::is_point_inside_base_notch;
+use crate::win32::window::{is_point_inside_base_notch, should_be_click_through};
 
 fn single_monitor() -> Vec<MonitorRect> {
     vec![MonitorRect {
@@ -151,6 +151,60 @@ fn wave8b_snip_annotation_compositing() {
     ];
     composite_snip_annotations_onto_bgra(&mut bgra, w, h, &annots);
     assert_ne!(bgra, before);
+}
+
+#[test]
+fn wave8b1_click_through_dead_zone_closed_and_open_notch() {
+    let mut cfg = AppConfig::default();
+    cfg.scale_auto = false;
+    cfg.notch_scale = 1.0;
+    let mut app = AppState::new(cfg, String::new(), single_monitor(), 1.0);
+    let cx = CANVAS_LOGICAL_W * 0.5;
+    let top = app.notch_top_y_dip;
+
+    // 1. Closed Notch (210x38): 5px below & 10px left/right MUST be click-through
+    app.lifecycle = NotchLifecycle::Collapsed;
+    app.visibility_t.snap(1.0);
+    app.expand_t.snap(0.0);
+    app.pill_w.snap(210.0);
+    app.pill_h.snap(38.0);
+    assert!(!should_be_click_through(&app, cx, top + 19.0, false, false));
+    assert!(should_be_click_through(&app, cx, top + 38.0 + 5.0, false, false));
+    assert!(should_be_click_through(&app, cx - 105.0 - 10.0, top + 19.0, false, false));
+    assert!(should_be_click_through(&app, cx + 105.0 + 10.0, top + 19.0, false, false));
+
+    // 2. Open / Expanded Notch (660x228): 10px left, right, and below MUST be click-through
+    app.lifecycle = NotchLifecycle::Expanded;
+    app.visibility_t.snap(1.0);
+    app.expand_t.snap(1.0);
+    app.pill_w.snap(660.0);
+    app.pill_h.snap(228.0);
+    app.bottom_r.snap(26.0);
+    assert!(!should_be_click_through(&app, cx, top + 114.0, false, false));
+    assert!(should_be_click_through(&app, cx - 330.0 - 10.0, top + 114.0, false, false));
+    assert!(should_be_click_through(&app, cx + 330.0 + 10.0, top + 114.0, false, false));
+    assert!(should_be_click_through(&app, cx, top + 228.0 + 10.0, false, false));
+}
+
+#[test]
+fn wave8b1_header_system_stats_serde_default() {
+    let mut val = serde_json::to_value(AppConfig::default()).expect("serialize default AppConfig");
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("show_header_system_stats");
+    }
+    let upgraded: AppConfig =
+        serde_json::from_value(val.clone()).expect("AppConfig missing show_header_system_stats");
+    assert!(upgraded.show_header_system_stats);
+
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "show_header_system_stats".to_string(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    let disabled: AppConfig =
+        serde_json::from_value(val).expect("disabled header stats");
+    assert!(!disabled.show_header_system_stats);
 }
 
 mod visual_wave8b {

@@ -210,8 +210,11 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.toast_pill_t.set_target(0.0);
                     }
 
-                    let sys_visible = (c.app.config.show_system_monitor
-                        || c.app.config.show_telemetry_pill)
+                    let widgets_open = c.app.lifecycle == NotchLifecycle::Expanded
+                        && c.app.active_page == CarouselPage::Widgets;
+                    let header_stats_active = c.app.config.show_header_system_stats
+                        && (c.app.config.show_system_monitor || c.app.config.show_telemetry_pill);
+                    let sys_visible = (header_stats_active || widgets_open)
                         && c.app.lifecycle != NotchLifecycle::Hidden
                         && c.app.lifecycle != NotchLifecycle::EyesPeek
                         && !c.app.fullscreen_hidden;

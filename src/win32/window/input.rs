@@ -106,6 +106,7 @@ pub(super) unsafe fn try_handle_input_msg(
                     // Never wake immediately inside WM_MOUSEMOVE: enforce thin-line dwell & drag-suppression
                     let x = x_px / c.app.dpi_scale;
                     let y = y_px / c.app.dpi_scale;
+                    c.sync_click_through_logical(x, y);
                     c.app.cursor_pos = (x, y);
                     c.app.update_side_islands_cursor(x, y);
                     let new_hov = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).map(|t| t.control_id);
@@ -1885,6 +1886,18 @@ pub(crate) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_
     }
 
     false
+}
+
+/// Returns `true` when the transparent overlay should have `WS_EX_TRANSPARENT` enabled
+/// (click-through to underlying apps like Chrome) for logical DIP cursor coordinates `(lx, ly)`.
+pub(crate) fn should_be_click_through(
+    app: &AppState,
+    lx: f32,
+    ly: f32,
+    lbtn_down: bool,
+    active_drag: bool,
+) -> bool {
+    !active_drag && !is_point_inside_base_notch(app, lx, ly, lbtn_down)
 }
 
 #[inline]

@@ -778,7 +778,6 @@ impl WindowContext {
 
     pub fn sync_click_through_logical(&mut self, lx: f32, ly: f32) {
         let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
-        let inside_base = is_point_inside_base_notch(&self.app, lx, ly, lbtn_down);
         let active_drag = self.app.dragging_volume
             || self.app.dragging_seek
             || self.app.dragging_preview_seek
@@ -791,7 +790,7 @@ impl WindowContext {
             || self.app.notch_resizing
             || self.app.drag_hover
             || self.app.ai_editor.dragging;
-        let want_click_through = !inside_base && !active_drag;
+        let want_click_through = should_be_click_through(&self.app, lx, ly, lbtn_down, active_drag);
         if want_click_through != self.click_through_active {
             unsafe {
                 let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
@@ -801,15 +800,26 @@ impl WindowContext {
                     ex & !WS_EX_TRANSPARENT.0
                 };
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next as isize);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
             self.click_through_active = want_click_through;
         }
     }
 
     pub fn sync_click_through(&mut self, pt: POINT) {
+        let mut client_pt = pt;
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut client_pt) };
         let scale = self.app.dpi_scale.max(1.0);
-        let lx = (pt.x - self.last_window_pos.0) as f32 / scale;
-        let ly = (pt.y - self.last_window_pos.1) as f32 / scale;
+        let lx = client_pt.x as f32 / scale;
+        let ly = client_pt.y as f32 / scale;
         self.sync_click_through_logical(lx, ly);
     }
 
@@ -817,9 +827,11 @@ impl WindowContext {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt).is_ok() } {
             self.sync_click_through(pt);
+            let mut client_pt = pt;
+            let _ = unsafe { ScreenToClient(self.hwnd, &mut client_pt) };
             let scale = self.app.dpi_scale.max(1.0);
-            let lx = (pt.x - self.last_window_pos.0) as f32 / scale;
-            let ly = (pt.y - self.last_window_pos.1) as f32 / scale;
+            let lx = client_pt.x as f32 / scale;
+            let ly = client_pt.y as f32 / scale;
             self.app.update_side_islands_cursor(lx, ly);
             if matches!(
                 self.app.lifecycle,

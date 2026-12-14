@@ -206,7 +206,7 @@ mod messages;
 
 use input::*;
 #[cfg(test)]
-pub(crate) use input::is_point_inside_base_notch;
+pub(crate) use input::{is_point_inside_base_notch, should_be_click_through};
 
 type SharedCtx = Rc<RefCell<WindowContext>>;
 
@@ -241,7 +241,8 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
         let ex_style = WS_EX_NOACTIVATE
             | WS_EX_NOREDIRECTIONBITMAP
             | WS_EX_TOOLWINDOW
-            | WS_EX_TOPMOST;
+            | WS_EX_TOPMOST
+            | WS_EX_TRANSPARENT;
 
         let hwnd = CreateWindowExW(
             ex_style,
@@ -369,7 +370,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             );
         }
         let _ = SetTimer(Some(hwnd), TIMER_PRAYER_TICK, 1000, None);
-        let _ = SetTimer(Some(hwnd), TIMER_INTERACT_POLL, 50, None);
+        let _ = SetTimer(Some(hwnd), TIMER_INTERACT_POLL, 25, None);
 
         let mut hud_monitors = SmartHudMonitors::new();
         hud_monitors.register_device_notifications(hwnd);
@@ -407,7 +408,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             jiggle_last_pop_ms: 0,
             island_dragging: None,
             prev_lbtn_for_drop_wake: false,
-            click_through_active: false,
+            click_through_active: true,
             dragging_focus_mix_sound: None,
             dragging_app_vol_pid: None,
             downloads_mailbox,
@@ -495,9 +496,11 @@ unsafe extern "system" fn wnd_proc(
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
             let inside_base = with_ctx(|c| {
+                let mut client_pt = POINT { x: sx, y: sy };
+                let _ = unsafe { ScreenToClient(hwnd, &mut client_pt) };
                 let scale = c.app.dpi_scale.max(1.0);
-                let lx = (sx - c.last_window_pos.0) as f32 / scale;
-                let ly = (sy - c.last_window_pos.1) as f32 / scale;
+                let lx = client_pt.x as f32 / scale;
+                let ly = client_pt.y as f32 / scale;
                 is_point_inside_base_notch(&c.app, lx, ly, lbtn_down)
             })
             .unwrap_or(false);

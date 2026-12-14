@@ -294,19 +294,19 @@ pub(super) unsafe fn draw_page_widgets(
         ),
     ];
     let cell_w = (tile_w - 20.0) / 4.0;
-    let ring_cy = r_vitals.top + (tile_h + 10.0) * 0.5;
-    let ring_r = (tile_h * 0.22).clamp(13.0, 17.0);
+    let ring_r = ((tile_h - 46.0) * 0.34).clamp(11.0, 15.0);
+    let ring_cy = r_vitals.top + 22.0 + ring_r;
     for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
         let vcx = r_vitals.left + 10.0 + cell_w * (vi as f32 + 0.5);
         let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);
-        draw_vital_ring(dc, vcx, ring_cy - 4.0, ring_r, frac, rgba(255, 255, 255, 0.11 * fade), col);
+        draw_vital_ring(dc, vcx, ring_cy, ring_r, frac, rgba(255, 255, 255, 0.11 * fade), col);
         let val_str = pct_opt.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into());
         draw_text_tabular(
             gpu,
             dc,
             &gpu.styles.caption,
             &val_str,
-            rect(vcx - 18.0, ring_cy - 12.0, vcx + 18.0, ring_cy + 4.0),
+            rect(vcx - 18.0, ring_cy - 7.0, vcx + 18.0, ring_cy + 7.0),
             rgba(255, 255, 255, 0.94 * fade),
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
@@ -315,12 +315,35 @@ pub(super) unsafe fn draw_page_widgets(
             dc,
             &gpu.styles.caption,
             lbl,
-            rect(vcx - 20.0, ring_cy + ring_r - 1.0, vcx + 20.0, r_vitals.bottom - 4.0),
+            rect(vcx - 20.0, ring_cy + ring_r + 1.5, vcx + 20.0, r_vitals.bottom - 15.0),
             rgba(255, 255, 255, 0.52 * fade),
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
     }
+    let nens_usage_str = if let Some(st) = app.system_stats {
+        let ram_mb = (if app.tele_ram_anim > 0.5 {
+            app.tele_ram_anim.round() as u32
+        } else {
+            st.ram_mb
+        })
+        .max(1);
+        let cpu_pct = (st.cpu_tenths as f32 / 10.0).max(0.0);
+        let gpu_pct = (st.proc_gpu_tenths as f32 / 10.0).max(0.0);
+        format!("Nens: {} MB RAM · {:.1}% CPU · {:.1}% GPU", ram_mb, cpu_pct, gpu_pct)
+    } else {
+        "Nens: sampling process usage...".to_string()
+    };
+    draw_text_tabular(
+        gpu,
+        dc,
+        &gpu.styles.caption,
+        &nens_usage_str,
+        rect(r_vitals.left + 12.0, r_vitals.bottom - 16.0, r_vitals.right - 12.0, r_vitals.bottom - 3.0),
+        rgba(161, 161, 170, 0.88 * fade),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
 
     // -------------------------------------------------------------------------
     // Tile 4 (Bottom-Right): Quick Actions (Mute Mic, Lock PC, DND, Bluetooth)

@@ -335,6 +335,7 @@ pub(super) enum SettingsAction {
     ToggleSystemMonitor,
     ToggleNetworkInMonitor,
     ToggleTelemetryPill,
+    ToggleHeaderSystemStats,
     ToggleFocusDeepSyncDnd,
     ToggleMascotEyes,
     ToggleNotchNotifications,

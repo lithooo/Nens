@@ -180,11 +180,11 @@ fn main() {
         return;
     }
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.90.0".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.90.1".to_string());
     let mut parts = pkg_ver.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
     let maj = parts.next().unwrap_or(0);
     let min = parts.next().unwrap_or(90);
-    let pat = parts.next().unwrap_or(0);
+    let pat = parts.next().unwrap_or(1);
     let ver_quad = format!("{maj}.{min}.{pat}.0");
 
     let vs_info = build_vs_version_info(

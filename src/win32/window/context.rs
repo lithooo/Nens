@@ -795,9 +795,9 @@ impl WindowContext {
             unsafe {
                 let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
                 let next = if want_click_through {
-                    ex | WS_EX_TRANSPARENT.0
+                    ex | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0
                 } else {
-                    ex & !WS_EX_TRANSPARENT.0
+                    (ex | WS_EX_LAYERED.0) & !WS_EX_TRANSPARENT.0
                 };
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next as isize);
                 let _ = SetWindowPos(
@@ -915,14 +915,20 @@ impl WindowContext {
                     self.sync_window_geometry();
                 }
 
-                // Floating Mouse-Jiggle File Basket detection while dragging with left mouse button
+                // Floating Mouse-Jiggle File Basket detection while dragging a genuine file / OLE payload
                 let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
                 let in_win_bounds = pt.x >= self.last_window_pos.0
                     && pt.x <= self.last_window_pos.0 + self.last_window_pos.2
                     && pt.y >= self.last_window_pos.1
                     && pt.y <= self.last_window_pos.1 + self.last_window_pos.3
                     && self.app.mouse_inside_notch;
-                if lbtn_down && !in_win_bounds && self.island_dragging.is_none() && self.app.pressed_control_id.is_none() {
+                let genuine_file_drag = is_genuine_file_drag_active(self.app.drag_hover);
+                if lbtn_down
+                    && genuine_file_drag
+                    && !in_win_bounds
+                    && self.island_dragging.is_none()
+                    && self.app.pressed_control_id.is_none()
+                {
                     self.jiggle_samples.push((pt.x, pt.y, now));
                     self.jiggle_samples.retain(|&(_, _, t)| now.saturating_sub(t) <= 440);
                     if self.jiggle_samples.len() >= 6
@@ -1167,5 +1173,64 @@ impl WindowContext {
                 self.sync_window_geometry();
             }
         }
+    }
+}
+
+/// Pure gating predicate for the Floating File Basket: suppresses window move/size
+/// (`GUI_INMOVESIZE`) and plain non-file mouse drags, allowing only genuine OLE/file drags.
+#[inline]
+pub(crate) fn should_allow_basket_jiggle(
+    in_movesize: bool,
+    drag_hover: bool,
+    has_shell_drag_window: bool,
+) -> bool {
+    !in_movesize && (drag_hover || has_shell_drag_window)
+}
+
+fn is_visible_drag_class(class_utf16: &[u16]) -> bool {
+    unsafe {
+        FindWindowW(PCWSTR(class_utf16.as_ptr()), PCWSTR::null())
+            .is_ok_and(|h| !h.is_invalid() && IsWindowVisible(h).as_bool())
+    }
+}
+
+fn is_genuine_file_drag_active(drag_hover: bool) -> bool {
+    let mut gti = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let in_movesize = unsafe {
+        GetGUIThreadInfo(0, &mut gti).is_ok() && (gti.flags.0 & GUI_INMOVESIZE.0) != 0
+    };
+    if in_movesize {
+        return false;
+    }
+    if drag_hover {
+        return true;
+    }
+    const SYS_DRAG_IMAGE: &[u16] = &[
+        b'S' as u16, b'y' as u16, b's' as u16, b'D' as u16, b'r' as u16, b'a' as u16,
+        b'g' as u16, b'I' as u16, b'm' as u16, b'a' as u16, b'g' as u16, b'e' as u16, 0,
+    ];
+    const DRAG_CLASS: &[u16] = &[b'D' as u16, b'r' as u16, b'a' as u16, b'g' as u16, 0];
+    let has_shell_drag = is_visible_drag_class(SYS_DRAG_IMAGE) || is_visible_drag_class(DRAG_CLASS);
+    should_allow_basket_jiggle(in_movesize, drag_hover, has_shell_drag)
+}
+
+#[cfg(test)]
+mod basket_gate_tests {
+    use super::should_allow_basket_jiggle;
+
+    #[test]
+    fn suppresses_window_titlebar_drag_and_non_file_drag() {
+        assert!(!should_allow_basket_jiggle(true, false, false));
+        assert!(!should_allow_basket_jiggle(true, true, true));
+        assert!(!should_allow_basket_jiggle(false, false, false));
+    }
+
+    #[test]
+    fn allows_genuine_ole_or_shell_file_drag() {
+        assert!(should_allow_basket_jiggle(false, true, false));
+        assert!(should_allow_basket_jiggle(false, false, true));
     }
 }

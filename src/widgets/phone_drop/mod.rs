@@ -75,8 +75,8 @@ pub use client::{
     spawn_reply_phone_notification, spawn_dismiss_phone_notification,
     spawn_request_continuity_camera, spawn_ring_phone,
     spawn_send_clipboard_image_to_phone, spawn_send_clipboard_text_to_phone,
-    spawn_send_files_to_phone, spawn_sync_focus_dnd, spawn_sync_focus_state,
-    spawn_sync_notes_to_phone,
+    spawn_send_files_to_phone, spawn_send_pc_event_to_phone, spawn_sync_focus_dnd,
+    spawn_sync_focus_state, spawn_sync_notes_to_phone,
 };
 pub use crypto::{
     build_pairing_qr_payload, clear_replay_cache, clipboard_fingerprint_sha256,
@@ -215,6 +215,7 @@ pub enum ContinuityEvent {
         text: String,
         phone_name: String,
         via_route: String,
+        pin: bool,
     },
     ClipboardImage {
         file_name: String,
@@ -233,6 +234,11 @@ pub enum ContinuityEvent {
         phone_name: String,
         via_route: String,
         target_ai: bool,
+    },
+    TransformFiles {
+        paths: Vec<PathBuf>,
+        phone_name: String,
+        via_route: String,
     },
     PhoneNotification {
         phone_name: String,

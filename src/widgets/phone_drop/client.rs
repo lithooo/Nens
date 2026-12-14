@@ -1235,6 +1235,39 @@ pub fn spawn_sync_notes_to_phone(
         .ok();
 }
 
+/// Sends a lightweight PC task/completion event (`transform`, `recording`, `focus`)
+/// to Android `POST /pc-event` for clean mirror notifications.
+pub fn spawn_send_pc_event_to_phone(
+    device: PairedPhoneDevice,
+    token: String,
+    kind: &str,
+    title: &str,
+    body: &str,
+) {
+    let payload = serde_json::json!({
+        "kind": kind,
+        "title": title,
+        "body": body,
+        "pc_name": detect_pc_name(),
+    })
+    .to_string()
+    .into_bytes();
+    std::thread::Builder::new()
+        .name("MyNotchPcEventSync".into())
+        .spawn(move || {
+            let _ = send_http_to_phone_hybrid(
+                &device,
+                &token,
+                "POST",
+                "/pc-event",
+                "application/json",
+                "",
+                &payload,
+            );
+        })
+        .ok();
+}
+
 
 pub fn launch_bluetooth_send(path: &Path) -> Result<(), String> {
     if !path.exists() {

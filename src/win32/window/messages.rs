@@ -977,6 +977,15 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     } else {
                         c.app.set_status(format!("Saved {fname}"));
                     }
+                    if let Some(dev) = c.app.config.phone_drop.paired_device.clone() {
+                        crate::widgets::phone_drop::spawn_send_pc_event_to_phone(
+                            dev,
+                            c.app.config.phone_drop.pair_token.clone(),
+                            "recording",
+                            "Screen Recording Saved",
+                            &format!("{fname} saved on PC"),
+                        );
+                    }
                 } else if let Some(err) = err_opt {
                     c.app.set_status(err);
                 }
@@ -1243,11 +1252,14 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                 for ev in events {
                     let now = get_tick_ms();
                     match ev {
-                        ContinuityEvent::ClipboardText { text, phone_name, via_route } => {
+                        ContinuityEvent::ClipboardText { text, phone_name, via_route, pin } => {
                             if crate::widgets::phone_drop::looks_like_binary_clipboard_garbage(&text) {
                                 logger::warn("[continuity] ignored binary/corrupted text clipboard from phone");
                             } else {
                                 c.app.record_remote_clip_text(&text, now);
+                                if pin {
+                                    c.app.clipboard_history.pin_text_snippet(c.hwnd, &text);
+                                }
                                 let _ = clipboard::write_text(c.hwnd, &text);
                                 c.app.play_ui_sound_kind(UiSoundKind::ClipboardSynced);
                                 let fname = friendly_phone_display_name(&phone_name);
@@ -1260,7 +1272,11 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                     via_route,
                                     expires_ms: now + 4400,
                                 });
-                                c.app.set_status(format!("Clipboard synced from {fname}"));
+                                c.app.set_status(if pin {
+                                    format!("Pinned snippet from {fname}")
+                                } else {
+                                    format!("Clipboard synced from {fname}")
+                                });
                                 if !c.app.fullscreen_hidden {
                                     let _ = ShowWindow(c.hwnd, SW_SHOWNA);
                                     c.app.show_hud(HudKind::PhoneContinuity, 4400);
@@ -1320,6 +1336,17 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                 }
                                 Err(e) => c.app.set_status(e),
                             }
+                        }
+                        ContinuityEvent::TransformFiles { paths, phone_name, via_route } => {
+                            let fname = friendly_phone_display_name(&phone_name);
+                            c.app.mascot_transfer_joy_until_ms = get_tick_ms() + 2_600;
+                            c.app.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
+                            c.app.set_status(format!("Transform Studio opened from {fname} ({via_route})"));
+                            transform_window::open_with_files(
+                                c.hwnd,
+                                paths,
+                                c.app.config.transform_presets.clone(),
+                            );
                         }
                         ContinuityEvent::ContinuityPhoto { path, file_name, phone_name, via_route, target_ai } => {
                             if target_ai {
@@ -1768,7 +1795,16 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                 }
                                 _ => {}
                             }
-                            c.app.set_status(out.summary);
+                            c.app.set_status(out.summary.clone());
+                            if let Some(dev) = c.app.config.phone_drop.paired_device.clone() {
+                                crate::widgets::phone_drop::spawn_send_pc_event_to_phone(
+                                    dev,
+                                    c.app.config.phone_drop.pair_token.clone(),
+                                    "transform",
+                                    "Transform Complete",
+                                    &out.summary,
+                                );
+                            }
                         }
                         Err(e) => c.app.set_status(format!("Transform error: {e}")),
                     }

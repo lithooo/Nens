@@ -852,7 +852,17 @@ pub(super) fn handle_daemon_tcp_client(
                         updated_tick_ms: now_tick_u64(),
                     },
                 );
-                if continuity_target == "ai" || continuity_target == "shelf" {
+                if continuity_target == "transform" {
+                    push_continuity_event(
+                        &continuity_mailbox,
+                        hwnd_raw,
+                        ContinuityEvent::TransformFiles {
+                            paths: vec![dst_path.clone()],
+                            phone_name: phone_name.clone(),
+                            via_route: via_route.into(),
+                        },
+                    );
+                } else if continuity_target == "ai" || continuity_target == "shelf" {
                     push_continuity_event(
                         &continuity_mailbox,
                         hwnd_raw,
@@ -1163,7 +1173,17 @@ pub(super) fn handle_daemon_tcp_client(
                         updated_tick_ms: now_tick_u64(),
                     },
                 );
-                if continuity_target == "ai" || continuity_target == "shelf" {
+                if continuity_target == "transform" {
+                    push_continuity_event(
+                        &continuity_mailbox,
+                        hwnd_raw,
+                        ContinuityEvent::TransformFiles {
+                            paths: vec![dst_path.clone()],
+                            phone_name: phone_name.clone(),
+                            via_route: via_route.into(),
+                        },
+                    );
+                } else if continuity_target == "ai" || continuity_target == "shelf" {
                     push_continuity_event(
                         &continuity_mailbox,
                         hwnd_raw,
@@ -1269,7 +1289,7 @@ pub(super) fn handle_daemon_tcp_client(
             );
             let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true,"kind":"image"}"#, resp_enc);
         } else {
-            let (text, pname) = if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+            let (text, pname, pin) = if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                 (
                     v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     v.get("phone_name")
@@ -1277,9 +1297,10 @@ pub(super) fn handle_daemon_tcp_client(
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(&phone_name)
                         .to_string(),
+                    v.get("pin").and_then(|x| x.as_bool()).unwrap_or(false),
                 )
             } else {
-                (String::from_utf8_lossy(&body).into_owned(), phone_name)
+                (String::from_utf8_lossy(&body).into_owned(), phone_name, false)
             };
             if looks_like_binary_clipboard_garbage(&text) {
                 logger::warn("[continuity] rejected binary/corrupted PNG payload posted as clipboard text");
@@ -1298,6 +1319,7 @@ pub(super) fn handle_daemon_tcp_client(
                     text,
                     phone_name: pname,
                     via_route: via_route_str,
+                    pin,
                 },
             );
             let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true,"kind":"text"}"#, resp_enc);
@@ -2071,12 +2093,40 @@ pub(super) fn handle_daemon_tcp_client(
     }
 
     if method == "POST" && path_only == "/remote/files/delete" {
-        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
             let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid delete payload"}"#, resp_enc);
             return;
         };
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         let root = v.get("root").and_then(|x| x.as_str()).unwrap_or("downloads");
+        if let Some(arr) = v.get("paths").and_then(|x| x.as_array()) {
+            let mut deleted = Vec::new();
+            let mut norm_root_out = root.to_string();
+            for item in arr.iter().take(64) {
+                if let Some(p) = item.as_str() {
+                    match delete_sandboxed_pc_entry(root, p) {
+                        Ok((nr, np)) => {
+                            norm_root_out = nr;
+                            deleted.push(np);
+                        }
+                        Err(e) => {
+                            let err = serde_json::json!({"ok": false, "error": e.message()}).to_string();
+                            let _ = write_json_response_enc(&mut stream, e.status_code(), &err, resp_enc);
+                            return;
+                        }
+                    }
+                }
+            }
+            let resp = serde_json::json!({
+                "ok": true,
+                "root": norm_root_out,
+                "deleted": deleted,
+                "recycled": true,
+            })
+            .to_string();
+            let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            return;
+        }
         let rel_path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
         match delete_sandboxed_pc_entry(root, rel_path) {
             Ok((norm_root, norm_rel)) => {
@@ -2085,6 +2135,41 @@ pub(super) fn handle_daemon_tcp_client(
                     "root": norm_root,
                     "path": norm_rel,
                     "recycled": true,
+                })
+                .to_string();
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e.message()}).to_string();
+                let _ = write_json_response_enc(&mut stream, e.status_code(), &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path_only == "/remote/files/zip" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 64 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid zip payload"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let root = v.get("root").and_then(|x| x.as_str()).unwrap_or("downloads");
+        let paths: Vec<String> = v
+            .get("paths")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        match zip_sandboxed_pc_entries(root, &paths) {
+            Ok((norm_root, zip_rel, bytes)) => {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "root": norm_root,
+                    "path": zip_rel,
+                    "bytes": bytes,
                 })
                 .to_string();
                 let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);

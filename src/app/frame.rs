@@ -1804,6 +1804,15 @@ impl AppState {
                 }
                 self.sync_remote_pc_status();
                 self.push_focus_to_phone(None);
+                if let Some(dev) = self.config.phone_drop.paired_device.clone() {
+                    crate::widgets::phone_drop::spawn_send_pc_event_to_phone(
+                        dev,
+                        self.config.phone_drop.pair_token.clone(),
+                        "focus",
+                        "Focus Timer Done",
+                        &self.last_toast_text,
+                    );
+                }
             }
         }
         if self.quick_timer_running {
@@ -1818,9 +1827,19 @@ impl AppState {
                 self.completion_pulse_t.set_target(0.0);
                 let mins = self.quick_timer_total_secs / 60;
                 let secs = self.quick_timer_total_secs % 60;
-                self.set_status(format!("Timer Done · {:02}:{:02}", mins, secs));
+                let done_msg = format!("Timer Done · {:02}:{:02}", mins, secs);
+                self.set_status(done_msg.clone());
                 self.sync_remote_pc_status();
                 self.push_focus_to_phone(None);
+                if let Some(dev) = self.config.phone_drop.paired_device.clone() {
+                    crate::widgets::phone_drop::spawn_send_pc_event_to_phone(
+                        dev,
+                        self.config.phone_drop.pair_token.clone(),
+                        "focus",
+                        "Quick Timer Complete",
+                        &done_msg,
+                    );
+                }
                 self.recompute_targets();
                 self.dirty = true;
             }

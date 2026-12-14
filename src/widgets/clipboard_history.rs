@@ -726,6 +726,59 @@ impl ClipboardHistory {
         Some(new_state)
     }
 
+    /// Inserts or promotes `txt` as a pinned snippet in clipboard history and persists `pinned_clipboard.json`.
+    pub fn pin_text_snippet(&mut self, hwnd: HWND, txt: &str) -> bool {
+        let trimmed = txt.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.items.iter().position(|e| {
+            matches!(&e.payload, ClipboardPayload::Text(s) if s == txt)
+        }) {
+            let id = self.items[pos].id;
+            if !self.items[pos].pinned {
+                let _ = self.toggle_pin(id);
+            }
+            return true;
+        }
+        let bounded: String = if txt.len() > 64 * 1024 {
+            txt.chars().take(65_536).collect()
+        } else {
+            txt.to_string()
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let preview = bounded
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        let mut entry = ClipboardEntry {
+            id,
+            payload: ClipboardPayload::Text(bounded),
+            time_label: current_short_time(),
+            preview,
+            pinned: true,
+            created_epoch_secs: now_epoch_secs(),
+            url_meta: None,
+            cached_smart_kind: SmartClipKind::Plain,
+        };
+        entry.refresh_smart_kind();
+        if let SmartClipKind::Url { url, is_email: false, .. } = &entry.cached_smart_kind {
+            if !hwnd.0.is_null() {
+                spawn_fetch_url_preview(hwnd.0 as usize, id, url.clone());
+            }
+        }
+        self.items.push_front(entry);
+        let p = pinned_clipboard_file_path();
+        if !p.as_os_str().is_empty() {
+            self.save_pinned_to(&p);
+        }
+        true
+    }
+
     pub fn push_url_entry(&mut self, url: &str) -> u64 {
         let id = self.next_id;
         self.next_id += 1;

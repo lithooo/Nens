@@ -40,14 +40,16 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic,
-    IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, HWND_TOP, IDC_ARROW, IDC_HAND,
+    AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, LWA_ALPHA, SIZE_MINIMIZED, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNORMAL,
     WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
@@ -709,6 +711,29 @@ pub fn take_pending_update() -> Option<PendingSettingsUpdate> {
     get_bridge().lock().ok()?.pending_update.take()
 }
 
+unsafe fn bring_settings_to_foreground(hwnd: HWND) {
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+    }
+    let fg = GetForegroundWindow();
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.is_invalid() && fg != hwnd {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+    if attached {
+        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    }
+}
+
 pub fn open_or_focus(
     notch_hwnd: HWND,
     cfg: &AppConfig,
@@ -759,10 +784,7 @@ pub fn open_or_focus(
                 .unwrap_or(255);
             let _ = SetLayeredWindowAttributes(existing, COLORREF(0), a_u8, LWA_ALPHA);
             let _ = SetTimer(Some(existing), TIMER_SETTINGS_WIN_ANIM, 16, None);
-            let _ = ShowWindow(existing, SW_RESTORE);
-            let _ = ShowWindow(existing, SW_SHOWNORMAL);
-            let _ = SetWindowPos(existing, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            let _ = SetForegroundWindow(existing);
+            bring_settings_to_foreground(existing);
             let _ = InvalidateRect(Some(existing), None, false);
         }
         return;
@@ -829,8 +851,7 @@ pub fn open_or_focus(
                 }
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 20, LWA_ALPHA);
                 let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM, 16, None);
-                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-                let _ = SetForegroundWindow(hwnd);
+                bring_settings_to_foreground(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 logger::event(&format!(
                     "Opened Dark Mode Settings Studio window HWND=0x{:X} ({}x{})",
@@ -1011,6 +1032,9 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if GetForegroundWindow() != hwnd {
+                bring_settings_to_foreground(hwnd);
+            }
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut capture_drag = false;

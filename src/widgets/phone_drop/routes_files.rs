@@ -721,6 +721,170 @@ pub(super) fn delete_sandboxed_pc_entry(
     Ok((norm_root, norm_rel))
 }
 
+fn collect_zip_entries_in_dir(
+    base_canon: &Path,
+    path: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, Vec<u8>)>,
+    total_bytes: &mut u64,
+) -> Result<(), SandboxedFileOpError> {
+    const MAX_ZIP_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_ZIP_FILES: usize = 128;
+    if out.len() >= MAX_ZIP_FILES {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| SandboxedFileOpError::NotFound(format!("Stat failed: {e}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(SandboxedFileOpError::Forbidden(
+            "Symlink inside zip source rejected".into(),
+        ));
+    }
+    if meta.is_file() {
+        let len = meta.len();
+        if *total_bytes + len > MAX_ZIP_INPUT_BYTES {
+            return Err(SandboxedFileOpError::BadRequest(
+                "Selected files exceed 64 MB batch ZIP limit".into(),
+            ));
+        }
+        let bytes = fs::read(path)
+            .map_err(|e| SandboxedFileOpError::Internal(format!("Read failed: {e}")))?;
+        *total_bytes += bytes.len() as u64;
+        let name = if prefix.is_empty() {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin")
+                .to_string()
+        } else {
+            prefix.to_string()
+        };
+        out.push((name, bytes));
+    } else if meta.is_dir() {
+        let rd = fs::read_dir(path)
+            .map_err(|e| SandboxedFileOpError::Internal(format!("Read dir failed: {e}")))?;
+        for item in rd.flatten() {
+            if out.len() >= MAX_ZIP_FILES {
+                break;
+            }
+            let child = item.path();
+            let canon_child = fs::canonicalize(&child)
+                .map_err(|e| SandboxedFileOpError::Internal(format!("Canonicalize failed: {e}")))?;
+            if !canon_child.starts_with(base_canon) {
+                return Err(SandboxedFileOpError::Forbidden(
+                    "Path escapes sandboxed root".into(),
+                ));
+            }
+            let cname = item.file_name().to_string_lossy().into_owned();
+            let next_prefix = if prefix.is_empty() {
+                cname
+            } else {
+                format!("{prefix}/{cname}")
+            };
+            collect_zip_entries_in_dir(base_canon, &canon_child, &next_prefix, out, total_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn zip_in_dir(
+    root_dir: &Path,
+    rel_paths: &[String],
+) -> Result<(String, u64), SandboxedFileOpError> {
+    if rel_paths.is_empty() {
+        return Err(SandboxedFileOpError::BadRequest(
+            "No paths provided for ZIP".into(),
+        ));
+    }
+    let canon_root = fs::canonicalize(root_dir)
+        .map_err(|e| SandboxedFileOpError::Internal(format!("Root canonicalize failed: {e}")))?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut first_parent_rel: Option<String> = None;
+
+    for raw in rel_paths.iter().take(64) {
+        let norm_rel = sanitize_sandboxed_rel_path(raw).map_err(SandboxedFileOpError::Forbidden)?;
+        if norm_rel.is_empty() {
+            return Err(SandboxedFileOpError::BadRequest(
+                "Cannot ZIP root directory".into(),
+            ));
+        }
+        let target_canon = resolve_sandboxed_in_dir(root_dir, &norm_rel).map_err(map_resolve_err)?;
+        if target_canon == canon_root {
+            return Err(SandboxedFileOpError::Forbidden(
+                "Cannot ZIP sandboxed root".into(),
+            ));
+        }
+        if first_parent_rel.is_none() {
+            let p = norm_rel
+                .rsplit_once('/')
+                .map(|(dir, _)| dir.to_string())
+                .unwrap_or_default();
+            first_parent_rel = Some(p);
+        }
+        let top_name = target_canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("item")
+            .to_string();
+        collect_zip_entries_in_dir(
+            &canon_root,
+            &target_canon,
+            &top_name,
+            &mut entries,
+            &mut total_bytes,
+        )?;
+    }
+
+    if entries.is_empty() {
+        return Err(SandboxedFileOpError::BadRequest(
+            "Selected items contain no files to ZIP".into(),
+        ));
+    }
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let zip_bytes = crate::widgets::transform_studio::build_zip_from_entries(&refs)
+        .map_err(SandboxedFileOpError::Internal)?;
+
+    let parent_rel = first_parent_rel.unwrap_or_default();
+    let dest_dir = if parent_rel.is_empty() {
+        canon_root.clone()
+    } else {
+        resolve_sandboxed_in_dir(root_dir, &parent_rel).map_err(map_resolve_err)?
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut candidate_name = format!("Nens_Batch_{ts}.zip");
+    let mut dst_path = dest_dir.join(&candidate_name);
+    let mut counter = 2usize;
+    while dst_path.exists() {
+        candidate_name = format!("Nens_Batch_{ts}_{counter}.zip");
+        dst_path = dest_dir.join(&candidate_name);
+        counter += 1;
+    }
+    fs::write(&dst_path, &zip_bytes)
+        .map_err(|e| SandboxedFileOpError::Internal(format!("Write ZIP failed: {e}")))?;
+    let zip_rel = if parent_rel.is_empty() {
+        candidate_name
+    } else {
+        format!("{parent_rel}/{candidate_name}")
+    };
+    Ok((zip_rel, zip_bytes.len() as u64))
+}
+
+pub(super) fn zip_sandboxed_pc_entries(
+    root_name: &str,
+    rel_paths: &[String],
+) -> Result<(String, String, u64), SandboxedFileOpError> {
+    let (norm_root, root_dir) =
+        resolve_sandboxed_pc_root(root_name).map_err(SandboxedFileOpError::Forbidden)?;
+    let (zip_rel, size) = zip_in_dir(&root_dir, rel_paths)?;
+    Ok((norm_root, zip_rel, size))
+}
+
 pub(super) fn open_sandboxed_pc_entry(
     root_name: &str,
     rel_path: &str,

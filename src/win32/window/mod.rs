@@ -24,11 +24,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CS_DBLCLKS, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, FindWindowW, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS,
+    GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDC_IBEAM, IDC_SIZENS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
     WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
     WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
@@ -238,7 +239,8 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
         let x = mon.rect.left + (mon_w - win_w) / 2;
         let y = mon.rect.top + (app_state.config.top_offset_px.clamp(0.0, 24.0) * scale).round() as i32;
 
-        let ex_style = WS_EX_NOACTIVATE
+        let ex_style = WS_EX_LAYERED
+            | WS_EX_NOACTIVATE
             | WS_EX_NOREDIRECTIONBITMAP
             | WS_EX_TOOLWINDOW
             | WS_EX_TOPMOST

@@ -1405,8 +1405,175 @@ impl AppState {
                 self.set_status("Opened GitHub Issue & revealed ZIP");
                 self.dirty = true;
             }
+            UiAction::WidgetRefreshWeather => {
+                crate::widgets::hud_monitors::spawn_fetch_local_weather(
+                    hwnd,
+                    self.config.prayer.latitude,
+                    self.config.prayer.longitude,
+                    get_tick_ms(),
+                );
+                self.set_status("Refreshing weather...");
+                self.dirty = true;
+            }
+            UiAction::WidgetLockPc => {
+                let _ = crate::widgets::phone_drop::lock_workstation();
+            }
+            UiAction::WidgetToggleDnd => {
+                self.deep_focus_active = !self.deep_focus_active;
+                let msg = if self.deep_focus_active {
+                    "Deep Focus DND enabled"
+                } else {
+                    "Deep Focus DND disabled"
+                };
+                self.set_status(msg);
+                self.dirty = true;
+            }
+            UiAction::WidgetOpenBluetooth => {
+                super::open_shell_target("ms-settings:bluetooth");
+            }
+            UiAction::TogglePrivacyTooltip => {
+                self.privacy_tooltip_open = !self.privacy_tooltip_open;
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleClickRipple => {
+                self.config.recorder.click_ripple_enabled = !self.config.recorder.click_ripple_enabled;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderTrimAdjustStart(delta) => {
+                let max_start = (self.rec_trim_end_frac - 0.05).max(0.0);
+                self.rec_trim_start_frac = (self.rec_trim_start_frac + delta).clamp(0.0, max_start);
+                self.dirty = true;
+            }
+            UiAction::RecorderTrimAdjustEnd(delta) => {
+                let min_end = (self.rec_trim_start_frac + 0.05).min(1.0);
+                self.rec_trim_end_frac = (self.rec_trim_end_frac + delta).clamp(min_end, 1.0);
+                self.dirty = true;
+            }
+            UiAction::RecorderQuickTrim => {
+                if self.rec_trim_busy {
+                    return Ok(());
+                }
+                if let Some(src) = self.rec_last_path.clone() {
+                    if !src.exists() {
+                        self.set_status("Last recording file not found");
+                    } else {
+                        self.rec_trim_busy = true;
+                        let s_frac = self.rec_trim_start_frac;
+                        let e_frac = self.rec_trim_end_frac;
+                        let hwnd_raw = hwnd.0 as usize;
+                        self.set_status("Trimming recording...");
+                        std::thread::Builder::new()
+                            .name("MyNotchRecTrim".into())
+                            .spawn(move || {
+                                use std::os::windows::process::CommandExt;
+                                use crate::widgets::transform_studio::{
+                                    execute_transform_job, find_ffmpeg_binary,
+                                    probe_and_decode_preview_mta, SaveTarget, TransformOptions,
+                                    TransformTool,
+                                };
+                                let dur = probe_and_decode_preview_mta(&src, 0.0, 64)
+                                    .map(|r| r.probe.duration_secs)
+                                    .filter(|d| *d > 0.2)
+                                    .unwrap_or(10.0);
+                                let s_sec = (dur * s_frac as f64).max(0.0);
+                                let e_sec = (dur * e_frac as f64).max(s_sec + 0.4).min(dur);
+                                let parent = src
+                                    .parent()
+                                    .map(|p| p.to_path_buf())
+                                    .unwrap_or_else(|| std::env::temp_dir());
+                                let stem = src
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("recording");
+                                let ext = src
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("mp4");
+                                let stamp = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let out_ff = parent.join(format!("{stem}_trim_{stamp}.{ext}"));
+
+                                let res: Result<PathBuf, String> = if let Some(ff) = find_ffmpeg_binary() {
+                                    let out_cmd = std::process::Command::new(&ff)
+                                        .args([
+                                            "-y",
+                                            "-ss",
+                                            &format!("{s_sec:.3}"),
+                                            "-i",
+                                            &src.to_string_lossy(),
+                                            "-to",
+                                            &format!("{:.3}", (e_sec - s_sec).max(0.4)),
+                                            "-c",
+                                            "copy",
+                                            &out_ff.to_string_lossy(),
+                                        ])
+                                        .creation_flags(0x0800_0000)
+                                        .output();
+                                    match out_cmd {
+                                        Ok(o) if o.status.success() && out_ff.exists() => Ok(out_ff),
+                                        _ => {
+                                            let mut opts = TransformOptions::default();
+                                            opts.tool = TransformTool::VideoTrim;
+                                            opts.save_target = SaveTarget::NextToOriginal;
+                                            opts.trim_start_sec = s_sec.round() as u32;
+                                            opts.trim_end_sec = e_sec.ceil() as u32;
+                                            execute_transform_job(&[src.clone()], &opts, |_, _| {})
+                                                .and_then(|o| {
+                                                    o.outputs
+                                                        .into_iter()
+                                                        .next()
+                                                        .ok_or_else(|| "Trim produced no output".to_string())
+                                                })
+                                        }
+                                    }
+                                } else {
+                                    let mut opts = TransformOptions::default();
+                                    opts.tool = TransformTool::VideoTrim;
+                                    opts.save_target = SaveTarget::NextToOriginal;
+                                    opts.trim_start_sec = s_sec.round() as u32;
+                                    opts.trim_end_sec = e_sec.ceil() as u32;
+                                    execute_transform_job(&[src], &opts, |_, _| {}).and_then(|o| {
+                                        o.outputs
+                                            .into_iter()
+                                            .next()
+                                            .ok_or_else(|| "Trim produced no output".to_string())
+                                    })
+                                };
+
+                                crate::widgets::screen_recorder::set_rec_trim_result(res);
+                                unsafe {
+                                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                        Some(windows::Win32::Foundation::HWND(hwnd_raw as _)),
+                                        crate::widgets::screen_recorder::WM_APP_REC_TRIM_DONE,
+                                        windows::Win32::Foundation::WPARAM(0),
+                                        windows::Win32::Foundation::LPARAM(0),
+                                    );
+                                }
+                            })
+                            .ok();
+                    }
+                } else {
+                    self.set_status("Record a video first to trim");
+                }
+                self.dirty = true;
+            }
+            UiAction::LyricsOffsetDeltaMs(delta) => {
+                self.lyrics_offset_ms = clamp_lyrics_offset_ms(self.lyrics_offset_ms + delta);
+                self.dirty = true;
+            }
+            UiAction::LyricsOffsetReset => {
+                self.lyrics_offset_ms = 0;
+                self.dirty = true;
+            }
             other => return Err(other),
         }
         Ok(())
     }
+}
+
+pub fn clamp_lyrics_offset_ms(ms: i64) -> i64 {
+    ms.clamp(-15_000, 15_000)
 }

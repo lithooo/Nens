@@ -641,6 +641,7 @@ impl AppState {
         self.vol_popover_open = false;
         self.vol_popover_hover = false;
         self.dock_hover = false;
+        self.dock_leave_at_ms = None;
         self.focused_field = FocusedField::None;
         self.mouse_left_expanded_at = None;
         self.collapsed_via_outside_click = false;
@@ -683,6 +684,7 @@ impl AppState {
         self.vol_popover_open = false;
         self.vol_popover_hover = false;
         self.dock_hover = false;
+        self.dock_leave_at_ms = None;
         self.focused_field = FocusedField::None;
         self.mouse_left_expanded_at = None;
         self.collapsed_via_outside_click = true;
@@ -739,6 +741,7 @@ impl AppState {
         self.vol_popover_open = false;
         self.vol_popover_hover = false;
         self.dock_hover = false;
+        self.dock_leave_at_ms = None;
         self.mouse_left_expanded_at = None;
         self.collapsed_since = None;
         self.collapsed_via_outside_click = false;
@@ -1401,6 +1404,7 @@ impl AppState {
             || !self.app_mixer_t.is_settled()
             || !self.audio_output_t.is_settled()
             || !self.notif_inbox_t.is_settled()
+            || !self.clipboard_qr_t.is_settled()
             || !self.onboarding_step_t.is_settled()
             || !self.focus_mixer_strip_t.is_settled()
             || self.notch_resizing
@@ -1574,6 +1578,7 @@ impl AppState {
             || !self.app_mixer_t.is_settled()
             || !self.audio_output_t.is_settled()
             || !self.notif_inbox_t.is_settled()
+            || !self.clipboard_qr_t.is_settled()
             || !self.onboarding_step_t.is_settled()
             || !self.focus_mixer_strip_t.is_settled()
             || !self.update_pill_t.is_settled()
@@ -1688,9 +1693,28 @@ impl AppState {
             && self.media.is_playing;
         self.audio_visualizer.set_active(want_loopback);
 
+        // Clipboard QR Code Modal spring
+        self.clipboard_qr_t.set_target(
+            if self.clipboard_qr_text.is_some() && self.lifecycle == NotchLifecycle::Expanded {
+                1.0
+            } else {
+                0.0
+            },
+        );
+        if self.clipboard_qr_t.step(dt) {
+            self.dirty = true;
+        }
+        if self.clipboard_qr_text.is_some()
+            && self.clipboard_qr_t.value <= 0.01
+            && self.clipboard_qr_t.target == 0.0
+        {
+            self.clipboard_qr_text = None;
+        }
+
         // Synced lyrics active line transition + auto-scroll centering + Floating pill line animation
         let active_idx_now = if self.current_lyrics.state == LyricsState::Synced {
-            active_line_index(&self.current_lyrics.lines, self.media.live_position_ms())
+            let pos_ms = (self.media.live_position_ms() + self.lyrics_offset_ms).max(0);
+            active_line_index(&self.current_lyrics.lines, pos_ms)
         } else {
             None
         };
@@ -1815,6 +1839,22 @@ impl AppState {
         moved |= self.ambient_alpha.step(dt);
         moved |= self.droplet_stretch.step(dt);
         moved |= self.droplet_y_scale.step(dt);
+        if self.lifecycle == NotchLifecycle::Expanded {
+            if let Some(leave_t0) = self.dock_leave_at_ms {
+                if !self.dock_hover {
+                    self.dock_leave_at_ms = None;
+                } else if now.saturating_sub(leave_t0) >= 180 {
+                    self.dock_hover = false;
+                    self.dock_leave_at_ms = None;
+                    self.recompute_targets();
+                    self.dirty = true;
+                } else {
+                    moved = true;
+                }
+            }
+        } else {
+            self.dock_leave_at_ms = None;
+        }
         moved |= self.dock_t.step(dt);
         moved |= self.dock_capsule_x.step(dt);
         moved |= self.dock_pill_w.step(dt);

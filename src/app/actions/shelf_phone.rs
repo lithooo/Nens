@@ -1464,6 +1464,73 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            UiAction::ClipboardShowQr(text) => {
+                if !text.trim().is_empty() {
+                    self.clipboard_qr_text = Some(text);
+                    self.clipboard_qr_t.set_target(1.0);
+                    self.dirty = true;
+                }
+            }
+            UiAction::ClipboardCloseQr => {
+                self.clipboard_qr_t.set_target(0.0);
+                self.dirty = true;
+            }
+            UiAction::ShelfToggleSelectMode => {
+                self.shelf_select_mode = !self.shelf_select_mode;
+                if !self.shelf_select_mode {
+                    self.shelf_selected_paths.clear();
+                }
+                self.dirty = true;
+            }
+            UiAction::ShelfToggleSelectPath(path) => {
+                if let Some(pos) = self.shelf_selected_paths.iter().position(|p| p == &path) {
+                    self.shelf_selected_paths.remove(pos);
+                } else {
+                    self.shelf_selected_paths.push(path);
+                }
+                self.shelf_select_mode = !self.shelf_selected_paths.is_empty() || self.shelf_select_mode;
+                self.dirty = true;
+            }
+            UiAction::ShelfPackSelectedZip => {
+                let paths: Vec<PathBuf> = self
+                    .shelf_selected_paths
+                    .iter()
+                    .filter(|p| p.exists())
+                    .cloned()
+                    .collect();
+                if paths.is_empty() {
+                    self.set_status("Select one or more Shelf files first");
+                } else {
+                    match crate::widgets::transform_studio::build_zip_archive(&paths, &|_, _| {}) {
+                        Ok(zip_bytes) => {
+                            let desktop = std::env::var("USERPROFILE")
+                                .map(|h| PathBuf::from(h).join("Desktop"))
+                                .unwrap_or_else(|_| std::env::temp_dir());
+                            let stamp = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let dst = desktop.join(format!("Nens_Shelf_{stamp}.zip"));
+                            match std::fs::write(&dst, zip_bytes) {
+                                Ok(()) => {
+                                    self.shelf.add_paths(vec![dst.clone()]);
+                                    self.shelf_selected_paths.clear();
+                                    self.shelf_select_mode = false;
+                                    self.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
+                                    let name = dst
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("archive.zip");
+                                    self.set_status(format!("Packed {} items -> {name}", paths.len()));
+                                }
+                                Err(e) => self.set_status(format!("ZIP write failed: {e}")),
+                            }
+                        }
+                        Err(e) => self.set_status(format!("ZIP failed: {e}")),
+                    }
+                }
+                self.dirty = true;
+            }
             other => return Err(other),
         }
         Ok(())

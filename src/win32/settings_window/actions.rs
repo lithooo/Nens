@@ -795,6 +795,10 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.privacy_indicators_enabled = !g.config.privacy_indicators_enabled;
                 should_save_immediate = true;
             }
+            SettingsAction::ToggleMeetingAutoDnd => {
+                g.config.meeting_auto_dnd_enabled = !g.config.meeting_auto_dnd_enabled;
+                should_save_immediate = true;
+            }
             SettingsAction::ToggleSystemMonitor => {
                 g.config.show_system_monitor = !g.config.show_system_monitor;
                 should_save_immediate = true;

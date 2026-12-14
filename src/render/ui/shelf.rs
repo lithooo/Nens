@@ -412,13 +412,18 @@ pub(super) unsafe fn draw_page_shelf(
             (ShelfFileFilter::Audio.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Audio)),
             (ShelfFileFilter::Pinned.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Pinned)),
         ];
+        let filter_right = if !app.shelf_selected_paths.is_empty() {
+            x + w - 134.0
+        } else {
+            x + w - 62.0
+        };
         draw_ios_segmented_control_n(
             gpu,
             dc,
             app,
             cx,
             sc,
-            rect(x + 8.0, bar_y, x + w - 8.0, bar_y + 21.0),
+            rect(x + 8.0, bar_y, filter_right.max(x + 120.0), bar_y + 21.0),
             app.seg_shelf_filter_t.value,
             &filter_items,
             Some((acc_r, acc_g, acc_b)),
@@ -426,6 +431,49 @@ pub(super) unsafe fn draw_page_shelf(
             fade,
             allow_hits,
         );
+        let sel_l = filter_right.max(x + 120.0) + 4.0;
+        let sel_w = 48.0_f32;
+        let sel_r = rect(sel_l, bar_y, sel_l + sel_w, bar_y + 21.0);
+        fill_rounded(
+            dc,
+            sel_r,
+            10.5,
+            if app.shelf_select_mode {
+                rgba_f(acc_r, acc_g, acc_b, 0.30 * fade)
+            } else {
+                rgba(26, 26, 29, 0.94 * fade)
+            },
+        );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            if app.shelf_select_mode { "Done" } else { "Select" },
+            sel_r,
+            rgba(244, 244, 245, 0.94 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if allow_hits {
+            push_hit(app, cx, sc, sel_r.left, sel_r.top, sel_w, 21.0, UiAction::ShelfToggleSelectMode);
+        }
+        if !app.shelf_selected_paths.is_empty() {
+            let zip_l = sel_l + sel_w + 4.0;
+            let zip_w = (x + w - 8.0 - zip_l).max(58.0);
+            let zip_r = rect(zip_l, bar_y, zip_l + zip_w, bar_y + 21.0);
+            fill_rounded(dc, zip_r, 10.5, rgba(48, 209, 88, 0.28 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &format!("ZIP ({})", app.shelf_selected_paths.len()),
+                zip_r,
+                rgba(209, 250, 229, 0.98 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if allow_hits {
+                push_hit(app, cx, sc, zip_r.left, zip_r.top, zip_w, 21.0, UiAction::ShelfPackSelectedZip);
+            }
+        }
         body_y += 25.0;
     }
 
@@ -596,6 +644,12 @@ pub(super) unsafe fn draw_page_shelf(
                     false,
                 );
 
+                let is_multi_sel = app.shelf_selected_paths.iter().any(|p| p == &path);
+                let single_click_act = if app.shelf_select_mode {
+                    UiAction::ShelfToggleSelectPath(path.clone())
+                } else {
+                    UiAction::ShelfSelect(idx)
+                };
                 if allow_hits && dismiss_t <= 0.05 {
                     let hit_h = if hov > 0.30 { card_h - 20.0 } else { card_h };
                     push_hit_special_dblclick(
@@ -606,10 +660,35 @@ pub(super) unsafe fn draw_page_shelf(
                         cy_c,
                         card_w,
                         hit_h,
-                        UiAction::ShelfSelect(idx),
+                        single_click_act,
                         UiAction::LightboxOpenShelf(idx),
                         Some(idx),
                     );
+                }
+
+                if app.shelf_select_mode || is_multi_sel {
+                    let chk_r = rect(cx_c + card_w - 19.0, cy_c + 5.0, cx_c + card_w - 5.0, cy_c + 19.0);
+                    fill_rounded(
+                        dc,
+                        chk_r,
+                        7.0,
+                        if is_multi_sel {
+                            rgba(48, 209, 88, 0.96 * card_fade)
+                        } else {
+                            rgba(255, 255, 255, 0.14 * card_fade)
+                        },
+                    );
+                    if is_multi_sel {
+                        draw_text_aligned(
+                            dc,
+                            &gpu.styles.caption,
+                            "✓",
+                            chk_r,
+                            rgba(0, 0, 0, 0.96 * card_fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                    }
                 }
 
                 if item_pinned && hov <= 0.04 {
@@ -1243,6 +1322,26 @@ pub(super) unsafe fn draw_page_shelf(
                             allow_hits && hov > 0.30,
                         );
                     } else {
+                        // 1-Tap QR button on text/URL clipboard items
+                        let qr_payload = match &item.payload {
+                            ClipboardPayload::Text(t) => t.clone(),
+                            _ => item.preview.clone(),
+                        };
+                        x_cursor -= 17.5;
+                        draw_shelf_borderless_icon(
+                            dc,
+                            app,
+                            cx,
+                            sc,
+                            x_cursor,
+                            icy,
+                            ShelfHoverIcon::Qr,
+                            UiAction::ClipboardShowQr(qr_payload),
+                            false,
+                            (acc_r, acc_g, acc_b),
+                            tray_a,
+                            allow_hits && hov > 0.30,
+                        );
                         x_cursor -= 17.5;
                         draw_shelf_borderless_icon(
                             dc,

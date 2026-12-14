@@ -3055,7 +3055,7 @@ pub(super) unsafe fn draw_active_section(
             draw_button_row(dc, r, g, x, y + 96.0, w, "Test Daily Glance Pill (Greeting + Weather + Phone)", "Preview", SettingsAction::PreviewDailyGlance, false);
             y += 160.0;
             y = draw_card_header(dc, r, x, y, "Smart HUD Popups, Live Activities & Process Monitor");
-            draw_card_box(dc, rect(x, y, x + w, y + 768.0));
+            draw_card_box(dc, rect(x, y, x + w, y + 816.0));
             draw_toggle_row(dc, r, g, x, y, w, "Master Volume Changes (WASAPI Real-Time)", g.config.hud.volume, SettingsAction::ToggleHudVolume, true);
             draw_toggle_row(dc, r, g, x, y + 48.0, w, "Battery & AC Charger State", g.config.hud.battery, SettingsAction::ToggleHudBattery, true);
             draw_toggle_row(dc, r, g, x, y + 96.0, w, "Built-in Display Brightness Changes", g.config.hud.brightness, SettingsAction::ToggleHudBrightness, true);
@@ -3063,16 +3063,17 @@ pub(super) unsafe fn draw_active_section(
             draw_toggle_row(dc, r, g, x, y + 192.0, w, "Caps Lock State Indicator", g.config.hud.caps_lock, SettingsAction::ToggleHudCaps, true);
             draw_toggle_row(dc, r, g, x, y + 240.0, w, "Smart Device Connection Pills (USB / Bluetooth / Charger)", g.config.hud.device_connections, SettingsAction::ToggleHudDeviceConnections, true);
             draw_toggle_row(dc, r, g, x, y + 288.0, w, "Privacy Indicator Dots (Green Camera / Orange Mic)", g.config.privacy_indicators_enabled, SettingsAction::TogglePrivacyIndicators, true);
-            draw_toggle_row(dc, r, g, x, y + 336.0, w, "Process-Only CPU & RAM Monitor (Nens)", g.config.show_system_monitor, SettingsAction::ToggleSystemMonitor, true);
-            draw_toggle_row(dc, r, g, x, y + 384.0, w, "Show Live Network Speed (↓ / ↑) Beside Process Stats", g.config.show_network_in_monitor, SettingsAction::ToggleNetworkInMonitor, true);
-            draw_toggle_row(dc, r, g, x, y + 432.0, w, "App-Only Telemetry Pill (Nens RAM · CPU · GPU)", g.config.show_telemetry_pill, SettingsAction::ToggleTelemetryPill, true);
-            draw_toggle_row(dc, r, g, x, y + 480.0, w, "Sync Deep Focus DND State to Paired Android Phone", g.config.focus_deep_sync_dnd, SettingsAction::ToggleFocusDeepSyncDnd, true);
-            draw_toggle_row(dc, r, g, x, y + 528.0, w, "Live Windows Toast Notifications in Notch", g.config.notifications_in_notch_enabled, SettingsAction::ToggleNotchNotifications, true);
-            draw_toggle_row(dc, r, g, x, y + 576.0, w, "Live Phone Notifications & Calls in Notch", g.config.phone_drop.phone_notifications_in_notch, SettingsAction::TogglePhoneNotificationsInNotch, true);
-            draw_button_row(dc, r, g, x, y + 624.0, w, "Muted Notification Apps List", &format!("Clear Muted ({})", g.config.muted_notification_apps.len()), SettingsAction::ClearMutedApps, true);
-            draw_toggle_row(dc, r, g, x, y + 672.0, w, "Live agy & Cargo Build Process Activity Monitor", g.config.process_monitor_enabled, SettingsAction::ToggleProcessMonitor, true);
-            draw_toggle_row(dc, r, g, x, y + 720.0, w, "Play Soft Chime When agy / Build Finishes", g.config.process_monitor_chime, SettingsAction::ToggleProcessMonitorChime, false);
-            y += 782.0;
+            draw_toggle_row(dc, r, g, x, y + 336.0, w, "Meeting Auto-DND (Suppress Popups During Zoom/Teams/Meet)", g.config.meeting_auto_dnd_enabled, SettingsAction::ToggleMeetingAutoDnd, true);
+            draw_toggle_row(dc, r, g, x, y + 384.0, w, "Process-Only CPU & RAM Monitor (Nens)", g.config.show_system_monitor, SettingsAction::ToggleSystemMonitor, true);
+            draw_toggle_row(dc, r, g, x, y + 432.0, w, "Show Live Network Speed (↓ / ↑) Beside Process Stats", g.config.show_network_in_monitor, SettingsAction::ToggleNetworkInMonitor, true);
+            draw_toggle_row(dc, r, g, x, y + 480.0, w, "App-Only Telemetry Pill (Nens RAM · CPU · GPU)", g.config.show_telemetry_pill, SettingsAction::ToggleTelemetryPill, true);
+            draw_toggle_row(dc, r, g, x, y + 528.0, w, "Sync Deep Focus DND State to Paired Android Phone", g.config.focus_deep_sync_dnd, SettingsAction::ToggleFocusDeepSyncDnd, true);
+            draw_toggle_row(dc, r, g, x, y + 576.0, w, "Live Windows Toast Notifications in Notch", g.config.notifications_in_notch_enabled, SettingsAction::ToggleNotchNotifications, true);
+            draw_toggle_row(dc, r, g, x, y + 624.0, w, "Live Phone Notifications & Calls in Notch", g.config.phone_drop.phone_notifications_in_notch, SettingsAction::TogglePhoneNotificationsInNotch, true);
+            draw_button_row(dc, r, g, x, y + 672.0, w, "Muted Notification Apps List", &format!("Clear Muted ({})", g.config.muted_notification_apps.len()), SettingsAction::ClearMutedApps, true);
+            draw_toggle_row(dc, r, g, x, y + 720.0, w, "Live agy & Cargo Build Process Activity Monitor", g.config.process_monitor_enabled, SettingsAction::ToggleProcessMonitor, true);
+            draw_toggle_row(dc, r, g, x, y + 768.0, w, "Play Soft Chime When agy / Build Finishes", g.config.process_monitor_chime, SettingsAction::ToggleProcessMonitorChime, false);
+            y += 830.0;
         }
         SettingsSection::Diagnostics => {
             y = draw_card_header(dc, r, x, y, "Settings Backup & Restore (.json)");

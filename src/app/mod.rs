@@ -77,6 +77,9 @@ mod odometer;
 mod side_islands;
 mod state;
 
+#[cfg(test)]
+pub use actions::{clamp_lyrics_offset_ms, composite_snip_annotations_onto_bgra};
+
 pub use frame::{resolve_closed_notch_scroll, ClosedNotchWheelOutcome, WheelZone};
 pub use odometer::*;
 pub use side_islands::*;

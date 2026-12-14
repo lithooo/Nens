@@ -86,7 +86,21 @@ impl AppState {
         self.ai_request_seq += 1;
         let req_id = self.ai_request_seq;
         let prompt = self.ai_prompt.clone();
-        let attachments = std::mem::take(&mut self.ai_attachments);
+        let mut attachments = std::mem::take(&mut self.ai_attachments);
+        let annots = std::mem::take(&mut self.ai_snip_annotations);
+        self.ai_snip_annotate_open = false;
+        self.ai_snip_canvas_rect = None;
+        if !annots.is_empty() {
+            if let Some(img_att) = attachments
+                .iter_mut()
+                .find(|a| a.kind == crate::widgets::gemini::AttachmentKind::Image)
+            {
+                if let Some(baked) = composite_snip_annotations_onto_png(&img_att.bytes, &annots) {
+                    img_att.bytes = baked;
+                    img_att.mime_type = "image/png".to_string();
+                }
+            }
+        }
         let aud = self.ai_audio.take();
         self.ai_last_sent_attachments = attachments.clone();
         self.ai_last_sent_audio = aud.clone();
@@ -269,7 +283,66 @@ impl AppState {
             }
             UiAction::AiRemoveAttachment(id) => {
                 self.ai_attachments.retain(|a| a.id != id);
+                if !self
+                    .ai_attachments
+                    .iter()
+                    .any(|a| a.kind == crate::widgets::gemini::AttachmentKind::Image)
+                {
+                    self.ai_snip_annotate_open = false;
+                    self.ai_snip_annotations.clear();
+                    self.ai_snip_canvas_rect = None;
+                }
                 self.dirty = true;
+            }
+            UiAction::AiToggleSnipAnnotate => {
+                self.ai_snip_annotate_open = !self.ai_snip_annotate_open;
+                self.dirty = true;
+            }
+            UiAction::AiSetSnipAnnotTool(tool) => {
+                self.ai_snip_tool = tool;
+                self.dirty = true;
+            }
+            UiAction::AiUndoSnipAnnot => {
+                self.ai_snip_annotations.pop();
+                self.dirty = true;
+            }
+            UiAction::AiClearSnipAnnots => {
+                self.ai_snip_annotations.clear();
+                self.dirty = true;
+            }
+            UiAction::AiExtractImageOcr => {
+                if let Some(img_att) = self
+                    .ai_attachments
+                    .iter()
+                    .find(|a| a.kind == crate::widgets::gemini::AttachmentKind::Image)
+                    .cloned()
+                {
+                    let bytes = if self.ai_snip_annotations.is_empty() {
+                        img_att.bytes
+                    } else {
+                        composite_snip_annotations_onto_png(&img_att.bytes, &self.ai_snip_annotations)
+                            .unwrap_or(img_att.bytes)
+                    };
+                    crate::win32::ocr::set_ocr_runtime_config(
+                        self.config.ocr_language,
+                        self.config.ocr_use_gemini_vision,
+                        self.config.ocr_vision_fallback,
+                        self.api_key.clone(),
+                    );
+                    crate::win32::ocr::spawn_offline_ocr_image_bytes(hwnd.0 as usize, bytes);
+                    self.set_status("Extracting text (OCR)...");
+                }
+                self.dirty = true;
+            }
+            UiAction::AiTranslateImage => {
+                if self
+                    .ai_attachments
+                    .iter()
+                    .any(|a| a.kind == crate::widgets::gemini::AttachmentKind::Image)
+                {
+                    self.ai_prompt = "Extract all text from this image and translate it cleanly (if Arabic -> natural English; if English or another language -> natural Arabic). Preserve structure and key terms.".to_string();
+                    self.dispatch_gemini_request(hwnd);
+                }
             }
             UiAction::AiToggleVoice => {
                 if self.voice_recorder.is_recording() {
@@ -670,4 +743,153 @@ impl AppState {
             _ => {}
         }
     }
+}
+
+/// Pure-Rust pixel compositor that bakes normalized `[0.0..=1.0]` pre-send snip annotations
+/// (freehand pen, highlight, arrow, blur/redact box) directly onto a 32-bit BGRA buffer.
+pub fn composite_snip_annotations_onto_bgra(
+    bgra: &mut [u8],
+    w: u32,
+    h: u32,
+    annots: &[SnipAnnotation],
+) {
+    if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 || annots.is_empty() {
+        return;
+    }
+    let wi = w as i32;
+    let hi = h as i32;
+    let blend_px = |buf: &mut [u8], px: i32, py: i32, rgb: [u8; 3], a: f32| {
+        if px < 0 || py < 0 || px >= wi || py >= hi {
+            return;
+        }
+        let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+        let inv = 1.0 - a;
+        buf[idx] = (buf[idx] as f32 * inv + rgb[2] as f32 * a).clamp(0.0, 255.0) as u8;
+        buf[idx + 1] = (buf[idx + 1] as f32 * inv + rgb[1] as f32 * a).clamp(0.0, 255.0) as u8;
+        buf[idx + 2] = (buf[idx + 2] as f32 * inv + rgb[0] as f32 * a).clamp(0.0, 255.0) as u8;
+        buf[idx + 3] = 255;
+    };
+    let draw_disc = |buf: &mut [u8], cx: f32, cy: f32, r: f32, rgb: [u8; 3], a: f32| {
+        let ri = r.ceil() as i32;
+        let cx_i = cx.round() as i32;
+        let cy_i = cy.round() as i32;
+        let r2 = r * r;
+        for dy in -ri..=ri {
+            for dx in -ri..=ri {
+                if (dx * dx + dy * dy) as f32 <= r2 {
+                    blend_px(buf, cx_i + dx, cy_i + dy, rgb, a);
+                }
+            }
+        }
+    };
+    let draw_seg = |buf: &mut [u8], x0: f32, y0: f32, x1: f32, y1: f32, r: f32, rgb: [u8; 3], a: f32| {
+        let dist = (x1 - x0).hypot(y1 - y0);
+        let steps = (dist * 1.5).ceil().max(1.0) as i32;
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            draw_disc(buf, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, r, rgb, a);
+        }
+    };
+
+    let scale = (w.min(h) as f32 / 480.0).clamp(0.8, 2.5);
+    for ann in annots {
+        match ann {
+            SnipAnnotation::Freehand { tool, pts } => {
+                if pts.is_empty() {
+                    continue;
+                }
+                let (rgb, rad, alpha) = match tool {
+                    SnipAnnotTool::PenRed => ([244u8, 63, 94], 2.4 * scale, 0.96),
+                    SnipAnnotTool::PenAmber => ([245u8, 158, 11], 2.4 * scale, 0.96),
+                    SnipAnnotTool::Highlight => ([250u8, 204, 21], 8.5 * scale, 0.36),
+                    _ => ([244u8, 63, 94], 2.4 * scale, 0.96),
+                };
+                if pts.len() == 1 {
+                    draw_disc(bgra, pts[0].0 * w as f32, pts[0].1 * h as f32, rad, rgb, alpha);
+                } else {
+                    for win in pts.windows(2) {
+                        draw_seg(
+                            bgra,
+                            win[0].0 * w as f32,
+                            win[0].1 * h as f32,
+                            win[1].0 * w as f32,
+                            win[1].1 * h as f32,
+                            rad,
+                            rgb,
+                            alpha,
+                        );
+                    }
+                }
+            }
+            SnipAnnotation::Arrow { start, end } => {
+                let x0 = start.0 * w as f32;
+                let y0 = start.1 * h as f32;
+                let x1 = end.0 * w as f32;
+                let y1 = end.1 * h as f32;
+                let rgb = [244u8, 63, 94];
+                let rad = 2.4 * scale;
+                draw_seg(bgra, x0, y0, x1, y1, rad, rgb, 0.98);
+                let ang = (y1 - y0).atan2(x1 - x0);
+                let head_len = 14.0 * scale;
+                for side in [-0.52_f32, 0.52_f32] {
+                    let hx = x1 - head_len * (ang + side).cos();
+                    let hy = y1 - head_len * (ang + side).sin();
+                    draw_seg(bgra, x1, y1, hx, hy, rad, rgb, 0.98);
+                }
+            }
+            SnipAnnotation::BlurBox { x0, y0, x1, y1 } => {
+                let lx = ((x0.min(*x1) * w as f32).floor() as i32).clamp(0, wi - 1);
+                let rx = ((x0.max(*x1) * w as f32).ceil() as i32).clamp(0, wi);
+                let ty = ((y0.min(*y1) * h as f32).floor() as i32).clamp(0, hi - 1);
+                let by = ((y0.max(*y1) * h as f32).ceil() as i32).clamp(0, hi);
+                let blk = ((w.min(h) as i32) / 36).clamp(8, 22);
+                let mut py = ty;
+                while py < by {
+                    let py_end = (py + blk).min(by);
+                    let mut px = lx;
+                    while px < rx {
+                        let px_end = (px + blk).min(rx);
+                        let (mut sb, mut sg, mut sr, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+                        for yy in py..py_end {
+                            for xx in px..px_end {
+                                let idx = ((yy as usize) * (w as usize) + (xx as usize)) * 4;
+                                sb += bgra[idx] as u64;
+                                sg += bgra[idx + 1] as u64;
+                                sr += bgra[idx + 2] as u64;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 {
+                            let ab = (sb / cnt) as u8;
+                            let ag = (sg / cnt) as u8;
+                            let ar = (sr / cnt) as u8;
+                            for yy in py..py_end {
+                                for xx in px..px_end {
+                                    let idx = ((yy as usize) * (w as usize) + (xx as usize)) * 4;
+                                    bgra[idx] = ab;
+                                    bgra[idx + 1] = ag;
+                                    bgra[idx + 2] = ar;
+                                    bgra[idx + 3] = 255;
+                                }
+                            }
+                        }
+                        px = px_end;
+                    }
+                    py = py_end;
+                }
+            }
+        }
+    }
+}
+
+pub fn composite_snip_annotations_onto_png(
+    image_bytes: &[u8],
+    annots: &[SnipAnnotation],
+) -> Option<Vec<u8>> {
+    if annots.is_empty() || image_bytes.is_empty() {
+        return None;
+    }
+    let (w, h, mut bgra) = crate::win32::ocr::decode_image_bytes_to_bgra(image_bytes).ok()?;
+    composite_snip_annotations_onto_bgra(&mut bgra, w, h, annots);
+    crate::win32::ocr::bgra_to_png_bytes(w, h, &bgra).ok()
 }

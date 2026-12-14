@@ -1,6 +1,6 @@
 [package]
 name = "my_notch"
-version = "0.89.0"
+version = "0.90.0"
 edition = "2021"
 
 [dependencies]
@@ -98,6 +98,5 @@ features = [
 
 [profile.release]
 opt-level = 3
-lto = true
+lto = "thin"
 codegen-units = 1
-strip = true

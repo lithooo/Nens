@@ -644,200 +644,60 @@ impl WindowContext {
             self.sync_fullscreen_visibility();
         }
 
-        // Strict pixel-exact combined window region matching ONLY currently visible painted silhouettes
-        // (exact Notch rounded rect, active Side Islands, and visible detached pills — zero invisible side/bottom aura).
+        // Compute tight Notch screen bounds for outside-click hook without applying GDI SetWindowRgn
+        // (preserving full Direct2D anti-aliased edges and soft shadows; click-through is handled
+        // via pixel-exact WS_EX_TRANSPARENT toggling).
         let vis = self.app.visibility_t.value;
         let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
 
-        let mut rgn_rects: Vec<(i32, i32, i32, i32, i32)> = Vec::with_capacity(6);
         let mut notch_bounds_px = (0i32, 0i32, 0i32, 0i32);
 
-        if self.app.fullscreen_hidden {
-            rgn_rects.push((0, 0, 0, 0, 0));
-        } else if self.app.lifecycle == NotchLifecycle::Hidden && vis < 0.015 {
-            if (self.app.config.top_edge_hint || lbtn_down || self.app.drag_hover) && !self.app.fullscreen_hidden {
-                let cx = CANVAS_LOGICAL_W * 0.5;
-                let half_trig = self.app.config.hidden_trigger_width_px.clamp(36.0, 180.0) * 0.5;
-                let trig_h = self.app.config.hidden_trigger_height_px.clamp(3.0, 10.0);
-                let l_px = ((cx - half_trig) * scale).floor().max(0.0) as i32;
-                let r_px = ((cx + half_trig) * scale).ceil().min(win_w as f32) as i32;
-                let h_px = (trig_h * scale).ceil().clamp(2.0, 14.0) as i32;
-                notch_bounds_px = (l_px, 0, r_px, h_px);
-                rgn_rects.push((l_px, 0, r_px, h_px, 4));
+        if !self.app.fullscreen_hidden {
+            if self.app.lifecycle == NotchLifecycle::Hidden && vis < 0.015 {
+                if self.app.config.top_edge_hint || lbtn_down || self.app.drag_hover {
+                    let cx = CANVAS_LOGICAL_W * 0.5;
+                    let half_trig = self.app.config.hidden_trigger_width_px.clamp(36.0, 180.0) * 0.5;
+                    let trig_h = self.app.config.hidden_trigger_height_px.clamp(3.0, 10.0);
+                    let l_px = ((cx - half_trig) * scale).floor().max(0.0) as i32;
+                    let r_px = ((cx + half_trig) * scale).ceil().min(win_w as f32) as i32;
+                    let h_px = (trig_h * scale).ceil().clamp(2.0, 14.0) as i32;
+                    notch_bounds_px = (l_px, 0, r_px, h_px);
+                }
             } else {
-                rgn_rects.push((0, 0, 0, 0, 0));
-            }
-        } else {
-            let center_x = CANVAS_LOGICAL_W * 0.5;
-            let sc = self.app.effective_scale();
-            let pw = self.app.pill_w.value.max(16.0);
-            let ph = self.app.pill_h.value.max(2.0);
-            let ds = self.app.droplet_stretch.value.clamp(0.0, 1.0);
-            let is_eyes_isolated = self.app.lifecycle == NotchLifecycle::EyesPeek
-                || (self.app.lifecycle == NotchLifecycle::Hidden && self.app.eyes_peek_isolated);
-            let is_island = !is_eyes_isolated && self.app.config.shape_mode == NotchShapeMode::DynamicIsland;
-            let top_dip = if is_island {
-                8.0 * sc * vis.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let bulge_x = if is_eyes_isolated || ds > 0.35 {
-                0.0
-            } else {
-                self.app.edge_bulge_x.value.abs().min(18.0)
-            };
-            let bulge_y = if is_eyes_isolated || ds > 0.35 {
-                0.0
-            } else {
-                self.app.edge_bulge_y.value.max(0.0).min(18.0)
-            };
-            let pour_drop_boost = if vis < 0.98 && self.app.lifecycle != NotchLifecycle::Expanded {
-                1.28
-            } else {
-                1.0
-            };
-            let eff_h = ph * self.app.droplet_y_scale.value.max(1.0) * pour_drop_boost + bulge_y;
-            let l_px = ((center_x - pw * 0.5 - bulge_x - 2.0) * scale).floor().max(0.0) as i32;
-            let t_px = ((top_dip - 1.0) * scale).floor().max(0.0) as i32;
-            let r_px = ((center_x + pw * 0.5 + bulge_x + 2.0) * scale).ceil().min(win_w as f32) as i32;
-            let b_px = ((top_dip + eff_h + 2.0) * scale).ceil().clamp(2.0, (win_h as f32).max(2.0)) as i32;
-            let ex = self.app.expand_t.value.clamp(0.0, 1.0);
-            let rad_dip = if is_island {
-                (ph * 0.49 + (self.app.bottom_r.value.max(22.0) - ph * 0.49) * ex)
-                    .min(ph * 0.49)
-                    .max(6.0)
-            } else {
-                self.app.bottom_r.value.clamp(0.0, (pw * 0.5).min(ph * 0.5).max(0.0))
-            };
-            let rad_px = (rad_dip * scale).round() as i32;
-            notch_bounds_px = (l_px, t_px, r_px, b_px);
-            rgn_rects.push((l_px, t_px, r_px, b_px, if is_island { rad_px } else { 0 }));
-
-            // In Classic Notch mode, add only the tight top concave ear shoulders (never extending below ear height).
-            if !is_island {
-                let ear = self.app.ear_r.value * vis.clamp(0.18, 1.0);
-                if ear > 1.0 {
-                    let ear_l = ((center_x - pw * 0.5 - ear - 2.0) * scale).floor().max(0.0) as i32;
-                    let ear_r = ((center_x + pw * 0.5 + ear + 2.0) * scale).ceil().min(win_w as f32) as i32;
-                    let ear_b = ((ear * 1.35 + 2.0) * scale).ceil().min(b_px as f32) as i32;
-                    rgn_rects.push((ear_l, 0, ear_r, ear_b, 2));
-                }
-            }
-
-            // Detached compact split right bubble
-            let split_t = self.app.split_gap_t.value.clamp(0.0, 1.0);
-            if !is_eyes_isolated && ex < 0.20 && split_t > 0.02 {
-                let acts = self.app.live_activities(crate::app::get_tick_ms());
-                if let Some(sec_act) = acts.get(1) {
-                    let bw = match sec_act {
-                        crate::app::LiveActivity::ProcessActive => 68.0 * sc,
-                        _ => 38.0 * sc,
-                    };
-                    let ear = self.app.ear_r.value * vis.clamp(0.18, 1.0);
-                    let gap = 8.0 * sc * split_t;
-                    let bx = center_x + pw * 0.5 + ear * 0.35 + gap - bw * (1.0 - split_t) * 0.5;
-                    let bl = ((bx - 2.0) * scale).floor().max(0.0) as i32;
-                    let br = ((bx + bw + 2.0) * scale).ceil().min(win_w as f32) as i32;
-                    let bt = ((top_dip - 1.0) * scale).floor().max(0.0) as i32;
-                    let bb = ((top_dip + ph + 2.0) * scale).ceil().min(win_h as f32) as i32;
-                    rgn_rects.push((bl, bt, br, bb, ((ph * 0.49) * scale).round() as i32));
-                }
-            }
-
-            // Detached Translation pill
-            let tr_t = self.app.translation_pill.pill_t.value.clamp(0.0, 1.0);
-            if tr_t > 0.02 && vis > 0.05 {
-                let tr_y = top_dip + ph + (-18.0 + 27.0 * tr_t);
-                let tl = ((center_x - 206.0) * scale).floor().max(0.0) as i32;
-                let tt = ((tr_y - 2.0) * scale).floor().max(0.0) as i32;
-                let tr = ((center_x + 206.0) * scale).ceil().min(win_w as f32) as i32;
-                let tb = ((tr_y + 70.0) * scale).ceil().min(win_h as f32) as i32;
-                rgn_rects.push((tl, tt, tr, tb, (16.0 * scale).round() as i32));
-            }
-
-            // Detached Update pill
-            if self.app.update_pill_t.value > 0.02 && vis > 0.05 && !self.app.update_pill_dismissed {
-                if let Some((ul, ut, uw, uh)) = self.app.update_pill_bounds_dip {
-                    let rl = ((ul - 2.0) * scale).floor().max(0.0) as i32;
-                    let rt = ((ut - 2.0) * scale).floor().max(0.0) as i32;
-                    let rr = ((ul + uw + 2.0) * scale).ceil().min(win_w as f32) as i32;
-                    let rb = ((ut + uh + 2.0) * scale).ceil().min(win_h as f32) as i32;
-                    rgn_rects.push((rl, rt, rr, rb, (13.0 * scale).round() as i32));
-                }
-            }
-
-            // Detached Toast pill (visual-only; WM_NCHITTEST keeps it HTTRANSPARENT)
-            let toast_t = self.app.toast_pill_t.value.clamp(0.0, 1.0);
-            if toast_t > 0.02 && vis > 0.05 {
-                let toast_y = top_dip + ph + (-12.0 + 18.0 * toast_t);
-                let tl = ((center_x - 200.0) * scale).floor().max(0.0) as i32;
-                let tt = ((toast_y - 2.0) * scale).floor().max(0.0) as i32;
-                let tr = ((center_x + 200.0) * scale).ceil().min(win_w as f32) as i32;
-                let tb = ((toast_y + 28.0) * scale).ceil().min(win_h as f32) as i32;
-                rgn_rects.push((tl, tt, tr, tb, (12.0 * scale).round() as i32));
-            }
-
-            // Active visible Side Dynamic Islands (each added individually so empty space between islands stays click-through)
-            if !is_eyes_isolated
-                && vis >= 0.015
-                && (self.app.side_rec.vis_t.value > 0.015
-                    || self.app.side_focus.vis_t.value > 0.015
-                    || self.app.side_rec_active()
-                    || self.app.side_focus_active())
-            {
-                let mut any_island_bounds = false;
-                for (vis_val, active, bounds) in [
-                    (
-                        self.app.side_rec.vis_t.value,
-                        self.app.side_rec_active(),
-                        self.app.side_rec.base_bounds_dip,
-                    ),
-                    (
-                        self.app.side_focus.vis_t.value,
-                        self.app.side_focus_active(),
-                        self.app.side_focus.base_bounds_dip,
-                    ),
-                ] {
-                    if vis_val > 0.015 || active {
-                        if let Some((bl, bt, br, bb)) = bounds {
-                            any_island_bounds = true;
-                            let rl = ((bl - 2.0) * scale).floor().max(0.0) as i32;
-                            let rt = ((bt - 2.0) * scale).floor().max(0.0) as i32;
-                            let rr = ((br + 2.0) * scale).ceil().min(win_w as f32) as i32;
-                            let rb = ((bb + 2.0) * scale).ceil().min(win_h as f32) as i32;
-                            let rrad = (((bb - bt) * 0.49) * scale).round().max(4.0) as i32;
-                            rgn_rects.push((rl, rt, rr, rb, rrad));
-                        }
-                    }
-                }
-                if !any_island_bounds {
-                    // Ensure newly spawned side island can paint its first frame before base_bounds_dip is populated
-                    rgn_rects.push((0, 0, win_w, (90.0 * scale).ceil() as i32, 0));
-                }
-            }
-        }
-
-        if self.last_rgn_sig != rgn_rects {
-            self.last_rgn_sig = rgn_rects.clone();
-            unsafe {
-                let combined = CreateRectRgn(0, 0, 0, 0);
-                for &(rl, rt, rr, rb, rad) in &rgn_rects {
-                    if rr <= rl || rb <= rt {
-                        continue;
-                    }
-                    let sub = if rad > 0 {
-                        CreateRoundRectRgn(rl, rt, rr, rb, rad * 2, rad * 2)
-                    } else {
-                        CreateRectRgn(rl, rt, rr, rb)
-                    };
-                    if !sub.is_invalid() {
-                        let _ = CombineRgn(Some(combined), Some(combined), Some(sub), RGN_OR);
-                        let _ = DeleteObject(sub.into());
-                    }
-                }
-                if !combined.is_invalid() && SetWindowRgn(self.hwnd, Some(combined), false) == 0 {
-                    let _ = DeleteObject(combined.into());
-                }
+                let center_x = CANVAS_LOGICAL_W * 0.5;
+                let sc = self.app.effective_scale();
+                let pw = self.app.pill_w.value.max(16.0);
+                let ph = self.app.pill_h.value.max(2.0);
+                let ds = self.app.droplet_stretch.value.clamp(0.0, 1.0);
+                let is_eyes_isolated = self.app.lifecycle == NotchLifecycle::EyesPeek
+                    || (self.app.lifecycle == NotchLifecycle::Hidden && self.app.eyes_peek_isolated);
+                let is_island = !is_eyes_isolated && self.app.config.shape_mode == NotchShapeMode::DynamicIsland;
+                let top_dip = if is_island {
+                    8.0 * sc * vis.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let bulge_x = if is_eyes_isolated || ds > 0.35 {
+                    0.0
+                } else {
+                    self.app.edge_bulge_x.value.abs().min(18.0)
+                };
+                let bulge_y = if is_eyes_isolated || ds > 0.35 {
+                    0.0
+                } else {
+                    self.app.edge_bulge_y.value.max(0.0).min(18.0)
+                };
+                let pour_drop_boost = if vis < 0.98 && self.app.lifecycle != NotchLifecycle::Expanded {
+                    1.28
+                } else {
+                    1.0
+                };
+                let eff_h = ph * self.app.droplet_y_scale.value.max(1.0) * pour_drop_boost + bulge_y;
+                let l_px = ((center_x - pw * 0.5 - bulge_x - 2.0) * scale).floor().max(0.0) as i32;
+                let t_px = ((top_dip - 1.0) * scale).floor().max(0.0) as i32;
+                let r_px = ((center_x + pw * 0.5 + bulge_x + 2.0) * scale).ceil().min(win_w as f32) as i32;
+                let b_px = ((top_dip + eff_h + 2.0) * scale).ceil().clamp(2.0, (win_h as f32).max(2.0)) as i32;
+                notch_bounds_px = (l_px, t_px, r_px, b_px);
             }
         }
 
@@ -1196,7 +1056,49 @@ impl WindowContext {
             }
         }
 
-        // 2. Lightweight Smart HUD Checks (Caps Lock, Keyboard Layout) + Async Luminance Readout
+        // 2. Lightweight Smart HUD Checks (Caps Lock, Keyboard Layout, Privacy, System Vitals)
+        if let Some(priv_st) = self.hud_monitors.poll_privacy_if_enabled(
+            self.app.config.privacy_indicators_enabled || self.app.config.meeting_auto_dnd_enabled,
+            now,
+        ) {
+            self.app.privacy = priv_st;
+            if !self.app.privacy.mic_active && !self.app.privacy.camera_active {
+                self.app.privacy_tooltip_open = false;
+            }
+            self.app.dirty = true;
+        }
+        let fg_title_for_meeting = if self.app.config.meeting_auto_dnd_enabled && self.app.privacy.mic_active {
+            unsafe {
+                let fg = GetForegroundWindow();
+                if !fg.0.is_null() {
+                    let mut buf = [0u16; 128];
+                    let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(fg, &mut buf);
+                    if len > 0 {
+                        String::from_utf16_lossy(&buf[..len as usize])
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            }
+        } else {
+            String::new()
+        };
+        let next_meeting = crate::widgets::hud_monitors::detect_active_meeting(
+            &self.app.privacy,
+            &fg_title_for_meeting,
+        );
+        if next_meeting != self.app.meeting_active {
+            self.app.meeting_active = next_meeting;
+        }
+        let vitals_active = !self.app.fullscreen_hidden
+            && self.app.lifecycle == NotchLifecycle::Expanded
+            && self.app.active_page == CarouselPage::Widgets;
+        if let Some(v) = self.hud_monitors.poll_system_vitals(vitals_active, now) {
+            self.app.system_vitals = v;
+            self.app.dirty = true;
+        }
         if let Some(caps) = self.hud_monitors.poll_caps_changed() {
             self.app.caps_lock_on = caps;
             logger::event(&format!("Caps Lock state changed: on={caps}"));

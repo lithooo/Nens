@@ -250,6 +250,8 @@ pub struct RecorderConfig {
     #[serde(default)]
     pub max_duration_secs: u32,
     #[serde(default)]
+    pub click_ripple_enabled: bool,
+    #[serde(default)]
     pub audio_output_device_id: Option<String>,
     #[serde(default)]
     pub audio_input_device_id: Option<String>,
@@ -288,6 +290,7 @@ impl Default for RecorderConfig {
             quality: RecQuality::Balanced,
             auto_add_shelf: true,
             max_duration_secs: 0,
+            click_ripple_enabled: false,
             audio_output_device_id: None,
             audio_input_device_id: None,
         }
@@ -589,10 +592,11 @@ pub enum PageId {
     Focus,
     Record,
     Mirror,
+    Widgets,
 }
 
 impl PageId {
-    pub const ALL: [PageId; 7] = [
+    pub const ALL: [PageId; 8] = [
         PageId::Music,
         PageId::Shelf,
         PageId::Ai,
@@ -600,6 +604,7 @@ impl PageId {
         PageId::Focus,
         PageId::Record,
         PageId::Mirror,
+        PageId::Widgets,
     ];
 
     pub fn label(self) -> &'static str {
@@ -611,6 +616,7 @@ impl PageId {
             PageId::Focus => "Focus",
             PageId::Record => "Record",
             PageId::Mirror => "Cam Mirror",
+            PageId::Widgets => "Widgets",
         }
     }
 
@@ -623,6 +629,7 @@ impl PageId {
             PageId::Focus => "Ambient Focus Rain, Nature Sounds & Volume Mixer",
             PageId::Record => "Region Screen & GIF Recorder with Cursor Effects",
             PageId::Mirror => "Instant Rounded Webcam Mirror Preview",
+            PageId::Widgets => "Live Weather, Clock, System Vitals & Quick Actions",
         }
     }
 }
@@ -642,6 +649,7 @@ pub fn default_pages() -> Vec<PageConfig> {
         PageConfig { id: PageId::Focus, enabled: true },
         PageConfig { id: PageId::Record, enabled: true },
         PageConfig { id: PageId::Mirror, enabled: true },
+        PageConfig { id: PageId::Widgets, enabled: true },
     ]
 }
 
@@ -1813,6 +1821,10 @@ pub struct AppConfig {
     pub focus_custom_audio_enabled: bool,
     #[serde(default = "default_true")]
     pub notifications_in_notch_enabled: bool,
+    #[serde(default)]
+    pub meeting_auto_dnd_enabled: bool,
+    #[serde(default)]
+    pub widgets_page_migrated: bool,
     #[serde(default = "default_true")]
     pub process_monitor_enabled: bool,
     #[serde(default = "default_true")]
@@ -2009,6 +2021,8 @@ impl Default for AppConfig {
             focus_custom_audio_path: String::new(),
             focus_custom_audio_enabled: false,
             notifications_in_notch_enabled: true,
+            meeting_auto_dnd_enabled: false,
+            widgets_page_migrated: true,
             process_monitor_enabled: true,
             process_monitor_chime: true,
             focus_sound_preset: FocusSoundKind::RainLight,

@@ -160,6 +160,7 @@ pub fn tr(lang: AppLanguage, en: &str) -> &str {
         "Prayer" => "الصلاة",
         "Record" => "التسجيل",
         "Mirror" => "المرآة",
+        "Widgets" => "الأدوات",
         "Settings" => "الإعدادات",
         "Control Studio" => "استوديو التحكم",
         "Search settings..." => "ابحث في الإعدادات...",

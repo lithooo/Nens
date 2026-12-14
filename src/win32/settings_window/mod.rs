@@ -331,6 +331,7 @@ pub(super) enum SettingsAction {
     ToggleHudCaps,
     ToggleHudDeviceConnections,
     TogglePrivacyIndicators,
+    ToggleMeetingAutoDnd,
     ToggleSystemMonitor,
     ToggleNetworkInMonitor,
     ToggleTelemetryPill,

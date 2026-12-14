@@ -158,7 +158,7 @@ pub fn spawn_offline_ocr_image_bytes(hwnd_raw: usize, bytes: Vec<u8>) {
     });
 }
 
-fn decode_image_bytes_to_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+pub fn decode_image_bytes_to_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.is_empty() {
         return Err("Empty clipboard image".into());
     }

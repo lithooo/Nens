@@ -1620,7 +1620,7 @@ pub(super) unsafe fn draw_vector_refresh(dc: &ID2D1DeviceContext, cx: f32, cy: f
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn sf_round_stroke_style(dc: &ID2D1DeviceContext) -> Option<ID2D1StrokeStyle> {
+pub(super) unsafe fn sf_round_stroke_style(dc: &ID2D1DeviceContext) -> Option<ID2D1StrokeStyle> {
     let factory = dc.GetFactory().ok()?;
     let props = D2D1_STROKE_STYLE_PROPERTIES {
         startCap: D2D1_CAP_STYLE_ROUND,
@@ -1790,6 +1790,23 @@ pub(crate) unsafe fn draw_page_dock_icon(
                 1.35,
                 ss,
             );
+        }
+        CarouselPage::Widgets => {
+            // Crisp 2x2 OLED Bento grid icon with subtle spring pop
+            let s = 4.4_f32;
+            let gap = 1.4_f32;
+            let pop = 1.0 + k.abs() * 0.14;
+            if (pop - 1.0).abs() > 0.005 {
+                dc.SetTransform(&(scale_around_point(cx, cy, pop) * *icon_tx));
+            }
+            for row in 0..2 {
+                for col in 0..2 {
+                    let bx = cx - s - gap * 0.5 + (col as f32) * (s + gap);
+                    let by = cy - s - gap * 0.5 + (row as f32) * (s + gap);
+                    fill_rounded(dc, rect(bx, by, bx + s, by + s), 1.35, color);
+                }
+            }
+            dc.SetTransform(icon_tx);
         }
     }
 }

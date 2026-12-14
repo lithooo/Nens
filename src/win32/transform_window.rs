@@ -139,6 +139,11 @@ enum StudioAct {
     SaveNewPreset,
     AddFiles,
     RemoveFile(usize),
+    BatchSwapLeft(usize),
+    PdfOrderMoveLeft(usize),
+    PdfOrderMoveRight(usize),
+    PdfOrderRemove(usize),
+    PdfOrderReset,
     RunJob,
     CancelJob,
     RunSendPhone,
@@ -847,6 +852,7 @@ unsafe extern "system" fn studio_wnd_proc(
                         g.files.push(p);
                     }
                 }
+                g.opts.pdf_page_order.clear();
                 g.batch_items = build_batch_queue(&g.files);
                 g.batch_current = 0;
                 g.batch_total = g.files.len();
@@ -1103,6 +1109,7 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                             g.files.push(p);
                         }
                     }
+                    g.opts.pdf_page_order.clear();
                     g.batch_items = build_batch_queue(&g.files);
                     g.batch_current = 0;
                     g.batch_total = g.files.len();
@@ -1365,7 +1372,9 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                     StudioAct::RemoveFile(idx) => {
                         if !g.busy && idx < g.files.len() {
                             g.files.remove(idx);
-                            g.batch_items = build_batch_queue(&g.files);
+                            g.opts.pdf_page_order.clear();
+                            g.opts.pdf_page_order.clear();
+                    g.batch_items = build_batch_queue(&g.files);
                             g.batch_current = 0;
                             g.batch_total = g.files.len();
                             let cat = classify_files(&g.files);
@@ -1376,6 +1385,47 @@ fn handle_studio_action(hwnd: HWND, act: StudioAct) {
                                 need_full_probe = true;
                             }
                         }
+                    }
+                    StudioAct::BatchSwapLeft(idx) => {
+                        if !g.busy && idx > 0 && idx < g.files.len() {
+                            g.files.swap(idx - 1, idx);
+                            g.opts.pdf_page_order.clear();
+                            g.opts.pdf_page_order.clear();
+                    g.batch_items = build_batch_queue(&g.files);
+                            if idx <= 1 {
+                                need_full_probe = true;
+                            }
+                        }
+                    }
+                    StudioAct::PdfOrderMoveLeft(pos) => {
+                        let pc = g.probe_info.as_ref().map(|p| p.page_count.max(1) as usize).unwrap_or_else(|| g.files.len().max(1));
+                        if g.opts.pdf_page_order.is_empty() && pc > 1 {
+                            g.opts.pdf_page_order = (1..=pc).collect();
+                        }
+                        if pos > 0 && pos < g.opts.pdf_page_order.len() {
+                            g.opts.pdf_page_order.swap(pos - 1, pos);
+                        }
+                    }
+                    StudioAct::PdfOrderMoveRight(pos) => {
+                        let pc = g.probe_info.as_ref().map(|p| p.page_count.max(1) as usize).unwrap_or_else(|| g.files.len().max(1));
+                        if g.opts.pdf_page_order.is_empty() && pc > 1 {
+                            g.opts.pdf_page_order = (1..=pc).collect();
+                        }
+                        if pos + 1 < g.opts.pdf_page_order.len() {
+                            g.opts.pdf_page_order.swap(pos, pos + 1);
+                        }
+                    }
+                    StudioAct::PdfOrderRemove(pos) => {
+                        let pc = g.probe_info.as_ref().map(|p| p.page_count.max(1) as usize).unwrap_or_else(|| g.files.len().max(1));
+                        if g.opts.pdf_page_order.is_empty() && pc > 1 {
+                            g.opts.pdf_page_order = (1..=pc).collect();
+                        }
+                        if g.opts.pdf_page_order.len() > 1 && pos < g.opts.pdf_page_order.len() {
+                            g.opts.pdf_page_order.remove(pos);
+                        }
+                    }
+                    StudioAct::PdfOrderReset => {
+                        g.opts.pdf_page_order.clear();
                     }
                     StudioAct::CyclePageRange => {
                         g.opts.page_range = match g.opts.page_range.as_str() {
@@ -2018,9 +2068,18 @@ unsafe fn render_studio(g: &mut StudioBridge) {
         draw_text_brush(&dc, &r.f_mono, badge_txt, st_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
         let nm = item.name.as_str();
         r.br_text.SetColor(&rgba(235, 235, 245, 0.90 * fade));
-        draw_text_brush(&dc, &r.f_small, nm, rect(fx + 28.0, strip_y + 5.0, fx + chip_w - 6.0, strip_y + strip_h - 5.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let txt_r = if !g.busy && idx > 0 { chip_w - 20.0 } else { chip_w - 6.0 };
+        draw_text_brush(&dc, &r.f_small, nm, rect(fx + 28.0, strip_y + 5.0, fx + txt_r, strip_y + strip_h - 5.0), &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
         if !g.busy {
-            g.hits.push(HitBox { r: chip_r, act: StudioAct::RemoveFile(idx) });
+            if idx > 0 {
+                let sw_r = rect(fx + chip_w - 20.0, strip_y + 6.0, fx + chip_w - 3.0, strip_y + strip_h - 6.0);
+                fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, sw_r, 5.0, rgba(55, 55, 68, 0.92 * fade));
+                r.br_text.SetColor(&rgba(165, 180, 252, 0.95 * fade));
+                draw_text_brush(&dc, &r.f_small, "‹", sw_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                g.hits.push(HitBox { r: sw_r, act: StudioAct::BatchSwapLeft(idx) });
+            }
+            let rm_r = rect(fx, strip_y + 5.0, fx + if idx > 0 { chip_w - 22.0 } else { chip_w }, strip_y + strip_h - 5.0);
+            g.hits.push(HitBox { r: rm_r, act: StudioAct::RemoveFile(idx) });
         }
         fx += chip_w + 5.0;
     }
@@ -2411,7 +2470,60 @@ unsafe fn render_studio(g: &mut StudioBridge) {
         draw_text_brush(&dc, &r.f_small, &format!("Page Output: {}", g.opts.pdf_img_format.label()), b, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
         g.hits.push(HitBox { r: b, act: StudioAct::TogglePdfImgFormat });
         cy += 36.0;
-    } else if vis.show_trim_range {
+    }
+
+    // PDF Page Reorder & Single-Page Removal strip (for multi-page / merged PDFs)
+    if matches!(
+        g.opts.tool,
+        TransformTool::PdfMerge | TransformTool::PdfCompress | TransformTool::PdfRotate | TransformTool::PdfSplit
+    ) {
+        let pc = g.probe_info.as_ref().map(|p| p.page_count.max(1) as usize).unwrap_or_else(|| g.files.len().max(1));
+        if pc > 1 || g.files.len() > 1 {
+            let pages: Vec<usize> = if g.opts.pdf_page_order.is_empty() {
+                (1..=pc.max(g.files.len())).collect()
+            } else {
+                g.opts.pdf_page_order.clone()
+            };
+            let hdr_r = rect(rx0, cy, rx1 - 46.0, cy + 16.0);
+            r.br_text.SetColor(&rgba(161, 161, 175, 0.88 * c_fade));
+            draw_text_brush(&dc, &r.f_small, &format!("Pages Order ({}):", pages.len()), hdr_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+            if !g.opts.pdf_page_order.is_empty() {
+                let rst_r = rect(rx1 - 44.0, cy, rx1, cy + 16.0);
+                fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, rst_r, 5.0, chip_bg(hit(g.hover_pt, rst_r)));
+                r.br_text.SetColor(&rgba(165, 180, 252, 0.94 * c_fade));
+                draw_text_brush(&dc, &r.f_small, "Reset", rst_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                g.hits.push(HitBox { r: rst_r, act: StudioAct::PdfOrderReset });
+            }
+            cy += 19.0;
+            let mut px = rx0;
+            for (pos, pno) in pages.iter().copied().enumerate().take(4) {
+                let cw = 68.0f32;
+                if px + cw > rx1 {
+                    break;
+                }
+                let pr = rect(px, cy, px + cw, cy + 24.0);
+                fill_squircle_brush(&dc, &r.d2d_factory, &r.br_fill, pr, 7.0, rgba(28, 28, 36, 0.94 * c_fade));
+                let l_r = rect(px + 1.0, cy + 2.0, px + 16.0, cy + 22.0);
+                let mid_r = rect(px + 16.0, cy + 2.0, px + 38.0, cy + 22.0);
+                let r_r = rect(px + 38.0, cy + 2.0, px + 53.0, cy + 22.0);
+                let x_r = rect(px + 53.0, cy + 2.0, px + 67.0, cy + 22.0);
+                r.br_text.SetColor(&rgba(165, 180, 252, 0.92 * c_fade));
+                draw_text_brush(&dc, &r.f_small, "‹", l_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                r.br_text.SetColor(&rgba(244, 244, 248, 0.96 * c_fade));
+                draw_text_brush(&dc, &r.f_small, &format!("P{pno}"), mid_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                r.br_text.SetColor(&rgba(165, 180, 252, 0.92 * c_fade));
+                draw_text_brush(&dc, &r.f_small, "›", r_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                r.br_text.SetColor(&rgba(251, 113, 133, 0.92 * c_fade));
+                draw_text_brush(&dc, &r.f_small, "×", x_r, &r.br_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                g.hits.push(HitBox { r: l_r, act: StudioAct::PdfOrderMoveLeft(pos) });
+                g.hits.push(HitBox { r: r_r, act: StudioAct::PdfOrderMoveRight(pos) });
+                g.hits.push(HitBox { r: x_r, act: StudioAct::PdfOrderRemove(pos) });
+                px += cw + 4.0;
+            }
+            cy += 29.0;
+        }
+    }
+    if vis.show_trim_range {
         let half = ((rx1 - rx0) - 8.0) * 0.5;
         let s_m = rect(rx0, cy, rx0 + 24.0, cy + 28.0);
         let s_p = rect(rx0 + half - 24.0, cy, rx0 + half, cy + 28.0);

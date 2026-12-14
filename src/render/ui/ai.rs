@@ -207,6 +207,13 @@ pub(super) unsafe fn draw_page_ai(
     let fade = body_fade;
     // Compute Bottom Composer Stack (Auto-growing Multiline Capsule + optional attachments + optional Cancel Edit banner)
     let has_atts = !app.ai_attachments.is_empty();
+    let has_img_att = app.ai_attachments.iter().any(|a| a.kind == crate::widgets::gemini::AttachmentKind::Image);
+    let annot_open = has_img_att && app.ai_snip_annotate_open;
+    let annot_panel_h = if annot_open { 92.0 } else { 0.0 };
+    let img_tools_h = if has_img_att { 22.0 } else { 0.0 };
+    if allow_ui_hits && !annot_open {
+        app.ai_snip_canvas_rect = None;
+    }
     let is_editing = app.ai_editing_idx.is_some();
     let mic_w_est = if app.voice_visual.active { 62.0 } else { 24.0 };
     let est_edit_w = ((inner_r - 36.0 - mic_w_est - 8.0) - (inner_l + 140.0)).max(80.0);
@@ -214,12 +221,23 @@ pub(super) unsafe fn draw_page_ai(
     let inp_y = y + h - cap_h - 2.0 + sub_dy;
     let mid_y = inp_y - 24.0;
     let att_y = inp_y - 26.0;
-    let edit_bar_y = if has_atts { att_y - 24.0 } else { inp_y - 24.0 };
+    let img_tools_y = att_y - img_tools_h;
+    let annot_box_y = img_tools_y - annot_panel_h - if annot_open { 4.0 } else { 0.0 };
+    let stack_top_y = if annot_open {
+        annot_box_y
+    } else if has_img_att {
+        img_tools_y
+    } else if has_atts {
+        att_y
+    } else {
+        inp_y
+    };
+    let edit_bar_y = stack_top_y - 24.0;
     let chat_top = y + 26.0 + sub_dy;
     let chat_bot = if is_editing {
         edit_bar_y - 4.0
     } else if has_atts {
-        att_y - 4.0
+        stack_top_y - 4.0
     } else {
         inp_y - 6.0
     };
@@ -246,7 +264,8 @@ pub(super) unsafe fn draw_page_ai(
     }
 
     // 2. Frameless Airy Chat Canvas (maintains strict scroll isolation inside margins with zero boxed chrome)
-    let chat_r = rect(inner_l, chat_top, inner_r, chat_bot.max(chat_top + 72.0));
+    let min_chat_h = if annot_open { 8.0 } else { 72.0 };
+    let chat_r = rect(inner_l, chat_top, inner_r, chat_bot.max(chat_top + min_chat_h));
     if app.drag_hover {
         stroke_rounded_style(dc, chat_r, 12.0, rgba(147, 197, 253, 0.36 * fade), 1.1, gpu.dashed_stroke.as_ref());
     }
@@ -270,7 +289,9 @@ pub(super) unsafe fn draw_page_ai(
 
     if app.ai_history.is_empty() {
         app.ai_max_scroll = 0.0;
-        if app.api_key.is_empty() {
+        if annot_open || (chat_r.bottom - chat_r.top) < 52.0 {
+            // Keep inline annotation canvas completely unobstructed by empty-state copy
+        } else if app.api_key.is_empty() {
             draw_text_aligned(
                 dc,
                 &gpu.styles.title,
@@ -716,6 +737,181 @@ pub(super) unsafe fn draw_page_ai(
                 push_hit(app, cx, sc, chip_x + cw - 19.0, att_y, 19.0, 22.0, UiAction::AiRemoveAttachment(att.id));
             }
             chip_x += cw + 5.0;
+        }
+    }
+
+    // 4b. Image Attachment Action Chips (Annotate / OCR / Translate) & Inline Snip Annotation Canvas
+    if has_img_att {
+        let chips: [(&str, bool, UiAction); 3] = [
+            ("Annotate", annot_open, UiAction::AiToggleSnipAnnotate),
+            ("Extract Text", false, UiAction::AiExtractImageOcr),
+            ("Translate AR/EN", false, UiAction::AiTranslateImage),
+        ];
+        let mut tx = inner_l;
+        for (lbl, active_chip, act) in chips {
+            let tw = (lbl.chars().count() as f32 * 5.8 + 16.0).max(58.0);
+            if tx + tw > inner_r {
+                break;
+            }
+            let cr = rect(tx, img_tools_y + 1.0, tx + tw, img_tools_y + 19.0);
+            let bg = if active_chip {
+                rgba_f(acc_r, acc_g, acc_b, 0.30 * fade)
+            } else {
+                rgba(26, 26, 29, 0.94 * fade)
+            };
+            fill_rounded(dc, cr, 9.0, bg);
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                lbl,
+                cr,
+                rgba(244, 244, 245, 0.94 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if allow_ui_hits {
+                push_hit(app, cx, sc, cr.left, cr.top, tw, 18.0, act);
+            }
+            tx += tw + 5.0;
+        }
+        if !app.ai_snip_annotations.is_empty() && tx + 54.0 <= inner_r {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &format!("{} mark(s)", app.ai_snip_annotations.len()),
+                rect(tx + 2.0, img_tools_y + 1.0, inner_r, img_tools_y + 19.0),
+                rgba(161, 161, 170, 0.85 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+        }
+    }
+
+    if annot_open {
+        let panel_r = rect(inner_l, annot_box_y, inner_r, annot_box_y + annot_panel_h);
+        fill_rounded(dc, panel_r, 12.0, rgba(18, 18, 20, 0.96 * fade));
+        let bar_y = annot_box_y + 4.0;
+        let mut bx = inner_l + 6.0;
+        let tools = [
+            ("Red", crate::app::SnipAnnotTool::PenRed),
+            ("Amber", crate::app::SnipAnnotTool::PenAmber),
+            ("Mark", crate::app::SnipAnnotTool::Highlight),
+            ("Arrow", crate::app::SnipAnnotTool::Arrow),
+            ("Blur", crate::app::SnipAnnotTool::Blur),
+        ];
+        for (lbl, tool) in tools {
+            let bw = (lbl.chars().count() as f32 * 5.8 + 14.0).max(34.0);
+            let br = rect(bx, bar_y, bx + bw, bar_y + 17.0);
+            let is_sel = app.ai_snip_tool == tool;
+            fill_rounded(
+                dc,
+                br,
+                8.5,
+                if is_sel {
+                    rgba_f(acc_r, acc_g, acc_b, 0.34 * fade)
+                } else {
+                    rgba(255, 255, 255, 0.08 * fade)
+                },
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                lbl,
+                br,
+                rgba(255, 255, 255, 0.92 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if allow_ui_hits {
+                push_hit(app, cx, sc, br.left, br.top, bw, 17.0, UiAction::AiSetSnipAnnotTool(tool));
+            }
+            bx += bw + 4.0;
+        }
+        let undo_r = rect(inner_r - 82.0, bar_y, inner_r - 45.0, bar_y + 17.0);
+        let clr_r = rect(inner_r - 41.0, bar_y, inner_r - 6.0, bar_y + 17.0);
+        fill_rounded(dc, undo_r, 8.5, rgba(255, 255, 255, 0.08 * fade));
+        fill_rounded(dc, clr_r, 8.5, rgba(255, 255, 255, 0.08 * fade));
+        draw_text_aligned(dc, &gpu.styles.caption, "Undo", undo_r, rgba(228, 228, 231, 0.9 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        draw_text_aligned(dc, &gpu.styles.caption, "Clear", clr_r, rgba(244, 114, 182, 0.9 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        if allow_ui_hits {
+            push_hit(app, cx, sc, undo_r.left, undo_r.top, 37.0, 17.0, UiAction::AiUndoSnipAnnot);
+            push_hit(app, cx, sc, clr_r.left, clr_r.top, 35.0, 17.0, UiAction::AiClearSnipAnnots);
+        }
+
+        let slot = rect(inner_l + 6.0, bar_y + 20.0, inner_r - 6.0, annot_box_y + annot_panel_h - 4.0);
+        fill_rounded(dc, slot, 8.0, rgba(6, 6, 8, 0.96 * fade));
+        let mut draw_r = slot;
+        if let Some(img_att) = app.ai_attachments.iter().rev().find(|a| a.kind == crate::widgets::gemini::AttachmentKind::Image).cloned() {
+            if let Some(bmp) = gpu.get_or_load_attachment_thumb(img_att.id, &img_att.bytes) {
+                let sz = bmp.GetSize();
+                let sw = (slot.right - slot.left).max(1.0);
+                let sh = (slot.bottom - slot.top).max(1.0);
+                let aspect = if sz.height > 0.0 { sz.width / sz.height } else { sw / sh };
+                let (dw, dh) = if sw / sh > aspect {
+                    (sh * aspect, sh)
+                } else {
+                    (sw, sw / aspect.max(0.1))
+                };
+                let dl = slot.left + (sw - dw) * 0.5;
+                let dt = slot.top + (sh - dh) * 0.5;
+                draw_r = rect(dl, dt, dl + dw, dt + dh);
+                draw_rounded_bitmap(dc, &bmp, draw_r, 6.0, fade);
+            }
+        }
+        if allow_ui_hits {
+            app.ai_snip_canvas_rect = Some(scale_bounds_dip(
+                app.notch_top_y_dip,
+                cx,
+                sc,
+                draw_r.left,
+                draw_r.top,
+                draw_r.right,
+                draw_r.bottom,
+            ));
+        }
+        let cw = (draw_r.right - draw_r.left).max(1.0);
+        let ch = (draw_r.bottom - draw_r.top).max(1.0);
+        for ann in &app.ai_snip_annotations {
+            match ann {
+                crate::app::SnipAnnotation::Freehand { tool, pts } => {
+                    let (col, sw) = match tool {
+                        crate::app::SnipAnnotTool::PenRed => (rgba(244, 63, 94, 0.96 * fade), 2.2),
+                        crate::app::SnipAnnotTool::PenAmber => (rgba(245, 158, 11, 0.96 * fade), 2.2),
+                        crate::app::SnipAnnotTool::Highlight => (rgba(250, 204, 21, 0.42 * fade), 7.5),
+                        _ => (rgba(244, 63, 94, 0.96 * fade), 2.2),
+                    };
+                    if let Ok(br) = dc.CreateSolidColorBrush(&col, None) {
+                        for pair in pts.windows(2) {
+                            let p0 = Vector2::new(draw_r.left + pair[0].0 * cw, draw_r.top + pair[0].1 * ch);
+                            let p1 = Vector2::new(draw_r.left + pair[1].0 * cw, draw_r.top + pair[1].1 * ch);
+                            dc.DrawLine(p0, p1, &br, sw, None);
+                        }
+                    }
+                }
+                crate::app::SnipAnnotation::Arrow { start, end } => {
+                    let x0 = draw_r.left + start.0 * cw;
+                    let y0 = draw_r.top + start.1 * ch;
+                    let x1 = draw_r.left + end.0 * cw;
+                    let y1 = draw_r.top + end.1 * ch;
+                    if let Ok(br) = dc.CreateSolidColorBrush(&rgba(244, 63, 94, 0.96 * fade), None) {
+                        dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x1, y1), &br, 2.2, None);
+                        let ang = (y1 - y0).atan2(x1 - x0);
+                        let hl = 8.0_f32;
+                        for delta in [-0.45_f32, 0.45_f32] {
+                            let hx = x1 - hl * (ang + delta).cos();
+                            let hy = y1 - hl * (ang + delta).sin();
+                            dc.DrawLine(Vector2::new(x1, y1), Vector2::new(hx, hy), &br, 2.2, None);
+                        }
+                    }
+                }
+                crate::app::SnipAnnotation::BlurBox { x0, y0, x1, y1 } => {
+                    let bx0 = draw_r.left + x0.min(*x1) * cw;
+                    let bx1 = draw_r.left + x0.max(*x1) * cw;
+                    let by0 = draw_r.top + y0.min(*y1) * ch;
+                    let by1 = draw_r.top + y0.max(*y1) * ch;
+                    fill_rounded(dc, rect(bx0, by0, bx1, by1), 4.0, rgba(39, 39, 46, 0.88 * fade));
+                }
+            }
         }
     }
 

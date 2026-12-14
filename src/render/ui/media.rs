@@ -74,23 +74,6 @@ pub(super) unsafe fn draw_page_music(
     let left_col_w = lerp(w, w * 0.46, lm);
     let (acc_r, acc_g, acc_b) = harmonized_accent(app);
 
-    let allow_ambient = is_media_ambient_allowed(
-        app.lifecycle,
-        app.active_page,
-        app.config.media_ambient_glow,
-        app.webcam_overlay_open || app.notif_inbox_open || app.onboarding_active || app.lightbox_target.is_some(),
-    );
-    if allow_ambient && app.media.has_session && lm > 0.04 {
-        paint_radial_glow(
-            dc,
-            x + w * 0.52,
-            y + h + 4.0,
-            w * 0.48,
-            h * 0.44,
-            rgba_f(acc_r, acc_g, acc_b, 0.16 * lm * fade),
-        );
-    }
-
     if !app.media.has_session && lm < 0.25 {
         let art_sz = (h - 32.0).clamp(92.0, 128.0);
         let art_x = x + 14.0;
@@ -116,13 +99,11 @@ pub(super) unsafe fn draw_page_music(
         return;
     }
 
-    // Layout 1 — Classic Minimal (proportionally centered inside unified height)
-    let compact_art = (h * 0.54).clamp(96.0, 146.0);
-    let art_base_sz = lerp(compact_art, 66.0, lm);
+    // Locked-Y Media Column: every vertical coordinate stays 100% invariant (`delta_y == 0`)
+    // across `lm = 0.0 -> 1.0`; only horizontal `x` and `width` spring smoothly.
+    let art_base_sz = (h * 0.44).clamp(68.0, 88.0);
     let art_base_x = lerp(x + 14.0, x + 8.0, lm);
-    let compact_y = y + (h - compact_art) * 0.5;
-    let split_y = y + (h - 154.0).max(8.0) * 0.36;
-    let art_base_y = lerp(compact_y, split_y, lm);
+    let art_base_y = y + (h - 154.0).max(8.0) * 0.36;
 
     // Living Album Art: spring-scales smoothly down (~0.92) when paused & pulses soft ambient glow when playing
     let art_s = app.art_scale.value.clamp(0.85, 1.05);
@@ -156,7 +137,7 @@ pub(super) unsafe fn draw_page_music(
     }
 
     let art_dim = if app.media.is_playing { fade } else { fade * 0.84 };
-    let art_rad = lerp(14.0, 10.0, lm);
+    let art_rad = 12.0;
     app.last_expanded_art_rect = Some((art_x, art_y, art_sz, art_sz, art_rad));
     let morphing_music_art = app.expand_t.value > 0.02
         && app.expand_t.value < 0.98
@@ -210,7 +191,7 @@ pub(super) unsafe fn draw_page_music(
     }
 
     let title_x = lerp(art_base_x + art_base_sz + 18.0, art_base_x + art_base_sz + 12.0, lm);
-    let title_y = lerp(art_base_y + 4.0, art_base_y + 8.0, lm);
+    let title_y = art_base_y + 6.0;
     let title_right = x + left_col_w - 8.0;
     let title = if app.media.has_session && !app.media.title.is_empty() {
         app.media.title.as_str()
@@ -245,7 +226,7 @@ pub(super) unsafe fn draw_page_music(
     // Exact Clean Minimalist Seekbar: Full-width slim pill, NO circular thumb knob, elapsed left & remaining right
     let sb_left_edge = lerp(title_x, x + 8.0, lm);
     let sb_right_edge = x + left_col_w - 8.0;
-    let seek_y = lerp(art_base_y + art_base_sz * 0.56, split_y + 86.0, lm);
+    let seek_y = art_base_y + art_base_sz + 16.0;
 
     let dur_ms = app.media.duration_ms.max(0);
     let ratio = if let Some(prev) = app.seek_preview_ratio {
@@ -378,7 +359,7 @@ pub(super) unsafe fn draw_page_music(
     // Symmetrical Borderless Control Row:
     // In narrow Lyrics Split View (lm > 0.15) or narrow columns, inline Volume crossfades out
     // the transport + Lyrics buttons cleanly and expands across the entire row width (zero overlap).
-    let row_cy = lerp(art_base_y + art_base_sz - 14.0, split_y + 136.0, lm);
+    let row_cy = seek_y + 34.0;
     let row_left = sb_x;
     let row_right = (sb_x + sb_w).min(x + left_col_w);
     let vp_c = app.vol_popover_t.value.clamp(0.0, 1.0);
@@ -989,7 +970,60 @@ pub(super) unsafe fn draw_music_lyrics_pane(
     acc_b: f32,
     interactive: bool,
 ) {
-    let vp = rect(x, y + 4.0, x + w, y + h - 4.0);
+    let is_synced = matches!(app.current_lyrics.state, LyricsState::Synced);
+    if is_synced && app.media.has_session {
+        let off_secs = app.lyrics_offset_ms as f32 / 1000.0;
+        let off_lbl = format!("{off_secs:+.2}s");
+        let sy = y + 1.0;
+        let chips: [(usize, &str, f32, UiAction); 3] = [
+            (2, "+0.25s", 42.0, UiAction::LyricsOffsetDeltaMs(250)),
+            (1, &off_lbl, 46.0, UiAction::LyricsOffsetReset),
+            (0, "-0.25s", 42.0, UiAction::LyricsOffsetDeltaMs(-250)),
+        ];
+        let mut rx = x + w - 4.0;
+        for (chip_idx, lbl, cw, act) in chips {
+            let l = rx - cw;
+            let cr = rect(l, sy, rx, sy + 17.0);
+            let active_off = chip_idx == 1 && app.lyrics_offset_ms != 0;
+            fill_rounded(
+                dc,
+                cr,
+                8.5,
+                if active_off {
+                    rgba_f(acc_r, acc_g, acc_b, 0.28 * fade)
+                } else {
+                    rgba(26, 26, 29, 0.88 * fade)
+                },
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                lbl,
+                cr,
+                rgba(228, 228, 231, 0.90 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if interactive {
+                push_hit(app, cx, sc, cr.left, cr.top, cw, 17.0, act);
+            }
+            rx = l - 4.0;
+        }
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            "Sync",
+            rect(x + 4.0, sy, rx, sy + 17.0),
+            rgba(255, 255, 255, 0.42 * fade),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+    }
+    let vp = if is_synced && app.media.has_session {
+        rect(x, y + 21.0, x + w, y + h - 4.0)
+    } else {
+        rect(x, y + 4.0, x + w, y + h - 4.0)
+    };
     if !app.media.has_session {
         draw_text_aligned(dc, &gpu.styles.body, "Play audio to sync live lyrics", vp, rgba(255, 255, 255, 0.45 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
         app.lyrics_max_scroll = 0.0;

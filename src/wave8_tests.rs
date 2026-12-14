@@ -3,11 +3,10 @@ use crate::config::AppConfig;
 use crate::widgets::audio_power::{
     decode_wasapi_frame_to_stereo, decode_wasapi_sample, WasapiFormatSpec,
 };
-use crate::widgets::hud_monitors::should_trigger_lang_pill;
+use crate::widgets::hud_monitors::should_trigger_lang_pill_zero_hook;
 use crate::widgets::phone_drop::NotifThreadMsg;
 use crate::widgets::prayer::{PrayerKind, PrayerManager};
 use crate::win32::fullscreen::MonitorRect;
-use crate::win32::hooks::{last_manual_lang_hotkey_ms, record_manual_lang_hotkey_for_test};
 use crate::win32::window::is_point_inside_base_notch;
 use windows::Win32::Foundation::RECT;
 
@@ -114,21 +113,20 @@ fn wave8a_prayer_one_shot_media_pause() {
 
 #[test]
 fn wave8a_language_pill_manual_hotkey_only() {
+    let hwnd_a = 0x1001usize;
+    let hwnd_b = 0x2002usize;
     let us_hkl = 0x0409_0409usize;
     let eg_hkl = 0x0C01_0C01usize;
 
-    // Passive focus change at startup or without hotkey -> suppressed
-    assert!(!should_trigger_lang_pill(None, eg_hkl, 10_000, 9_900));
-    assert!(!should_trigger_lang_pill(Some(us_hkl), eg_hkl, 10_000, 0));
-    assert!(!should_trigger_lang_pill(Some(us_hkl), eg_hkl, 10_000, 8_500));
+    // Initial/unknown window or switching foreground windows -> silently suppressed
+    assert!(!should_trigger_lang_pill_zero_hook(None, None, hwnd_a, eg_hkl));
+    assert!(!should_trigger_lang_pill_zero_hook(Some(hwnd_a), Some(us_hkl), hwnd_b, eg_hkl));
 
-    // Same layout even after hotkey -> suppressed
-    assert!(!should_trigger_lang_pill(Some(us_hkl), us_hkl, 10_000, 9_800));
+    // Same window, same layout -> suppressed
+    assert!(!should_trigger_lang_pill_zero_hook(Some(hwnd_a), Some(us_hkl), hwnd_a, us_hkl));
 
-    // Manual hotkey within 950ms window + layout changed -> allowed
-    record_manual_lang_hotkey_for_test(9_750);
-    assert_eq!(last_manual_lang_hotkey_ms(), 9_750);
-    assert!(should_trigger_lang_pill(Some(us_hkl), eg_hkl, 10_000, last_manual_lang_hotkey_ms()));
+    // Same window, layout changed -> allowed
+    assert!(should_trigger_lang_pill_zero_hook(Some(hwnd_a), Some(us_hkl), hwnd_a, eg_hkl));
 }
 
 #[test]

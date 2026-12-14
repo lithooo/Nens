@@ -22,11 +22,12 @@ pub enum CarouselPage {
     Focus = 4,
     Record = 5,
     Mirror = 6,
+    Widgets = 7,
 }
 
 impl CarouselPage {
     #[allow(dead_code)]
-    pub const ALL: [CarouselPage; 7] = [
+    pub const ALL: [CarouselPage; 8] = [
         CarouselPage::Music,
         CarouselPage::Shelf,
         CarouselPage::Ai,
@@ -34,6 +35,7 @@ impl CarouselPage {
         CarouselPage::Focus,
         CarouselPage::Record,
         CarouselPage::Mirror,
+        CarouselPage::Widgets,
     ];
 
     pub fn from_page_id(id: PageId) -> Self {
@@ -45,6 +47,7 @@ impl CarouselPage {
             PageId::Focus => CarouselPage::Focus,
             PageId::Record => CarouselPage::Record,
             PageId::Mirror => CarouselPage::Mirror,
+            PageId::Widgets => CarouselPage::Widgets,
         }
     }
 
@@ -57,6 +60,7 @@ impl CarouselPage {
             CarouselPage::Focus => PageId::Focus,
             CarouselPage::Record => PageId::Record,
             CarouselPage::Mirror => PageId::Mirror,
+            CarouselPage::Widgets => PageId::Widgets,
         }
     }
 
@@ -777,6 +781,33 @@ pub struct AiEditBackup {
     pub audio: Option<AudioAttachment>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnipAnnotTool {
+    PenRed,
+    PenAmber,
+    Highlight,
+    Arrow,
+    Blur,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SnipAnnotation {
+    Freehand {
+        tool: SnipAnnotTool,
+        pts: Vec<(f32, f32)>,
+    },
+    Arrow {
+        start: (f32, f32),
+        end: (f32, f32),
+    },
+    BlurBox {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    },
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum UiAction {
@@ -1009,6 +1040,29 @@ pub enum UiAction {
     NotesSyncNow,
     NotesScrollDelta(f32),
     CancelShutdownTimer,
+    // Wave 8B Features & Enhancements
+    WidgetRefreshWeather,
+    WidgetLockPc,
+    WidgetToggleDnd,
+    WidgetOpenBluetooth,
+    TogglePrivacyTooltip,
+    ClipboardShowQr(String),
+    ClipboardCloseQr,
+    AiToggleSnipAnnotate,
+    AiSetSnipAnnotTool(SnipAnnotTool),
+    AiUndoSnipAnnot,
+    AiClearSnipAnnots,
+    AiExtractImageOcr,
+    AiTranslateImage,
+    RecorderToggleClickRipple,
+    RecorderTrimAdjustStart(f32),
+    RecorderTrimAdjustEnd(f32),
+    RecorderQuickTrim,
+    LyricsOffsetDeltaMs(i64),
+    LyricsOffsetReset,
+    ShelfToggleSelectMode,
+    ShelfToggleSelectPath(PathBuf),
+    ShelfPackSelectedZip,
     NoOp,
 }
 
@@ -1278,6 +1332,28 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::CancelShutdownTimer => 3459,
         UiAction::NotesToggleItem(id) => 3500 + (hash_str_id(id) % 500),
         UiAction::NotesDeleteItem(id) => 4000 + (hash_str_id(id) % 500),
+        UiAction::WidgetRefreshWeather => 4500,
+        UiAction::WidgetLockPc => 4501,
+        UiAction::WidgetToggleDnd => 4502,
+        UiAction::WidgetOpenBluetooth => 4503,
+        UiAction::TogglePrivacyTooltip => 4504,
+        UiAction::ClipboardShowQr(t) => 4510 + (hash_str_id(t) % 200),
+        UiAction::ClipboardCloseQr => 4710,
+        UiAction::AiToggleSnipAnnotate => 4711,
+        UiAction::AiSetSnipAnnotTool(t) => 4712 + (*t as u32),
+        UiAction::AiUndoSnipAnnot => 4720,
+        UiAction::AiClearSnipAnnots => 4721,
+        UiAction::AiExtractImageOcr => 4722,
+        UiAction::AiTranslateImage => 4723,
+        UiAction::RecorderToggleClickRipple => 4724,
+        UiAction::RecorderTrimAdjustStart(_) => 4725,
+        UiAction::RecorderTrimAdjustEnd(_) => 4726,
+        UiAction::RecorderQuickTrim => 4727,
+        UiAction::LyricsOffsetDeltaMs(d) => 4728 + if *d >= 0 { 0 } else { 1 },
+        UiAction::LyricsOffsetReset => 4730,
+        UiAction::ShelfToggleSelectMode => 4731,
+        UiAction::ShelfToggleSelectPath(p) => 4740 + (hash_str_id(&p.to_string_lossy()) % 200),
+        UiAction::ShelfPackSelectedZip => 4940,
     }
 }
 
@@ -1425,6 +1501,7 @@ pub struct AppState {
     pub droplet_dir_opening: bool,
     pub dock_t: Spring,
     pub dock_hover: bool,
+    pub dock_leave_at_ms: Option<u64>,
     pub dock_bounds_dip: Option<(f32, f32, f32, f32)>,
     pub vol_popover_open: bool,
     pub vol_popover_hover: bool,
@@ -1688,7 +1765,7 @@ pub struct AppState {
     pub dock_capsule_x: Spring,
     pub dock_pill_w: Spring,
     pub dock_capsule_initialized: bool,
-    pub dock_icon_kicks: [Spring; 7],
+    pub dock_icon_kicks: [Spring; 8],
     pub gear_nudge_spring: Spring,
     pub bell_swing_spring: Spring,
     pub mirror_use_phone_cam: bool,
@@ -1748,6 +1825,25 @@ pub struct AppState {
     pub notes_max_scroll: f32,
     pub last_remote_focus_sync_ms: u64,
     pub suppress_focus_push: bool,
+
+    // Wave 8B State
+    pub system_vitals: crate::widgets::hud_monitors::SystemVitals,
+    pub privacy_tooltip_open: bool,
+    pub meeting_active: bool,
+    pub clipboard_qr_text: Option<String>,
+    pub clipboard_qr_t: Spring,
+    pub ai_snip_annotate_open: bool,
+    pub ai_snip_tool: SnipAnnotTool,
+    pub ai_snip_annotations: Vec<SnipAnnotation>,
+    pub ai_snip_canvas_rect: Option<(f32, f32, f32, f32)>,
+    pub ai_snip_dragging: bool,
+    pub rec_last_path: Option<PathBuf>,
+    pub rec_trim_start_frac: f32,
+    pub rec_trim_end_frac: f32,
+    pub rec_trim_busy: bool,
+    pub lyrics_offset_ms: i64,
+    pub shelf_select_mode: bool,
+    pub shelf_selected_paths: Vec<PathBuf>,
 }
 
 impl AppState {
@@ -1926,6 +2022,7 @@ impl AppState {
             droplet_dir_opening: true,
             dock_t: Spring::from_freq_damping(0.0, 12.0, 0.80),
             dock_hover: false,
+            dock_leave_at_ms: None,
             dock_bounds_dip: None,
             vol_popover_open: false,
             vol_popover_hover: false,
@@ -2250,6 +2347,24 @@ impl AppState {
             notes_max_scroll: 0.0,
             last_remote_focus_sync_ms: 0,
             suppress_focus_push: false,
+
+            system_vitals: crate::widgets::hud_monitors::SystemVitals::default(),
+            privacy_tooltip_open: false,
+            meeting_active: false,
+            clipboard_qr_text: None,
+            clipboard_qr_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
+            ai_snip_annotate_open: false,
+            ai_snip_tool: SnipAnnotTool::PenRed,
+            ai_snip_annotations: Vec::new(),
+            ai_snip_canvas_rect: None,
+            ai_snip_dragging: false,
+            rec_last_path: None,
+            rec_trim_start_frac: 0.0,
+            rec_trim_end_frac: 1.0,
+            rec_trim_busy: false,
+            lyrics_offset_ms: 0,
+            shelf_select_mode: false,
+            shelf_selected_paths: Vec::new(),
         };
         app.api_key = app.onboarding_api_input.clone();
         if app.onboarding_active {
@@ -2734,6 +2849,7 @@ impl AppState {
         }
         let had_prev = self.last_seen_track.is_some();
         self.last_seen_track = Some(key);
+        self.lyrics_offset_ms = 0;
         self.art_crossfade_t.snap(0.0);
         self.art_crossfade_t.set_target(1.0);
 

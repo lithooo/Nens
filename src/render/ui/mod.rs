@@ -68,6 +68,7 @@ mod primitives;
 mod record;
 mod shelf;
 mod side_islands;
+mod widgets_page;
 
 pub use compact::{draw_floating_lyrics_styled, draw_mascot_eyes_expr};
 pub use overlays::compute_metaball_neck;
@@ -86,6 +87,7 @@ use primitives::*;
 use record::*;
 use shelf::*;
 use side_islands::*;
+use widgets_page::*;
 
 static LOGGED_END_DRAW_ERR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1117,16 +1119,46 @@ unsafe fn draw_expanded_content(
         hdr_left_edge = if rtl { wave_x + 26.0 } else { wave_x - 10.0 };
     }
 
-    // iOS Privacy Indicator Dots (Green = Camera, Orange = Microphone w/ 1-click mute)
+    // iOS Privacy Indicator Dots (Green = Camera, Amber = Microphone; click reveals active app name)
     if app.config.privacy_indicators_enabled {
         let mut px = if rtl { hdr_left_edge + 6.0 } else { hdr_left_edge - 6.0 };
+        let mut any_priv = false;
         if app.privacy.mic_active {
+            any_priv = true;
             draw_mic_privacy_dot(dc, app, cx, sc, px, gear_cy, 3.2, app.privacy.mic_muted, fade);
             if rtl { px += 12.0; } else { px -= 12.0; }
         }
         if app.privacy.camera_active {
+            any_priv = true;
             paint_radial_glow(dc, px, gear_cy, 7.5, 7.5, rgba(48, 209, 88, 0.30 * fade));
             fill_rounded(dc, rect(px - 3.2, gear_cy - 3.2, px + 3.2, gear_cy + 3.2), 3.2, rgba(48, 209, 88, fade));
+            push_hit(app, cx, sc, px - 9.0, hdr_y - 1.0, 18.0, 22.0, UiAction::TogglePrivacyTooltip);
+        }
+        if any_priv && app.privacy_tooltip_open {
+            let mut parts: Vec<String> = Vec::new();
+            if app.privacy.mic_active {
+                let app_n = app.privacy.mic_app.as_deref().unwrap_or("Mic");
+                parts.push(if app.privacy.mic_muted { format!("{app_n} (Muted)") } else { format!("Mic: {app_n}") });
+            }
+            if app.privacy.camera_active {
+                let app_n = app.privacy.camera_app.as_deref().unwrap_or("Camera");
+                parts.push(format!("Cam: {app_n}"));
+            }
+            let tip_txt = parts.join(" · ");
+            let tip_w = (tip_txt.chars().count() as f32 * 5.6 + 18.0).clamp(84.0, 220.0);
+            let tip_x = (px - tip_w * 0.5).clamp(inner_x, inner_x + inner_w - tip_w);
+            let tip_r = rect(tip_x, hdr_y + 21.0, tip_x + tip_w, hdr_y + 39.0);
+            fill_rounded(dc, tip_r, 9.0, rgba(22, 22, 26, 0.96 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &tip_txt,
+                rect(tip_r.left + 6.0, tip_r.top, tip_r.right - 6.0, tip_r.bottom),
+                rgba(248, 250, 252, 0.94 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            push_hit(app, cx, sc, tip_r.left, tip_r.top, tip_w, 18.0, UiAction::TogglePrivacyTooltip);
         }
     }
 
@@ -1181,6 +1213,7 @@ unsafe fn draw_expanded_content(
                 CarouselPage::Focus => draw_page_focus(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
                 CarouselPage::Record => draw_page_record(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
                 CarouselPage::Mirror => draw_webcam_mirror_panel(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
+                CarouselPage::Widgets => draw_page_widgets(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
             }
         }
         dc.SetTransform(&base_tx);
@@ -1246,12 +1279,19 @@ unsafe fn draw_expanded_content(
     let total_dock_w: f32 =
         slot_w * (page_count as f32) + dock_gap * (page_count.saturating_sub(1) as f32);
     let hover_w = total_dock_w + 56.0;
+    // Hover hysteresis bounds: when closed, trigger ONLY in bottom 28px of Notch;
+    // when open, retain across expanded dock strip + 14px top grace band.
+    let dock_top_dip = if app.dock_hover {
+        ph - (34.0 + 28.0 + 14.0)
+    } else {
+        ph - 28.0
+    };
     app.dock_bounds_dip = Some(scale_bounds_dip(
         app.notch_top_y_dip,
         cx,
         sc,
         cx - hover_w * 0.5,
-        ph - 36.0 - 12.0 * dt_clamped,
+        dock_top_dip,
         cx + hover_w * 0.5,
         ph + 2.0,
     ));
@@ -1291,24 +1331,24 @@ unsafe fn draw_expanded_content(
         let float_lift = lerp(3.2, 0.0, ease_t.clamp(0.0, 1.05));
         let base_ix = lerp(dot_centers[idx], slot_centers[idx], ease_t);
         let mag_prox = if cursor_over_dock {
-            let d = base_ix - cursor_log_x;
+            let d = slot_centers[idx] - cursor_log_x;
             let norm = d / 26.0;
             (-norm * norm).exp() * dt_clamped
         } else {
             0.0
         };
-        let iy = dot_y + float_lift - mag_prox * 1.6;
+        let iy = dot_y + float_lift - mag_prox * 1.4;
         item_ts.push((ease_t, mag_prox));
-        item_xs.push(base_ix);
+        item_xs.push(if dt_clamped >= 0.99 { slot_centers[idx] } else { base_ix });
         item_ys.push(iy);
     }
 
-    // Borderless #1C1C20 active icon squircle (zero labels, zero cheap glow)
+    // Borderless #1C1C20 active icon squircle (fixed uniform 34x26 pill, strictly aligned to slot_center_x)
     if icon_alpha > 0.015 {
         if let Some(active_slot) = enabled_pages.iter().position(|&p| p == app.active_page) {
             let target_ix = slot_centers[active_slot];
             let target_w = 34.0;
-            let target_iy = item_ys[active_slot];
+            let target_iy = dot_y;
             if !app.dock_capsule_initialized {
                 app.dock_capsule_x.snap(target_ix);
                 app.dock_pill_w.snap(target_w);
@@ -1363,7 +1403,8 @@ unsafe fn draw_expanded_content(
             let pid = action_control_id(&UiAction::SelectPage(p));
             let (ihov, iprs) = app.control_anim(pid);
             let focus_p = mag_prox.max(ihov);
-            let mag_scale = 1.0 + 0.24 * focus_p;
+            let mag_scale = 1.0 + 0.18 * focus_p;
+            let icon_cx = slot_centers[idx];
 
             let ic_col = if active {
                 rgba(248, 250, 252, 0.98 * icon_alpha)
@@ -1374,7 +1415,7 @@ unsafe fn draw_expanded_content(
                 * lerp(0.74, 1.0, ease_t.clamp(0.0, 1.05))
                 * mag_scale
                 * button_tactile_scale_bounce(app, pid, ihov * 0.35, iprs);
-            let icon_tx = scale_around_point(ix, iy, sc_eff) * base_tx;
+            let icon_tx = scale_around_point(icon_cx, iy, sc_eff) * base_tx;
             dc.SetTransform(&icon_tx);
             let anim_enabled = app.config.animated_tab_icons_enabled
                 && app.config.motion_preset != MotionPreset::ReducedMotion;
@@ -1383,7 +1424,7 @@ unsafe fn draw_expanded_content(
                 dc,
                 &icon_tx,
                 p,
-                ix,
+                icon_cx,
                 iy,
                 ic_col,
                 anim_enabled,
@@ -1524,6 +1565,11 @@ unsafe fn draw_expanded_content(
     // 5. Floating Clipboard Image Quick-View Lightbox Overlay
     if app.lightbox_t.value > 0.02 {
         draw_clipboard_lightbox(gpu, dc, app, cx, sc, left, pw, ph, fade);
+    }
+
+    // 6. Instant Clipboard QR Code OLED Modal
+    if app.clipboard_qr_t.value > 0.02 {
+        draw_clipboard_qr_modal(gpu, dc, app, cx, sc, left, pw, ph, fade, acc_r, acc_g, acc_b);
     }
 }
 

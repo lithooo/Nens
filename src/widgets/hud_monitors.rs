@@ -63,11 +63,54 @@ pub struct KeyboardLayoutInfo {
     pub full: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PrivacyState {
     pub camera_active: bool,
     pub mic_active: bool,
     pub mic_muted: bool,
+    pub camera_app: Option<String>,
+    pub mic_app: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SystemVitals {
+    pub cpu_pct: u8,
+    pub ram_pct: u8,
+    pub gpu_pct: Option<u8>,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+}
+
+/// Pure gating helper for Meeting Auto-DND: suppresses transient notification popups
+/// only when both the user's setting is enabled AND an active meeting is detected.
+#[must_use]
+pub fn should_suppress_notif_for_meeting(enabled: bool, meeting_active: bool) -> bool {
+    enabled && meeting_active
+}
+
+/// Heuristic active-meeting detector combining Privacy Mic/Cam state and foreground title.
+#[must_use]
+pub fn detect_active_meeting(privacy: &PrivacyState, fg_title: &str) -> bool {
+    if privacy.mic_active && privacy.camera_active {
+        return true;
+    }
+    let is_meeting_name = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("zoom")
+            || low.contains("teams")
+            || low.contains("discord")
+            || low.contains("webex")
+            || low.contains("google meet")
+            || low.contains("meet.google")
+            || low.contains("slack")
+            || low.contains("skype")
+    };
+    if privacy.mic_active {
+        if privacy.mic_app.as_deref().is_some_and(is_meeting_name) || is_meeting_name(fg_title) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,6 +166,7 @@ pub struct DeviceEventInfo {
 }
 
 pub struct SmartHudMonitors {
+    last_foreground_hwnd: Option<usize>,
     last_hkl: Option<usize>,
     last_caps: Option<bool>,
     lcd_handle: Option<HANDLE>,
@@ -132,6 +176,10 @@ pub struct SmartHudMonitors {
     privacy_state: PrivacyState,
     #[allow(dead_code)]
     last_privacy_ms: u64,
+    last_vitals_ms: u64,
+    prev_vitals_cpu: Option<(u64, u64, u64)>,
+    system_vitals: SystemVitals,
+    vitals_pdh_gpu: Option<(PdhApi, isize, isize, bool)>,
     // App-only resource monitor baseline (only populated while enabled & visible)
     last_sys_ms: u64,
     prev_proc_cpu: Option<(u64, u64)>, // (wall_100ns, proc_kernel_plus_user_100ns)
@@ -143,27 +191,32 @@ pub struct SmartHudMonitors {
     last_device_event_ms: u64,
 }
 
-/// Pure gating predicate for the Keyboard Language Pill: returns `true` ONLY when
-/// the layout actually changed AND the user pressed a manual language-switch shortcut
-/// (`Alt+Shift`, `Win+Space`, `Ctrl+Shift`) within the last `950ms`.
+/// Zero-hook predicate for the Keyboard Language Pill: returns `true` ONLY when
+/// the active foreground window stayed the same (`prev_hwnd == Some(cur_hwnd)`)
+/// and its input language layout (`HKL`) changed — preventing spurious popups
+/// when switching between different application windows.
 #[must_use]
-pub fn should_trigger_lang_pill(
+pub fn should_trigger_lang_pill_zero_hook(
+    prev_hwnd: Option<usize>,
     prev_hkl: Option<usize>,
+    cur_hwnd: usize,
     cur_hkl: usize,
-    now_ms: u64,
-    manual_hotkey_ms: u64,
 ) -> bool {
-    if cur_hkl == 0 || prev_hkl == Some(cur_hkl) || prev_hkl.is_none() {
+    if cur_hwnd == 0 || cur_hkl == 0 {
         return false;
     }
-    manual_hotkey_ms != 0 && now_ms.saturating_sub(manual_hotkey_ms) <= 950
+    prev_hwnd == Some(cur_hwnd) && prev_hkl.is_some() && prev_hkl != Some(cur_hkl)
 }
 
 impl SmartHudMonitors {
     pub fn new() -> Self {
         let initial_caps = read_caps_lock();
-        let initial_hkl = read_foreground_hkl_raw();
+        let (initial_hwnd, initial_hkl) = match read_foreground_hwnd_and_hkl() {
+            Some((hwnd, hkl)) => (Some(hwnd), Some(hkl)),
+            None => (None, None),
+        };
         let mut mon = Self {
+            last_foreground_hwnd: initial_hwnd,
             last_hkl: initial_hkl,
             last_caps: Some(initial_caps),
             lcd_handle: None,
@@ -171,6 +224,10 @@ impl SmartHudMonitors {
             last_brightness: None,
             privacy_state: PrivacyState::default(),
             last_privacy_ms: 0,
+            last_vitals_ms: 0,
+            prev_vitals_cpu: None,
+            system_vitals: SystemVitals::default(),
+            vitals_pdh_gpu: None,
             last_sys_ms: 0,
             prev_proc_cpu: None,
             num_cpus: read_logical_cpu_count(),
@@ -220,25 +277,27 @@ impl SmartHudMonitors {
     }
 
     pub fn poll_keyboard_layout_changed(&mut self) -> Option<KeyboardLayoutInfo> {
-        let now_ms = crate::app::get_tick_ms();
-        let manual_ms = crate::win32::hooks::last_manual_lang_hotkey_ms();
-        self.poll_keyboard_layout_changed_gated(now_ms, manual_ms)
+        let (hwnd, raw) = read_foreground_hwnd_and_hkl()?;
+        self.poll_keyboard_layout_changed_for_window(hwnd, raw)
     }
 
-    pub fn poll_keyboard_layout_changed_gated(
+    pub fn poll_keyboard_layout_changed_for_window(
         &mut self,
-        now_ms: u64,
-        manual_hotkey_ms: u64,
+        cur_hwnd: usize,
+        raw: usize,
     ) -> Option<KeyboardLayoutInfo> {
-        let raw = read_foreground_hkl_raw()?;
-        if raw == 0 || self.last_hkl == Some(raw) {
+        if cur_hwnd == 0 || raw == 0 {
             return None;
         }
-        let prev = self.last_hkl;
-        // Always update last_hkl silently on passive focus changes so switching
-        // between Chrome/Notepad never triggers spurious language popups.
+        let trigger = should_trigger_lang_pill_zero_hook(
+            self.last_foreground_hwnd,
+            self.last_hkl,
+            cur_hwnd,
+            raw,
+        );
+        self.last_foreground_hwnd = Some(cur_hwnd);
         self.last_hkl = Some(raw);
-        if !should_trigger_lang_pill(prev, raw, now_ms, manual_hotkey_ms) {
+        if !trigger {
             return None;
         }
         let lang_id = (raw & 0xFFFF) as u32;
@@ -272,12 +331,11 @@ impl SmartHudMonitors {
     }
 
     /// Lightweight privacy poll (~0.1ms): checks camera + microphone ConsentStore and CoreAudio eCapture sessions.
-    #[allow(dead_code)]
     pub fn poll_privacy_if_enabled(&mut self, enabled: bool, now_ms: u64) -> Option<PrivacyState> {
         if !enabled {
             if self.privacy_state != PrivacyState::default() {
                 self.privacy_state = PrivacyState::default();
-                return Some(self.privacy_state);
+                return Some(self.privacy_state.clone());
             }
             return None;
         }
@@ -285,17 +343,96 @@ impl SmartHudMonitors {
             return None;
         }
         self.last_privacy_ms = now_ms;
+        let camera_app = find_active_consent_app("webcam");
+        let mic_consent_app = find_active_consent_app("microphone");
+        let mic_audio_app = find_active_capture_app();
+        let mic_app = mic_consent_app.or(mic_audio_app);
         let next = PrivacyState {
-            camera_active: is_consent_capability_active("webcam"),
-            mic_active: is_consent_capability_active("microphone") || is_capture_endpoint_active(),
+            camera_active: camera_app.is_some(),
+            mic_active: mic_app.is_some(),
             mic_muted: crate::widgets::audio_power::is_default_mic_muted(),
+            camera_app,
+            mic_app,
         };
         if next != self.privacy_state {
-            self.privacy_state = next;
+            self.privacy_state = next.clone();
             logger::event(&format!(
-                "[privacy] indicator changed: camera={}, mic={}, mic_muted={}",
-                next.camera_active, next.mic_active, next.mic_muted
+                "[privacy] indicator changed: camera={} ({:?}), mic={} ({:?}), mic_muted={}",
+                next.camera_active, next.camera_app, next.mic_active, next.mic_app, next.mic_muted
             ));
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    /// Lightweight system vitals poll for the Widgets bento page (ZERO cost when `!active_and_visible`).
+    pub fn poll_system_vitals(&mut self, active_and_visible: bool, now_ms: u64) -> Option<SystemVitals> {
+        if !active_and_visible {
+            self.last_vitals_ms = 0;
+            self.prev_vitals_cpu = None;
+            return None;
+        }
+        if self.last_vitals_ms != 0 && now_ms.saturating_sub(self.last_vitals_ms) < 1000 {
+            return None;
+        }
+        self.last_vitals_ms = now_ms;
+        let cur_cpu = read_system_cpu_times();
+        let cpu_pct = match (self.prev_vitals_cpu, cur_cpu) {
+            (Some(prev), Some(cur)) => compute_system_cpu_pct(prev, cur).round().clamp(0.0, 100.0) as u8,
+            _ => self.system_vitals.cpu_pct,
+        };
+        if cur_cpu.is_some() {
+            self.prev_vitals_cpu = cur_cpu;
+        }
+        let (_, _, ram_f) = read_system_ram_gb_and_pct();
+        let ram_pct = ram_f.round().clamp(0.0, 100.0) as u8;
+        let bat = crate::widgets::audio_power::query_battery_state();
+        let battery_pct = if bat.has_battery { Some(bat.percent.min(100)) } else { None };
+
+        if self.vitals_pdh_gpu.is_none() {
+            if let Some(pdh) = PdhApi::load() {
+                if let Some((q, c)) = unsafe { pdh.open_counter("\\GPU Engine(*)\\Utilization Percentage\0") } {
+                    unsafe {
+                        let _ = (pdh.collect_data)(q);
+                    }
+                    self.vitals_pdh_gpu = Some((pdh, q, c, false));
+                }
+            }
+        }
+        let gpu_pct = if let Some((ref pdh, q, c, ref mut ready)) = self.vitals_pdh_gpu {
+            unsafe {
+                if (pdh.collect_data)(q) == 0 {
+                    if !*ready {
+                        *ready = true;
+                        None
+                    } else {
+                        let entries = pdh.collect_array(c);
+                        let mut buckets: HashMap<String, f64> = HashMap::new();
+                        for (name, val) in entries {
+                            let bucket = parse_gpu_engine_bucket(&name);
+                            *buckets.entry(bucket).or_insert(0.0) += val.max(0.0);
+                        }
+                        let max_p = buckets.values().copied().fold(0.0f64, f64::max);
+                        Some(max_p.round().clamp(0.0, 100.0) as u8)
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let next = SystemVitals {
+            cpu_pct,
+            ram_pct,
+            gpu_pct,
+            battery_pct,
+            charging: bat.charging,
+        };
+        if next != self.system_vitals {
+            self.system_vitals = next;
             Some(next)
         } else {
             None
@@ -929,29 +1066,50 @@ pub fn read_process_ram_mb() -> u32 {
     }
 }
 
-#[allow(dead_code)]
-fn is_consent_capability_active(cap: &str) -> bool {
-    let base_path = format!(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}\0"
-    );
-    if scan_consent_key(&base_path) {
-        return true;
+fn clean_consent_app_name(raw_subkey: &str) -> String {
+    let trimmed = raw_subkey.trim();
+    let leaf = if trimmed.contains('#') {
+        trimmed.rsplit('#').next().unwrap_or(trimmed)
+    } else {
+        trimmed.split('_').next().unwrap_or(trimmed)
+    };
+    let no_ext = leaf
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .trim();
+    if no_ext.is_empty() {
+        "App".to_string()
+    } else {
+        let short: String = no_ext.chars().take(24).collect();
+        let mut cs = short.chars();
+        match cs.next() {
+            Some(c) => format!("{}{}", c.to_uppercase(), cs.as_str()),
+            None => "App".to_string(),
+        }
     }
+}
+
+fn find_active_consent_app(cap: &str) -> Option<String> {
     let non_pkg = format!(
         "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}\\NonPackaged\0"
     );
-    scan_consent_key(&non_pkg)
+    if let Some(app) = scan_consent_key(&non_pkg) {
+        return Some(app);
+    }
+    let base_path = format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}\0"
+    );
+    scan_consent_key(&base_path)
 }
 
-#[allow(dead_code)]
-fn scan_consent_key(subkey_nul: &str) -> bool {
+fn scan_consent_key(subkey_nul: &str) -> Option<String> {
     unsafe {
         let w: Vec<u16> = subkey_nul.encode_utf16().collect();
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()), Some(0), KEY_READ, &mut hkey).0 != 0 {
-            return false;
+            return None;
         }
-        let mut active = false;
+        let mut active_app = None;
         let mut idx = 0u32;
         loop {
             let mut name_buf = [0u16; 256];
@@ -971,6 +1129,10 @@ fn scan_consent_key(subkey_nul: &str) -> bool {
             }
             idx += 1;
             let sub_slice = &name_buf[..name_len as usize];
+            let sub_name = String::from_utf16_lossy(sub_slice);
+            if sub_name.eq_ignore_ascii_case("NonPackaged") {
+                continue;
+            }
             let mut sub_nul = sub_slice.to_vec();
             sub_nul.push(0);
             let mut child = HKEY::default();
@@ -979,17 +1141,16 @@ fn scan_consent_key(subkey_nul: &str) -> bool {
                 let stop = read_reg_qword(child, "LastUsedTimeStop\0");
                 let _ = RegCloseKey(child);
                 if matches!((start, stop), (Some(st), Some(sp)) if st > 0 && sp == 0) {
-                    active = true;
+                    active_app = Some(clean_consent_app_name(&sub_name));
                     break;
                 }
             }
         }
         let _ = RegCloseKey(hkey);
-        active
+        active_app
     }
 }
 
-#[allow(dead_code)]
 unsafe fn read_reg_qword(hkey: HKEY, name_nul: &str) -> Option<u64> {
     let nw: Vec<u16> = name_nul.encode_utf16().collect();
     let mut ty = 0u32;
@@ -1010,34 +1171,47 @@ unsafe fn read_reg_qword(hkey: HKEY, name_nul: &str) -> Option<u64> {
     }
 }
 
-#[allow(dead_code)]
-fn is_capture_endpoint_active() -> bool {
+fn find_active_capture_app() -> Option<String> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::IAudioSessionControl2;
+    use windows::Win32::System::ProcessStatus::GetModuleBaseNameW;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
     unsafe {
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return false;
-        };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) else {
-            return false;
-        };
-        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
-            return false;
-        };
-        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
-            return false;
-        };
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia).ok()?;
+        let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+        let session_enum = mgr.GetSessionEnumerator().ok()?;
         let count = session_enum.GetCount().unwrap_or(0);
         for i in 0..count {
             if let Ok(ctrl) = session_enum.GetSession(i) {
                 if let Ok(state) = ctrl.GetState() {
                     if state == AudioSessionStateActive {
-                        return true;
+                        if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
+                            if let Ok(pid) = ctrl2.GetProcessId() {
+                                if pid != 0 {
+                                    if let Ok(proc_h) = OpenProcess(
+                                        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+                                        false,
+                                        pid,
+                                    ) {
+                                        let mut buf = [0u16; 128];
+                                        let n = GetModuleBaseNameW(proc_h, None, &mut buf);
+                                        let _ = CloseHandle(proc_h);
+                                        if n > 0 {
+                                            let s = String::from_utf16_lossy(&buf[..n as usize]);
+                                            return Some(clean_consent_app_name(&s));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return Some("Microphone".to_string());
                     }
                 }
             }
         }
-        false
+        None
     }
 }
 
@@ -1338,7 +1512,7 @@ fn read_caps_lock() -> bool {
     unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
 }
 
-fn read_foreground_hkl_raw() -> Option<usize> {
+fn read_foreground_hwnd_and_hkl() -> Option<(usize, usize)> {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
@@ -1348,7 +1522,7 @@ fn read_foreground_hkl_raw() -> Option<usize> {
         if tid == 0 {
             return None;
         }
-        Some(GetKeyboardLayout(tid).0 as usize)
+        Some((fg.0 as usize, GetKeyboardLayout(tid).0 as usize))
     }
 }
 

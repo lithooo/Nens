@@ -1741,3 +1741,123 @@ pub(super) unsafe fn draw_onboarding_wizard(
         if step < 2 { UiAction::OnboardingNextStep } else { UiAction::OnboardingFinish },
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_clipboard_qr_modal(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    left: f32,
+    pw: f32,
+    ph: f32,
+    fade: f32,
+    acc_r: f32,
+    acc_g: f32,
+    acc_b: f32,
+) {
+    let Some(ref text) = app.clipboard_qr_text.clone() else {
+        return;
+    };
+    let qt = app.clipboard_qr_t.value.clamp(0.0, 1.0);
+    let alpha = fade * qt;
+    if alpha <= 0.02 {
+        return;
+    }
+
+    let modal_r = rect(left + 12.0, 34.0, left + pw - 12.0, ph - 14.0);
+    let modal_w = (modal_r.right - modal_r.left).max(180.0);
+    let modal_h = (modal_r.bottom - modal_r.top).max(120.0);
+    let base_tx = notch_base_tx(app, cx, sc);
+    let anim_tx = scale_around_point(
+        (modal_r.left + modal_r.right) * 0.5,
+        (modal_r.top + modal_r.bottom) * 0.5,
+        lerp(0.88, 1.0, qt),
+    ) * base_tx;
+    dc.SetTransform(&anim_tx);
+
+    fill_rounded(dc, modal_r, 18.0, rgba(12, 12, 14, 0.98 * alpha));
+
+    // Close button top-right
+    let close_r = rect(modal_r.right - 34.0, modal_r.top + 10.0, modal_r.right - 12.0, modal_r.top + 32.0);
+    fill_rounded(dc, close_r, 11.0, rgba(26, 26, 29, alpha));
+    draw_vector_close_x(dc, (close_r.left + close_r.right) * 0.5, (close_r.top + close_r.bottom) * 0.5, rgba(248, 250, 252, 0.94 * alpha));
+
+    // Left: Crisp white-padded scannable QR code
+    let qr_sz = (modal_h - 28.0).clamp(96.0, 186.0);
+    let qr_x = modal_r.left + 18.0;
+    let qr_y = modal_r.top + (modal_h - qr_sz) * 0.5;
+    let qr_outer = rect(qr_x, qr_y, qr_x + qr_sz, qr_y + qr_sz);
+    fill_rounded(dc, qr_outer, 12.0, rgba(255, 255, 255, 0.99 * alpha));
+
+    if let Some(matrix) = crate::widgets::phone_drop::encode_qr(text) {
+        let n = matrix.len().max(1);
+        let pad = 10.0_f32;
+        let cell = ((qr_sz - pad * 2.0) / n as f32).max(1.2);
+        let qr_draw = cell * n as f32;
+        let ox = qr_x + (qr_sz - qr_draw) * 0.5;
+        let oy = qr_y + (qr_sz - qr_draw) * 0.5;
+        if let Ok(dark) = dc.CreateSolidColorBrush(&rgba(0, 0, 0, alpha), None) {
+            for (ri, row) in matrix.iter().enumerate() {
+                for (ci, &bit) in row.iter().enumerate() {
+                    if bit {
+                        let mx = ox + ci as f32 * cell;
+                        let my = oy + ri as f32 * cell;
+                        dc.FillRectangle(&rect(mx, my, mx + cell + 0.2, my + cell + 0.2), &dark);
+                    }
+                }
+            }
+        }
+    } else {
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            "QR too long",
+            qr_outer,
+            rgba(24, 24, 28, alpha),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+    }
+
+    // Right: Header + preview text + Copy / Close actions
+    let tx = qr_x + qr_sz + 18.0;
+    let tr = (modal_r.right - 16.0).max(tx + 80.0);
+    draw_text_aligned(
+        dc,
+        &gpu.styles.title,
+        "Scan QR with Phone",
+        rect(tx, qr_y + 4.0, tr - 26.0, qr_y + 28.0),
+        rgba(255, 255, 255, 0.96 * alpha),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    draw_text_aligned(
+        dc,
+        &gpu.styles.small,
+        text,
+        rect(tx, qr_y + 32.0, tr, (qr_y + qr_sz - 34.0).max(qr_y + 64.0)),
+        rgba_f(acc_r, acc_g, acc_b, 0.90 * alpha),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let done_r = rect(tx, qr_y + qr_sz - 28.0, (tx + 96.0).min(tr), qr_y + qr_sz);
+    fill_rounded(dc, done_r, 11.0, rgba(26, 26, 29, alpha));
+    draw_text_aligned(
+        dc,
+        &gpu.styles.bold,
+        "Done",
+        done_r,
+        rgba(248, 250, 252, 0.96 * alpha),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+
+    dc.SetTransform(&base_tx);
+    if qt > 0.45 {
+        push_hit(app, cx, sc, modal_r.left, modal_r.top, modal_w, modal_h, UiAction::NoOp);
+        push_hit(app, cx, sc, close_r.left, close_r.top, 22.0, 22.0, UiAction::ClipboardCloseQr);
+        push_hit(app, cx, sc, done_r.left, done_r.top, done_r.right - done_r.left, 28.0, UiAction::ClipboardCloseQr);
+    }
+}

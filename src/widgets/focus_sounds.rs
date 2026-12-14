@@ -19,8 +19,8 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFShutdown, MFStartup, MFAudioFormat_PCM,
-    MFSTARTUP_NOSOCKET, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFAudioFormat_PCM,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM,
 };
@@ -798,7 +798,7 @@ fn decode_wav_48k_stereo(path: &Path) -> Result<Vec<i16>, String> {
 fn decode_with_media_foundation(path_str: &str) -> Result<Vec<i16>, String> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let mf_res = MFStartup(0x0002_0070, MFSTARTUP_NOSOCKET);
+        let mf_res = crate::widgets::screen_stream::ensure_mf_started();
         if let Err(e) = mf_res {
             if com_ok {
                 CoUninitialize();
@@ -807,7 +807,6 @@ fn decode_with_media_foundation(path_str: &str) -> Result<Vec<i16>, String> {
         }
 
         let res = decode_mf_inner(path_str);
-        let _ = MFShutdown();
         if com_ok {
             CoUninitialize();
         }
@@ -904,6 +903,9 @@ mod tests {
 
     #[test]
     fn bundled_real_ambient_recordings_decode_and_crossfade_cleanly() {
+        let _mf_lock = crate::widgets::screen_stream::MF_TEST_OR_CODEC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(FocusSoundKind::ALL.len(), 9);
         for preset in FocusSoundKind::ALL {
             let pcm = load_preset_pcm(preset)

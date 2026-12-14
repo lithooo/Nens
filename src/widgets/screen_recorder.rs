@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
@@ -42,9 +42,10 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, GetCursorInfo, GetIconInfo, PostMessageW, SetWindowDisplayAffinity, CURSORINFO,
-    CURSOR_SHOWING, DI_NORMAL, ICONINFO, WINDOW_DISPLAY_AFFINITY,
+    DrawIconEx, GetCursorInfo, GetCursorPos, GetIconInfo, PostMessageW, SetWindowDisplayAffinity,
+    CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, WINDOW_DISPLAY_AFFINITY,
 };
 
 pub use crate::config::RecFormat as RecordFormat;
@@ -52,6 +53,19 @@ use crate::config::{RecQuality, RecResolution, RecorderConfig};
 
 pub const WM_APP_REC_TICK: u32 = 0x8000 + 46;
 pub const WM_APP_REC_DONE: u32 = 0x8000 + 47;
+pub const WM_APP_REC_TRIM_DONE: u32 = 0x8000 + 83;
+
+static REC_TRIM_MAILBOX: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
+
+pub fn set_rec_trim_result(res: Result<PathBuf, String>) {
+    if let Ok(mut g) = REC_TRIM_MAILBOX.lock() {
+        *g = Some(res);
+    }
+}
+
+pub fn take_rec_trim_result() -> Option<Result<PathBuf, String>> {
+    REC_TRIM_MAILBOX.lock().ok().and_then(|mut g| g.take())
+}
 const WDA_NONE_VAL: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0);
 const WDA_EXCLUDEFROMCAPTURE_VAL: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0011);
 
@@ -72,6 +86,7 @@ pub struct RecordJobOptions {
     pub audio_input_device_id: Option<String>,
     pub exclude_notch: bool,
     pub max_duration_secs: u32,
+    pub click_ripple_enabled: bool,
 }
 
 impl RecordJobOptions {
@@ -92,6 +107,7 @@ impl RecordJobOptions {
             audio_input_device_id: cfg.audio_input_device_id.clone(),
             exclude_notch: cfg.exclude_notch,
             max_duration_secs: cfg.max_duration_secs,
+            click_ripple_enabled: cfg.click_ripple_enabled,
         }
     }
 }
@@ -128,6 +144,85 @@ pub struct ScreenRecorderState {
     pub elapsed_secs: f32,
     pub completed_path: Option<PathBuf>,
     pub last_error: Option<String>,
+}
+
+/// Tracks recent mouse button press transitions and renders anti-aliased expanding click ripples onto BGRA frames.
+struct ClickRippleTracker {
+    prev_lmb: bool,
+    prev_rmb: bool,
+    ripples: Vec<(f32, f32, u64)>,
+}
+
+impl ClickRippleTracker {
+    fn new() -> Self {
+        Self {
+            prev_lmb: false,
+            prev_rmb: false,
+            ripples: Vec::with_capacity(8),
+        }
+    }
+
+    fn step_and_draw(
+        &mut self,
+        bgra: &mut [u8],
+        vid_w: i32,
+        vid_h: i32,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
+        now_ms: u64,
+    ) {
+        if vid_w <= 0 || vid_h <= 0 || src_w <= 0 || src_h <= 0 || bgra.len() < (vid_w as usize) * (vid_h as usize) * 4 {
+            return;
+        }
+        unsafe {
+            let lmb = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            let rmb = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            if (lmb && !self.prev_lmb) || (rmb && !self.prev_rmb) {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok()
+                    && pt.x >= src_x
+                    && pt.x < src_x + src_w
+                    && pt.y >= src_y
+                    && pt.y < src_y + src_h
+                {
+                    let vx = (pt.x - src_x) as f32 * (vid_w as f32 / src_w as f32);
+                    let vy = (pt.y - src_y) as f32 * (vid_h as f32 / src_h as f32);
+                    self.ripples.push((vx, vy, now_ms));
+                }
+            }
+            self.prev_lmb = lmb;
+            self.prev_rmb = rmb;
+        }
+
+        const RIPPLE_DUR_MS: u64 = 450;
+        self.ripples.retain(|r| now_ms.saturating_sub(r.2) < RIPPLE_DUR_MS);
+        for &(rx, ry, t0) in &self.ripples {
+            let t = (now_ms.saturating_sub(t0) as f32 / RIPPLE_DUR_MS as f32).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let rad = 7.0 + 24.0 * ease;
+            let alpha = (1.0 - t) * 0.78;
+            let x0 = ((rx - rad - 2.5).floor() as i32).max(0);
+            let x1 = ((rx + rad + 2.5).ceil() as i32).min(vid_w - 1);
+            let y0 = ((ry - rad - 2.5).floor() as i32).max(0);
+            let y1 = ((ry + rad + 2.5).ceil() as i32).min(vid_h - 1);
+            for py in y0..=y1 {
+                for px in x0..=x1 {
+                    let dist = ((px as f32 - rx).powi(2) + (py as f32 - ry).powi(2)).sqrt();
+                    let ring_d = (dist - rad).abs();
+                    if ring_d < 2.2 {
+                        let cov = (1.0 - ring_d / 2.2).clamp(0.0, 1.0) * alpha;
+                        let idx = ((py as usize) * (vid_w as usize) + (px as usize)) * 4;
+                        let inv = 1.0 - cov;
+                        bgra[idx] = (bgra[idx] as f32 * inv + 245.0 * cov).min(255.0) as u8;
+                        bgra[idx + 1] = (bgra[idx + 1] as f32 * inv + 215.0 * cov).min(255.0) as u8;
+                        bgra[idx + 2] = (bgra[idx + 2] as f32 * inv + 255.0 * cov).min(255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct ScreenRecorder {
@@ -1213,6 +1308,7 @@ unsafe fn record_mp4_inner(
         let mut next_slot_ns: u64 = 0;
         let mut last_pts_100ns: i64 = -100_000;
         let mut local_scratch = vec![0u8; frame_bytes];
+        let mut ripples = ClickRippleTracker::new();
 
         while !v_stop.load(Ordering::Acquire) {
             if v_paused.load(Ordering::Relaxed) {
@@ -1248,6 +1344,18 @@ unsafe fn record_mp4_inner(
                     .and_then(|mut p| p.pop())
                     .unwrap_or_else(|| vec![0u8; frame_bytes]);
                 cap.grab_into(v_opts.x, v_opts.y, v_opts.show_cursor, &mut buf);
+                if v_opts.click_ripple_enabled {
+                    ripples.step_and_draw(
+                        &mut buf,
+                        w,
+                        h,
+                        v_opts.x,
+                        v_opts.y,
+                        v_opts.src_w,
+                        v_opts.src_h,
+                        (now_ns / 1_000_000) as u64,
+                    );
+                }
                 v_in_flight.fetch_add(1, Ordering::AcqRel);
                 if let Err(err) = v_tx.try_send(MediaPacket::Video { pts_100ns, buf }) {
                     v_in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -1636,6 +1744,7 @@ mod tests {
                 audio_input_device_id: None,
                 exclude_notch: false,
                 max_duration_secs: 0,
+                click_ripple_enabled: false,
             };
             let (out_w, out_h) = compute_scaled_dimensions(opts.src_w, opts.src_h, opts.resolution);
             let stop = Arc::new(AtomicBool::new(false));

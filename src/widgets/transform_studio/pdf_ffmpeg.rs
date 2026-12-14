@@ -469,6 +469,17 @@ pub(super) fn execute_pdf_tool(
             if jpeg_pages.is_empty() {
                 return Err("No readable PDF or image pages to merge".into());
             }
+            if !opts.pdf_page_order.is_empty() {
+                let mut reordered = Vec::with_capacity(opts.pdf_page_order.len());
+                for &p1 in &opts.pdf_page_order {
+                    if p1 >= 1 && p1 <= jpeg_pages.len() {
+                        reordered.push(jpeg_pages[p1 - 1].clone());
+                    }
+                }
+                if !reordered.is_empty() {
+                    jpeg_pages = reordered;
+                }
+            }
             let pdf = build_multi_image_pdf(&jpeg_pages);
             fs::write(&out, &pdf).map_err(|e| format!("Write merged PDF failed: {e}"))?;
             let ob = fs::metadata(&out).map(|m| m.len()).unwrap_or(pdf.len() as u64);
@@ -553,6 +564,17 @@ pub(super) fn execute_pdf_tool(
                         return Err("Cancelled by user".into());
                     }
                     pages.push((w, h, encode_bgra_jpeg(wic, w, h, &bgra, q)?));
+                }
+                if total == 1 && !opts.pdf_page_order.is_empty() && opts.tool != TransformTool::PdfSplit {
+                    let mut reordered = Vec::with_capacity(opts.pdf_page_order.len());
+                    for &p1 in &opts.pdf_page_order {
+                        if p1 >= 1 && p1 <= pages.len() {
+                            reordered.push(pages[p1 - 1].clone());
+                        }
+                    }
+                    if !reordered.is_empty() {
+                        pages = reordered;
+                    }
                 }
                 let pdf = build_multi_image_pdf(&pages);
                 let out = unique_out_path(&dir, stem, suffix, "pdf");

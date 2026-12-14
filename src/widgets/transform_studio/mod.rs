@@ -703,6 +703,7 @@ pub struct TransformOptions {
     pub audio_bitrate_kbps: u32,
     pub trim_start_sec: u32,
     pub trim_end_sec: u32,
+    pub pdf_page_order: Vec<usize>,
 }
 
 impl Default for TransformOptions {
@@ -733,6 +734,7 @@ impl Default for TransformOptions {
             audio_bitrate_kbps: 128,
             trim_start_sec: 0,
             trim_end_sec: 15,
+            pdf_page_order: Vec::new(),
         }
     }
 }
@@ -1689,17 +1691,20 @@ mod tests {
 
     #[test]
     fn native_mf_video_mute_compress_resize_trim_and_extract_audio_without_ffmpeg() {
+        let _mf_guard = crate::widgets::screen_stream::MF_TEST_OR_CODEC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Media::MediaFoundation::{
             IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
             MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
-            MFMediaType_Audio, MFMediaType_Video, MFShutdown, MFStartup, MFAudioFormat_AAC,
+            MFMediaType_Audio, MFMediaType_Video, MFAudioFormat_AAC,
             MFAudioFormat_PCM, MFVideoFormat_H264, MFVideoFormat_RGB32,
-            MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+            MFVideoInterlace_Progressive, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
             MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
             MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
             MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
             MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-            MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+            MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         };
 
         let dir = std::env::temp_dir().join("nens_mf_native_video_test");
@@ -1707,10 +1712,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let src_mp4 = dir.join("synthetic_av.mp4");
 
+        let co_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+
         // 1. Synthesize a 0.4s 160x120 H.264 + AAC test MP4 using Media Foundation directly
         unsafe {
-            let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+            let mf_ok = crate::widgets::screen_stream::ensure_mf_started().is_ok();
             assert!(mf_ok, "MFStartup failed");
 
             let url = HSTRING::from(src_mp4.to_string_lossy().as_ref());
@@ -1792,12 +1798,6 @@ mod tests {
             }
             sink.Finalize().unwrap();
             drop(sink);
-            if mf_ok {
-                let _ = MFShutdown();
-            }
-            if co_ok {
-                CoUninitialize();
-            }
         }
         assert!(fs::metadata(&src_mp4).unwrap().len() > 2000);
 
@@ -1815,8 +1815,7 @@ mod tests {
         assert!(fs::metadata(&muted).unwrap().len() > 500);
         // Confirm muted MP4 has video stream and NO audio stream
         unsafe {
-            let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+            let _mf_ok = crate::widgets::screen_stream::ensure_mf_started().is_ok();
             let r: IMFSourceReader =
                 MFCreateSourceReaderFromURL(&HSTRING::from(muted.to_string_lossy().as_ref()), None)
                     .unwrap();
@@ -1828,8 +1827,6 @@ mod tests {
             assert!(has_v);
             assert!(!has_a, "VideoMute output must not contain an audio stream");
             drop(r);
-            if mf_ok { let _ = MFShutdown(); }
-            if co_ok { CoUninitialize(); }
         }
 
         let compressed = run_native(TransformTool::VideoCompress, TransformOptions::default());
@@ -1863,6 +1860,11 @@ mod tests {
         assert!(fs::metadata(&m4a_out).unwrap().len() > 200);
 
         let _ = fs::remove_dir_all(&dir);
+        if co_ok {
+            unsafe {
+                CoUninitialize();
+            }
+        }
     }
 
     #[test]

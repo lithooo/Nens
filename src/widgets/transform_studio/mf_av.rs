@@ -5,15 +5,15 @@ use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFSample, IMFSinkWriter, IMFSourceReader, MFCreateAttributes,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFCreateSourceReaderFromURL, MFGetStrideForBitmapInfoHeader, MFMediaType_Audio,
-    MFMediaType_Video, MFShutdown, MFStartup, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET,
+    MFMediaType_Video, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION,
     MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
+    MF_SOURCE_READER_MEDIASOURCE,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 
@@ -262,15 +262,12 @@ unsafe fn open_source_reader(src: &Path, want_vid: bool, want_aud: bool) -> Resu
 pub(super) fn probe_video_duration_and_audio_mta(src: &Path) -> Option<(f64, bool)> {
     unsafe {
         let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        let _mf_ok = crate::widgets::screen_stream::ensure_mf_started().is_ok();
         let res = (|| -> Option<(f64, bool)> {
             let s = open_source_reader(src, true, true).ok()?;
             let dur = (s.duration_hns.max(0) as f64) / 10_000_000.0;
             Some((dur, s.aud_idx.is_some()))
         })();
-        if mf_ok {
-            let _ = MFShutdown();
-        }
         if co_ok {
             CoUninitialize();
         }
@@ -286,7 +283,7 @@ pub(super) fn probe_and_decode_video_frame_mta(
     let file_size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
     unsafe {
         let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        let _mf_ok = crate::widgets::screen_stream::ensure_mf_started().is_ok();
         let res = (|| -> Option<PreviewResult> {
             let s = open_source_reader(src, true, true).ok()?;
             let vi = s.vid_idx?;
@@ -358,9 +355,6 @@ pub(super) fn probe_and_decode_video_frame_mta(
             }
             None
         })();
-        if mf_ok {
-            let _ = MFShutdown();
-        }
         if co_ok {
             CoUninitialize();
         }
@@ -464,7 +458,8 @@ unsafe fn open_mp4_sink(
     let mut attrs = None;
     let _ = MFCreateAttributes(&mut attrs, 1);
     if let Some(ref a) = attrs {
-        let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, if enable_hw { 1 } else { 0 });
+        let use_hw = enable_hw && !cfg!(test);
+        let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, if use_hw { 1 } else { 0 });
     }
     let url = HSTRING::from(dst.to_string_lossy().as_ref());
     let sink = MFCreateSinkWriterFromURL(&url, None, attrs.as_ref())
@@ -544,7 +539,7 @@ pub(super) fn transcode_video(
         return Err("Cancelled by user".into());
     }
     unsafe {
-        let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        let _mf_ok = crate::widgets::screen_stream::ensure_mf_started().is_ok();
         let res = (|| -> Result<(), String> {
             let s = open_source_reader(src, true, keep_audio)?;
             if s.vid_idx.is_none() || s.src_w < 2 || s.src_h < 2 {
@@ -696,9 +691,6 @@ pub(super) fn transcode_video(
             sink.Finalize().map_err(|e| format!("MP4 Finalize: {e}"))?;
             Ok(())
         })();
-        if mf_ok {
-            let _ = MFShutdown();
-        }
         res
     }
 }
@@ -713,7 +705,7 @@ pub(super) fn video_to_gif(
         return Err("Cancelled by user".into());
     }
     unsafe {
-        let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        let _mf_ok = crate::widgets::screen_stream::ensure_mf_started().is_ok();
         let res = (|| -> Result<(), String> {
             let s = open_source_reader(src, true, false)?;
             let vi = s.vid_idx.ok_or_else(|| "No decodable video stream".to_string())?;
@@ -785,9 +777,6 @@ pub(super) fn video_to_gif(
             f.write_all(&[0x3B]).map_err(|e| format!("GIF trailer failed: {e}"))?;
             Ok(())
         })();
-        if mf_ok {
-            let _ = MFShutdown();
-        }
         res
     }
 }
@@ -805,7 +794,7 @@ pub(super) fn extract_or_transcode_audio(
         return Err("Cancelled by user".into());
     }
     unsafe {
-        let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        let _mf_ok = crate::widgets::screen_stream::ensure_mf_started().is_ok();
         let res = (|| -> Result<(), String> {
             let s = open_source_reader(src, false, true)?;
             let ai = s.aud_idx.ok_or_else(|| "No decodable audio stream found".to_string())?;
@@ -917,9 +906,6 @@ pub(super) fn extract_or_transcode_audio(
                 Ok(())
             }
         })();
-        if mf_ok {
-            let _ = MFShutdown();
-        }
         res
     }
 }

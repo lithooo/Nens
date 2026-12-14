@@ -35,7 +35,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, CMSH264EncoderMFT, ICodecAPI, IMFActivate,
     IMFMediaEventGenerator, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264,
+    MFCreateSample, MFMediaType_Video, MFStartup, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, METransformHaveOutput,
     METransformNeedInput, MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
@@ -1089,12 +1089,22 @@ fn current_cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
+static MF_PROCESS_INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+#[cfg(test)]
+pub(crate) static MF_TEST_OR_CODEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn ensure_mf_started() -> Result<(), String> {
+    MF_PROCESS_INIT
+        .get_or_init(|| unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))
+        })
+        .clone()
+}
+
 struct MfSessionGuard;
 impl Drop for MfSessionGuard {
     fn drop(&mut self) {
-        unsafe {
-            let _ = MFShutdown();
-        }
+        // Keep Media Foundation active for the process lifetime to avoid parallel MFShutdown COM races.
     }
 }
 
@@ -1254,31 +1264,37 @@ impl MfH264Encoder {
         let fps = fps.clamp(1, 60);
         let bitrate_bps = bitrate_bps.clamp(250_000, 20_000_000);
 
+        ensure_mf_started()?;
         unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
-                .map_err(|e| format!("MFStartup failed: {e}"))?;
 
-            // 1. Prefer hardware H.264 encoder MFT via MFTEnumEx
-            let out_type = MFT_REGISTER_TYPE_INFO {
-                guidMajorType: MFMediaType_Video,
-                guidSubtype: MFVideoFormat_H264,
-            };
-            let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count = 0u32;
-            if MFTEnumEx(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                None,
-                Some(&out_type),
-                &mut activates_ptr,
-                &mut count,
-            )
-            .is_ok()
-                && !activates_ptr.is_null()
-            {
-                let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
-                for slot in slice.iter_mut() {
-                    if let Some(act) = slot.take() {
+            // 1. Prefer hardware H.264 encoder MFT via MFTEnumEx (production builds; tests use deterministic SW MFT)
+            if !cfg!(test) {
+                let out_type = MFT_REGISTER_TYPE_INFO {
+                    guidMajorType: MFMediaType_Video,
+                    guidSubtype: MFVideoFormat_H264,
+                };
+                let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+                let mut count = 0u32;
+                if MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                    None,
+                    Some(&out_type),
+                    &mut activates_ptr,
+                    &mut count,
+                )
+                .is_ok()
+                    && !activates_ptr.is_null()
+                {
+                    let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
+                    let mut chosen: Option<Self> = None;
+                    for slot in slice.iter_mut() {
+                        let Some(act) = slot.take() else {
+                            continue;
+                        };
+                        if chosen.is_some() {
+                            continue;
+                        }
                         if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
                             let mut is_async = false;
                             if let Ok(attrs) = mft.GetAttributes() {
@@ -1287,7 +1303,7 @@ impl MfH264Encoder {
                                     let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
                                 }
                             }
-                            if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok() {
+                            if ensure_mf_started().is_ok() {
                                 if let Ok(enc) = Self::try_configure(
                                     mft,
                                     is_async,
@@ -1298,14 +1314,16 @@ impl MfH264Encoder {
                                     bitrate_bps,
                                     MfSessionGuard,
                                 ) {
-                                    CoTaskMemFree(Some(activates_ptr as *const _));
-                                    return Ok(enc);
+                                    chosen = Some(enc);
                                 }
                             }
                         }
                     }
+                    CoTaskMemFree(Some(activates_ptr as *const _));
+                    if let Some(enc) = chosen {
+                        return Ok(enc);
+                    }
                 }
-                CoTaskMemFree(Some(activates_ptr as *const _));
             }
 
             // 2. Clean fallback to Microsoft Software H.264 Encoder MFT
@@ -1817,10 +1835,8 @@ mod tests {
 
     #[test]
     fn mf_h264_encoder_produces_annexb_keyframe() {
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let _cg = ComInitGuard(hr.is_ok());
-        }
+        let _mf_guard = MF_TEST_OR_CODEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cg = unsafe { ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()) };
         let mut enc = MfH264Encoder::new(320, 240, 30, 1_500_000).expect("MF H.264 encoder init");
         let nv12 = vec![128u8; 320 * 240 * 3 / 2];
         let mut got_bytes = 0usize;

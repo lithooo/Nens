@@ -133,14 +133,23 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.app.dirty = true;
                 }
 
-                // Hover detection for bottom Morphing Liquid Icon Dock & Inline Music Volume Capsule
+                // Hover detection for bottom Morphing Liquid Icon Dock with 14px grace band & 180ms close-debounce
                 let dock_hit = c.app.dock_bounds_dip.is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b);
-                if dock_hit != c.app.dock_hover {
-                    c.app.dock_hover = dock_hit;
-                    c.app.recompute_targets();
-                    c.app.dirty = true;
-                } else if dock_hit || c.app.dock_t.value > 0.02 {
-                    // Smooth macOS Dock cursor magnification updates cleanly while gliding over icons
+                if dock_hit {
+                    c.app.dock_leave_at_ms = None;
+                    if !c.app.dock_hover {
+                        c.app.dock_hover = true;
+                        c.app.recompute_targets();
+                        c.app.dirty = true;
+                    } else if c.app.dock_t.value > 0.02 {
+                        c.app.dirty = true;
+                    }
+                } else if c.app.dock_hover {
+                    if c.app.dock_leave_at_ms.is_none() {
+                        c.app.dock_leave_at_ms = Some(get_tick_ms());
+                        c.app.dirty = true;
+                    }
+                } else if c.app.dock_t.value > 0.02 {
                     c.app.dirty = true;
                 }
 
@@ -249,6 +258,33 @@ pub(super) unsafe fn try_handle_input_msg(
                     if let Some(byte_pos) = c.hit_test_ai_editor(x, y) {
                         c.app.ai_editor.set_caret_from_click(byte_pos, true);
                         c.app.dirty = true;
+                    }
+                }
+
+                if c.app.ai_snip_dragging {
+                    if let Some((l, t, r, b)) = c.app.ai_snip_canvas_rect {
+                        let nx = ((x - l) / (r - l).max(1.0)).clamp(0.0, 1.0);
+                        let ny = ((y - t) / (b - t).max(1.0)).clamp(0.0, 1.0);
+                        if let Some(last) = c.app.ai_snip_annotations.last_mut() {
+                            match last {
+                                crate::app::SnipAnnotation::Freehand { pts, .. } => {
+                                    let push = pts.last().is_none_or(|&(px, py)| {
+                                        (px - nx).hypot(py - ny) >= 0.008
+                                    });
+                                    if push {
+                                        pts.push((nx, ny));
+                                    }
+                                }
+                                crate::app::SnipAnnotation::Arrow { end, .. } => {
+                                    *end = (nx, ny);
+                                }
+                                crate::app::SnipAnnotation::BlurBox { x1, y1, .. } => {
+                                    *x1 = nx;
+                                    *y1 = ny;
+                                }
+                            }
+                            c.app.dirty = true;
+                        }
                     }
                 }
 
@@ -396,7 +432,24 @@ pub(super) unsafe fn try_handle_input_msg(
                 if let Some((idx, sx, sy)) = c.app.pressed_shelf_drag {
                     if (x - sx).hypot(y - sy) >= 6.0 {
                         c.app.pressed_shelf_drag = None;
-                        return c.app.shelf.items.get(idx).map(|item| item.path.clone());
+                        if let Some(dragged) = c.app.shelf.items.get(idx).map(|item| item.path.clone()) {
+                            if c.app.shelf_selected_paths.iter().any(|p| p == &dragged)
+                                && c.app.shelf_selected_paths.len() > 1
+                            {
+                                let all: Vec<std::path::PathBuf> = c
+                                    .app
+                                    .shelf_selected_paths
+                                    .iter()
+                                    .filter(|p| p.exists())
+                                    .cloned()
+                                    .collect();
+                                if !all.is_empty() {
+                                    return Some(all);
+                                }
+                            }
+                            return Some(vec![dragged]);
+                        }
+                        return None;
                     }
                 }
                 if let Some((pid, pname, sx, sy)) = c.app.pressed_phone_photo_drag.clone() {
@@ -405,7 +458,7 @@ pub(super) unsafe fn try_handle_input_msg(
                         if let Some(dev) = c.app.config.phone_drop.paired_device.clone() {
                             let tok = c.app.config.phone_drop.pair_token.clone();
                             if let Ok(path) = download_phone_photo_cached(&dev, &tok, pid, &pname) {
-                                return Some(path);
+                                return Some(vec![path]);
                             }
                         }
                     }
@@ -414,8 +467,8 @@ pub(super) unsafe fn try_handle_input_msg(
             })
             .flatten();
 
-            if let Some(path) = drag_launch {
-                begin_file_drag_out(vec![path]);
+            if let Some(paths) = drag_launch {
+                begin_file_drag_out(paths);
             }
             LRESULT(0)
         }
@@ -443,6 +496,7 @@ pub(super) unsafe fn try_handle_input_msg(
                 c.dragging_focus_mix_sound = None;
                 c.dragging_app_vol_pid = None;
                 c.app.ai_selecting = false;
+                c.app.ai_snip_dragging = false;
                 c.app.media_scrub_hover_frac = None;
                 c.app.seek_preview_ratio = None;
                 c.app.pressed_shelf_drag = None;
@@ -632,6 +686,45 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.app.ai_ctx_menu_pt = None;
                     if c.app.lifecycle == NotchLifecycle::Expanded
                         && c.app.active_page == CarouselPage::Ai
+                        && c.app.ai_snip_annotate_open
+                    {
+                        if let Some((l, t, r, b)) = c.app.ai_snip_canvas_rect {
+                            if x >= l && x <= r && y >= t && y <= b {
+                                let nx = ((x - l) / (r - l).max(1.0)).clamp(0.0, 1.0);
+                                let ny = ((y - t) / (b - t).max(1.0)).clamp(0.0, 1.0);
+                                let ann = match c.app.ai_snip_tool {
+                                    crate::app::SnipAnnotTool::PenRed
+                                    | crate::app::SnipAnnotTool::PenAmber
+                                    | crate::app::SnipAnnotTool::Highlight => {
+                                        crate::app::SnipAnnotation::Freehand {
+                                            tool: c.app.ai_snip_tool,
+                                            pts: vec![(nx, ny)],
+                                        }
+                                    }
+                                    crate::app::SnipAnnotTool::Arrow => {
+                                        crate::app::SnipAnnotation::Arrow {
+                                            start: (nx, ny),
+                                            end: (nx, ny),
+                                        }
+                                    }
+                                    crate::app::SnipAnnotTool::Blur => {
+                                        crate::app::SnipAnnotation::BlurBox {
+                                            x0: nx,
+                                            y0: ny,
+                                            x1: nx,
+                                            y1: ny,
+                                        }
+                                    }
+                                };
+                                c.app.ai_snip_annotations.push(ann);
+                                c.app.ai_snip_dragging = true;
+                                c.app.dirty = true;
+                                return;
+                            }
+                        }
+                    }
+                    if c.app.lifecycle == NotchLifecycle::Expanded
+                        && c.app.active_page == CarouselPage::Ai
                         && c.app.ai_scroll_bounds_dip.is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
                     {
                         if let Some((ab, au)) = c.hit_test_ai_response(x, y) {
@@ -721,6 +814,11 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.app.sync_remote_pc_status();
                 }
                 c.dragging_app_vol_pid = None;
+                if c.app.ai_snip_dragging {
+                    c.app.ai_snip_dragging = false;
+                    c.app.dirty = true;
+                    return;
+                }
                 if c.app.ai_selecting {
                     c.app.ai_selecting = false;
                     if let Some(sel) = c.app.ai_selection {
@@ -762,6 +860,21 @@ pub(super) unsafe fn try_handle_input_msg(
 
                 if let Some(t) = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).cloned()
                 {
+                    let ctrl_held = unsafe {
+                        (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                            windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+                        ) as u16
+                            & 0x8000)
+                            != 0
+                    };
+                    if ctrl_held {
+                        if let UiAction::ShelfSelect(idx) = t.action {
+                            if let Some(path) = c.app.shelf.items.get(idx).map(|it| it.path.clone()) {
+                                c.app.execute_action(c.hwnd, UiAction::ShelfToggleSelectPath(path));
+                                return;
+                            }
+                        }
+                    }
                     logger::event(&format!(
                         "Mouse click LBUTTONUP at ({x:.1}, {y:.1}) -> {:?}",
                         t.action
@@ -1424,6 +1537,8 @@ pub(super) unsafe fn try_handle_input_msg(
                             c.app.recompute_targets();
                             c.sync_window_geometry();
                             c.app.dirty = true;
+                        } else if c.app.clipboard_qr_text.is_some() {
+                            c.handle_action(UiAction::ClipboardCloseQr);
                         } else if c.app.lightbox_target.is_some() {
                             c.handle_action(UiAction::LightboxClose);
                         } else if c.app.ai_editing_idx.is_some() {
@@ -1443,6 +1558,8 @@ pub(super) unsafe fn try_handle_input_msg(
                         // NEVER triggers Music Play/Pause under any circumstance.
                         if c.app.focused_field != FocusedField::None {
                             // Handled normally by WM_CHAR
+                        } else if c.app.clipboard_qr_text.is_some() {
+                            c.handle_action(UiAction::ClipboardCloseQr);
                         } else if c.app.lightbox_target.is_some() {
                             c.handle_action(UiAction::LightboxClose);
                         } else if c.app.active_page == CarouselPage::Shelf {

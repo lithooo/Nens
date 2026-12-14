@@ -307,18 +307,19 @@ pub(super) unsafe fn draw_page_record(
         interactive,
     );
 
-    // 3. Minimal Borderless Option Chips (Cursor, Sys Audio, Mic, Hide Notch, 3s Timer, Auto Shelf)
+    // 3. Minimal Borderless Option Chips (Cursor, Sys Audio, Mic, Hide Notch, 3s Timer, Auto Shelf, Ripple)
     let row2_y = body_y + 36.0;
     let toggles = [
         ("Cursor", rec.show_cursor, UiAction::RecorderToggleCursor),
-        ("Sys Audio", rec.record_system_audio, UiAction::RecorderToggleSysAudio),
+        ("Sys Aud", rec.record_system_audio, UiAction::RecorderToggleSysAudio),
         ("Mic", rec.record_mic_audio, UiAction::RecorderToggleMicAudio),
-        ("Hide Notch", rec.exclude_notch, UiAction::RecorderToggleExcludeNotch),
+        ("No Notch", rec.exclude_notch, UiAction::RecorderToggleExcludeNotch),
         ("3s Timer", rec.countdown_enabled, UiAction::RecorderToggleCountdown),
         ("Auto Shelf", rec.auto_add_shelf, UiAction::RecorderToggleAutoShelf),
+        ("Ripple", rec.click_ripple_enabled, UiAction::RecorderToggleClickRipple),
     ];
-    let chip_cols = 3;
-    let chip_w = (right_w - 12.0) / 3.0;
+    let chip_cols = 4;
+    let chip_w = (right_w - 18.0) / 4.0;
     for (idx, (lbl, on, act)) in toggles.into_iter().enumerate() {
         let col = idx % chip_cols;
         let row = idx / chip_cols;
@@ -439,6 +440,69 @@ pub(super) unsafe fn draw_page_record(
         );
         if interactive {
             push_hit(app, cx, sc, dr.left, dr.top, dev_w, 22.0, act);
+        }
+    }
+
+    // 6. Post-Recording Quick Trim Bar (In / Out range + 1-tap Trim)
+    if let Some(ref last_rec) = app.rec_last_path {
+        if !is_rec && last_rec.exists() {
+            let row5_y = row4_y + 26.0;
+            let bar_r = rect(right_x, row5_y, right_x + right_w, row5_y + 22.0);
+            fill_rounded(dc, bar_r, 11.0, rgba(18, 18, 20, 0.96 * fade));
+            let s_pct = (app.rec_trim_start_frac * 100.0).round() as i32;
+            let e_pct = (app.rec_trim_end_frac * 100.0).round() as i32;
+            let btn_specs: [(&str, f32, UiAction, bool); 5] = [
+                ("In-", 26.0, UiAction::RecorderTrimAdjustStart(-0.05), false),
+                ("In+", 26.0, UiAction::RecorderTrimAdjustStart(0.05), false),
+                ("Out-", 30.0, UiAction::RecorderTrimAdjustEnd(-0.05), false),
+                ("Out+", 30.0, UiAction::RecorderTrimAdjustEnd(0.05), false),
+                (
+                    if app.rec_trim_busy { "..." } else { "Trim" },
+                    44.0,
+                    UiAction::RecorderQuickTrim,
+                    true,
+                ),
+            ];
+            let label_w = (right_w - 176.0).max(52.0);
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &format!("{s_pct}%–{e_pct}%"),
+                rect(right_x + 8.0, row5_y, right_x + 8.0 + label_w, row5_y + 22.0),
+                rgba(228, 228, 231, 0.88 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let mut bx = right_x + label_w + 10.0;
+            for (lbl, bw, act, is_primary) in btn_specs {
+                if bx + bw > bar_r.right - 2.0 {
+                    break;
+                }
+                let br = rect(bx, row5_y + 2.0, bx + bw, row5_y + 20.0);
+                fill_rounded(
+                    dc,
+                    br,
+                    9.0,
+                    if is_primary {
+                        rgba(244, 63, 94, 0.84 * fade)
+                    } else {
+                        rgba(255, 255, 255, 0.09 * fade)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    lbl,
+                    br,
+                    rgba(255, 255, 255, 0.94 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                if interactive {
+                    push_hit(app, cx, sc, br.left, br.top, bw, 18.0, act);
+                }
+                bx += bw + 3.0;
+            }
         }
     }
 }

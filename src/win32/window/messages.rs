@@ -36,8 +36,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         "[devices] Charger event: connected={}, battery={}%",
                         ev.connected, updated.percent
                     ));
+                    let dur_ms = if ev.kind == DeviceKind::Bluetooth { 3500 } else { 2800 };
                     c.app.device_event = Some(ev);
-                    c.app.show_hud(HudKind::DeviceEvent, 2800);
+                    c.app.show_hud(HudKind::DeviceEvent, dur_ms);
                     c.sync_window_geometry();
                 } else if (wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND)
                     && c.app.config.daily_glance_enabled
@@ -121,8 +122,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         "[devices] {:?} event: name='{}' connected={} bat={:?}",
                         ev.kind, ev.name, ev.connected, ev.battery_pct
                     ));
+                    let dur_ms = if ev.kind == DeviceKind::Bluetooth { 3500 } else { 2800 };
                     c.app.device_event = Some(ev);
-                    c.app.show_hud(HudKind::DeviceEvent, 2800);
+                    c.app.show_hud(HudKind::DeviceEvent, dur_ms);
                     c.sync_window_geometry();
                 }
             });
@@ -888,6 +890,10 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                 }
                 if let Some(n) = batch.into_iter().last() {
                     if !c.app.deep_focus_active
+                        && !crate::widgets::hud_monitors::should_suppress_notif_for_meeting(
+                            c.app.config.meeting_auto_dnd_enabled,
+                            c.app.meeting_active,
+                        )
                         && c.app.config.notifications_in_notch_enabled
                         && !c.app.fullscreen_hidden
                     {
@@ -952,6 +958,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     (None, None)
                 };
                 if let Some(path) = completed {
+                    c.app.rec_last_path = Some(path.clone());
+                    c.app.rec_trim_start_frac = 0.0;
+                    c.app.rec_trim_end_frac = 1.0;
                     let fname = path
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -1382,6 +1391,10 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                 voice_note_secs,
                             );
                             if !c.app.deep_focus_active
+                                && !crate::widgets::hud_monitors::should_suppress_notif_for_meeting(
+                                    c.app.config.meeting_auto_dnd_enabled,
+                                    c.app.meeting_active,
+                                )
                                 && c.app.config.phone_drop.phone_notifications_in_notch
                                 && !c.app.fullscreen_hidden
                             {
@@ -1758,6 +1771,31 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     }
                 }
                 c.app.dirty = true;
+            });
+            LRESULT(0)
+        }
+        crate::widgets::screen_recorder::WM_APP_REC_TRIM_DONE => {
+            with_ctx(|c| {
+                c.app.rec_trim_busy = false;
+                if let Some(res) = crate::widgets::screen_recorder::take_rec_trim_result() {
+                    match res {
+                        Ok(out_path) => {
+                            let fname = out_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("trimmed.mp4")
+                                .to_string();
+                            c.app.rec_last_path = Some(out_path.clone());
+                            c.app.rec_trim_start_frac = 0.0;
+                            c.app.rec_trim_end_frac = 1.0;
+                            c.app.shelf.add_paths(vec![out_path]);
+                            c.app.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
+                            c.app.set_status(format!("Saved {fname} -> Shelf"));
+                        }
+                        Err(e) => c.app.set_status(format!("Trim failed: {e}")),
+                    }
+                    c.app.dirty = true;
+                }
             });
             LRESULT(0)
         }

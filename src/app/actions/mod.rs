@@ -4,6 +4,11 @@ mod ai;
 mod media_focus;
 mod shelf_phone;
 
+#[cfg(test)]
+pub use ai::composite_snip_annotations_onto_bgra;
+#[cfg(test)]
+pub use media_focus::clamp_lyrics_offset_ms;
+
 impl AppState {
     pub fn execute_action(
         &mut self,

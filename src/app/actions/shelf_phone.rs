@@ -550,6 +550,27 @@ impl AppState {
                         }
                         self.phone_notif_banner = None;
                         self.hud_kind = None;
+                        let now = get_tick_ms();
+                        if let Some(m) = self.notif_inbox.iter_mut().find(|n| {
+                            n.source == StoredNotificationSource::Phone
+                                && ((!b.sbn_key.is_empty() && n.sbn_key == b.sbn_key)
+                                    || (!b.reply_key.is_empty() && n.reply_key == b.reply_key)
+                                    || n.title.eq_ignore_ascii_case(&b.title))
+                        }) {
+                            m.replied = true;
+                            m.is_read = true;
+                            m.unread_count = 0;
+                            m.messages.push(crate::widgets::phone_drop::NotifThreadMsg {
+                                sender: "You".to_string(),
+                                text: reply.clone(),
+                                ts_ms: now,
+                                is_self: true,
+                            });
+                            if m.messages.len() > 8 {
+                                let start = m.messages.len() - 8;
+                                m.messages = m.messages.split_off(start);
+                            }
+                        }
                         self.recompute_targets();
                         self.set_status(format!("Sending reply to {}...", b.title));
                         spawn_reply_phone_notification(
@@ -1109,6 +1130,33 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            UiAction::OpenNotifInbox => {
+                self.active_notification = None;
+                self.phone_notif_banner = None;
+                self.notif_reply_open = false;
+                self.phone_notif_reply_open = false;
+                if self.hud_kind == Some(HudKind::PhoneContinuity) {
+                    self.hud_kind = None;
+                }
+                if self.lifecycle != NotchLifecycle::Expanded {
+                    let target = self.default_open_page();
+                    self.begin_origin_expand(target, self.cursor_pos.0, self.cursor_pos.1);
+                }
+                self.webcam_overlay_open = false;
+                self.app_volume_drawer_open = false;
+                self.audio_output_popover_open = false;
+                self.notif_inbox_open = true;
+                self.notif_inbox_scroll = 0.0;
+                for item in &mut self.notif_inbox {
+                    item.is_read = true;
+                    item.unread_count = 0;
+                }
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.bell_swing_spring.impulse(8.0);
+                }
+                self.recompute_targets();
+                self.dirty = true;
+            }
             UiAction::NotifInboxMarkAllRead => {
                 for item in &mut self.notif_inbox {
                     item.is_read = true;
@@ -1200,6 +1248,19 @@ impl AppState {
                         } else {
                             self.media_preview.open(hwnd, &path, false);
                         }
+                        self.dirty = true;
+                    } else {
+                        self.set_status("Voice note audio sandboxed on phone — reply below");
+                    }
+                }
+            }
+            UiAction::NotifInboxScrubVoice(id, ratio) => {
+                if let Some(item) = self.notif_inbox.iter().find(|n| n.id == id).cloned() {
+                    if let Some(path) = item.audio_path {
+                        if self.media_preview.path.as_ref() != Some(&path) {
+                            self.media_preview.open(hwnd, &path, false);
+                        }
+                        self.media_preview.seek_ratio(ratio.clamp(0.0, 1.0));
                         self.dirty = true;
                     } else {
                         self.set_status("Voice note audio sandboxed on phone — reply below");

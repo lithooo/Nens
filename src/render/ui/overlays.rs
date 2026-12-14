@@ -1144,8 +1144,10 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             .get(&it.id)
             .map(|da| da.slide_t.value.clamp(0.0, 1.0))
             .unwrap_or(0.0);
-        let card_a = a * (1.0 - dismiss_slide).clamp(0.0, 1.0);
-        let card_dx = dismiss_slide * 110.0;
+        let swipe_dx = app.swipe_card_offsets.get(&it.id).copied().unwrap_or(0.0);
+        let swipe_fade = (1.0 - (swipe_dx.abs() / 160.0)).clamp(0.18, 1.0);
+        let card_a = a * (1.0 - dismiss_slide).clamp(0.0, 1.0) * swipe_fade;
+        let card_dx = dismiss_slide * 110.0 + swipe_dx;
         let dismissing = app.notif_dismiss_anims.contains_key(&it.id);
 
         if eff_h > 4.0 && card_a > 0.02 && cy + eff_h >= vp.top && cy <= vp.bottom {
@@ -1153,6 +1155,20 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             let rr = rect(vp.left + 2.0, cy, vp.right - 2.0, cy + rh);
             // Borderless #121214 OLED squircle card
             fill_rounded(dc, rr, 16.0, rgba(18, 18, 20, 0.98 * card_a));
+            if t > 0.55 && !dismissing {
+                push_hit_swipe_card(
+                    app,
+                    cx,
+                    sc,
+                    rr.left,
+                    rr.top,
+                    rr.right - rr.left,
+                    rh,
+                    it.id,
+                    false,
+                    UiAction::NoOp,
+                );
+            }
 
             // Crisp 32x32 App Icon / Avatar badge
             let brand_rgb = notif_accent_rgb_u8(&it.app_name, it.is_call);
@@ -1209,7 +1225,9 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             // Sender / App Title — bounded strictly left of `meta_right - 6.0` with BiDi RTL/LTR support
             let hdr_txt = if it.title.is_empty() {
                 it.app_name.clone()
-            } else if it.app_name.is_empty() {
+            } else if it.app_name.is_empty()
+                || it.title.to_ascii_lowercase().contains(&it.app_name.to_ascii_lowercase())
+            {
                 it.title.clone()
             } else {
                 format!("{} · {}", it.title, it.app_name)
@@ -1311,20 +1329,26 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                 h_b
             };
 
-            // Rich visual slot: interactive inline voice-note / audio attachment player + waveform
+            // Rich visual slot: interactive inline voice-note / audio attachment player + waveform scrubbing
             if it.is_voice_note || it.voice_note_secs.is_some() || it.audio_path.is_some() {
                 let vy = body_top + msg_h + 4.0;
                 let has_audio = it.audio_path.is_some();
-                let is_playing = it
+                let is_this_audio = it
                     .audio_path
                     .as_ref()
-                    .is_some_and(|ap| app.media_preview.path.as_ref() == Some(ap) && app.media_preview.playing);
-                let pill_w = if has_audio { 148.0 } else { 156.0 };
-                let vr = rect(content_left, vy, (content_left + pill_w).min(body_right), vy + 22.0);
+                    .is_some_and(|ap| app.media_preview.path.as_ref() == Some(ap));
+                let is_playing = is_this_audio && app.media_preview.playing;
+                let play_frac = if is_this_audio && app.media_preview.duration_secs > 0.05 {
+                    (app.media_preview.position_secs / app.media_preview.duration_secs).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let pill_w = if has_audio { 196.0 } else { 184.0 };
+                let vr = rect(content_left, vy, (content_left + pill_w).min(body_right), vy + 24.0);
                 fill_rounded(
                     dc,
                     vr,
-                    11.0,
+                    12.0,
                     if is_playing {
                         rgba_f(acc_r, acc_g, acc_b, 0.22 * card_a)
                     } else {
@@ -1339,21 +1363,30 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                     rgba(161, 161, 175, 0.86 * card_a)
                 };
                 if is_playing {
-                    draw_vector_pause(dc, vr.left + 12.0, vy + 11.0, icon_col);
+                    draw_vector_pause(dc, vr.left + 13.0, vy + 12.0, icon_col);
                 } else {
-                    draw_vector_play(dc, vr.left + 12.0, vy + 11.0, icon_col);
+                    draw_vector_play(dc, vr.left + 13.0, vy + 12.0, icon_col);
                 }
-                for (bi, bh) in [5.0f32, 10.0, 7.0, 11.0, 6.0].iter().enumerate() {
-                    let bx = vr.left + 25.0 + bi as f32 * 5.5;
+                let bars = [5.0f32, 10.0, 7.0, 12.0, 8.0, 11.0, 6.0, 13.0, 9.0, 7.0, 11.0, 6.0];
+                let wave_left = vr.left + 26.0;
+                let wave_right = (vr.right - 38.0).max(wave_left + 48.0);
+                let step = (wave_right - wave_left) / (bars.len() as f32);
+                for (bi, bh) in bars.iter().enumerate() {
+                    let bx = wave_left + bi as f32 * step;
+                    let bar_frac = (bi as f32 + 0.5) / (bars.len() as f32);
+                    let lit = is_this_audio && bar_frac <= (play_frac as f32);
+                    let bcol = if lit {
+                        rgba(110, 231, 183, 0.96 * card_a)
+                    } else if is_playing {
+                        rgba(226, 232, 240, 0.52 * card_a)
+                    } else {
+                        rgba(226, 232, 240, 0.72 * card_a)
+                    };
                     fill_rounded(
                         dc,
-                        rect(bx, vy + 11.0 - bh * 0.5, bx + 2.5, vy + 11.0 + bh * 0.5),
-                        1.2,
-                        if is_playing {
-                            rgba(110, 231, 183, 0.92 * card_a)
-                        } else {
-                            rgba(226, 232, 240, 0.80 * card_a)
-                        },
+                        rect(bx, vy + 12.0 - bh * 0.5, bx + 2.6, vy + 12.0 + bh * 0.5),
+                        1.3,
+                        bcol,
                     );
                 }
                 let dur_lbl = match it.voice_note_secs {
@@ -1365,7 +1398,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                     dc,
                     &gpu.styles.caption,
                     &dur_lbl,
-                    rect(vr.left + 54.0, vy, vr.right - 8.0, vy + 22.0),
+                    rect(wave_right + 2.0, vy, vr.right - 7.0, vy + 24.0),
                     rgba(203, 213, 225, 0.92 * card_a),
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                     true,
@@ -1377,9 +1410,19 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                         sc,
                         vr.left,
                         vr.top,
-                        vr.right - vr.left,
-                        22.0,
+                        25.0,
+                        24.0,
                         UiAction::NotifInboxToggleVoice(it.id),
+                    );
+                    push_hit_voice_scrub(
+                        app,
+                        cx,
+                        sc,
+                        wave_left,
+                        vr.top,
+                        (wave_right - wave_left).max(32.0),
+                        24.0,
+                        it.id,
                     );
                 }
             }

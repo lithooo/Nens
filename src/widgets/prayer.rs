@@ -167,13 +167,16 @@ pub struct PrayerSnapshot {
     pub next_entry: PrayerEntry,
     pub seconds_remaining: i32,
     pub next_is_tomorrow: bool,
+    #[allow(dead_code)]
     pub today_isha_secs: i32,
     pub active_reminder: Option<PrayerKind>,
+    pub reminder_is_pre_10m: bool,
     pub reminder_expires_tick: u64,
 }
 
 impl PrayerSnapshot {
     /// Returns `[0.0, 1.0]` progress through the interval leading up to `next_entry`.
+    #[allow(dead_code)]
     pub fn interval_progress(&self, now_secs: i32) -> f32 {
         if self.next_is_tomorrow {
             let elapsed = (now_secs - self.today_isha_secs).max(0) as f32;
@@ -491,6 +494,8 @@ fn next_gregorian_date(year: i32, month: u32, day: u32) -> (i32, u32, u32) {
 pub struct PrayerManager {
     pub snapshot: Option<PrayerSnapshot>,
     last_triggered: Option<(i32, u32, u32, PrayerKind)>,
+    last_pre_reminded: Option<(i32, u32, u32, PrayerKind)>,
+    last_media_paused: Option<(i32, u32, u32, PrayerKind)>,
 }
 
 impl PrayerManager {
@@ -498,7 +503,30 @@ impl PrayerManager {
         Self {
             snapshot: None,
             last_triggered: None,
+            last_pre_reminded: None,
+            last_media_paused: None,
         }
+    }
+
+    /// Evaluates whether media should pause for `kind` on `(year, month, day)`.
+    /// Strictly ONE-SHOT per prayer event: once it fires for a prayer, subsequent calls
+    /// for the same prayer (e.g. after manual resume) always return `false`.
+    pub fn should_pause_media_once(
+        &mut self,
+        cfg: &PrayerConfig,
+        date: (i32, u32, u32),
+        kind: PrayerKind,
+        media_playing: bool,
+    ) -> bool {
+        if !cfg.pause_media_at_prayer || !media_playing || !kind.is_fard() {
+            return false;
+        }
+        let key = (date.0, date.1, date.2, kind);
+        if self.last_media_paused == Some(key) {
+            return false;
+        }
+        self.last_media_paused = Some(key);
+        true
     }
 
     /// Recomputes today's schedule from the PC's local clock and checks whether a prayer arrival reminder should fire.
@@ -551,33 +579,52 @@ impl PrayerManager {
         }
 
         // Preserve any non-expired active reminder unless cleared
-        let (mut active_reminder, mut reminder_expires_tick) = self
+        let (mut active_reminder, mut reminder_is_pre_10m, mut reminder_expires_tick) = self
             .snapshot
             .as_ref()
-            .map(|s| (s.active_reminder, s.reminder_expires_tick))
-            .unwrap_or((None, 0));
+            .map(|s| (s.active_reminder, s.reminder_is_pre_10m, s.reminder_expires_tick))
+            .unwrap_or((None, false, 0));
 
         if active_reminder.is_some() && now_tick >= reminder_expires_tick {
             active_reminder = None;
+            reminder_is_pre_10m = false;
             reminder_expires_tick = 0;
         }
 
         let mut newly_arrived = None;
-        if cfg.reminders_enabled {
-            for entry in schedule.entries {
-                if !entry.kind.is_fard() {
-                    continue;
-                }
-                let diff = now_secs - entry.seconds_since_midnight;
-                if (0..60).contains(&diff) {
-                    let key = (year, month, day, entry.kind);
-                    if self.last_triggered != Some(key) {
-                        self.last_triggered = Some(key);
+        for entry in schedule.entries {
+            if !entry.kind.is_fard() {
+                continue;
+            }
+            let diff = now_secs - entry.seconds_since_midnight;
+            if (0..60).contains(&diff) {
+                let key = (year, month, day, entry.kind);
+                if self.last_triggered != Some(key) {
+                    self.last_triggered = Some(key);
+                    newly_arrived = Some(entry.kind);
+                    if cfg.reminders_enabled {
                         active_reminder = Some(entry.kind);
+                        reminder_is_pre_10m = false;
                         reminder_expires_tick = now_tick + 18_000; // 18s banner
-                        newly_arrived = Some(entry.kind);
                         crate::logger::event(&format!(
                             "[prayer] reminder fired: {} at {} (city={})",
+                            entry.kind.label(),
+                            entry.format_12h(),
+                            cfg.city
+                        ));
+                    }
+                }
+            } else if cfg.pre_reminder_10m_enabled {
+                let rem_to_prayer = entry.seconds_since_midnight - now_secs;
+                if (540..=600).contains(&rem_to_prayer) {
+                    let key = (year, month, day, entry.kind);
+                    if self.last_pre_reminded != Some(key) {
+                        self.last_pre_reminded = Some(key);
+                        active_reminder = Some(entry.kind);
+                        reminder_is_pre_10m = true;
+                        reminder_expires_tick = now_tick + 12_000;
+                        crate::logger::event(&format!(
+                            "[prayer] 10m pre-reminder fired: {} at {} (city={})",
                             entry.kind.label(),
                             entry.format_12h(),
                             cfg.city
@@ -595,6 +642,7 @@ impl PrayerManager {
             next_is_tomorrow,
             today_isha_secs,
             active_reminder,
+            reminder_is_pre_10m,
             reminder_expires_tick,
         });
 
@@ -604,6 +652,7 @@ impl PrayerManager {
     pub fn dismiss_reminder(&mut self) {
         if let Some(s) = &mut self.snapshot {
             s.active_reminder = None;
+            s.reminder_is_pre_10m = false;
             s.reminder_expires_tick = 0;
         }
     }

@@ -24,6 +24,7 @@ pub(super) unsafe fn try_handle_input_msg(
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             with_ctx(|c| {
                 c.app.monitors = enumerate_monitors();
+                c.app.display_refresh_hz = crate::win32::fullscreen::query_display_refresh_hz();
                 c.app.recompute_targets();
                 c.sync_window_geometry();
                 c.sync_fullscreen_visibility();
@@ -117,9 +118,14 @@ pub(super) unsafe fn try_handle_input_msg(
 
                 let x = x_px / c.app.dpi_scale;
                 let y = y_px / c.app.dpi_scale;
+                c.sync_click_through_logical(x, y);
+                let lbtn_down = is_any_mouse_button_down();
+                let inside_base = is_point_inside_base_notch(&c.app, x, y, lbtn_down);
                 c.app.cursor_pos = (x, y);
-                c.app.mouse_inside_notch = true;
-                c.app.mouse_left_expanded_at = None;
+                c.app.mouse_inside_notch = inside_base;
+                if inside_base {
+                    c.app.mouse_left_expanded_at = None;
+                }
                 c.app.mascot_eyes.last_activity_ms = get_tick_ms();
                 c.app.update_side_islands_cursor(x, y);
                 c.app.update_collapsed_hover_pull(x, y);
@@ -144,11 +150,6 @@ pub(super) unsafe fn try_handle_input_msg(
                 let want_vol_hov = over_vol_btn || over_vol_pop;
                 if want_vol_hov != c.app.vol_popover_hover {
                     c.app.vol_popover_hover = want_vol_hov;
-                    c.app.recompute_targets();
-                    c.app.dirty = true;
-                }
-                if !want_vol_hov && c.app.vol_popover_open && !c.app.dragging_volume {
-                    c.app.vol_popover_open = false;
                     c.app.recompute_targets();
                     c.app.dirty = true;
                 }
@@ -374,6 +375,24 @@ pub(super) unsafe fn try_handle_input_msg(
                     }
                 }
 
+                if let Some(vid) = c.app.dragging_voice_scrub_id {
+                    if let Some(t) = c.app.hit_targets.iter().find(|h| h.voice_scrub_id == Some(vid)) {
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.handle_action(UiAction::NotifInboxScrubVoice(vid, ratio));
+                    }
+                }
+
+                if let Some((cid, sx, sy, is_shelf)) = c.app.swipe_card_drag {
+                    let dx = x - sx;
+                    let dy = y - sy;
+                    if dx.abs() > 8.0 && dx.abs() > dy.abs() * 0.9 {
+                        c.app.swipe_card_offsets.insert(cid, dx.clamp(-180.0, 180.0));
+                        c.app.dirty = true;
+                    } else if dx.abs() <= 8.0 && !is_shelf {
+                        c.app.swipe_card_offsets.remove(&cid);
+                    }
+                }
+
                 if let Some((idx, sx, sy)) = c.app.pressed_shelf_drag {
                     if (x - sx).hypot(y - sy) >= 6.0 {
                         c.app.pressed_shelf_drag = None;
@@ -428,7 +447,12 @@ pub(super) unsafe fn try_handle_input_msg(
                 c.app.seek_preview_ratio = None;
                 c.app.pressed_shelf_drag = None;
                 c.app.pressed_phone_photo_drag = None;
+                c.app.dragging_voice_scrub_id = None;
+                if let Some((cid, _, _, _)) = c.app.swipe_card_drag.take() {
+                    c.app.swipe_card_offsets.remove(&cid);
+                }
                 c.app.cursor_pos = (-1.0, -1.0);
+                c.sync_click_through_logical(-1.0, -1.0);
                 c.app.recompute_targets();
                 c.app.dirty = true;
             });
@@ -578,6 +602,16 @@ pub(super) unsafe fn try_handle_input_msg(
                         c.app.dirty = true;
                         return;
                     }
+                    if let Some(vid) = t.voice_scrub_id {
+                        c.app.dragging_voice_scrub_id = Some(vid);
+                        let ratio = ((x - t.x) / t.w.max(1.0)).clamp(0.0, 1.0);
+                        c.handle_action(UiAction::NotifInboxScrubVoice(vid, ratio));
+                        return;
+                    }
+                    if let Some((cid, is_shelf)) = t.swipe_dismiss_id {
+                        c.app.swipe_card_drag = Some((cid, x, y, is_shelf));
+                        return;
+                    }
                     if let Some(idx) = t.shelf_drag_index {
                         c.app.pressed_shelf_drag = Some((idx, x, y));
                         return;
@@ -707,6 +741,22 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.handle_action(UiAction::MediaSeekRatio(ratio));
                     return;
                 }
+                if c.app.dragging_voice_scrub_id.take().is_some() {
+                    return;
+                }
+                if let Some((cid, sx, _sy, is_shelf)) = c.app.swipe_card_drag.take() {
+                    let dx = x - sx;
+                    c.app.swipe_card_offsets.remove(&cid);
+                    if dx.abs() >= 64.0 {
+                        if is_shelf {
+                            c.handle_action(UiAction::ClipRemove(cid));
+                        } else {
+                            c.handle_action(UiAction::NotifInboxDismiss(cid));
+                        }
+                        return;
+                    }
+                    c.app.dirty = true;
+                }
                 let pressed_idx = c.app.pressed_shelf_drag.take().map(|v| v.0);
                 c.app.pressed_phone_photo_drag = None;
 
@@ -716,7 +766,11 @@ pub(super) unsafe fn try_handle_input_msg(
                         "Mouse click LBUTTONUP at ({x:.1}, {y:.1}) -> {:?}",
                         t.action
                     ));
-                    if !t.volume_drag && !t.seek_drag && !t.preview_seek_drag && !t.preview_vol_drag && !t.focus_vol_drag && t.focus_mix_vol_sound.is_none() && t.app_vol_pid.is_none() {
+                    let is_vol_act = matches!(
+                        t.action,
+                        UiAction::ToggleVolumePopover | UiAction::ToggleMute | UiAction::SetVolumeRatio(_)
+                    );
+                    if !t.volume_drag && !t.seek_drag && !t.preview_seek_drag && !t.preview_vol_drag && !t.focus_vol_drag && t.focus_mix_vol_sound.is_none() && t.app_vol_pid.is_none() && t.voice_scrub_id.is_none() {
                         let keep_focus = matches!(
                             t.action,
                             UiAction::AiFocusPrompt
@@ -737,7 +791,17 @@ pub(super) unsafe fn try_handle_input_msg(
                         };
                         c.handle_action(act);
                     }
+                    if c.app.vol_popover_open && !is_vol_act {
+                        c.app.vol_popover_open = false;
+                        c.app.recompute_targets();
+                        c.app.dirty = true;
+                    }
                 } else {
+                    if c.app.vol_popover_open {
+                        c.app.vol_popover_open = false;
+                        c.app.recompute_targets();
+                        c.app.dirty = true;
+                    }
                     if c.app.focused_field != FocusedField::None {
                         c.app.focused_field = FocusedField::None;
                         c.focus_for_typing(false);
@@ -1612,7 +1676,7 @@ pub(super) fn is_point_inside_rounded_rect(
 /// **unstretched** base Notch silhouette (or an interactive detached pill),
 /// excluding any outer transparent margin, drop shadow, or outward magnetic
 /// edge-stretch bulge so clicks in the hover/stretch zone always pass through.
-pub(super) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_down: bool) -> bool {
+pub(crate) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_down: bool) -> bool {
     if app.fullscreen_hidden {
         return false;
     }

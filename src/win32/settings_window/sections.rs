@@ -84,16 +84,20 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
     let pw = (w - px - 24.0).max(260.0);
     draw_text_aligned(&dc, &r.f_h1, g.section.title(), rect(px, 20.0, px + 260.0, 50.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
 
-    let sr_w = 248.0f32.min((pw - 220.0).max(150.0));
+    let sr_w = 264.0f32.min((pw - 200.0).max(160.0));
     let sr_x = px + pw - sr_w;
     let sr_r = rect(sr_x, 19.0, sr_x + sr_w, 47.0);
     let sr_focused = g.focused == EditField::SearchSettings;
-    fill_rounded(&dc, sr_r, 11.0, rgba(18, 18, 22, 1.0));
-    if sr_focused {
-        stroke_rounded(&dc, sr_r, 11.0, rgba(10, 132, 255, 0.85), 1.2);
-    }
+    fill_rounded(&dc, sr_r, 12.0, rgba(22, 22, 26, 1.0));
+    stroke_rounded(
+        &dc,
+        sr_r,
+        12.0,
+        if sr_focused { rgba(10, 132, 255, 0.90) } else { rgba(255, 255, 255, 0.08) },
+        if sr_focused { 1.3 } else { 1.0 },
+    );
     let sr_disp = if g.search_query.is_empty() {
-        "Search settings..."
+        "Search Settings..."
     } else {
         g.search_query.as_str()
     };
@@ -2129,31 +2133,52 @@ pub(super) unsafe fn draw_active_section(
             }
             y += 68.0;
 
-            y = draw_card_header(dc, r, x, y, "Coordinates & Notifications");
-            draw_card_box(dc, rect(x, y, x + w, y + 198.0));
+            y = draw_card_header(dc, r, x, y, "Coordinates, Adhan & Media Automation");
+            draw_card_box(dc, rect(x, y, x + w, y + 294.0));
             draw_coord_inputs(dc, r, g, x, y, w);
             draw_toggle_row(dc, r, g, x, y + 54.0, w, "Show Non-Intrusive Prayer Arrival Reminders", g.config.prayer.reminders_enabled, SettingsAction::TogglePrayerReminders, true);
-            draw_toggle_row(dc, r, g, x, y + 102.0, w, "Play Soft Chime When Prayer Time Arrives", g.config.prayer.chime_enabled, SettingsAction::TogglePrayerChime, true);
-            draw_toggle_row(dc, r, g, x, y + 150.0, w, "Show Next Prayer Countdown in Collapsed Pill", g.config.show_prayer_in_idle_pill, SettingsAction::TogglePrayerIdlePill, false);
-            y += 210.0;
+            draw_toggle_row(dc, r, g, x, y + 102.0, w, "Play Adhan / Soft Chime When Prayer Time Arrives", g.config.prayer.chime_enabled, SettingsAction::TogglePrayerChime, true);
+            draw_toggle_row(dc, r, g, x, y + 150.0, w, "10-Minute Pre-Prayer Reminder Banner", g.config.prayer.pre_reminder_10m_enabled, SettingsAction::TogglePrayerPreReminder10m, true);
+            draw_toggle_row(dc, r, g, x, y + 198.0, w, "Pause Media at Prayer Time (One-Shot; Respects Manual Resume)", g.config.prayer.pause_media_at_prayer, SettingsAction::TogglePrayerPauseMedia, true);
+            draw_toggle_row(dc, r, g, x, y + 246.0, w, "Show Next Prayer Countdown in Collapsed Pill", g.config.show_prayer_in_idle_pill, SettingsAction::TogglePrayerIdlePill, false);
+            y += 308.0;
 
-            y = draw_card_header(dc, r, x, y, "OLED Arabic Typography · Live Unified Preview (Sakkal Majalla)");
-            draw_card_box(dc, rect(x, y, x + w, y + 114.0));
-            let pv_shell = rect(x + 12.0, y + 10.0, x + w - 12.0, y + 104.0);
+            y = draw_card_header(dc, r, x, y, "Nusa OLED Celestial Prayer Preview (Sakkal Majalla)");
+            draw_card_box(dc, rect(x, y, x + w, y + 132.0));
+            let pv_shell = rect(x + 12.0, y + 10.0, x + w - 12.0, y + 122.0);
             fill_rounded(dc, pv_shell, 16.0, rgba(0, 0, 0, 1.0));
-            let pv_mid = pv_shell.left + (pv_shell.right - pv_shell.left) * 0.56;
-            fill_rounded(dc, rect(pv_mid + 8.0, pv_shell.top + 8.0, pv_shell.right - 10.0, pv_shell.bottom - 8.0), 12.0, rgba(18, 18, 20, 1.0));
-            draw_text_aligned_rtl(dc, &r.f_ar_title, "العشاء", rect(pv_mid + 16.0, pv_shell.top + 14.0, pv_shell.right - 20.0, pv_shell.top + 46.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            draw_text_aligned_rtl(dc, &r.f_ar_body, "٠٧:٢٨ م  ·  بعد ٤٢ دقيقة", rect(pv_mid + 16.0, pv_shell.top + 48.0, pv_shell.right - 20.0, pv_shell.top + 76.0), rgba(52, 211, 153, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            let rows_ar = [("الفجر", "٠٥:٠٤ ص", false), ("العصر", "٠٣:٢٢ م", false), ("المغرب", "٠٦:٠٠ م", true)];
-            for (ri, (pnm, ptm, nxt)) in rows_ar.iter().enumerate() {
-                let ry = pv_shell.top + 10.0 + ri as f32 * 25.0;
-                let rr = rect(pv_shell.left + 10.0, ry, pv_mid - 6.0, ry + 21.0);
-                fill_rounded(dc, rr, 8.0, if *nxt { rgba(26, 26, 29, 1.0) } else { rgba(18, 18, 20, 0.92) });
-                draw_text_aligned_rtl(dc, &r.f_ar_body, pnm, rect(rr.left + 68.0, ry, rr.right - 10.0, ry + 21.0), rgba(244, 244, 248, if *nxt { 0.98 } else { 0.85 }), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                draw_text_aligned_rtl(dc, &r.f_ar_body, ptm, rect(rr.left + 10.0, ry, rr.left + 74.0, ry + 21.0), rgba(167, 243, 208, if *nxt { 0.98 } else { 0.65 }), DWRITE_TEXT_ALIGNMENT_TRAILING, true);
+            let pv_mid = pv_shell.left + (pv_shell.right - pv_shell.left) * 0.52;
+            fill_rounded(dc, rect(pv_shell.left + 10.0, pv_shell.top + 8.0, pv_mid - 4.0, pv_shell.top + 66.0), 12.0, rgba(18, 18, 20, 1.0));
+            let pa_l = pv_shell.left + 26.0;
+            let pa_r = pv_mid - 20.0;
+            let pa_y = pv_shell.top + 48.0;
+            if let Ok(br) = dc.CreateSolidColorBrush(&rgba(52, 211, 153, 0.30), None) {
+                dc.DrawLine(Vector2::new(pa_l, pa_y), Vector2::new(pa_r, pa_y), &br, 1.0, None);
             }
-            y += 128.0;
+            if let Ok(arc_br) = dc.CreateSolidColorBrush(&rgba(52, 211, 153, 0.88), None) {
+                let segs = 12usize;
+                for s in 0..segs {
+                    let t0 = s as f32 / segs as f32;
+                    let t1 = (s + 1) as f32 / segs as f32;
+                    let x0 = pa_l + (pa_r - pa_l) * t0;
+                    let y0 = pa_y - 24.0 * (t0 * std::f32::consts::PI).sin();
+                    let x1 = pa_l + (pa_r - pa_l) * t1;
+                    let y1 = pa_y - 24.0 * (t1 * std::f32::consts::PI).sin();
+                    dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x1, y1), &arc_br, 1.8, None);
+                }
+            }
+            fill_rounded(dc, rect((pa_l + pa_r) * 0.5 - 4.0, pa_y - 28.0, (pa_l + pa_r) * 0.5 + 4.0, pa_y - 20.0), 4.0, rgba(253, 224, 71, 0.96));
+            draw_text_aligned_rtl(dc, &r.f_ar_title, "العشاء", rect(pv_mid + 8.0, pv_shell.top + 8.0, pv_shell.right - 14.0, pv_shell.top + 40.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            draw_text_aligned_rtl(dc, &r.f_ar_body, "٠٧:٢٨ م  ·  بعد ٤٢ دقيقة", rect(pv_mid + 8.0, pv_shell.top + 40.0, pv_shell.right - 14.0, pv_shell.top + 66.0), rgba(52, 211, 153, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            let rows_ar = [("العشاء", "٠٧:٢٨ م", true), ("المغرب", "٠٦:٠٠ م", false), ("العصر", "٠٣:٢٢ م", false), ("الظهر", "١٢:٠٠ م", false), ("الفجر", "٠٥:٠٤ ص", false)];
+            let pw5 = (pv_shell.right - pv_shell.left - 36.0) / 5.0;
+            for (ri, (pnm, ptm, nxt)) in rows_ar.iter().enumerate() {
+                let rx = pv_shell.left + 10.0 + ri as f32 * (pw5 + 4.0);
+                let rr = rect(rx, pv_shell.top + 72.0, rx + pw5, pv_shell.bottom - 8.0);
+                fill_rounded(dc, rr, 9.0, if *nxt { rgba(16, 42, 34, 1.0) } else { rgba(18, 18, 20, 0.95) });
+                draw_text_aligned_rtl(dc, &r.f_small, &format!("{pnm} {ptm}"), rr, rgba(244, 244, 248, if *nxt { 0.98 } else { 0.78 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            }
+            y += 146.0;
         }
         SettingsSection::ShelfClipboard => {
             let anim_s = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;
@@ -2393,8 +2418,19 @@ pub(super) unsafe fn draw_active_section(
             }
             y += prev_h + 16.0;
 
+            let out_devs = crate::widgets::audio_power::enumerate_audio_outputs();
+            let in_devs = crate::widgets::audio_power::enumerate_audio_inputs();
+            let out_dev_lbl = crate::widgets::audio_power::audio_device_label(
+                g.config.recorder.audio_output_device_id.as_deref(),
+                &out_devs,
+            );
+            let in_dev_lbl = crate::widgets::audio_power::audio_device_label(
+                g.config.recorder.audio_input_device_id.as_deref(),
+                &in_devs,
+            );
+
             y = draw_card_header(dc, r, x, y, "Screen & Video Recorder Studio Defaults");
-            draw_card_box(dc, rect(x, y, x + w, y + 576.0));
+            draw_card_box(dc, rect(x, y, x + w, y + 672.0));
             draw_button_row(dc, r, g, x, y, w, "Default Capture Target", g.config.recorder.target.label(), SettingsAction::CycleRecTarget, true);
             draw_button_row(dc, r, g, x, y + 48.0, w, "Output Resolution (HALFTONE Scaled)", g.config.recorder.resolution.detail_label(), SettingsAction::CycleRecResolution, true);
             draw_button_row(dc, r, g, x, y + 96.0, w, "Frame Rate (FPS)", &format!("{} FPS", g.config.recorder.fps.value()), SettingsAction::CycleRecFps, true);
@@ -2402,12 +2438,14 @@ pub(super) unsafe fn draw_active_section(
             draw_button_row(dc, r, g, x, y + 192.0, w, "Bitrate / Quality Preset", g.config.recorder.quality.label(), SettingsAction::CycleRecQuality, true);
             draw_button_row(dc, r, g, x, y + 240.0, w, "Max Recording Duration (MP4 Default: Unlimited)", g.config.recorder.max_duration_label(), SettingsAction::CycleRecMaxDuration, true);
             draw_toggle_row(dc, r, g, x, y + 288.0, w, "Show Mouse Cursor in Capture", g.config.recorder.show_cursor, SettingsAction::ToggleRecCursor, true);
-            draw_toggle_row(dc, r, g, x, y + 336.0, w, "Record System Audio (WASAPI Loopback)", g.config.recorder.record_system_audio, SettingsAction::ToggleRecSysAudio, true);
-            draw_toggle_row(dc, r, g, x, y + 384.0, w, "Record Microphone Audio (Mixed with System Audio)", g.config.recorder.record_mic_audio, SettingsAction::ToggleRecMicAudio, true);
-            draw_toggle_row(dc, r, g, x, y + 432.0, w, "Exclude Notch Window From Capture (WDA_EXCLUDEFROMCAPTURE)", g.config.recorder.exclude_notch, SettingsAction::ToggleRecExcludeNotch, true);
-            draw_toggle_row(dc, r, g, x, y + 480.0, w, "3-Second Countdown (3 · 2 · 1) Before Recording", g.config.recorder.countdown_enabled, SettingsAction::ToggleRecCountdown, true);
-            draw_toggle_row(dc, r, g, x, y + 528.0, w, "Automatically Drop Finished Recording to Shelf", g.config.recorder.auto_add_shelf, SettingsAction::ToggleRecAutoShelf, false);
-            y += 590.0;
+            draw_toggle_row(dc, r, g, x, y + 336.0, w, "Record System Audio (WASAPI Loopback & Headphones)", g.config.recorder.record_system_audio, SettingsAction::ToggleRecSysAudio, true);
+            draw_button_row(dc, r, g, x, y + 384.0, w, "Audio Output Device (Loopback + Phone Audio Stream)", &out_dev_lbl, SettingsAction::CycleRecAudioOutputDevice, true);
+            draw_toggle_row(dc, r, g, x, y + 432.0, w, "Record Microphone Audio (Mixed with System Audio)", g.config.recorder.record_mic_audio, SettingsAction::ToggleRecMicAudio, true);
+            draw_button_row(dc, r, g, x, y + 480.0, w, "Microphone Input Device", &in_dev_lbl, SettingsAction::CycleRecAudioInputDevice, true);
+            draw_toggle_row(dc, r, g, x, y + 528.0, w, "Exclude Notch Window From Capture (WDA_EXCLUDEFROMCAPTURE)", g.config.recorder.exclude_notch, SettingsAction::ToggleRecExcludeNotch, true);
+            draw_toggle_row(dc, r, g, x, y + 576.0, w, "3-Second Countdown (3 · 2 · 1) Before Recording", g.config.recorder.countdown_enabled, SettingsAction::ToggleRecCountdown, true);
+            draw_toggle_row(dc, r, g, x, y + 624.0, w, "Automatically Drop Finished Recording to Shelf", g.config.recorder.auto_add_shelf, SettingsAction::ToggleRecAutoShelf, false);
+            y += 686.0;
         }
         SettingsSection::PhoneDrop => {
             let (live_route, live_bat, live_chg) = PHONE_STATUS_SNAPSHOT

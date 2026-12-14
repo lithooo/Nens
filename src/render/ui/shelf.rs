@@ -934,16 +934,21 @@ pub(super) unsafe fn draw_page_shelf(
                 let is_sel = app.selected_clip_id == Some(item.id);
                 let rest_id = action_control_id(&UiAction::ClipRestore(item.id));
                 let (rh, _) = app.control_anim(rest_id);
-                let lift_tx = scale_around_point(cx_c + card_w * 0.5, cy_c + card_h * 0.5, lerp(1.0, 1.018, hov)) * base_tx;
+                let swipe_dx = app.swipe_card_offsets.get(&item.id).copied().unwrap_or(0.0);
+                let swipe_fade = (1.0 - (swipe_dx.abs() / 160.0)).clamp(0.18, 1.0);
+                let card_fade = fade * swipe_fade;
+                let lift_tx = Matrix3x2::translation(swipe_dx, 0.0)
+                    * scale_around_point(cx_c + card_w * 0.5, cy_c + card_h * 0.5, lerp(1.0, 1.018, hov))
+                    * base_tx;
                 dc.SetTransform(&lift_tx);
 
                 let cr = rect(cx_c, cy_c, cx_c + card_w, cy_c + card_h);
                 let fill_col = if is_sel {
-                    rgba_f(acc_r, acc_g, acc_b, lerp(0.20, 0.28, hov.max(rh)) * fade)
+                    rgba_f(acc_r, acc_g, acc_b, lerp(0.20, 0.28, hov.max(rh)) * card_fade)
                 } else if item.pinned {
-                    rgba_f(acc_r, acc_g, acc_b, lerp(0.11, 0.17, hov.max(rh)) * fade)
+                    rgba_f(acc_r, acc_g, acc_b, lerp(0.11, 0.17, hov.max(rh)) * card_fade)
                 } else {
-                    rgba(18 + (8.0 * hov.max(rh)) as u8, 18 + (8.0 * hov.max(rh)) as u8, 20 + (10.0 * hov.max(rh)) as u8, fade)
+                    rgba(18 + (8.0 * hov.max(rh)) as u8, 18 + (8.0 * hov.max(rh)) as u8, 20 + (10.0 * hov.max(rh)) as u8, card_fade)
                 };
                 fill_rounded(dc, cr, 14.0, fill_col);
 
@@ -1146,6 +1151,18 @@ pub(super) unsafe fn draw_page_shelf(
                 }
 
                 if allow_hits {
+                    push_hit_swipe_card(
+                        app,
+                        cx,
+                        sc,
+                        cx_c,
+                        cy_c,
+                        card_w,
+                        (card_h - 24.0).max(32.0),
+                        item.id,
+                        true,
+                        UiAction::ClipRestore(item.id),
+                    );
                     push_hit_dblclick(
                         app,
                         cx,

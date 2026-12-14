@@ -143,6 +143,22 @@ pub struct SmartHudMonitors {
     last_device_event_ms: u64,
 }
 
+/// Pure gating predicate for the Keyboard Language Pill: returns `true` ONLY when
+/// the layout actually changed AND the user pressed a manual language-switch shortcut
+/// (`Alt+Shift`, `Win+Space`, `Ctrl+Shift`) within the last `950ms`.
+#[must_use]
+pub fn should_trigger_lang_pill(
+    prev_hkl: Option<usize>,
+    cur_hkl: usize,
+    now_ms: u64,
+    manual_hotkey_ms: u64,
+) -> bool {
+    if cur_hkl == 0 || prev_hkl == Some(cur_hkl) || prev_hkl.is_none() {
+        return false;
+    }
+    manual_hotkey_ms != 0 && now_ms.saturating_sub(manual_hotkey_ms) <= 950
+}
+
 impl SmartHudMonitors {
     pub fn new() -> Self {
         let initial_caps = read_caps_lock();
@@ -204,11 +220,27 @@ impl SmartHudMonitors {
     }
 
     pub fn poll_keyboard_layout_changed(&mut self) -> Option<KeyboardLayoutInfo> {
+        let now_ms = crate::app::get_tick_ms();
+        let manual_ms = crate::win32::hooks::last_manual_lang_hotkey_ms();
+        self.poll_keyboard_layout_changed_gated(now_ms, manual_ms)
+    }
+
+    pub fn poll_keyboard_layout_changed_gated(
+        &mut self,
+        now_ms: u64,
+        manual_hotkey_ms: u64,
+    ) -> Option<KeyboardLayoutInfo> {
         let raw = read_foreground_hkl_raw()?;
         if raw == 0 || self.last_hkl == Some(raw) {
             return None;
         }
+        let prev = self.last_hkl;
+        // Always update last_hkl silently on passive focus changes so switching
+        // between Chrome/Notepad never triggers spurious language popups.
         self.last_hkl = Some(raw);
+        if !should_trigger_lang_pill(prev, raw, now_ms, manual_hotkey_ms) {
+            return None;
+        }
         let lang_id = (raw & 0xFFFF) as u32;
         if lang_id == 0 {
             return None;

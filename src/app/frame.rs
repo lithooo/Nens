@@ -558,6 +558,10 @@ impl AppState {
             let norm = slot as f32;
             if (self.page_pos.target.rem_euclid(n) - norm).abs() > 0.01 {
                 self.set_carousel_target_shortest(resolved);
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.pill_w.impulse(24.0);
+                    self.pill_h.impulse(-14.0);
+                }
             }
         }
         self.recompute_targets();
@@ -574,29 +578,18 @@ impl AppState {
         self.page_pos.set_target((cur_i + signed) as f32);
     }
 
-    /// Velocity-sensitive multi-tab step with bounded rubber-band resistance at first/last tab.
+    /// Velocity-sensitive multi-tab step with smooth infinite wrap-around across all enabled tabs.
     pub fn step_page_by(&mut self, delta_steps: isize) {
         let pages = self.enabled_pages();
         if pages.len() <= 1 || delta_steps == 0 {
             return;
         }
-        let max_slot = (pages.len() - 1) as isize;
+        let n = pages.len() as isize;
         let cur_slot = self.page_slot(self.active_page).unwrap_or(0) as isize;
-        let raw_target = cur_slot + delta_steps;
+        let wrapped_slot = (cur_slot + delta_steps).rem_euclid(n) as usize;
+        let cur_i = self.page_pos.target.round() as isize;
 
-        if raw_target < 0 || raw_target > max_slot {
-            let boundary = raw_target.clamp(0, max_slot);
-            let overshoot = (raw_target - boundary) as f32;
-            let rb = TabSwipeVelocityTracker::rubber_band_offset(overshoot) * 0.32;
-            if self.config.motion_preset != MotionPreset::ReducedMotion {
-                self.page_pos.value = (boundary as f32 + rb).clamp(-0.42, max_slot as f32 + 0.42);
-            }
-            self.page_pos.set_target(boundary as f32);
-            self.dirty = true;
-            return;
-        }
-
-        let target_page = pages[raw_target as usize];
+        let target_page = pages[wrapped_slot];
         let page_changed = self.active_page != target_page;
         self.active_page = target_page;
         self.webcam_overlay_open = false;
@@ -621,9 +614,11 @@ impl AppState {
                 self.content_sharpness_t.snap(0.0);
                 self.content_sharpness_t.set_target(1.0);
                 self.dock_icon_kicks[target_page as usize].impulse(11.5);
+                self.pill_w.impulse(28.0);
+                self.pill_h.impulse(-16.0);
             }
         }
-        self.page_pos.set_target(raw_target as f32);
+        self.page_pos.set_target((cur_i + delta_steps) as f32);
         self.recompute_targets();
         self.dirty = true;
     }
@@ -1052,7 +1047,15 @@ impl AppState {
                 }
                 NotchLifecycle::Expanded => {
                     let (ew, eh) = self.expanded_dims_for_page(self.active_page);
-                    (1.0, ew * s * ws, eh * s, 14.0 * s, 26.0 * s * cr, 1.0)
+                    let dock_extra_h = if self.dock_hover
+                        && self.lightbox_target.is_none()
+                        && !self.webcam_overlay_open
+                    {
+                        34.0
+                    } else {
+                        0.0
+                    };
+                    (1.0, ew * s * ws, (eh + dock_extra_h) * s, 14.0 * s, 26.0 * s * cr, 1.0)
                 }
                 NotchLifecycle::Collapsed => {
                     if self.drag_hover {
@@ -1429,6 +1432,10 @@ impl AppState {
             || self.mascot_eyes.blink_active
             || !self.lightbox_t.is_settled()
             || !self.phone_progress_smooth.is_settled()
+            || !self.completion_pulse_t.is_settled()
+            || !self.play_pause_t.is_settled()
+            || !self.media_prev_kick.is_settled()
+            || !self.media_next_kick.is_settled()
             || self.is_phone_transfer_pill_active(get_tick_ms())
             || !matches!(self.monitor_switch_phase, MonitorSwitchPhase::Idle)
             || !self.control_anims.is_empty()
@@ -1571,6 +1578,10 @@ impl AppState {
             || !self.focus_mixer_strip_t.is_settled()
             || !self.update_pill_t.is_settled()
             || !self.phone_progress_smooth.is_settled()
+            || !self.completion_pulse_t.is_settled()
+            || !self.play_pause_t.is_settled()
+            || !self.media_prev_kick.is_settled()
+            || !self.media_next_kick.is_settled()
             || self.is_phone_transfer_pill_active(get_tick_ms())
             || !self.control_anims.is_empty()
             || !self.shelf_card_anims.is_empty()
@@ -1600,6 +1611,8 @@ impl AppState {
                     self.phone_transfer_last_filename = self.phone_progress_snap.file_name.clone();
                 }
                 self.phone_progress_smooth.set_target(1.0);
+                self.completion_pulse_t.snap(1.0);
+                self.completion_pulse_t.set_target(0.0);
                 self.recompute_targets();
             } else if now >= self.phone_transfer_hold_until_ms {
                 self.phone_progress_snap.finished = false;
@@ -1734,6 +1747,8 @@ impl AppState {
             moved = true;
             if self.focus_timer_rem_secs <= 0.0 {
                 self.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
+                self.completion_pulse_t.snap(1.0);
+                self.completion_pulse_t.set_target(0.0);
                 if !self.focus_is_break {
                     let completed_secs = self.focus_timer_total_secs.max(1);
                     self.record_completed_focus_session(completed_secs);
@@ -1775,6 +1790,8 @@ impl AppState {
                 self.quick_timer_side_paused = false;
                 self.quick_timer_rem_secs = self.quick_timer_total_secs.max(1) as f32;
                 self.play_ui_sound_kind(UiSoundKind::TimerComplete);
+                self.completion_pulse_t.snap(1.0);
+                self.completion_pulse_t.set_target(0.0);
                 let mins = self.quick_timer_total_secs / 60;
                 let secs = self.quick_timer_total_secs % 60;
                 self.set_status(format!("Timer Done · {:02}:{:02}", mins, secs));
@@ -1823,6 +1840,11 @@ impl AppState {
         moved |= self.focus_sub_trans_t.step(dt);
         moved |= self.shelf_filter_trans_t.step(dt);
         moved |= self.toast_pill_t.step(dt);
+        moved |= self.completion_pulse_t.step(dt);
+        self.play_pause_t.set_target(if self.media.is_playing { 1.0 } else { 0.0 });
+        moved |= self.play_pause_t.step(dt);
+        moved |= self.media_prev_kick.step(dt);
+        moved |= self.media_next_kick.step(dt);
         self.update_side_island_targets();
         moved |= self.side_rec.step(dt);
         moved |= self.side_focus.step(dt);

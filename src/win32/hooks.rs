@@ -1,7 +1,7 @@
 //! Global hotkeys, system tray icon & context menu, native file pickers, and gentle prayer chime.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -10,9 +10,10 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT, INPUT_0,
-    INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOD_NOREPEAT, VIRTUAL_KEY,
-    VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
+    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOD_NOREPEAT,
+    VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -24,9 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, DispatchMessageW, GetCursorPos,
     GetMessageW, LoadIconW, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterWindowMessageW,
     SetForegroundWindow, SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
-    PM_NOREMOVE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WH_MOUSE_LL, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+    IDI_APPLICATION, KBDLLHOOKSTRUCT, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
+    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
 
 use crate::config::{AppConfig, HotkeySpec};
@@ -100,6 +102,81 @@ pub fn set_outside_click_hook_enabled(hwnd: HWND, enable: bool) {
             }
         }
     }
+}
+
+static KBD_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static LAST_LANG_HOTKEY_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn last_manual_lang_hotkey_ms() -> u64 {
+    LAST_LANG_HOTKEY_MS.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub fn record_manual_lang_hotkey_for_test(now_ms: u64) {
+    LAST_LANG_HOTKEY_MS.store(now_ms, Ordering::Release);
+}
+
+pub fn start_lang_hotkey_watcher() {
+    if KBD_HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("MyNotchLangHook".to_string())
+        .spawn(|| unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let tid = GetCurrentThreadId();
+            KBD_HOOK_THREAD_ID.store(tid, Ordering::Release);
+            let hhk = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0);
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if let Ok(h) = hhk {
+                let _ = UnhookWindowsHookEx(h);
+            }
+            KBD_HOOK_THREAD_ID.store(0, Ordering::Release);
+        });
+}
+
+pub fn stop_lang_hotkey_watcher() {
+    let tid = KBD_HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn low_level_keyboard_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 {
+        let msg = w_param.0 as u32;
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let info = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
+            let vk = info.vkCode as u16;
+            let is_down = |k: VIRTUAL_KEY| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0;
+            let win_held = is_down(VK_LWIN) || is_down(VK_RWIN);
+            let shift_held = is_down(VK_SHIFT) || is_down(VK_LSHIFT) || is_down(VK_RSHIFT);
+            let alt_held = is_down(VK_MENU) || is_down(VK_LMENU) || is_down(VK_RMENU);
+            let ctrl_held = is_down(VK_CONTROL) || is_down(VK_LCONTROL) || is_down(VK_RCONTROL);
+            let is_shift_key = vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0;
+            let is_alt_key = vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0;
+            let is_ctrl_key = vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0;
+
+            let manual_switch = (vk == VK_SPACE.0 && win_held)
+                || (is_shift_key && (alt_held || ctrl_held))
+                || ((is_alt_key || is_ctrl_key) && shift_held);
+            if manual_switch {
+                LAST_LANG_HOTKEY_MS.store(crate::app::get_tick_ms(), Ordering::Release);
+            }
+        }
+    }
+    CallNextHookEx(None, n_code, w_param, l_param)
 }
 
 unsafe extern "system" fn low_level_mouse_proc(

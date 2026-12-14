@@ -144,7 +144,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.last_header_minute = st.wMinute;
                         c.app.dirty = true;
                     }
+                    let prev_pre = c.app.prayer.snapshot.as_ref().is_some_and(|s| s.reminder_is_pre_10m && s.active_reminder.is_some());
                     let arrived = c.app.prayer.update(&c.app.config.prayer, now);
+                    let now_pre = c.app.prayer.snapshot.as_ref().is_some_and(|s| s.reminder_is_pre_10m && s.active_reminder.is_some());
                     if let Some(kind) = arrived {
                         logger::event(&format!(
                             "Prayer arrival reminder triggered: {} ({})",
@@ -154,11 +156,30 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         if c.app.config.prayer.chime_enabled {
                             play_prayer_chime();
                         }
-                        if !c.app.fullscreen_hidden {
+                        let date = (st.wYear as i32, st.wMonth as u32, st.wDay as u32);
+                        if c.app.prayer.should_pause_media_once(
+                            &c.app.config.prayer,
+                            date,
+                            kind,
+                            c.app.media.is_playing,
+                        ) {
+                            if let Some(mc) = &c.app.media_ctrl {
+                                mc.send(crate::widgets::media::MediaCommand::Pause);
+                            }
+                            logger::event(&format!(
+                                "[prayer] one-shot media pause executed for {}",
+                                kind.label()
+                            ));
+                        }
+                        if !c.app.fullscreen_hidden && c.app.config.prayer.reminders_enabled {
                             c.app.wake_collapsed();
                             c.app.recompute_targets();
                             c.sync_window_geometry();
                         }
+                    } else if !prev_pre && now_pre && !c.app.fullscreen_hidden {
+                        c.app.wake_collapsed();
+                        c.app.recompute_targets();
+                        c.sync_window_geometry();
                     } else if let Some(snap) = &c.app.prayer.snapshot {
                         let cur_min = snap.seconds_remaining / 60;
                         let visible_prayer = (c.app.lifecycle == NotchLifecycle::Expanded
@@ -670,6 +691,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     let prev_tr = c.app.config.translate_hotkey;
                     c.app.config = upd.config;
                     c.app.api_key = upd.api_key;
+                    crate::widgets::audio_power::set_configured_loopback_device_id(
+                        c.app.config.recorder.audio_output_device_id.clone(),
+                    );
                     if matches!(
                         c.app.config.media_bg_mode,
                         crate::config::MediaBgMode::DesktopWallpaperAdaptive

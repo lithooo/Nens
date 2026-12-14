@@ -70,16 +70,24 @@ pub(super) unsafe fn draw_compact_content(
     fade: f32,
 ) {
     let now = get_tick_ms();
-    let expand_target = if app.has_prayer_reminder(now) {
-        CarouselPage::Prayer
-    } else if app.rec_banner_until_ms.is_some_and(|u| now < u) {
-        CarouselPage::Record
-    } else if app.ai_busy || app.voice_visual.active {
-        CarouselPage::Ai
+    let is_notif_pill = app.has_active_notification(now)
+        || (app.is_hud_active(now)
+            && app.hud_kind == Some(HudKind::PhoneContinuity)
+            && app.phone_notif_banner.is_some());
+    if is_notif_pill {
+        push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::OpenNotifInbox);
     } else {
-        app.default_open_page()
-    };
-    push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::ExpandTo(expand_target));
+        let expand_target = if app.has_prayer_reminder(now) {
+            CarouselPage::Prayer
+        } else if app.rec_banner_until_ms.is_some_and(|u| now < u) {
+            CarouselPage::Record
+        } else if app.ai_busy || app.voice_visual.active {
+            CarouselPage::Ai
+        } else {
+            app.default_open_page()
+        };
+        push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::ExpandTo(expand_target));
+    }
 
     let is_eyes_isolated = app.lifecycle == NotchLifecycle::EyesPeek
         || (app.lifecycle == NotchLifecycle::Hidden && app.eyes_peek_isolated);
@@ -114,7 +122,11 @@ pub(super) unsafe fn draw_compact_content(
                 4.0,
                 rgba(52, 211, 153, fade),
             );
-            let msg = format!("{} Time  ·  {}", kind.label(), app.config.prayer.city);
+            let msg = if snap.reminder_is_pre_10m {
+                format!("{} in 10m  ·  {}", kind.label(), app.config.prayer.city)
+            } else {
+                format!("{} Time  ·  {}", kind.label(), app.config.prayer.city)
+            };
             draw_text_aligned(
                 dc,
                 &gpu.styles.bold,
@@ -1912,7 +1924,6 @@ pub(super) unsafe fn draw_compact_hud(
     fade: f32,
     hud: HudKind,
 ) {
-    let (acc_r, acc_g, acc_b) = harmonized_accent(app);
     match hud {
         HudKind::Volume => {
             let shake_t = app.mute_shake_t.value;
@@ -2027,29 +2038,31 @@ pub(super) unsafe fn draw_compact_hud(
             );
         }
         HudKind::KeyboardLayout => {
-            let pill = rect(left + 12.0, ph * 0.5 - 10.5, left + 50.0, ph * 0.5 + 10.5);
+            let pill = rect(left + 12.0, ph * 0.5 - 10.5, left + 52.0, ph * 0.5 + 10.5);
             fill_rounded(dc, pill, 7.0, rgba(255, 255, 255, 0.14 * fade));
             let ft = app.kbd_flip_t.value.clamp(0.0, 1.0);
+            let roll = 1.0 - (1.0 - ft).powi(3);
+            let travel = 16.0;
             dc.PushAxisAlignedClip(&pill, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if ft < 0.96 && app.kbd_prev_short != app.kbd_short {
-                let out_y = -ft * 14.0;
+            if roll < 0.99 && !app.kbd_prev_short.is_empty() && app.kbd_prev_short != app.kbd_short {
+                let out_y = -roll * travel;
                 draw_text_aligned(
                     dc,
                     &gpu.styles.bold,
                     &app.kbd_prev_short,
                     rect(pill.left, pill.top + out_y, pill.right, pill.bottom + out_y),
-                    rgba(255, 255, 255, (1.0 - ft) * 0.85 * fade),
+                    rgba(255, 255, 255, (1.0 - roll) * 0.90 * fade),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     true,
                 );
             }
-            let in_y = (1.0 - ft) * 14.0;
+            let in_y = (1.0 - roll) * travel;
             draw_text_aligned(
                 dc,
                 &gpu.styles.bold,
                 &app.kbd_short,
                 rect(pill.left, pill.top + in_y, pill.right, pill.bottom + in_y),
-                rgba(255, 255, 255, lerp(0.55, 1.0, ft) * fade),
+                rgba(255, 255, 255, lerp(0.35, 1.0, roll) * fade),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 true,
             );
@@ -2059,16 +2072,10 @@ pub(super) unsafe fn draw_compact_hud(
                 dc,
                 &gpu.styles.small,
                 &app.kbd_full,
-                rect(left + 58.0, 0.0, left + pw - 24.0, ph),
+                rect(left + 60.0, 0.0, left + pw - 14.0, ph),
                 rgba(244, 244, 245, 0.94 * fade),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
-            );
-            fill_rounded(
-                dc,
-                rect(left + pw - 18.0, ph * 0.5 - 2.5, left + pw - 13.0, ph * 0.5 + 2.5),
-                2.5,
-                rgba_f(acc_r, acc_g, acc_b, 0.85 * fade),
             );
         }
         HudKind::CapsLock => {

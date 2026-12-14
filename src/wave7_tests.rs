@@ -154,16 +154,17 @@ fn wave7a_tab_swipe_velocity_tracker_flick_and_boundary_rubber_band() {
     app.expand_page(CarouselPage::Music);
     app.page_pos.snap(0.0);
 
-    // Boundary rubber-band at first tab (cannot step below 0)
+    // Infinite wrap-around from first tab backward wraps smoothly to last tab
+    let enabled_cnt = app.enabled_pages().len();
     app.step_page_by(-2);
+    assert_ne!(app.active_page, CarouselPage::Music);
+    assert!((app.page_pos.target - (-2.0)).abs() < 0.001);
+    assert_eq!(app.page_slot(app.active_page), Some(enabled_cnt - 2));
+
+    // Multi-tab forward step wraps cleanly back to Music
+    app.step_page_by(2);
     assert_eq!(app.active_page, CarouselPage::Music);
     assert!((app.page_pos.target - 0.0).abs() < 0.001);
-    assert!(app.page_pos.value < 0.0);
-
-    // Multi-tab forward step settles on target slot
-    app.step_page_by(2);
-    assert_ne!(app.active_page, CarouselPage::Music);
-    assert!((app.page_pos.target - 2.0).abs() < 0.001);
 }
 
 #[test]

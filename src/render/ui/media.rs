@@ -71,8 +71,25 @@ pub(super) unsafe fn draw_page_music(
     interactive: bool,
 ) {
     let lm = app.lyrics_morph_t.value.clamp(0.0, 1.0);
-    let left_col_w = lerp(w, w * 0.43, lm);
+    let left_col_w = lerp(w, w * 0.46, lm);
     let (acc_r, acc_g, acc_b) = harmonized_accent(app);
+
+    let allow_ambient = is_media_ambient_allowed(
+        app.lifecycle,
+        app.active_page,
+        app.config.media_ambient_glow,
+        app.webcam_overlay_open || app.notif_inbox_open || app.onboarding_active || app.lightbox_target.is_some(),
+    );
+    if allow_ambient && app.media.has_session && lm > 0.04 {
+        paint_radial_glow(
+            dc,
+            x + w * 0.52,
+            y + h + 4.0,
+            w * 0.48,
+            h * 0.44,
+            rgba_f(acc_r, acc_g, acc_b, 0.16 * lm * fade),
+        );
+    }
 
     if !app.media.has_session && lm < 0.25 {
         let art_sz = (h - 32.0).clamp(92.0, 128.0);
@@ -101,10 +118,10 @@ pub(super) unsafe fn draw_page_music(
 
     // Layout 1 — Classic Minimal (proportionally centered inside unified height)
     let compact_art = (h * 0.54).clamp(96.0, 146.0);
-    let art_base_sz = lerp(compact_art, 62.0, lm);
+    let art_base_sz = lerp(compact_art, 66.0, lm);
     let art_base_x = lerp(x + 14.0, x + 8.0, lm);
     let compact_y = y + (h - compact_art) * 0.5;
-    let split_y = y + (h - 156.0).max(12.0) * 0.35;
+    let split_y = y + (h - 154.0).max(8.0) * 0.36;
     let art_base_y = lerp(compact_y, split_y, lm);
 
     // Living Album Art: spring-scales smoothly down (~0.92) when paused & pulses soft ambient glow when playing
@@ -464,15 +481,15 @@ pub(super) unsafe fn draw_page_music(
         interactive,
     );
 
-    // 2. Right Column: Apple Music-Style Synced Lyrics expanding smoothly with lm
-    if lm > 0.12 {
-        let lyr_alpha = ((lm - 0.12) / 0.88).clamp(0.0, 1.0) * fade;
-        let rx = lerp(x + w * 0.58, x + left_col_w + 18.0, lm) + (1.0 - lm) * 20.0;
-        let rw = (x + w - rx - 6.0).max(80.0);
+    // 2. Right Column: Nusa / Apple Music-Style Synced Lyrics expanding smoothly on the right
+    if lm > 0.08 {
+        let lyr_alpha = ((lm - 0.08) / 0.92).clamp(0.0, 1.0) * fade;
+        let rx = lerp(x + w * 0.62, x + left_col_w + 16.0, lm) + (1.0 - lm) * 16.0;
+        let rw = (x + w - rx - 4.0).max(80.0);
         if let Ok(div) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.06 * lyr_alpha), None) {
-            dc.DrawLine(Vector2::new(rx - 10.0, y + 12.0), Vector2::new(rx - 10.0, y + h - 12.0), &div, 1.0, None);
+            dc.DrawLine(Vector2::new(rx - 9.0, y + 12.0), Vector2::new(rx - 9.0, y + h - 12.0), &div, 1.0, None);
         }
-        draw_music_lyrics_pane(gpu, dc, app, cx, sc, rx, y, rw, h, lyr_alpha, acc_r, acc_g, acc_b, interactive && lm > 0.75);
+        draw_music_lyrics_pane(gpu, dc, app, cx, sc, rx, y, rw, h, lyr_alpha, acc_r, acc_g, acc_b, interactive && lm > 0.68);
     }
 
     // 3. Spring-Animated Frameless Per-App Volume Mixer Drawer (WASAPI ISimpleAudioVolume + Live IAudioMeterInformation VU)
@@ -1254,15 +1271,22 @@ pub(super) unsafe fn draw_transport_buttons(
         let fg = rgba(255, 255, 255, lerp(if primary { 0.94 } else { 0.84 }, 1.0, hov) * fade);
 
         match kind {
-            0 => draw_vector_prev(dc, ic_x, ic_y, fg),
-            1 => {
-                if playing {
-                    draw_vector_pause(dc, ic_x, ic_y, fg);
-                } else {
-                    draw_vector_play(dc, ic_x, ic_y, fg);
-                }
+            0 => {
+                let kx = app.media_prev_kick.value.clamp(-6.0, 6.0);
+                draw_vector_prev(dc, ic_x + kx, ic_y, fg);
             }
-            _ => draw_vector_next(dc, ic_x, ic_y, fg),
+            1 => {
+                let morph_t = if app.play_pause_t.is_settled() {
+                    if playing { 1.0 } else { 0.0 }
+                } else {
+                    app.play_pause_t.value
+                };
+                draw_vector_play_pause_morph(dc, ic_x, ic_y, morph_t, fg);
+            }
+            _ => {
+                let kx = app.media_next_kick.value.clamp(-6.0, 6.0);
+                draw_vector_next(dc, ic_x + kx, ic_y, fg);
+            }
         }
         if interactive {
             push_hit(app, cx_scale, sc, bx - 2.0, by - 2.0, bw + 4.0, bh + 4.0, act);

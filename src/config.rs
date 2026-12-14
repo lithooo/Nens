@@ -249,6 +249,10 @@ pub struct RecorderConfig {
     pub auto_add_shelf: bool,
     #[serde(default)]
     pub max_duration_secs: u32,
+    #[serde(default)]
+    pub audio_output_device_id: Option<String>,
+    #[serde(default)]
+    pub audio_input_device_id: Option<String>,
 }
 
 impl RecorderConfig {
@@ -284,6 +288,8 @@ impl Default for RecorderConfig {
             quality: RecQuality::Balanced,
             auto_add_shelf: true,
             max_duration_secs: 0,
+            audio_output_device_id: None,
+            audio_input_device_id: None,
         }
     }
 }
@@ -381,6 +387,10 @@ pub struct PrayerConfig {
     pub reminders_enabled: bool,
     pub chime_enabled: bool,
     pub show_countdown_in_pill: bool,
+    #[serde(default)]
+    pub pre_reminder_10m_enabled: bool,
+    #[serde(default)]
+    pub pause_media_at_prayer: bool,
 }
 
 impl Default for PrayerConfig {
@@ -393,6 +403,8 @@ impl Default for PrayerConfig {
             reminders_enabled: true,
             chime_enabled: true,
             show_countdown_in_pill: true,
+            pre_reminder_10m_enabled: false,
+            pause_media_at_prayer: false,
         }
     }
 }

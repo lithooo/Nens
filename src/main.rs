@@ -12,6 +12,8 @@ mod widgets;
 mod win32;
 #[cfg(test)]
 mod wave2_tests;
+#[cfg(test)]
+mod wave8_tests;
 
 use std::time::{Duration, Instant};
 
@@ -153,7 +155,8 @@ fn run_app() -> Result<(), String> {
         if animate {
             let frame_start = Instant::now();
             let target_frame_dt = if ctx.borrow().app.needs_high_freq_frame() {
-                Duration::from_micros(8_000) // 125Hz active physics/springs/drag/stream
+                let hz = ctx.borrow().app.display_refresh_hz.clamp(60, 144) as f64;
+                Duration::from_secs_f64(1.0 / hz) // VRR-friendly 60/120/144Hz active pacing
             } else {
                 Duration::from_millis(33) // 30Hz steady playback/clock/eyes -> low CPU
             };

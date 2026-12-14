@@ -310,6 +310,7 @@ impl TabSwipeVelocityTracker {
     }
 
     /// Smooth asymptotic rubber-band resistance at first/last tab boundaries.
+    #[allow(dead_code)]
     #[must_use]
     pub fn rubber_band_offset(overshoot: f32) -> f32 {
         overshoot / (1.0 + overshoot.abs() * 0.65)
@@ -430,6 +431,26 @@ impl DismissAnim {
         }
         self.collapse_t.value <= 0.02
     }
+}
+
+/// Returns `true` when a notification title represents the local user's own reply
+/// (e.g. `"You"`, `"You - WhatsApp Business"`, `"Me"`, `"أنت"`, `"أنا"`) so incoming
+/// echo updates never overwrite the contact's real name on an existing conversation card.
+#[must_use]
+pub fn is_self_reply_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    if matches!(low.as_str(), "you" | "me" | "أنت" | "انت" | "أنا" | "انا") {
+        return true;
+    }
+    for prefix in ["you ", "you:", "you-", "you·", "me:", "me -"] {
+        if low.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Strips trailing count suffixes (`"(3 messages)"`, `"(2)"`, `"· 4 new"`) and builds a stable
@@ -811,6 +832,7 @@ pub enum UiAction {
     FocusIslandStop,
     WebcamToggleOverlay,
     WebcamClose,
+    HeaderToggleRecorder,
     RecorderStart,
     RecorderStartGif,
     RecorderStartMp4,
@@ -827,6 +849,8 @@ pub enum UiAction {
     RecorderToggleExcludeNotch,
     RecorderToggleCountdown,
     RecorderToggleAutoShelf,
+    RecorderCycleOutputDevice,
+    RecorderCycleInputDevice,
     RecorderStop,
     NotificationDismiss,
     NotificationStartReply,
@@ -956,6 +980,7 @@ pub enum UiAction {
     CopyAiSelection,
     ToggleMirrorSource(bool),
     ToggleNotifInbox,
+    OpenNotifInbox,
     NotifInboxMarkAllRead,
     NotifInboxClearAll,
     NotifInboxDismiss(u64),
@@ -964,6 +989,7 @@ pub enum UiAction {
     NotifInboxSendReply(u64),
     NotifInboxPreviewImage(u64),
     NotifInboxToggleVoice(u64),
+    NotifInboxScrubVoice(u64, f32),
     FocusMixerScroll(i32),
     SetShelfFileFilter(ShelfFileFilter),
     ToggleAudioOutputPopover,
@@ -1004,6 +1030,8 @@ pub struct HitTarget {
     pub focus_vol_drag: bool,
     pub focus_mix_vol_sound: Option<FocusSoundKind>,
     pub app_vol_pid: Option<u32>,
+    pub voice_scrub_id: Option<u64>,
+    pub swipe_dismiss_id: Option<(u64, bool)>,
 }
 
 impl HitTarget {
@@ -1079,6 +1107,7 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::FocusIslandStop => 2291,
         UiAction::WebcamToggleOverlay => 1311,
         UiAction::WebcamClose => 1312,
+        UiAction::HeaderToggleRecorder => 1317,
         UiAction::RecorderStartGif => 1313,
         UiAction::RecorderStartMp4 => 1314,
         UiAction::RecorderStop => 1315,
@@ -1114,6 +1143,8 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::RecorderToggleExcludeNotch => 1343,
         UiAction::RecorderToggleCountdown => 1344,
         UiAction::RecorderToggleAutoShelf => 1345,
+        UiAction::RecorderCycleOutputDevice => 1346,
+        UiAction::RecorderCycleInputDevice => 1347,
         UiAction::SetShelfMode(ShelfMode::Files) => 30,
         UiAction::SetShelfMode(ShelfMode::Clipboard) => 31,
         UiAction::SetShelfMode(ShelfMode::Phone) => 34,
@@ -1218,6 +1249,7 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::CopyAiSelection => 2958,
         UiAction::ToggleMirrorSource(phone) => if *phone { 2959 } else { 2960 },
         UiAction::ToggleNotifInbox => 2961,
+        UiAction::OpenNotifInbox => 3470,
         UiAction::NotifInboxMarkAllRead => 2962,
         UiAction::NotifInboxClearAll => 2963,
         UiAction::NotifInboxDismiss(id) => 3200 + ((*id as u32) % 40),
@@ -1226,6 +1258,7 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::NotifInboxSendReply(id) => 3280 + ((*id as u32) % 40),
         UiAction::NotifInboxPreviewImage(id) => 3325 + ((*id as u32) % 40),
         UiAction::NotifInboxToggleVoice(id) => 3365 + ((*id as u32) % 40),
+        UiAction::NotifInboxScrubVoice(id, _) => 3480 + ((*id as u32) % 40),
         UiAction::FocusMixerScroll(dir) => if *dir < 0 { 2964 } else { 2965 },
         UiAction::SetShelfFileFilter(f) => 2966 + (*f as u32 % 8),
         UiAction::ToggleAudioOutputPopover => 3320,
@@ -1450,6 +1483,14 @@ pub struct AppState {
     pub seek_rubber_band: f32,
     pub ai_scroll_overscroll: f32,
     pub shelf_scroll_overscroll: f32,
+    pub completion_pulse_t: Spring,
+    pub play_pause_t: Spring,
+    pub media_prev_kick: Spring,
+    pub media_next_kick: Spring,
+    pub display_refresh_hz: u32,
+    pub dragging_voice_scrub_id: Option<u64>,
+    pub swipe_card_drag: Option<(u64, f32, f32, bool)>,
+    pub swipe_card_offsets: HashMap<u64, f32>,
     pub mascot_eyes: MascotEyeState,
     pub peek_started_ms: u64,
     pub peek_next_ms: u64,
@@ -1792,7 +1833,7 @@ impl AppState {
             kbd_short: "EN".to_string(),
             kbd_prev_short: "EN".to_string(),
             kbd_full: "English".to_string(),
-            kbd_flip_t: Spring::from_freq_damping(1.0, 26.0, 0.84),
+            kbd_flip_t: Spring::from_freq_damping(1.0, 14.5, 0.96),
             caps_lock_on: false,
             privacy: PrivacyState::default(),
             system_stats: None,
@@ -1943,6 +1984,14 @@ impl AppState {
             seek_rubber_band: 0.0,
             ai_scroll_overscroll: 0.0,
             shelf_scroll_overscroll: 0.0,
+            completion_pulse_t: Spring::from_freq_damping(0.0, 14.0, 0.72),
+            play_pause_t: Spring::from_freq_damping(0.0, 22.0, 0.78),
+            media_prev_kick: Spring::from_freq_damping(0.0, 26.0, 0.62),
+            media_next_kick: Spring::from_freq_damping(0.0, 26.0, 0.62),
+            display_refresh_hz: crate::win32::fullscreen::query_display_refresh_hz(),
+            dragging_voice_scrub_id: None,
+            swipe_card_drag: None,
+            swipe_card_offsets: HashMap::new(),
             mascot_eyes: MascotEyeState::new(now_tick),
             peek_started_ms: 0,
             peek_next_ms: peek_init_ms,
@@ -2354,9 +2403,15 @@ impl AppState {
         }
 
         let conv_key = normalized_notif_conversation_key(source, &app_name, &title, &group_key, &sbn_key);
+        let title_is_self = is_self_reply_title(&title);
         let match_idx = self.notif_inbox.iter().position(|n| {
             normalized_notif_conversation_key(n.source, &n.app_name, &n.title, &n.group_key, &n.sbn_key)
                 == conv_key
+                || (title_is_self
+                    && n.source == source
+                    && n.app_name.eq_ignore_ascii_case(&app_name)
+                    && !sbn_key.is_empty()
+                    && n.sbn_key == sbn_key)
         });
 
         if let Some(idx) = match_idx {
@@ -2364,7 +2419,9 @@ impl AppState {
                 if !app_name.is_empty() {
                     existing.app_name = app_name;
                 }
-                if !title.is_empty() {
+                if !title.is_empty()
+                    && !(title_is_self && !existing.title.is_empty() && !is_self_reply_title(&existing.title))
+                {
                     existing.title = title;
                 }
                 if !body.is_empty() {
@@ -3588,6 +3645,10 @@ impl AppState {
         tune(&mut self.expand_trail_pull, 156.25, 18.5);
         tune(&mut self.touch_ripple_t, 250.0, 27.2);
         tune(&mut self.model_menu_t, 380.0, 29.8);
+        tune(&mut self.completion_pulse_t, 196.0, 20.0);
+        tune(&mut self.play_pause_t, 440.0, 32.0);
+        tune(&mut self.media_prev_kick, 520.0, 24.0);
+        tune(&mut self.media_next_kick, 520.0, 24.0);
         tune(&mut self.history_menu_t, 380.0, 29.8);
         tune(&mut self.content_sharpness_t, 560.0, 41.8);
         tune(&mut self.art_crossfade_t, 132.0, 20.6);

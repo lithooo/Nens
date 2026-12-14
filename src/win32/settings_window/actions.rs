@@ -414,6 +414,29 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.recorder.auto_add_shelf = !g.config.recorder.auto_add_shelf;
                 should_save_immediate = true;
             }
+            SettingsAction::CycleRecAudioOutputDevice => {
+                let devs = crate::widgets::audio_power::enumerate_audio_outputs();
+                let next_id = crate::widgets::audio_power::cycle_audio_device_id(
+                    g.config.recorder.audio_output_device_id.as_deref(),
+                    &devs,
+                );
+                let label = crate::widgets::audio_power::audio_device_label(next_id.as_deref(), &devs);
+                g.config.recorder.audio_output_device_id = next_id.clone();
+                crate::widgets::audio_power::set_configured_loopback_device_id(next_id);
+                g.status_msg = format!("Audio Output -> {label}");
+                should_save_immediate = true;
+            }
+            SettingsAction::CycleRecAudioInputDevice => {
+                let devs = crate::widgets::audio_power::enumerate_audio_inputs();
+                let next_id = crate::widgets::audio_power::cycle_audio_device_id(
+                    g.config.recorder.audio_input_device_id.as_deref(),
+                    &devs,
+                );
+                let label = crate::widgets::audio_power::audio_device_label(next_id.as_deref(), &devs);
+                g.config.recorder.audio_input_device_id = next_id;
+                g.status_msg = format!("Microphone -> {label}");
+                should_save_immediate = true;
+            }
             SettingsAction::SetSliderRatio(kind, ratio) => {
                 let r = ratio.clamp(0.0, 1.0);
                 match kind {
@@ -702,6 +725,14 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::TogglePrayerChime => {
                 g.config.prayer.chime_enabled = !g.config.prayer.chime_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePrayerPreReminder10m => {
+                g.config.prayer.pre_reminder_10m_enabled = !g.config.prayer.pre_reminder_10m_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePrayerPauseMedia => {
+                g.config.prayer.pause_media_at_prayer = !g.config.prayer.pause_media_at_prayer;
                 should_save_immediate = true;
             }
             SettingsAction::TogglePrayerIdlePill => {
@@ -1512,9 +1543,9 @@ pub(super) fn search_settings_matches(query: &str) -> Vec<(&'static str, &'stati
         ("Reorder or Hide Notch Pages", "pages tabs order music shelf ai prayer focus record mirror", SettingsSection::Pages),
         ("Lyrics Mode, Font Scale & Music", "lyrics floating style media music volume mixer app", SettingsSection::MusicLyrics),
         ("Ask AI Provider (Gemini / Ollama / LM Studio)", "gemini ollama lm studio local offline ai api key model", SettingsSection::Ai),
-        ("Prayer Times, Qibla, Hijri & Adhan", "prayer adhan chime qibla hijri cairo location coordinates", SettingsSection::Prayer),
+        ("Prayer Times, Qibla, Hijri & Adhan", "prayer adhan chime 10 minute reminder pause media qibla hijri cairo location coordinates", SettingsSection::Prayer),
         ("Downloads Auto-Shelf & Clipboard History", "shelf clipboard downloads watcher auto clean prune ttl history", SettingsSection::ShelfClipboard),
-        ("Screen & Video Recorder Defaults", "record video mp4 gif fps resolution microphone audio", SettingsSection::Recorder),
+        ("Screen & Video Recorder Defaults", "record video mp4 gif fps resolution microphone headphones output audio device wasapi", SettingsSection::Recorder),
         ("Android Phone Drop, Cloudflare Tunnel & LAN Crypto", "phone android companion qr pair tailscale port aes cloudflare named tunnel domain token dpapi", SettingsSection::PhoneDrop),
         ("HUD Popups, Notifications & Privacy", "hud volume brightness battery notifications privacy mic cam", SettingsSection::HudPopups),
         ("System Diagnostics & Logs", "diagnostics log health troubleshooting", SettingsSection::Diagnostics),

@@ -1,19 +1,22 @@
 //! System Volume (CoreAudio IAudioEndpointVolume + real-time callback) and Battery monitoring.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use windows::core::{implement, GUID, HRESULT, Interface, PCWSTR, PWSTR};
+use windows::core::{implement, GUID, HRESULT, HSTRING, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
     IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, eMultimedia, eRender, IAudioSessionControl2,
-    IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
-    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, IAudioCaptureClient, IAudioClient,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
@@ -686,8 +689,8 @@ unsafe trait IPolicyConfig: windows::core::IUnknown {
     fn set_endpoint_visibility(&self, dev_id: PCWSTR, visible: i32) -> HRESULT;
 }
 
-/// Enumerates all active Windows audio playback endpoints with friendly names and default status.
-pub fn enumerate_audio_outputs() -> Vec<AudioOutputDevice> {
+/// Enumerates all active Windows audio endpoints for `flow` (`eRender` or `eCapture`).
+fn enumerate_audio_endpoints_by_flow(flow: EDataFlow, fallback_prefix: &str) -> Vec<AudioOutputDevice> {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let should_uninit = hr.is_ok();
@@ -711,8 +714,8 @@ pub fn enumerate_audio_outputs() -> Vec<AudioOutputDevice> {
         };
 
         let default_id = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia))
+            .GetDefaultAudioEndpoint(flow, eConsole)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eMultimedia))
             .ok()
             .and_then(|dev| {
                 let pw = dev.GetId().ok()?;
@@ -722,7 +725,7 @@ pub fn enumerate_audio_outputs() -> Vec<AudioOutputDevice> {
             })
             .unwrap_or_default();
 
-        let Ok(coll) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+        let Ok(coll) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
             return Vec::new();
         };
         let count = coll.GetCount().unwrap_or(0);
@@ -748,7 +751,7 @@ pub fn enumerate_audio_outputs() -> Vec<AudioOutputDevice> {
                 }
             }
             if friendly.is_empty() {
-                friendly = format!("Output Device #{}", i + 1);
+                friendly = format!("{fallback_prefix} #{}", i + 1);
             }
             let is_default = !default_id.is_empty() && id == default_id;
             out.push(AudioOutputDevice {
@@ -764,6 +767,245 @@ pub fn enumerate_audio_outputs() -> Vec<AudioOutputDevice> {
         });
         out
     }
+}
+
+/// Enumerates all active Windows audio playback endpoints with friendly names and default status.
+pub fn enumerate_audio_outputs() -> Vec<AudioOutputDevice> {
+    enumerate_audio_endpoints_by_flow(eRender, "Output Device")
+}
+
+/// Enumerates all active Windows audio capture (microphone) endpoints with friendly names.
+pub fn enumerate_audio_inputs() -> Vec<AudioOutputDevice> {
+    enumerate_audio_endpoints_by_flow(eCapture, "Microphone")
+}
+
+/// Cycles `current` through `[None (Default / Follow Windows), dev0, dev1, ...]`.
+pub fn cycle_audio_device_id(current: Option<&str>, devices: &[AudioOutputDevice]) -> Option<String> {
+    if devices.is_empty() {
+        return None;
+    }
+    match current.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Some(devices[0].id.clone()),
+        Some(cur) => match devices.iter().position(|d| d.id == cur) {
+            Some(idx) if idx + 1 < devices.len() => Some(devices[idx + 1].id.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// Returns a human-readable label for a configured device ID (`"Default (Follow Windows)"` when `None`).
+pub fn audio_device_label(current: Option<&str>, devices: &[AudioOutputDevice]) -> String {
+    let Some(cur) = current.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "Default (Follow Windows)".to_string();
+    };
+    devices
+        .iter()
+        .find(|d| d.id == cur)
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "Custom Device".to_string())
+}
+
+static CONFIGURED_LOOPBACK_DEVICE_ID: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_configured_loopback_device_id(id: Option<String>) {
+    if let Ok(mut g) = CONFIGURED_LOOPBACK_DEVICE_ID.lock() {
+        *g = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+}
+
+pub fn configured_loopback_device_id() -> Option<String> {
+    CONFIGURED_LOOPBACK_DEVICE_ID.lock().ok().and_then(|g| g.clone())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasapiFormatSpec {
+    pub channels: usize,
+    pub sample_rate: u32,
+    pub bits_per_sample: u16,
+    pub is_float: bool,
+}
+
+#[inline]
+pub fn is_wasapi_device_lost_hresult(code: i32) -> bool {
+    const AUDCLNT_E_NOT_INITIALIZED: i32 = 0x8889_0001_u32 as i32;
+    const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004_u32 as i32;
+    const AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = 0x8889_000F_u32 as i32;
+    const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010_u32 as i32;
+    matches!(
+        code,
+        AUDCLNT_E_NOT_INITIALIZED
+            | AUDCLNT_E_DEVICE_INVALIDATED
+            | AUDCLNT_E_ENDPOINT_CREATE_FAILED
+            | AUDCLNT_E_SERVICE_NOT_RUNNING
+    )
+}
+
+/// Decodes a single scalar sample from a WASAPI packet byte buffer.
+/// Supports IEEE Float32/64, PCM16, packed 24-bit PCM (`bits == 24`, common on USB/Bluetooth headphones),
+/// 32-bit integer PCM, and unsigned 8-bit PCM.
+#[inline]
+pub fn decode_wasapi_sample(bytes: &[u8], offset: usize, bits: u16, is_float: bool) -> f32 {
+    if is_float && bits == 32 && offset + 4 <= bytes.len() {
+        let v = f32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
+        if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+    } else if is_float && bits == 64 && offset + 8 <= bytes.len() {
+        let v = f64::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]);
+        if v.is_finite() { (v as f32).clamp(-1.0, 1.0) } else { 0.0 }
+    } else if !is_float && bits == 16 && offset + 2 <= bytes.len() {
+        i16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as f32 / 32768.0
+    } else if !is_float && bits == 24 && offset + 3 <= bytes.len() {
+        let raw = (bytes[offset] as i32)
+            | ((bytes[offset + 1] as i32) << 8)
+            | (((bytes[offset + 2] as i8) as i32) << 16);
+        (raw as f32 / 8_388_608.0).clamp(-1.0, 1.0)
+    } else if !is_float && bits == 32 && offset + 4 <= bytes.len() {
+        let raw = i32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
+        (raw as f32 / 2_147_483_648.0).clamp(-1.0, 1.0)
+    } else if !is_float && bits == 8 && offset < bytes.len() {
+        ((bytes[offset] as f32 - 128.0) / 128.0).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Decodes frame `frame_idx` into normalized `[-1.0, 1.0]` stereo `(left, right)`,
+/// properly downmixing mono and 5.1/7.1 surround headphone endpoints.
+#[inline]
+pub fn decode_wasapi_frame_to_stereo(bytes: &[u8], frame_idx: usize, fmt: WasapiFormatSpec) -> (f32, f32) {
+    let ch = fmt.channels.max(1);
+    let bps = (fmt.bits_per_sample as usize / 8).max(1);
+    let base = frame_idx * ch * bps;
+    let s0 = decode_wasapi_sample(bytes, base, fmt.bits_per_sample, fmt.is_float);
+    if ch == 1 {
+        return (s0, s0);
+    }
+    let s1 = decode_wasapi_sample(bytes, base + bps, fmt.bits_per_sample, fmt.is_float);
+    if ch == 2 {
+        return (s0, s1);
+    }
+    let center = decode_wasapi_sample(bytes, base + 2 * bps, fmt.bits_per_sample, fmt.is_float);
+    let mut l = s0 + 0.707 * center;
+    let mut r = s1 + 0.707 * center;
+    if ch >= 6 {
+        let sl = decode_wasapi_sample(bytes, base + 4 * bps, fmt.bits_per_sample, fmt.is_float);
+        let sr = decode_wasapi_sample(bytes, base + 5 * bps, fmt.bits_per_sample, fmt.is_float);
+        l += 0.5 * sl;
+        r += 0.5 * sr;
+    }
+    (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+}
+
+#[implement(IMMNotificationClient)]
+pub struct WasapiDefaultDeviceWatcher {
+    pub flow: EDataFlow,
+    pub changed: Arc<AtomicBool>,
+}
+
+impl IMMNotificationClient_Impl for WasapiDefaultDeviceWatcher_Impl {
+    fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == self.flow && (role == eMultimedia || role == eConsole) {
+            self.changed.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _pwstrdeviceid: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+pub unsafe fn is_waveformatex_float(pwfx: *const WAVEFORMATEX) -> bool {
+    let wfx = *pwfx;
+    if wfx.wFormatTag == 3 {
+        return true;
+    }
+    if wfx.wFormatTag == 0xFFFE && wfx.cbSize >= 22 {
+        let ext = pwfx as *const WAVEFORMATEXTENSIBLE;
+        let sub = std::ptr::addr_of!((*ext).SubFormat).read_unaligned();
+        return sub == GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+    }
+    false
+}
+
+/// Opens and starts a shared-mode WASAPI `IAudioCaptureClient` for either system loopback (`eRender`)
+/// or microphone capture (`eCapture`), honoring an explicit device ID or falling back cleanly across
+/// `eMultimedia` and `eConsole` default endpoints.
+pub unsafe fn open_wasapi_capture_client(
+    enumerator: &IMMDeviceEnumerator,
+    is_loopback: bool,
+    explicit_device_id: Option<&str>,
+    buffer_hns: i64,
+) -> Result<(IAudioClient, IAudioCaptureClient, WasapiFormatSpec), String> {
+    let flow = if is_loopback { eRender } else { eCapture };
+    let device: IMMDevice = if let Some(id) = explicit_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        enumerator
+            .GetDevice(&HSTRING::from(id))
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eMultimedia))
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
+            .map_err(|e| format!("GetDevice/DefaultAudioEndpoint: {e}"))?
+    } else {
+        enumerator
+            .GetDefaultAudioEndpoint(flow, eMultimedia)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
+            .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?
+    };
+
+    let client: IAudioClient = device
+        .Activate(CLSCTX_ALL, None)
+        .map_err(|e| format!("IAudioClient::Activate: {e}"))?;
+    let pwfx = client
+        .GetMixFormat()
+        .map_err(|e| format!("GetMixFormat: {e}"))?;
+    if pwfx.is_null() {
+        return Err("null mix format".into());
+    }
+    let wfx = *pwfx;
+    let spec = WasapiFormatSpec {
+        channels: wfx.nChannels.max(1) as usize,
+        sample_rate: wfx.nSamplesPerSec.max(8_000),
+        bits_per_sample: wfx.wBitsPerSample,
+        is_float: is_waveformatex_float(pwfx),
+    };
+    let flags = if is_loopback {
+        AUDCLNT_STREAMFLAGS_LOOPBACK
+    } else {
+        0
+    };
+    let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_hns, 0, pwfx, None);
+    CoTaskMemFree(Some(pwfx as *const _));
+    init_res.map_err(|e| format!("IAudioClient::Initialize: {e}"))?;
+
+    let cap: IAudioCaptureClient = client
+        .GetService()
+        .map_err(|e| format!("IAudioCaptureClient::GetService: {e}"))?;
+    client.Start().map_err(|e| format!("IAudioClient::Start: {e}"))?;
+    Ok((client, cap, spec))
 }
 
 /// Switches the default Windows audio output endpoint across Console, Multimedia, and Communications roles.

@@ -13,7 +13,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, InvalidateRect, ScreenToClient, SetWindowRgn,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, InvalidateRect, ScreenToClient,
+    SetWindowRgn, RGN_OR,
 };
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -98,8 +99,8 @@ use crate::win32::hooks::{
     add_tray_icon, capture_selected_text_non_destructive, play_prayer_chime, register_ai_hotkey,
     register_dictation_hotkey, register_ocr_hotkey, register_quick_ai_hotkey,
     register_recorder_hotkey, register_snip_hotkey, register_translate_hotkey, remove_tray_icon,
-    set_outside_click_hook_enabled, show_tray_menu, unregister_all_hotkeys,
-    update_notch_screen_bounds, HOTKEY_AI_ID, HOTKEY_DICTATION_ID, HOTKEY_OCR_ID,
+    set_outside_click_hook_enabled, show_tray_menu, start_lang_hotkey_watcher,
+    stop_lang_hotkey_watcher, unregister_all_hotkeys, update_notch_screen_bounds, HOTKEY_AI_ID, HOTKEY_DICTATION_ID, HOTKEY_OCR_ID,
     HOTKEY_QUICK_AI_ID, HOTKEY_RECORDER_ID, HOTKEY_SNIP_ID, HOTKEY_TRANSLATE_ID,
     WM_APP_OUTSIDE_CLICK, WM_APP_TRAY,
 };
@@ -180,7 +181,7 @@ pub struct WindowContext {
     pub typing_active: bool,
     pub mouse_tracking: bool,
     pub taskbar_created_msg: u32,
-    pub last_rgn_px: (i32, i32, i32, i32),
+    pub last_rgn_sig: Vec<(i32, i32, i32, i32, i32)>,
     pub last_window_pos: (i32, i32, i32, i32),
     pub last_prayer_minute: i32,
     pub last_header_minute: u16,
@@ -208,6 +209,8 @@ mod input;
 mod messages;
 
 use input::*;
+#[cfg(test)]
+pub(crate) use input::is_point_inside_base_notch;
 
 type SharedCtx = Rc<RefCell<WindowContext>>;
 
@@ -314,6 +317,9 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
                 crate::widgets::shelf::current_epoch_secs(),
             );
         }
+        crate::widgets::audio_power::set_configured_loopback_device_id(
+            app.config.recorder.audio_output_device_id.clone(),
+        );
         ocr::set_ocr_runtime_config(
             app.config.ocr_language,
             app.config.ocr_use_gemini_vision,
@@ -369,6 +375,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
 
         let mut hud_monitors = SmartHudMonitors::new();
         hud_monitors.register_device_notifications(hwnd);
+        start_lang_hotkey_watcher();
 
         let downloads_mailbox: DownloadsShelfMailbox =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -389,7 +396,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             typing_active: false,
             mouse_tracking: false,
             taskbar_created_msg: taskbar_msg,
-            last_rgn_px: (0, 0, 0, 0),
+            last_rgn_sig: Vec::new(),
             last_window_pos: (x, y, win_w, win_h),
             last_prayer_minute: -1,
             last_header_minute: u16::MAX,
@@ -471,6 +478,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CREATE => LRESULT(0),
         WM_DESTROY => {
             set_outside_click_hook_enabled(hwnd, false);
+            stop_lang_hotkey_watcher();
             with_ctx(|c| {
                 let _ = RemoveClipboardFormatListener(hwnd);
                 let _ = RevokeDragDrop(hwnd);

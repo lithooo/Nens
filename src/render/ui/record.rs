@@ -308,7 +308,7 @@ pub(super) unsafe fn draw_page_record(
     );
 
     // 3. Minimal Borderless Option Chips (Cursor, Sys Audio, Mic, Hide Notch, 3s Timer, Auto Shelf)
-    let row2_y = row1_y + 42.0;
+    let row2_y = body_y + 36.0;
     let toggles = [
         ("Cursor", rec.show_cursor, UiAction::RecorderToggleCursor),
         ("Sys Audio", rec.record_system_audio, UiAction::RecorderToggleSysAudio),
@@ -323,16 +323,16 @@ pub(super) unsafe fn draw_page_record(
         let col = idx % chip_cols;
         let row = idx / chip_cols;
         let tx = right_x + col as f32 * (chip_w + 6.0);
-        let ty = row2_y + row as f32 * 30.0;
-        let tr = rect(tx, ty, tx + chip_w, ty + 24.0);
+        let ty = row2_y + row as f32 * 27.0;
+        let tr = rect(tx, ty, tx + chip_w, ty + 23.0);
         let tid = action_control_id(&act);
         let (thov, tprs) = app.control_anim(tid);
-        dc.SetTransform(&(scale_around_point(tx + chip_w * 0.5, ty + 12.0, button_tactile_scale_bounce(app, tid, thov, tprs)) * base_tx));
+        dc.SetTransform(&(scale_around_point(tx + chip_w * 0.5, ty + 11.5, button_tactile_scale_bounce(app, tid, thov, tprs)) * base_tx));
         if on || thov > 0.03 {
             fill_rounded(
                 dc,
                 tr,
-                12.0,
+                11.5,
                 if on {
                     rgba_f(acc_r, acc_g, acc_b, lerp(0.18, 0.28, thov) * fade)
                 } else {
@@ -342,7 +342,7 @@ pub(super) unsafe fn draw_page_record(
         }
         fill_rounded(
             dc,
-            rect(tx + 9.0, ty + 9.5, tx + 14.0, ty + 14.5),
+            rect(tx + 9.0, ty + 9.0, tx + 14.0, ty + 14.0),
             2.5,
             if on { rgba_f(acc_r, acc_g, acc_b, fade) } else { rgba(255, 255, 255, 0.24 * fade) },
         );
@@ -350,19 +350,19 @@ pub(super) unsafe fn draw_page_record(
             dc,
             &gpu.styles.caption,
             lbl,
-            rect(tx + 18.0, ty, tx + chip_w - 4.0, ty + 24.0),
+            rect(tx + 18.0, ty, tx + chip_w - 4.0, ty + 23.0),
             rgba(255, 255, 255, if on { 0.96 } else { lerp(0.46, 0.84, thov) } * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
         dc.SetTransform(&base_tx);
         if interactive {
-            push_hit(app, cx, sc, tx, ty, chip_w, 24.0, act);
+            push_hit(app, cx, sc, tx, ty, chip_w, 23.0, act);
         }
     }
 
-    // 4. Clean Compact Inline Resolution & FPS Bar at Bottom
-    let row3_y = row2_y + 68.0;
+    // 4. Clean Compact Inline Resolution & FPS Bar
+    let row3_y = row2_y + 58.0;
     let fps_w = 114.0;
     let res_w = (right_w - fps_w - 10.0).max(140.0);
     draw_inline_chip_row(
@@ -374,7 +374,7 @@ pub(super) unsafe fn draw_page_record(
         right_x,
         row3_y,
         res_w,
-        24.0,
+        22.0,
         &[
             (RecResolution::R480p, "480p", UiAction::RecorderSetResolution(RecResolution::R480p)),
             (RecResolution::R720p, "720p", UiAction::RecorderSetResolution(RecResolution::R720p)),
@@ -394,7 +394,7 @@ pub(super) unsafe fn draw_page_record(
         right_x + res_w + 10.0,
         row3_y,
         fps_w,
-        24.0,
+        22.0,
         &[
             (RecFps::Fps24, "24", UiAction::RecorderSetFps(RecFps::Fps24)),
             (RecFps::Fps30, "30", UiAction::RecorderSetFps(RecFps::Fps30)),
@@ -404,5 +404,42 @@ pub(super) unsafe fn draw_page_record(
         fade,
         interactive,
     );
+
+    // 5. Audio Output & Microphone Device Selectors (Default Follow Windows or Explicit Endpoint)
+    let row4_y = row3_y + 27.0;
+    let dev_w = (right_w - 8.0) * 0.5;
+    let out_lbl = match rec.audio_output_device_id.as_deref() {
+        None => "Out: Default (Win)".to_string(),
+        Some(_) => "Out: Custom".to_string(),
+    };
+    let in_lbl = match rec.audio_input_device_id.as_deref() {
+        None => "Mic: Default (Win)".to_string(),
+        Some(_) => "Mic: Custom".to_string(),
+    };
+    for (di, (lbl, act)) in [
+        (out_lbl, UiAction::RecorderCycleOutputDevice),
+        (in_lbl, UiAction::RecorderCycleInputDevice),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dx = right_x + di as f32 * (dev_w + 8.0);
+        let dr = rect(dx, row4_y, dx + dev_w, row4_y + 22.0);
+        let cid = action_control_id(&act);
+        let (hov, _) = app.control_anim(cid);
+        fill_rounded(dc, dr, 11.0, rgba(22, 22, 26, lerp(0.92, 1.0, hov) * fade));
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            &lbl,
+            rect(dr.left + 8.0, dr.top, dr.right - 8.0, dr.bottom),
+            rgba(226, 232, 240, lerp(0.76, 0.96, hov) * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if interactive {
+            push_hit(app, cx, sc, dr.left, dr.top, dev_w, 22.0, act);
+        }
+    }
 }
 

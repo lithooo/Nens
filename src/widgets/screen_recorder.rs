@@ -24,9 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eCapture, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
@@ -38,8 +36,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
@@ -71,6 +68,8 @@ pub struct RecordJobOptions {
     pub show_cursor: bool,
     pub record_system_audio: bool,
     pub record_mic_audio: bool,
+    pub audio_output_device_id: Option<String>,
+    pub audio_input_device_id: Option<String>,
     pub exclude_notch: bool,
     pub max_duration_secs: u32,
 }
@@ -89,6 +88,8 @@ impl RecordJobOptions {
             show_cursor: cfg.show_cursor,
             record_system_audio: cfg.record_system_audio,
             record_mic_audio: cfg.record_mic_audio,
+            audio_output_device_id: cfg.audio_output_device_id.clone(),
+            audio_input_device_id: cfg.audio_input_device_id.clone(),
             exclude_notch: cfg.exclude_notch,
             max_duration_secs: cfg.max_duration_secs,
         }
@@ -747,14 +748,20 @@ struct WasapiAudioFeed {
 }
 
 impl WasapiAudioFeed {
-    fn spawn(is_loopback: bool, paused: Arc<AtomicBool>) -> Self {
+    fn spawn(is_loopback: bool, paused: Arc<AtomicBool>, device_id: Option<String>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let samples = Arc::new(Mutex::new(VecDeque::with_capacity(48_000 * 4)));
         let buf_bg = samples.clone();
         let handle = std::thread::spawn(move || unsafe {
             let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            if let Err(e) = capture_wasapi_48k_stereo(is_loopback, &stop_bg, &paused, &buf_bg) {
+            if let Err(e) = capture_wasapi_48k_stereo(
+                is_loopback,
+                device_id.as_deref(),
+                &stop_bg,
+                &paused,
+                &buf_bg,
+            ) {
                 let kind = if is_loopback { "system_loopback" } else { "mic" };
                 crate::logger::warn(&format!("[recorder] {kind} audio unavailable: {e}"));
             }
@@ -781,55 +788,110 @@ impl Drop for WasapiAudioFeed {
 
 unsafe fn capture_wasapi_48k_stereo(
     is_loopback: bool,
+    explicit_device_id: Option<&str>,
     stop: &AtomicBool,
     paused: &AtomicBool,
     out_samples: &Mutex<VecDeque<f32>>,
 ) -> Result<(), String> {
+    use crate::widgets::audio_power::{
+        decode_wasapi_frame_to_stereo, is_wasapi_device_lost_hresult, open_wasapi_capture_client,
+        WasapiDefaultDeviceWatcher,
+    };
+    use windows::Win32::Media::Audio::IMMNotificationClient;
+
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+
     let flow = if is_loopback { eRender } else { eCapture };
-    let device = enumerator
-        .GetDefaultAudioEndpoint(flow, eMultimedia)
-        .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
-    let client: IAudioClient = device
-        .Activate(CLSCTX_ALL, None)
-        .map_err(|e| format!("IAudioClient::Activate: {e}"))?;
-
-    let pwfx = client
-        .GetMixFormat()
-        .map_err(|e| format!("GetMixFormat: {e}"))?;
-    if pwfx.is_null() {
-        return Err("null mix format".into());
-    }
-    let wfx = *pwfx;
-    let ch = wfx.nChannels.max(1) as usize;
-    let sr = wfx.nSamplesPerSec.max(8000) as f64;
-    let bits = wfx.wBitsPerSample;
-    let is_float = is_wfx_float(pwfx);
-
-    let flags = if is_loopback {
-        AUDCLNT_STREAMFLAGS_LOOPBACK
+    let device_changed = Arc::new(AtomicBool::new(false));
+    let follow_default = explicit_device_id.map(str::trim).is_none_or(|s| s.is_empty());
+    let watcher: Option<IMMNotificationClient> = if follow_default {
+        let w: IMMNotificationClient = WasapiDefaultDeviceWatcher {
+            flow,
+            changed: device_changed.clone(),
+        }
+        .into();
+        if enumerator.RegisterEndpointNotificationCallback(&w).is_ok() {
+            Some(w)
+        } else {
+            None
+        }
     } else {
-        0
+        None
     };
-    let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 600_000, 0, pwfx, None);
-    CoTaskMemFree(Some(pwfx as *const _));
-    init_res.map_err(|e| format!("Initialize: {e}"))?;
 
-    let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
-    client.Start().map_err(|e| format!("Start: {e}"))?;
+    struct WatcherGuard<'a> {
+        enumerator: &'a IMMDeviceEnumerator,
+        watcher: Option<IMMNotificationClient>,
+    }
+    impl Drop for WatcherGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(ref w) = self.watcher {
+                unsafe {
+                    let _ = self.enumerator.UnregisterEndpointNotificationCallback(w);
+                }
+            }
+        }
+    }
+    let _wguard = WatcherGuard {
+        enumerator: &enumerator,
+        watcher,
+    };
 
-    let ratio = 48_000.0_f64 / sr;
+    let mut active = Some(open_wasapi_capture_client(
+        &enumerator,
+        is_loopback,
+        explicit_device_id,
+        600_000,
+    )?);
+    let mut frac_pos = 0.0_f64;
+
     while !stop.load(Ordering::Relaxed) {
-        let mut pkt = cap.GetNextPacketSize().unwrap_or(0);
-        while pkt > 0 {
+        if device_changed.swap(false, Ordering::AcqRel) || active.is_none() {
+            if let Some((client, _, _)) = active.take() {
+                let _ = client.Stop();
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            match open_wasapi_capture_client(&enumerator, is_loopback, explicit_device_id, 600_000) {
+                Ok(reopened) => {
+                    active = Some(reopened);
+                    frac_pos = 0.0;
+                    crate::logger::event("[recorder] hot-swapped WASAPI audio device seamlessly");
+                }
+                Err(e) => {
+                    crate::logger::warn(&format!("[recorder] WASAPI hot-swap reopen pending: {e}"));
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+            }
+        }
+
+        let Some((ref _client, ref cap, spec)) = active else {
+            continue;
+        };
+        let ratio = spec.sample_rate.max(8_000) as f64 / 48_000.0_f64;
+        let mut need_reopen = false;
+
+        loop {
+            let pkt = match cap.GetNextPacketSize() {
+                Ok(n) => n,
+                Err(err) => {
+                    if is_wasapi_device_lost_hresult(err.code().0) {
+                        need_reopen = true;
+                    }
+                    break;
+                }
+            };
+            if pkt == 0 {
+                break;
+            }
             let mut data_ptr: *mut u8 = std::ptr::null_mut();
             let mut frames = 0u32;
             let mut pkt_flags = 0u32;
-            if cap
-                .GetBuffer(&mut data_ptr, &mut frames, &mut pkt_flags, None, None)
-                .is_err()
-            {
+            if let Err(err) = cap.GetBuffer(&mut data_ptr, &mut frames, &mut pkt_flags, None, None) {
+                if is_wasapi_device_lost_hresult(err.code().0) {
+                    need_reopen = true;
+                }
                 break;
             }
             if !paused.load(Ordering::Relaxed) && frames > 0 {
@@ -839,33 +901,36 @@ unsafe fn capture_wasapi_48k_stereo(
                 if silent {
                     temp.resize(nf * 2, 0.0);
                 } else {
+                    let frame_bytes = spec.channels.max(1) * (spec.bits_per_sample as usize / 8).max(1);
+                    let bytes = std::slice::from_raw_parts(data_ptr, nf * frame_bytes);
                     for f in 0..nf {
-                        let base = f * ch;
-                        let l = read_sample(data_ptr, base, bits, is_float);
-                        let r = if ch >= 2 {
-                            read_sample(data_ptr, base + 1, bits, is_float)
-                        } else {
-                            l
-                        };
+                        let (l, r) = decode_wasapi_frame_to_stereo(bytes, f, spec);
                         temp.push(l);
                         temp.push(r);
                     }
                 }
                 if let Ok(mut g) = out_samples.lock() {
-                    if (sr - 48_000.0).abs() < 1.0 {
+                    if (spec.sample_rate as f64 - 48_000.0).abs() < 1.0 {
                         g.extend(temp);
+                        frac_pos = 0.0;
+                    } else if nf == 1 {
+                        let out_f = ((1.0 / ratio).round().max(1.0)) as usize;
+                        for _ in 0..out_f {
+                            g.push_back(temp[0]);
+                            g.push_back(temp[1]);
+                        }
+                        frac_pos = 0.0;
                     } else {
-                        let out_f = ((nf as f64) * ratio).round().max(1.0) as usize;
-                        for oi in 0..out_f {
-                            let src_pos = (oi as f64 / ratio).min((nf - 1) as f64);
-                            let idx = src_pos.floor() as usize;
-                            let nxt = (idx + 1).min(nf - 1);
-                            let frac = (src_pos - idx as f64) as f32;
-                            let l = temp[idx * 2] * (1.0 - frac) + temp[nxt * 2] * frac;
-                            let r = temp[idx * 2 + 1] * (1.0 - frac) + temp[nxt * 2 + 1] * frac;
+                        while (frac_pos + 1.0) < nf as f64 {
+                            let idx = frac_pos.floor() as usize;
+                            let frac = (frac_pos - idx as f64) as f32;
+                            let l = temp[idx * 2] + (temp[(idx + 1) * 2] - temp[idx * 2]) * frac;
+                            let r = temp[idx * 2 + 1] + (temp[(idx + 1) * 2 + 1] - temp[idx * 2 + 1]) * frac;
                             g.push_back(l);
                             g.push_back(r);
+                            frac_pos += ratio;
                         }
+                        frac_pos = (frac_pos - nf as f64).max(0.0);
                     }
                     // Cap backlog at 1.5 seconds of stereo audio
                     while g.len() > 48_000 * 3 {
@@ -874,42 +939,19 @@ unsafe fn capture_wasapi_48k_stereo(
                 }
             }
             let _ = cap.ReleaseBuffer(frames);
-            pkt = cap.GetNextPacketSize().unwrap_or(0);
+        }
+
+        if need_reopen {
+            device_changed.store(true, Ordering::Release);
+            continue;
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
 
-    let _ = client.Stop();
+    if let Some((client, _, _)) = active.take() {
+        let _ = client.Stop();
+    }
     Ok(())
-}
-
-unsafe fn is_wfx_float(pwfx: *const WAVEFORMATEX) -> bool {
-    let wfx = *pwfx;
-    if wfx.wFormatTag == 3 {
-        return true;
-    }
-    if wfx.wFormatTag == 0xFFFE {
-        let ext = pwfx as *const WAVEFORMATEXTENSIBLE;
-        let sub = std::ptr::addr_of!((*ext).SubFormat).read_unaligned();
-        return sub == windows_core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-    }
-    false
-}
-
-#[inline]
-unsafe fn read_sample(ptr: *const u8, idx: usize, bits: u16, is_float: bool) -> f32 {
-    if is_float && bits == 32 {
-        let val = std::ptr::read_unaligned((ptr as *const f32).add(idx));
-        val.clamp(-1.0, 1.0)
-    } else if bits == 16 {
-        let val = std::ptr::read_unaligned((ptr as *const i16).add(idx));
-        val as f32 / 32768.0
-    } else if bits == 32 {
-        let val = std::ptr::read_unaligned((ptr as *const i32).add(idx));
-        val as f32 / 2_147_483_648.0
-    } else {
-        0.0
-    }
 }
 
 unsafe fn open_sink_writer_with_mode(
@@ -1074,17 +1116,19 @@ unsafe fn record_mp4_inner(
         let a_cap_done = capture_done.clone();
         let rec_sys = opts.record_system_audio;
         let rec_mic = opts.record_mic_audio;
+        let out_dev_id = opts.audio_output_device_id.clone();
+        let in_dev_id = opts.audio_input_device_id.clone();
         Some((
             a_idx,
             std::thread::spawn(move || {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 let sys_feed = if rec_sys {
-                    Some(WasapiAudioFeed::spawn(true, a_paused.clone()))
+                    Some(WasapiAudioFeed::spawn(true, a_paused.clone(), out_dev_id))
                 } else {
                     None
                 };
                 let mic_feed = if rec_mic {
-                    Some(WasapiAudioFeed::spawn(false, a_paused.clone()))
+                    Some(WasapiAudioFeed::spawn(false, a_paused.clone(), in_dev_id))
                 } else {
                     None
                 };
@@ -1588,6 +1632,8 @@ mod tests {
                 show_cursor: true,
                 record_system_audio: true,
                 record_mic_audio: false,
+                audio_output_device_id: None,
+                audio_input_device_id: None,
                 exclude_notch: false,
                 max_duration_secs: 0,
             };

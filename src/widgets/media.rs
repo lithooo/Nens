@@ -89,6 +89,7 @@ impl MediaSnapshot {
 #[derive(Debug, Clone)]
 pub enum MediaCommand {
     TogglePlayPause,
+    Pause,
     Next,
     Previous,
     SeekMs(i64),
@@ -348,6 +349,7 @@ fn dispatch_media_command(
 ) {
     let (target_sid, action, seek_ms) = match cmd {
         MediaCommand::TogglePlayPause => (String::new(), "play_pause".to_string(), 0),
+        MediaCommand::Pause => (String::new(), "pause".to_string(), 0),
         MediaCommand::Next => (String::new(), "next".to_string(), 0),
         MediaCommand::Previous => (String::new(), "prev".to_string(), 0),
         MediaCommand::SeekMs(ms) => (String::new(), "seek".to_string(), ms),

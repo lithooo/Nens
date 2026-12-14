@@ -1242,14 +1242,16 @@ pub(super) fn stream_loopback_audio(
     chunked_enc_key: Option<[u8; 32]>,
     use_adpcm_48k: bool,
 ) {
+    use crate::widgets::audio_power::{
+        configured_loopback_device_id, decode_wasapi_frame_to_stereo,
+        is_wasapi_device_lost_hresult, open_wasapi_capture_client, WasapiDefaultDeviceWatcher,
+    };
     use windows::Win32::Media::Audio::{
-        eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-        MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        eRender, IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator,
+        AUDCLNT_BUFFERFLAGS_SILENT,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
 
     let hdr = if use_adpcm_48k {
@@ -1288,48 +1290,55 @@ pub(super) fn stream_loopback_audio(
         let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
             return;
         };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-            return;
-        };
-        let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
-            return;
-        };
-        let Ok(pwfx) = client.GetMixFormat() else {
-            return;
-        };
-        if pwfx.is_null() {
-            return;
-        }
-        let wfx: WAVEFORMATEX = *pwfx;
-        let channels = wfx.nChannels.max(1) as usize;
-        let sample_rate = wfx.nSamplesPerSec.max(8000) as f64;
-        let bits = wfx.wBitsPerSample;
-        let is_float = wfx.wFormatTag == 3
-            || (wfx.wFormatTag == 0xFFFE
-                && wfx.cbSize >= 22
-                && (*(pwfx as *const WAVEFORMATEXTENSIBLE)).SubFormat.data1 == 0x0000_0003);
 
-        let init_res = client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            300_000,
-            0,
-            pwfx,
-            None,
-        );
-        CoTaskMemFree(Some(pwfx as *const _));
-        if init_res.is_err() {
-            return;
-        }
-        let Ok(cap) = client.GetService::<IAudioCaptureClient>() else {
-            return;
+        let explicit_id = configured_loopback_device_id();
+        let follow_default = explicit_id.is_none();
+        let device_changed = Arc::new(AtomicBool::new(false));
+        let watcher: Option<IMMNotificationClient> = if follow_default {
+            let w: IMMNotificationClient = WasapiDefaultDeviceWatcher {
+                flow: eRender,
+                changed: Arc::clone(&device_changed),
+            }
+            .into();
+            if enumerator.RegisterEndpointNotificationCallback(&w).is_ok() {
+                Some(w)
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        if client.Start().is_err() {
-            return;
+        struct WatcherGuard<'a> {
+            enumerator: &'a IMMDeviceEnumerator,
+            watcher: Option<IMMNotificationClient>,
         }
+        impl Drop for WatcherGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(ref w) = self.watcher {
+                    unsafe {
+                        let _ = self.enumerator.UnregisterEndpointNotificationCallback(w);
+                    }
+                }
+            }
+        }
+        let _wg = WatcherGuard {
+            enumerator: &enumerator,
+            watcher,
+        };
+
+        let mut active = Some(
+            match open_wasapi_capture_client(
+                &enumerator,
+                true,
+                explicit_id.as_deref(),
+                300_000,
+            ) {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+        );
 
         let target_hz = if use_adpcm_48k { 48_000.0 } else { 24_000.0 };
-        let ratio = sample_rate / target_hz;
         let mut src_l = Vec::<f32>::with_capacity(4096);
         let mut src_r = Vec::<f32>::with_capacity(4096);
         let mut frac_pos = 0.0f64;
@@ -1341,13 +1350,44 @@ pub(super) fn stream_loopback_audio(
         let mut idle_ticks = 0u32;
 
         while !stop.load(Ordering::Relaxed) {
+            if device_changed.swap(false, Ordering::AcqRel) || active.is_none() {
+                if let Some((client, _, _)) = active.take() {
+                    let _ = client.Stop();
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                let cur_id = configured_loopback_device_id();
+                match open_wasapi_capture_client(&enumerator, true, cur_id.as_deref(), 300_000) {
+                    Ok(reopened) => {
+                        active = Some(reopened);
+                        frac_pos = 0.0;
+                        logger::event("[phone-drop] hot-swapped PC loopback audio device seamlessly");
+                    }
+                    Err(e) => {
+                        logger::warn(&format!("[phone-drop] audio hot-swap reopen pending: {e}"));
+                        std::thread::sleep(Duration::from_millis(120));
+                        continue;
+                    }
+                }
+            }
+
             std::thread::sleep(Duration::from_millis(10));
+            let Some((ref _client, ref cap, spec)) = active else {
+                continue;
+            };
+            let ratio = spec.sample_rate.max(8_000) as f64 / target_hz;
             src_l.clear();
             src_r.clear();
+            let mut need_reopen = false;
+
             loop {
                 let pkt = match cap.GetNextPacketSize() {
                     Ok(n) => n,
-                    Err(_) => break,
+                    Err(err) => {
+                        if is_wasapi_device_lost_hresult(err.code().0) {
+                            need_reopen = true;
+                        }
+                        break;
+                    }
                 };
                 if pkt == 0 {
                     break;
@@ -1355,7 +1395,10 @@ pub(super) fn stream_loopback_audio(
                 let mut ptr: *mut u8 = std::ptr::null_mut();
                 let mut frames = 0u32;
                 let mut flags = 0u32;
-                if cap.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None).is_err() {
+                if let Err(err) = cap.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None) {
+                    if is_wasapi_device_lost_hresult(err.code().0) {
+                        need_reopen = true;
+                    }
                     break;
                 }
                 let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || ptr.is_null();
@@ -1365,26 +1408,21 @@ pub(super) fn stream_loopback_audio(
                         src_r.push(0.0);
                     }
                 } else {
-                    let frame_bytes = (channels * (bits as usize / 8)).max(1);
+                    let frame_bytes = spec.channels.max(1) * (spec.bits_per_sample as usize / 8).max(1);
                     let total_bytes = frames as usize * frame_bytes;
                     let bytes = std::slice::from_raw_parts(ptr, total_bytes);
                     for f in 0..frames as usize {
-                        let off0 = f * frame_bytes;
-                        let off1 = off0 + if channels > 1 { bits as usize / 8 } else { 0 };
-                        let read_samp = |o: usize| -> f32 {
-                            if is_float && bits == 32 && o + 4 <= bytes.len() {
-                                f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
-                            } else if bits == 16 && o + 2 <= bytes.len() {
-                                i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32 / 32768.0
-                            } else {
-                                0.0
-                            }
-                        };
-                        src_l.push(read_samp(off0).clamp(-1.0, 1.0));
-                        src_r.push(read_samp(off1).clamp(-1.0, 1.0));
+                        let (l, r) = decode_wasapi_frame_to_stereo(bytes, f, spec);
+                        src_l.push(l);
+                        src_r.push(r);
                     }
                 }
                 let _ = cap.ReleaseBuffer(frames);
+            }
+
+            if need_reopen {
+                device_changed.store(true, Ordering::Release);
+                continue;
             }
 
             if src_l.is_empty() {
@@ -1442,7 +1480,9 @@ pub(super) fn stream_loopback_audio(
                     ring_l.drain(..ADPCM_FRAME_SAMPLES);
                     ring_r.drain(..ADPCM_FRAME_SAMPLES);
                     if !send_audio_stream_chunk(stream, chunked_enc_key.as_ref(), &pkt) {
-                        let _ = client.Stop();
+                        if let Some((client, _, _)) = active.take() {
+                            let _ = client.Stop();
+                        }
                         return;
                     }
                 }
@@ -1452,7 +1492,9 @@ pub(super) fn stream_loopback_audio(
                 break;
             }
         }
-        let _ = client.Stop();
+        if let Some((client, _, _)) = active.take() {
+            let _ = client.Stop();
+        }
     }
 }
 

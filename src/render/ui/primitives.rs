@@ -8,7 +8,8 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
@@ -184,6 +185,8 @@ pub(super) fn push_hit(
         focus_vol_drag: false,
         focus_mix_vol_sound: None,
         app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
     });
 }
 
@@ -217,6 +220,8 @@ pub(super) fn push_hit_dblclick(
         focus_vol_drag: false,
         focus_mix_vol_sound: None,
         app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
     });
 }
 
@@ -252,6 +257,8 @@ pub(super) fn push_hit_special(
         focus_vol_drag: false,
         focus_mix_vol_sound: None,
         app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
     });
 }
 
@@ -286,6 +293,8 @@ pub(super) fn push_hit_special_dblclick(
         focus_vol_drag: false,
         focus_mix_vol_sound: None,
         app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
     });
 }
 
@@ -320,6 +329,8 @@ pub(super) fn push_hit_phone_photo_drag(
         focus_vol_drag: false,
         focus_mix_vol_sound: None,
         app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
     });
 }
 
@@ -353,6 +364,8 @@ pub(super) fn push_hit_preview_drag(
         focus_vol_drag: false,
         focus_mix_vol_sound: None,
         app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
     });
 }
 
@@ -385,6 +398,8 @@ pub(super) fn push_hit_focus_vol(
         focus_vol_drag: true,
         focus_mix_vol_sound: None,
         app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
     });
 }
 
@@ -418,6 +433,8 @@ pub(super) fn push_hit_focus_mix_vol(
         focus_vol_drag: false,
         focus_mix_vol_sound: Some(sound),
         app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
     });
 }
 
@@ -451,6 +468,79 @@ pub(super) fn push_hit_app_vol(
         focus_vol_drag: false,
         focus_mix_vol_sound: None,
         app_vol_pid: Some(pid),
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_voice_scrub(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    notif_id: u64,
+) {
+    let action = UiAction::NotifInboxScrubVoice(notif_id, 0.0);
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: None,
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+        voice_scrub_id: Some(notif_id),
+        swipe_dismiss_id: None,
+    });
+}
+
+#[inline]
+pub(super) fn push_hit_swipe_card(
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    card_id: u64,
+    is_shelf: bool,
+    action: UiAction,
+) {
+    let control_id = action_control_id(&action);
+    app.hit_targets.push(HitTarget {
+        x: cx + (x - cx) * sc,
+        y: y * sc + app.notch_top_y_dip,
+        w: w * sc,
+        h: h * sc,
+        action,
+        dblclick_action: None,
+        control_id,
+        shelf_drag_index: None,
+        phone_photo_drag_id: None,
+        volume_drag: false,
+        seek_drag: false,
+        preview_seek_drag: false,
+        preview_vol_drag: false,
+        focus_vol_drag: false,
+        focus_mix_vol_sound: None,
+        app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: Some((card_id, is_shelf)),
     });
 }
 
@@ -1223,6 +1313,76 @@ pub(super) unsafe fn draw_vector_pause(dc: &ID2D1DeviceContext, cx: f32, cy: f32
     fill_rounded(dc, rect(cx + 1.5, cy - 5.5, cx + 5.0, cy + 5.5), 1.0, color);
 }
 
+pub(super) unsafe fn draw_vector_play_pause_morph(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    t: f32,
+    color: D2D1_COLOR_F,
+) {
+    let tt = t.clamp(0.0, 1.0);
+    if tt < 0.02 {
+        draw_vector_play(dc, cx, cy, color);
+        return;
+    }
+    if tt > 0.98 {
+        draw_vector_pause(dc, cx, cy, color);
+        return;
+    }
+    let Ok(factory) = dc.GetFactory() else { return };
+    let Ok(b) = dc.CreateSolidColorBrush(&color, None) else { return };
+
+    // Left quad morphs from left half of Play triangle into left Pause bar
+    if let Ok(p1) = factory.CreatePathGeometry() {
+        if let Ok(s1) = p1.Open() {
+            s1.BeginFigure(
+                Vector2::new(lerp(cx - 4.0, cx - 5.0, tt), lerp(cy - 6.0, cy - 5.5, tt)),
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            s1.AddLine(Vector2::new(
+                lerp(cx + 1.0, cx - 1.5, tt),
+                lerp(cy - 3.0, cy - 5.5, tt),
+            ));
+            s1.AddLine(Vector2::new(
+                lerp(cx + 1.0, cx - 1.5, tt),
+                lerp(cy + 3.0, cy + 5.5, tt),
+            ));
+            s1.AddLine(Vector2::new(
+                lerp(cx - 4.0, cx - 5.0, tt),
+                lerp(cy + 6.0, cy + 5.5, tt),
+            ));
+            s1.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = s1.Close();
+            dc.FillGeometry(&p1, &b, None);
+        }
+    }
+
+    // Right quad morphs from Play triangle tip into right Pause bar
+    if let Ok(p2) = factory.CreatePathGeometry() {
+        if let Ok(s2) = p2.Open() {
+            s2.BeginFigure(
+                Vector2::new(lerp(cx + 0.9, cx + 1.5, tt), lerp(cy - 3.0, cy - 5.5, tt)),
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            s2.AddLine(Vector2::new(
+                lerp(cx + 6.0, cx + 5.0, tt),
+                lerp(cy, cy - 5.5, tt),
+            ));
+            s2.AddLine(Vector2::new(
+                lerp(cx + 6.0, cx + 5.0, tt),
+                lerp(cy, cy + 5.5, tt),
+            ));
+            s2.AddLine(Vector2::new(
+                lerp(cx + 0.9, cx + 1.5, tt),
+                lerp(cy + 3.0, cy + 5.5, tt),
+            ));
+            s2.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = s2.Close();
+            dc.FillGeometry(&p2, &b, None);
+        }
+    }
+}
+
 pub(super) unsafe fn draw_vector_prev(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
     fill_rounded(dc, rect(cx - 6.0, cy - 5.0, cx - 4.2, cy + 5.0), 0.5, color);
     let Ok(factory) = dc.GetFactory() else { return };
@@ -1631,6 +1791,45 @@ pub(crate) unsafe fn draw_page_dock_icon(
                 ss,
             );
         }
+    }
+}
+
+pub(super) unsafe fn draw_vector_recorder(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    recording: bool,
+    color: D2D1_COLOR_F,
+) {
+    let round_style = sf_round_stroke_style(dc);
+    let ss = round_style.as_ref();
+    let Ok(b) = dc.CreateSolidColorBrush(&color, None) else { return };
+    dc.DrawEllipse(
+        &D2D1_ELLIPSE {
+            point: Vector2::new(cx, cy),
+            radiusX: 5.6,
+            radiusY: 5.6,
+        },
+        &b,
+        1.35,
+        ss,
+    );
+    let inner_col = if recording {
+        rgba(244, 63, 94, color.a)
+    } else {
+        color
+    };
+    if recording {
+        fill_rounded(dc, rect(cx - 2.3, cy - 2.3, cx + 2.3, cy + 2.3), 1.0, inner_col);
+    } else if let Ok(ib) = dc.CreateSolidColorBrush(&inner_col, None) {
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: 2.5,
+                radiusY: 2.5,
+            },
+            &ib,
+        );
     }
 }
 
@@ -2257,7 +2456,14 @@ pub unsafe fn draw_text_aligned(
     });
     let w: Vec<u16> = localized.encode_utf16().collect();
     if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawText(&w, fmt, &dst, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        dc.DrawText(
+            &w,
+            fmt,
+            &dst,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
     }
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
@@ -2339,7 +2545,7 @@ pub(super) unsafe fn draw_wrapped_text_rtl(
             fmt,
             &dst,
             &brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             DWRITE_MEASURING_MODE_NATURAL,
         );
     }
@@ -2485,7 +2691,14 @@ pub unsafe fn draw_text_bi(
     });
     let w: Vec<u16> = text.encode_utf16().collect();
     if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawText(&w, fmt, &dst, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        dc.DrawText(
+            &w,
+            fmt,
+            &dst,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
     }
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
@@ -2527,7 +2740,7 @@ pub(super) unsafe fn draw_text_content_bidi(
             fmt,
             &dst,
             &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             DWRITE_MEASURING_MODE_NATURAL,
         );
     }

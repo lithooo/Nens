@@ -44,7 +44,8 @@ pub(super) unsafe fn draw_card_header(dc: &ID2D1DeviceContext, r: &SettingsRende
 }
 
 pub(super) unsafe fn draw_card_box(dc: &ID2D1DeviceContext, r_box: D2D_RECT_F) {
-    fill_rounded(dc, r_box, 14.0, rgba(18, 18, 20, 1.0));
+    fill_rounded(dc, r_box, 14.0, rgba(20, 20, 23, 1.0));
+    stroke_rounded(dc, r_box, 14.0, rgba(255, 255, 255, 0.05), 1.0);
 }
 
 pub(super) unsafe fn draw_row_divider(dc: &ID2D1DeviceContext, x: f32, y: f32, w: f32) {

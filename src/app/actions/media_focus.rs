@@ -261,6 +261,8 @@ impl AppState {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
+                    self.pill_w.impulse(24.0);
+                    self.pill_h.impulse(-14.0);
                 }
                 if page_changed {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
@@ -306,6 +308,8 @@ impl AppState {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
+                    self.pill_w.impulse(26.0);
+                    self.pill_h.impulse(-15.0);
                 }
                 let next_target = self.page_pos.target.round() - 1.0;
                 self.page_pos.set_target(next_target);
@@ -339,6 +343,8 @@ impl AppState {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
+                    self.pill_w.impulse(26.0);
+                    self.pill_h.impulse(-15.0);
                 }
                 let next_target = self.page_pos.target.round() + 1.0;
                 self.page_pos.set_target(next_target);
@@ -359,6 +365,9 @@ impl AppState {
                 );
             }
             UiAction::MediaPrev => {
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.media_prev_kick.impulse(-22.0);
+                }
                 if let Some(m) = &self.media_ctrl {
                     m.send(MediaCommand::Previous);
                 }
@@ -369,6 +378,9 @@ impl AppState {
                 }
             }
             UiAction::MediaNext => {
+                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    self.media_next_kick.impulse(22.0);
+                }
                 if let Some(m) = &self.media_ctrl {
                     m.send(MediaCommand::Next);
                 }
@@ -850,6 +862,50 @@ impl AppState {
                 self.recompute_targets();
                 self.dirty = true;
             }
+            UiAction::HeaderToggleRecorder => {
+                self.webcam_overlay_open = false;
+                self.notif_inbox_open = false;
+                if self.lifecycle != NotchLifecycle::Expanded || self.active_page != CarouselPage::Record {
+                    self.expand_page(CarouselPage::Record);
+                } else if self.screen_recorder.is_recording() {
+                    self.rec_countdown_until_ms = None;
+                    self.rec_banner_until_ms = None;
+                    self.rec_pending_target_rect = None;
+                    self.screen_recorder.stop();
+                    self.recompute_targets();
+                    self.dirty = true;
+                } else {
+                    match self.config.recorder.target {
+                        RecTarget::Region => {
+                            let mode = match self.config.recorder.format {
+                                RecFormat::Gif => crate::win32::snip::SnipMode::RecordRegionGif,
+                                RecFormat::Mp4 => crate::win32::snip::SnipMode::RecordRegionMp4,
+                            };
+                            crate::win32::snip::start_screen_snip_mode(hwnd, mode);
+                        }
+                        RecTarget::FullScreen => {
+                            let m = self.active_monitor().rect;
+                            self.begin_recording_at_rect(hwnd, m.left, m.top, m.right - m.left, m.bottom - m.top);
+                        }
+                        RecTarget::ActiveWindow => {
+                            let mut wr = windows::Win32::Foundation::RECT::default();
+                            let fg = windows::Win32::Foundation::HWND(self.prev_foreground_hwnd as _);
+                            let valid = !fg.0.is_null()
+                                && fg != hwnd
+                                && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(fg)).as_bool() }
+                                && unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(fg, &mut wr).is_ok() }
+                                && (wr.right - wr.left) >= 64
+                                && (wr.bottom - wr.top) >= 64;
+                            if valid {
+                                self.begin_recording_at_rect(hwnd, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top);
+                            } else {
+                                let m = self.active_monitor().rect;
+                                self.begin_recording_at_rect(hwnd, m.left, m.top, m.right - m.left, m.bottom - m.top);
+                            }
+                        }
+                    }
+                }
+            }
             UiAction::WebcamClose => {
                 self.webcam_overlay_open = false;
                 if self.active_page == CarouselPage::Mirror {
@@ -944,6 +1000,31 @@ impl AppState {
             UiAction::RecorderToggleAutoShelf => {
                 self.config.recorder.auto_add_shelf = !self.config.recorder.auto_add_shelf;
                 let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::RecorderCycleOutputDevice => {
+                let devs = crate::widgets::audio_power::enumerate_audio_outputs();
+                let next_id = crate::widgets::audio_power::cycle_audio_device_id(
+                    self.config.recorder.audio_output_device_id.as_deref(),
+                    &devs,
+                );
+                let label = crate::widgets::audio_power::audio_device_label(next_id.as_deref(), &devs);
+                self.config.recorder.audio_output_device_id = next_id.clone();
+                crate::widgets::audio_power::set_configured_loopback_device_id(next_id);
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("Audio Out: {label}"));
+                self.dirty = true;
+            }
+            UiAction::RecorderCycleInputDevice => {
+                let devs = crate::widgets::audio_power::enumerate_audio_inputs();
+                let next_id = crate::widgets::audio_power::cycle_audio_device_id(
+                    self.config.recorder.audio_input_device_id.as_deref(),
+                    &devs,
+                );
+                let label = crate::widgets::audio_power::audio_device_label(next_id.as_deref(), &devs);
+                self.config.recorder.audio_input_device_id = next_id;
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("Mic: {label}"));
                 self.dirty = true;
             }
             UiAction::RecorderStart => {

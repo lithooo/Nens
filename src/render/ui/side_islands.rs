@@ -72,6 +72,8 @@ pub(super) fn push_side_hit(app: &mut AppState, x: f32, y: f32, w: f32, h: f32, 
         focus_vol_drag: false,
         focus_mix_vol_sound: None,
         app_vol_pid: None,
+        voice_scrub_id: None,
+        swipe_dismiss_id: None,
     });
 }
 

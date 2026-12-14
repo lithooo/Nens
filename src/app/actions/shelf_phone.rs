@@ -133,8 +133,47 @@ impl AppState {
         }
     }
 
+    pub fn active_shelf_items(&self) -> &[crate::widgets::shelf::ShelfEntry] {
+        if self.shelf_mode == ShelfMode::Phone {
+            &self.phone_received_items
+        } else {
+            &self.shelf.items
+        }
+    }
+
+    pub fn refresh_phone_received_files(&mut self) {
+        let dir = self.config.phone_drop.effective_receive_dir();
+        let mut entries: Vec<(std::time::SystemTime, crate::widgets::shelf::ShelfEntry)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let low = fname.to_ascii_lowercase();
+                if low.ends_with(".tmp") || low.ends_with(".part") || low.ends_with(".partial") {
+                    continue;
+                }
+                let Ok(meta) = ent.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                entries.push((mtime, crate::widgets::shelf::ShelfEntry::from_path(p)));
+            }
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        self.phone_received_items = entries.into_iter().map(|(_, e)| e).collect();
+        self.phone_selected_paths.retain(|p| p.exists());
+    }
+
     pub fn share_shelf_file_phone(&mut self, hwnd: windows::Win32::Foundation::HWND, idx: usize) {
-        let item = match self.shelf.items.get(idx).cloned() {
+        let item = match self.active_shelf_items().get(idx).cloned() {
             Some(it) => it,
             None => return,
         };
@@ -181,7 +220,7 @@ impl AppState {
             }
             LightboxTarget::Shelf(idx) => {
                 self.selected_shelf_idx = Some(*idx);
-                if let Some(item) = self.shelf.items.get(*idx).cloned() {
+                if let Some(item) = self.active_shelf_items().get(*idx).cloned() {
                     match classify_preview_path(&item.path) {
                         PreviewKind::Image => {}
                         PreviewKind::Video => self.media_preview.open(hwnd, &item.path, true),
@@ -379,16 +418,8 @@ impl AppState {
                 self.seg_shelf_t.set_target(seg_target);
                 self.shelf_scroll = 0.0;
                 self.close_lightbox();
-                if mode == ShelfMode::Phone
-                    && self.config.phone_drop.paired_device.is_some()
-                    && !self.phone_gallery_loading
-                {
-                    let now = get_tick_ms();
-                    if self.phone_gallery_items.is_empty()
-                        || now.saturating_sub(self.phone_gallery_last_fetch_ms) > 25_000
-                    {
-                        self.request_phone_gallery_refresh(hwnd);
-                    }
+                if mode == ShelfMode::Phone {
+                    self.refresh_phone_received_files();
                 }
                 *wants_focus = true;
                 self.dirty = true;
@@ -400,20 +431,24 @@ impl AppState {
             }
             UiAction::ShelfOpen(idx) => {
                 self.selected_shelf_idx = Some(idx);
-                self.shelf.open_item(idx);
+                if let Some(item) = self.active_shelf_items().get(idx) {
+                    crate::widgets::shelf::shell_open(&item.path);
+                }
             }
             UiAction::ShelfCopyPath(idx) => {
-                if let Some(item) = self.shelf.items.get(idx) {
+                if let Some(item) = self.active_shelf_items().get(idx) {
                     let s = item.path.to_string_lossy().into_owned();
                     let _ = clipboard::write_text(hwnd, &s);
                     self.set_status(format!("Copied path: {}", item.name));
                 }
             }
             UiAction::ShelfReveal(idx) => {
-                self.shelf.reveal_in_explorer(idx);
+                if let Some(item) = self.active_shelf_items().get(idx) {
+                    crate::widgets::shelf::reveal_path_in_explorer(&item.path);
+                }
             }
             UiAction::ShelfSendToAi(idx) => {
-                if let Some(item) = self.shelf.items.get(idx).cloned() {
+                if let Some(item) = self.active_shelf_items().get(idx).cloned() {
                     let nid = self.next_attach_id();
                     match load_universal_file(nid, &item.path) {
                         Ok(att) => {
@@ -465,7 +500,11 @@ impl AppState {
                 }
             }
             UiAction::PhoneGalleryRefresh => {
-                self.request_phone_gallery_refresh(hwnd);
+                self.refresh_phone_received_files();
+                if self.config.phone_drop.paired_device.is_some() {
+                    self.request_phone_gallery_refresh(hwnd);
+                }
+                self.dirty = true;
             }
             UiAction::PhonePhotoQuickLook(id) => {
                 let card_key = 0x4000_0000_0000_0000u64 | id;
@@ -612,7 +651,7 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::ShelfBluetoothSend(idx) => {
-                if let Some(item) = self.shelf.items.get(idx) {
+                if let Some(item) = self.active_shelf_items().get(idx) {
                     match launch_bluetooth_send(&item.path) {
                         Ok(()) => self.set_status(format!("Bluetooth wizard opened for {}", item.name)),
                         Err(e) => self.set_status(e),
@@ -620,7 +659,7 @@ impl AppState {
                 }
             }
             UiAction::ShelfWindowsShare(idx) => {
-                if let Some(item) = self.shelf.items.get(idx) {
+                if let Some(item) = self.active_shelf_items().get(idx) {
                     match crate::widgets::phone_drop::launch_windows_share(hwnd, &item.path) {
                         Ok(()) => self.set_status(format!("Windows Share opened for {}", item.name)),
                         Err(e) => self.set_status(e),
@@ -634,7 +673,12 @@ impl AppState {
                 if self.selected_shelf_idx == Some(idx) {
                     self.selected_shelf_idx = None;
                 }
-                if self.config.motion_preset == MotionPreset::ReducedMotion {
+                if self.shelf_mode == ShelfMode::Phone {
+                    if idx < self.phone_received_items.len() {
+                        let removed = self.phone_received_items.remove(idx);
+                        self.phone_selected_paths.retain(|p| p != &removed.path);
+                    }
+                } else if self.config.motion_preset == MotionPreset::ReducedMotion {
                     self.shelf.remove_at(idx);
                 } else if let Some(item) = self.shelf.items.get(idx) {
                     self.shelf_dismiss_anims
@@ -644,7 +688,11 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::ShelfTogglePin(idx) => {
-                if let Some(pinned) = self.shelf.toggle_pin(idx) {
+                if self.shelf_mode == ShelfMode::Phone {
+                    if let Some(item) = self.phone_received_items.get_mut(idx) {
+                        item.pinned = !item.pinned;
+                    }
+                } else if let Some(pinned) = self.shelf.toggle_pin(idx) {
                     self.set_status(if pinned {
                         "Pinned on Shelf (auto-clean protected)"
                     } else {
@@ -720,7 +768,7 @@ impl AppState {
                 }
             }
             UiAction::ShelfOpenTransform(idx) => {
-                if let Some(item) = self.shelf.items.get(idx) {
+                if let Some(item) = self.active_shelf_items().get(idx) {
                     crate::win32::transform_window::open_with_files(
                         hwnd,
                         vec![item.path.clone()],
@@ -966,7 +1014,7 @@ impl AppState {
                         }
                     }
                     Some(LightboxTarget::Shelf(idx)) => {
-                        if let Some(item) = self.shelf.items.get(idx).cloned() {
+                        if let Some(item) = self.active_shelf_items().get(idx).cloned() {
                             let nid = self.next_attach_id();
                             match load_universal_file(nid, &item.path) {
                                 Ok(att) => {
@@ -1018,7 +1066,9 @@ impl AppState {
                         }
                     }
                     Some(LightboxTarget::Shelf(idx)) => {
-                        self.shelf.reveal_in_explorer(idx);
+                        if let Some(item) = self.active_shelf_items().get(idx) {
+                            crate::widgets::shelf::reveal_path_in_explorer(&item.path);
+                        }
                     }
                     Some(LightboxTarget::PhonePhoto(path)) => {
                         crate::widgets::shelf::reveal_path_in_explorer(&path);
@@ -1029,7 +1079,9 @@ impl AppState {
             UiAction::LightboxOpenExternal => {
                 match self.lightbox_target {
                     Some(LightboxTarget::Shelf(idx)) => {
-                        self.shelf.open_item(idx);
+                        if let Some(item) = self.active_shelf_items().get(idx) {
+                            crate::widgets::shelf::shell_open(&item.path);
+                        }
                     }
                     Some(LightboxTarget::PhonePhoto(ref path)) => {
                         crate::widgets::shelf::shell_open(path);
@@ -1355,7 +1407,26 @@ impl AppState {
                 }
             }
             UiAction::SetShelfFileFilter(filter) => {
-                if self.shelf_file_filter != filter {
+                if self.shelf_mode == ShelfMode::Phone {
+                    if self.phone_file_filter != filter {
+                        self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                        self.phone_file_filter = filter;
+                        let idx = ShelfFileFilter::ALL_PHONE
+                            .iter()
+                            .position(|f| *f == filter)
+                            .unwrap_or(0) as f32;
+                        self.seg_phone_filter_t.set_target(idx);
+                        if self.config.motion_preset == MotionPreset::ReducedMotion {
+                            self.shelf_filter_trans_t.snap(1.0);
+                        } else {
+                            self.shelf_filter_trans_t.snap(0.0);
+                            self.shelf_filter_trans_t.set_target(1.0);
+                        }
+                        self.shelf_scroll = 0.0;
+                        self.selected_shelf_idx = None;
+                        self.dirty = true;
+                    }
+                } else if self.shelf_file_filter != filter {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
                     self.shelf_file_filter = filter;
                     let idx = ShelfFileFilter::ALL
@@ -1476,28 +1547,44 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::ShelfToggleSelectMode => {
-                self.shelf_select_mode = !self.shelf_select_mode;
-                if !self.shelf_select_mode {
-                    self.shelf_selected_paths.clear();
+                if self.shelf_mode == ShelfMode::Phone {
+                    self.phone_select_mode = !self.phone_select_mode;
+                    if !self.phone_select_mode {
+                        self.phone_selected_paths.clear();
+                    }
+                } else {
+                    self.shelf_select_mode = !self.shelf_select_mode;
+                    if !self.shelf_select_mode {
+                        self.shelf_selected_paths.clear();
+                    }
                 }
                 self.dirty = true;
             }
             UiAction::ShelfToggleSelectPath(path) => {
-                if let Some(pos) = self.shelf_selected_paths.iter().position(|p| p == &path) {
-                    self.shelf_selected_paths.remove(pos);
+                let (sel_mode, sel_paths) = if self.shelf_mode == ShelfMode::Phone {
+                    (&mut self.phone_select_mode, &mut self.phone_selected_paths)
                 } else {
-                    self.shelf_selected_paths.push(path);
+                    (&mut self.shelf_select_mode, &mut self.shelf_selected_paths)
+                };
+                if let Some(pos) = sel_paths.iter().position(|p| p == &path) {
+                    sel_paths.remove(pos);
+                } else {
+                    sel_paths.push(path);
                 }
-                self.shelf_select_mode = !self.shelf_selected_paths.is_empty() || self.shelf_select_mode;
+                *sel_mode = !sel_paths.is_empty() || *sel_mode;
                 self.dirty = true;
             }
             UiAction::ShelfPackSelectedZip => {
-                let paths: Vec<PathBuf> = self
-                    .shelf_selected_paths
-                    .iter()
-                    .filter(|p| p.exists())
-                    .cloned()
-                    .collect();
+                let is_phone = self.shelf_mode == ShelfMode::Phone;
+                let paths: Vec<PathBuf> = if is_phone {
+                    &self.phone_selected_paths
+                } else {
+                    &self.shelf_selected_paths
+                }
+                .iter()
+                .filter(|p| p.exists())
+                .cloned()
+                .collect();
                 if paths.is_empty() {
                     self.set_status("Select one or more Shelf files first");
                 } else {
@@ -1514,8 +1601,13 @@ impl AppState {
                             match std::fs::write(&dst, zip_bytes) {
                                 Ok(()) => {
                                     self.shelf.add_paths(vec![dst.clone()]);
-                                    self.shelf_selected_paths.clear();
-                                    self.shelf_select_mode = false;
+                                    if is_phone {
+                                        self.phone_selected_paths.clear();
+                                        self.phone_select_mode = false;
+                                    } else {
+                                        self.shelf_selected_paths.clear();
+                                        self.shelf_select_mode = false;
+                                    }
                                     self.play_ui_sound_kind(UiSoundKind::PhoneFileReceived);
                                     let name = dst
                                         .file_name()

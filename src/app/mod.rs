@@ -324,6 +324,34 @@ mod tests {
     }
 
     #[test]
+    fn tab_swipes_keep_expanded_bottom_border_height_locked() {
+        let mut app = AppState::new(AppConfig::default(), String::new(), test_monitors(), 1.0);
+        app.expand_page(CarouselPage::Music);
+        for _ in 0..120 {
+            app.pill_h.step(0.016);
+        }
+        let locked_h = app.pill_h.target;
+        assert!(app.pill_h.velocity.abs() < 0.01);
+
+        let hwnd = windows::Win32::Foundation::HWND(std::ptr::null_mut());
+        app.execute_action(hwnd, UiAction::NextPage);
+        assert!((app.pill_h.target - locked_h).abs() < 0.01);
+        assert!(app.pill_h.velocity.abs() < 0.001, "pill_h must not bounce on NextPage");
+
+        app.execute_action(hwnd, UiAction::PrevPage);
+        assert!((app.pill_h.target - locked_h).abs() < 0.01);
+        assert!(app.pill_h.velocity.abs() < 0.001, "pill_h must not bounce on PrevPage");
+
+        app.execute_action(hwnd, UiAction::SelectPage(CarouselPage::Shelf));
+        assert!((app.pill_h.target - locked_h).abs() < 0.01);
+        assert!(app.pill_h.velocity.abs() < 0.001, "pill_h must not bounce on SelectPage");
+
+        app.step_page_by(2);
+        assert!((app.pill_h.target - locked_h).abs() < 0.01);
+        assert!(app.pill_h.velocity.abs() < 0.001, "pill_h must not bounce on step_page_by");
+    }
+
+    #[test]
     fn media_playing_and_paused_with_lyrics_off_auto_hides_and_allows_peek() {
         let mut cfg = AppConfig::default();
         cfg.lyrics_mode = false;

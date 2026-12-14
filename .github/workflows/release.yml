@@ -55,7 +55,7 @@ jobs:
           $stage = Join-Path $PWD "dist\_portable"
           $dist = Join-Path $PWD "dist"
           New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
-          Copy-Item "target\release\my_notch.exe" "$stage\Nens.exe" -Force
+          Copy-Item "target\release\Nens.exe" "$stage\Nens.exe" -Force
 
           $zipName = "Nens-$tag-Windows-Portable.zip"
           $zipPath = Join-Path $dist $zipName

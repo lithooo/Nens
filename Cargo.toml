@@ -1,7 +1,11 @@
 [package]
 name = "my_notch"
-version = "0.90.2"
+version = "1.0.0"
 edition = "2021"
+
+[[bin]]
+name = "Nens"
+path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

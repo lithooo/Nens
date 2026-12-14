@@ -561,24 +561,35 @@ pub enum ShelfFileFilter {
     #[default]
     All,
     Images,
+    Videos,
     Pdfs,
     Audio,
     Pinned,
 }
 
 impl ShelfFileFilter {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::All,
         Self::Images,
+        Self::Videos,
         Self::Pdfs,
         Self::Audio,
         Self::Pinned,
+    ];
+
+    pub const ALL_PHONE: [Self; 5] = [
+        Self::All,
+        Self::Images,
+        Self::Videos,
+        Self::Pdfs,
+        Self::Audio,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Images => "Images",
+            Self::Videos => "Videos",
             Self::Pdfs => "PDFs",
             Self::Audio => "Audio",
             Self::Pinned => "Pinned",
@@ -592,6 +603,10 @@ impl ShelfFileFilter {
             Self::Images => matches!(
                 e.as_str(),
                 "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "heic"
+            ),
+            Self::Videos => matches!(
+                e.as_str(),
+                "mp4" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "m4v" | "3gp" | "flv"
             ),
             Self::Pdfs => e == "pdf",
             Self::Audio => matches!(e.as_str(), "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma"),
@@ -882,6 +897,10 @@ pub enum UiAction {
     RecorderToggleAutoShelf,
     RecorderCycleOutputDevice,
     RecorderCycleInputDevice,
+    RecorderToggleOutputMenu,
+    RecorderToggleInputMenu,
+    RecorderSelectOutputDevice(Option<String>),
+    RecorderSelectInputDevice(Option<String>),
     RecorderStop,
     NotificationDismiss,
     NotificationStartReply,
@@ -1354,6 +1373,14 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::ShelfToggleSelectMode => 4731,
         UiAction::ShelfToggleSelectPath(p) => 4740 + (hash_str_id(&p.to_string_lossy()) % 200),
         UiAction::ShelfPackSelectedZip => 4940,
+        UiAction::RecorderToggleOutputMenu => 4941,
+        UiAction::RecorderToggleInputMenu => 4942,
+        UiAction::RecorderSelectOutputDevice(id) => {
+            4950 + id.as_deref().map(|s| hash_str_id(s) % 40).unwrap_or(0)
+        }
+        UiAction::RecorderSelectInputDevice(id) => {
+            4990 + id.as_deref().map(|s| hash_str_id(s) % 40).unwrap_or(0)
+        }
     }
 }
 
@@ -1844,6 +1871,19 @@ pub struct AppState {
     pub lyrics_offset_ms: i64,
     pub shelf_select_mode: bool,
     pub shelf_selected_paths: Vec<PathBuf>,
+
+    // v1.0.0 Recorder Audio Dropdowns & Phone Received Grid
+    pub rec_out_menu_open: bool,
+    pub rec_in_menu_open: bool,
+    pub rec_out_menu_t: Spring,
+    pub rec_in_menu_t: Spring,
+    pub rec_output_devices: Vec<AudioOutputDevice>,
+    pub rec_input_devices: Vec<AudioOutputDevice>,
+    pub phone_received_items: Vec<crate::widgets::shelf::ShelfEntry>,
+    pub phone_file_filter: ShelfFileFilter,
+    pub seg_phone_filter_t: Spring,
+    pub phone_select_mode: bool,
+    pub phone_selected_paths: Vec<PathBuf>,
 }
 
 impl AppState {
@@ -2365,6 +2405,18 @@ impl AppState {
             lyrics_offset_ms: 0,
             shelf_select_mode: false,
             shelf_selected_paths: Vec::new(),
+
+            rec_out_menu_open: false,
+            rec_in_menu_open: false,
+            rec_out_menu_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
+            rec_in_menu_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
+            rec_output_devices: Vec::new(),
+            rec_input_devices: Vec::new(),
+            phone_received_items: Vec::new(),
+            phone_file_filter: ShelfFileFilter::All,
+            seg_phone_filter_t: Spring::from_freq_damping(0.0, 21.0, 0.76),
+            phone_select_mode: false,
+            phone_selected_paths: Vec::new(),
         };
         app.api_key = app.onboarding_api_input.clone();
         if app.onboarding_active {
@@ -3775,6 +3827,7 @@ impl AppState {
         tune(&mut self.mascot_eyes.wake_perk_t, 240.0, 18.0);
         tune(&mut self.seg_shelf_t, 380.0, 31.5);
         tune(&mut self.seg_shelf_filter_t, 440.0, 34.0);
+        tune(&mut self.seg_phone_filter_t, 440.0, 34.0);
         tune(&mut self.seg_mirror_t, 440.0, 34.0);
         tune(&mut self.seg_rec_target_t, 440.0, 34.0);
         tune(&mut self.seg_rec_format_t, 440.0, 34.0);

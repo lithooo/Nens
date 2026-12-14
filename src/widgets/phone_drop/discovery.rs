@@ -413,19 +413,23 @@ pub fn has_inbound_firewall_rule(port: u16) -> bool {
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let Ok(out) = Command::new("netsh")
-            .args(["advfirewall", "firewall", "show", "rule", "name=MyNotch Phone Drop"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        let txt = String::from_utf8_lossy(&out.stdout);
         let port_s = port.to_string();
-        txt.contains("Enabled:") && txt.contains("Yes") && txt.contains(&port_s)
+        for rule_name in ["name=Nens Phone Drop", "name=MyNotch Phone Drop"] {
+            let Ok(out) = Command::new("netsh")
+                .args(["advfirewall", "firewall", "show", "rule", rule_name])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                continue;
+            };
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                if txt.contains("Enabled:") && txt.contains("Yes") && txt.contains(&port_s) {
+                    return true;
+                }
+            }
+        }
+        false
     }
     #[cfg(not(windows))]
     {
@@ -440,8 +444,10 @@ pub fn launch_add_firewall_rule(port: u16) -> Result<(), String> {
         let args = format!(
             "/c netsh advfirewall firewall delete rule name=\"MyNotch Phone Drop\" >nul 2>&1 & \
              netsh advfirewall firewall delete rule name=\"MyNotch Phone Drop UDP\" >nul 2>&1 & \
-             netsh advfirewall firewall add rule name=\"MyNotch Phone Drop\" dir=in action=allow profile=domain,private,public protocol=TCP localport={port} & \
-             netsh advfirewall firewall add rule name=\"MyNotch Phone Drop UDP\" dir=in action=allow profile=domain,private,public protocol=UDP localport={port}"
+             netsh advfirewall firewall delete rule name=\"Nens Phone Drop\" >nul 2>&1 & \
+             netsh advfirewall firewall delete rule name=\"Nens Phone Drop UDP\" >nul 2>&1 & \
+             netsh advfirewall firewall add rule name=\"Nens Phone Drop\" dir=in action=allow profile=domain,private,public protocol=TCP localport={port} & \
+             netsh advfirewall firewall add rule name=\"Nens Phone Drop UDP\" dir=in action=allow profile=domain,private,public protocol=UDP localport={port}"
         );
         let op = HSTRING::from("runas");
         let file = HSTRING::from("cmd.exe");

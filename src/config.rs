@@ -2744,7 +2744,8 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const VALUE_NAME: &str = "MyNotch";
+const VALUE_NAME: &str = "Nens";
+const LEGACY_VALUE_NAME: &str = "MyNotch";
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -2754,6 +2755,7 @@ pub fn is_startup_enabled() -> bool {
     unsafe {
         let subkey = to_wide_null(RUN_KEY);
         let val_name = to_wide_null(VALUE_NAME);
+        let leg_name = to_wide_null(LEGACY_VALUE_NAME);
         let mut hkey = Default::default();
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
@@ -2766,16 +2768,28 @@ pub fn is_startup_enabled() -> bool {
         {
             return false;
         }
-        let res = RegQueryValueExW(
+        let mut ok = RegQueryValueExW(
             hkey,
             PCWSTR(val_name.as_ptr()),
             None,
             None,
             None,
             None,
-        );
+        )
+        .is_ok();
+        if !ok {
+            ok = RegQueryValueExW(
+                hkey,
+                PCWSTR(leg_name.as_ptr()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_ok();
+        }
         let _ = RegCloseKey(hkey);
-        res.is_ok()
+        ok
     }
 }
 
@@ -2783,6 +2797,7 @@ pub fn set_startup_enabled(enable: bool) -> Result<(), String> {
     unsafe {
         let subkey = to_wide_null(RUN_KEY);
         let val_name = to_wide_null(VALUE_NAME);
+        let leg_name = to_wide_null(LEGACY_VALUE_NAME);
         let mut hkey = Default::default();
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
@@ -2794,6 +2809,7 @@ pub fn set_startup_enabled(enable: bool) -> Result<(), String> {
         .ok()
         .map_err(|e| format!("RegOpenKeyExW failed: {e}"))?;
 
+        let _ = RegDeleteValueW(hkey, PCWSTR(leg_name.as_ptr()));
         let result = if enable {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let quoted = format!("\"{}\"", exe.display());

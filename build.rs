@@ -140,7 +140,7 @@ fn build_vs_version_info(
     out
 }
 
-fn wrap_win32_res(res_type: u16, res_id: u16, payload: &[u8]) -> Vec<u8> {
+fn start_win32_res() -> Vec<u8> {
     let mut res = Vec::new();
     // Standard 32-byte Win32 .res empty sentinel header
     push_u32(&mut res, 0); // DataSize = 0
@@ -154,37 +154,88 @@ fn wrap_win32_res(res_type: u16, res_id: u16, payload: &[u8]) -> Vec<u8> {
     push_u16(&mut res, 0); // LanguageId
     push_u32(&mut res, 0); // Version
     push_u32(&mut res, 0); // Characteristics
-
-    // Resource entry header (32 bytes for integer Type + integer Name)
-    push_u32(&mut res, payload.len() as u32);
-    push_u32(&mut res, 32);
-    push_u16(&mut res, 0xFFFF);
-    push_u16(&mut res, res_type);
-    push_u16(&mut res, 0xFFFF);
-    push_u16(&mut res, res_id);
-    push_u32(&mut res, 0); // DataVersion
-    push_u16(&mut res, 0x0030); // MemoryFlags: MOVEABLE | PURE
-    push_u16(&mut res, 0x0409); // LanguageId: en-US
-    push_u32(&mut res, 0); // Version
-    push_u32(&mut res, 0); // Characteristics
-    res.extend_from_slice(payload);
-    align4(&mut res);
     res
+}
+
+fn append_win32_res_entry(res: &mut Vec<u8>, res_type: u16, res_id: u16, mem_flags: u16, payload: &[u8]) {
+    // Resource entry header (32 bytes for integer Type + integer Name)
+    push_u32(res, payload.len() as u32);
+    push_u32(res, 32);
+    push_u16(res, 0xFFFF);
+    push_u16(res, res_type);
+    push_u16(res, 0xFFFF);
+    push_u16(res, res_id);
+    push_u32(res, 0); // DataVersion
+    push_u16(res, mem_flags);
+    push_u16(res, 0x0409); // LanguageId: en-US
+    push_u32(res, 0); // Version
+    push_u32(res, 0); // Characteristics
+    res.extend_from_slice(payload);
+    align4(res);
+}
+
+fn append_ico_resources(res: &mut Vec<u8>, ico_bytes: &[u8]) {
+    if ico_bytes.len() < 6 {
+        return;
+    }
+    let reserved = u16::from_le_bytes([ico_bytes[0], ico_bytes[1]]);
+    let ico_type = u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]);
+    let count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]);
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return;
+    }
+    let dir_end = 6usize + count as usize * 16;
+    if ico_bytes.len() < dir_end {
+        return;
+    }
+
+    let mut group = Vec::with_capacity(6 + count as usize * 14);
+    push_u16(&mut group, 0); // idReserved
+    push_u16(&mut group, 1); // idType = RES_ICON
+    push_u16(&mut group, count);
+
+    for i in 0..count as usize {
+        let off = 6 + i * 16;
+        let bytes_in_res = u32::from_le_bytes([
+            ico_bytes[off + 8],
+            ico_bytes[off + 9],
+            ico_bytes[off + 10],
+            ico_bytes[off + 11],
+        ]) as usize;
+        let img_offset = u32::from_le_bytes([
+            ico_bytes[off + 12],
+            ico_bytes[off + 13],
+            ico_bytes[off + 14],
+            ico_bytes[off + 15],
+        ]) as usize;
+        if img_offset + bytes_in_res > ico_bytes.len() {
+            return;
+        }
+        let icon_id = (i + 1) as u16;
+        // RT_ICON = 3
+        append_win32_res_entry(res, 3, icon_id, 0x1010, &ico_bytes[img_offset..img_offset + bytes_in_res]);
+        // GRPICONDIRENTRY (14 bytes = first 12 bytes of ICONDIRENTRY + nId u16)
+        group.extend_from_slice(&ico_bytes[off..off + 12]);
+        push_u16(&mut group, icon_id);
+    }
+    // RT_GROUP_ICON = 14, ID = 1
+    append_win32_res_entry(res, 14, 1, 0x1030, &group);
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/nens.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.90.2".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".to_string());
     let mut parts = pkg_ver.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
-    let maj = parts.next().unwrap_or(0);
-    let min = parts.next().unwrap_or(90);
-    let pat = parts.next().unwrap_or(2);
+    let maj = parts.next().unwrap_or(1);
+    let min = parts.next().unwrap_or(0);
+    let pat = parts.next().unwrap_or(0);
     let ver_quad = format!("{maj}.{min}.{pat}.0");
 
     let vs_info = build_vs_version_info(
@@ -194,15 +245,20 @@ fn main() {
         0,
         &[
             ("CompanyName", "Lithooo"),
-            ("FileDescription", "Nens Dynamic Island for Windows"),
+            ("FileDescription", "Nens"),
             ("FileVersion", &ver_quad),
-            ("InternalName", "my_notch"),
-            ("OriginalFilename", "my_notch.exe"),
+            ("InternalName", "Nens"),
+            ("OriginalFilename", "Nens.exe"),
             ("ProductName", "Nens"),
             ("ProductVersion", &ver_quad),
         ],
     );
-    let res_bytes = wrap_win32_res(16, 1, &vs_info); // RT_VERSION = 16, ID = 1
+    let mut res_bytes = start_win32_res();
+    append_win32_res_entry(&mut res_bytes, 16, 1, 0x0030, &vs_info); // RT_VERSION = 16, ID = 1
+
+    if let Ok(ico_bytes) = fs::read("assets/nens.ico") {
+        append_ico_resources(&mut res_bytes, &ico_bytes);
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let res_path = out_dir.join("nens_version.res");

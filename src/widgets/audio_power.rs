@@ -12,7 +12,8 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, eMultimedia, eRender, IAudioCaptureClient, IAudioClient,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
+    AudioSessionStateExpired, AudioSessionStateInactive, IAudioCaptureClient, IAudioClient,
     IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
     IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA,
@@ -470,18 +471,20 @@ pub struct AudioOutputDevice {
     pub is_default: bool,
 }
 
-fn friendly_process_display_name(exe_name: &str, pid: u32) -> String {
+fn friendly_process_display_name(exe_name: &str, _pid: u32) -> String {
     let stem = exe_name
         .trim_end_matches(".exe")
         .trim_end_matches(".EXE")
         .trim();
     if stem.is_empty() {
-        return format!("App #{pid}");
+        return String::new();
     }
     match stem.to_ascii_lowercase().as_str() {
         "chrome" => "Chrome".into(),
         "msedge" => "Edge".into(),
         "firefox" => "Firefox".into(),
+        "brave" => "Brave".into(),
+        "opera" | "opera_gx" => "Opera".into(),
         "spotify" => "Spotify".into(),
         "discord" => "Discord".into(),
         "telegram" => "Telegram".into(),
@@ -496,10 +499,110 @@ fn friendly_process_display_name(exe_name: &str, pid: u32) -> String {
             let mut chars = stem.chars();
             match chars.next() {
                 Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                None => format!("App #{pid}"),
+                None => String::new(),
             }
         }
     }
+}
+
+fn is_ignored_background_audio_exe(exe_name: &str, is_active: bool, peak: f32) -> bool {
+    let stem = exe_name
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_ascii_lowercase();
+    if stem.is_empty() {
+        return false;
+    }
+    if matches!(
+        stem.as_str(),
+        "svchost"
+            | "system"
+            | "idle"
+            | "audiodg"
+            | "dwm"
+            | "csrss"
+            | "services"
+            | "lsass"
+            | "wininit"
+            | "fontdrvhost"
+            | "wudfhost"
+            | "sihost"
+            | "taskhostw"
+            | "ctfmon"
+            | "conhost"
+            | "dllhost"
+            | "runtimebroker"
+            | "backgroundtaskhost"
+            | "searchhost"
+            | "shellexperiencehost"
+            | "startmenuexperiencehost"
+            | "smartscreen"
+            | "crashpad_handler"
+            | "msedgewebview2"
+            | "webview2"
+    ) {
+        return true;
+    }
+    if stem == "explorer" && (!is_active || peak <= 0.001) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn should_filter_audio_session(
+    exe_name: &str,
+    raw_display_name: &str,
+    is_active: bool,
+    is_expired: bool,
+    peak: f32,
+) -> bool {
+    if is_expired {
+        return true;
+    }
+    if !is_active && peak <= 0.001 {
+        return true;
+    }
+    if is_ignored_background_audio_exe(exe_name, is_active, peak) {
+        return true;
+    }
+    let clean_raw = raw_display_name.trim();
+    let has_valid_raw = !clean_raw.is_empty() && !clean_raw.starts_with('@');
+    if exe_name.trim().is_empty() && !has_valid_raw {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn deduplicate_app_audio_sessions(sessions: Vec<AppAudioSession>) -> Vec<AppAudioSession> {
+    let mut by_name: BTreeMap<String, AppAudioSession> = BTreeMap::new();
+    for ses in sessions {
+        let key = ses.display_name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        by_name
+            .entry(key)
+            .and_modify(|existing| {
+                let replace_primary = ses.peak_level > existing.peak_level + 0.001;
+                if replace_primary {
+                    let max_peak = existing.peak_level.max(ses.peak_level);
+                    let any_unmuted = !existing.muted || !ses.muted;
+                    *existing = ses.clone();
+                    existing.peak_level = max_peak;
+                    existing.muted = !any_unmuted;
+                } else {
+                    existing.peak_level = existing.peak_level.max(ses.peak_level);
+                    if !ses.muted {
+                        existing.muted = false;
+                    }
+                }
+            })
+            .or_insert(ses);
+    }
+    let mut out: Vec<AppAudioSession> = by_name.into_values().collect();
+    out.sort_by(|a, b| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()));
+    out
 }
 
 fn query_process_exe_name(pid: u32) -> String {
@@ -579,6 +682,10 @@ pub fn enumerate_app_audio_sessions() -> Vec<AppAudioSession> {
             if pid == 0 || pid == my_pid {
                 continue;
             }
+            let state = ctrl.GetState().unwrap_or(AudioSessionStateInactive);
+            let is_active = state == AudioSessionStateActive;
+            let is_expired = state == AudioSessionStateExpired;
+
             let Ok(simple) = ctrl.cast::<ISimpleAudioVolume>() else { continue };
             let vol = simple.GetMasterVolume().unwrap_or(1.0).clamp(0.0, 1.0);
             let muted = simple.GetMute().map(|b| b.as_bool()).unwrap_or(false);
@@ -597,11 +704,17 @@ pub fn enumerate_app_audio_sessions() -> Vec<AppAudioSession> {
                     s
                 })
                 .unwrap_or_default();
+            if should_filter_audio_session(&exe, &raw_disp, is_active, is_expired, peak) {
+                continue;
+            }
             let clean_disp = if !raw_disp.trim().is_empty() && !raw_disp.trim().starts_with('@') {
                 raw_disp.trim().to_string()
             } else {
                 friendly_process_display_name(&exe, pid)
             };
+            if clean_disp.trim().is_empty() {
+                continue;
+            }
             by_pid
                 .entry(pid)
                 .and_modify(|existing| {
@@ -618,9 +731,7 @@ pub fn enumerate_app_audio_sessions() -> Vec<AppAudioSession> {
                     peak_level: peak,
                 });
         }
-        let mut out: Vec<AppAudioSession> = by_pid.into_values().collect();
-        out.sort_by(|a, b| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()));
-        Ok(out)
+        Ok(deduplicate_app_audio_sessions(by_pid.into_values().collect()))
     })
     .unwrap_or_default()
 }
@@ -929,7 +1040,7 @@ impl IMMNotificationClient_Impl for WasapiDefaultDeviceWatcher_Impl {
         role: ERole,
         _pwstrdefaultdeviceid: &PCWSTR,
     ) -> windows::core::Result<()> {
-        if flow == self.flow && (role == eMultimedia || role == eConsole) {
+        if flow == self.flow && (role == eMultimedia || role == eConsole || role == eCommunications) {
             self.changed.store(true, Ordering::Release);
         }
         Ok(())
@@ -938,6 +1049,17 @@ impl IMMNotificationClient_Impl for WasapiDefaultDeviceWatcher_Impl {
     fn OnPropertyValueChanged(&self, _pwstrdeviceid: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
         Ok(())
     }
+}
+
+pub unsafe fn default_render_endpoint_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+    let dev = enumerator
+        .GetDefaultAudioEndpoint(eRender, eMultimedia)
+        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
+        .ok()?;
+    let pw = dev.GetId().ok()?;
+    let s = pw.to_string().ok();
+    CoTaskMemFree(Some(pw.0 as *const _));
+    s.filter(|id| !id.is_empty())
 }
 
 pub unsafe fn is_waveformatex_float(pwfx: *const WAVEFORMATEX) -> bool {
@@ -1056,5 +1178,65 @@ mod tests {
             set_default_audio_output(&def.id)
                 .expect("IPolicyConfig::SetDefaultEndpoint should succeed on current default device");
         }
+    }
+
+    #[test]
+    fn app_audio_session_filtering_removes_system_inactive_and_raw_pids() {
+        // Inactive session with 0 peak is dropped
+        assert!(should_filter_audio_session("chrome.exe", "", false, false, 0.0));
+        // Expired session is dropped
+        assert!(should_filter_audio_session("spotify.exe", "Spotify", true, true, 0.5));
+        // Background system/helper EXEs are dropped even if active
+        for sys in ["svchost.exe", "System", "Idle", "audiodg.exe", "msedgewebview2.exe", "crashpad_handler.exe"] {
+            assert!(
+                should_filter_audio_session(sys, "", true, false, 0.25),
+                "{sys} should be filtered out"
+            );
+        }
+        // Missing exe + missing/resource display name is dropped (never emits App #<PID>)
+        assert!(should_filter_audio_session("", "", true, false, 0.4));
+        assert!(should_filter_audio_session("", "@%SystemRoot%\\System32\\AudioSrv.Dll,-202", true, false, 0.4));
+        assert_eq!(friendly_process_display_name("", 1234), "");
+
+        // Active real app passes
+        assert!(!should_filter_audio_session("spotify.exe", "", true, false, 0.3));
+        assert_eq!(friendly_process_display_name("spotify.exe", 99), "Spotify");
+    }
+
+    #[test]
+    fn app_audio_session_deduplicates_helper_pids_by_display_name() {
+        let raw = vec![
+            AppAudioSession {
+                pid: 101,
+                process_name: "chrome.exe".into(),
+                display_name: "Chrome".into(),
+                volume_pct: 80,
+                muted: true,
+                peak_level: 0.0,
+            },
+            AppAudioSession {
+                pid: 202,
+                process_name: "chrome.exe".into(),
+                display_name: "Chrome".into(),
+                volume_pct: 100,
+                muted: false,
+                peak_level: 0.65,
+            },
+            AppAudioSession {
+                pid: 303,
+                process_name: "Spotify.exe".into(),
+                display_name: "Spotify".into(),
+                volume_pct: 90,
+                muted: false,
+                peak_level: 0.4,
+            },
+        ];
+        let dedup = deduplicate_app_audio_sessions(raw);
+        assert_eq!(dedup.len(), 2);
+        assert_eq!(dedup[0].display_name, "Chrome");
+        assert_eq!(dedup[0].pid, 202);
+        assert!((dedup[0].peak_level - 0.65).abs() < 0.001);
+        assert!(!dedup[0].muted);
+        assert_eq!(dedup[1].display_name, "Spotify");
     }
 }

@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1Factory1, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Factory1, ID2D1RenderTarget, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LAYER_OPTIONS1_NONE,
@@ -48,12 +48,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
     GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, LWA_ALPHA, SIZE_MINIMIZED, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNORMAL,
-    WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
-    WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, LWA_ALPHA, SIZE_MINIMIZED, SWP_NOMOVE,
+    SWP_NOSIZE, SW_RESTORE, SW_SHOWNORMAL, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -439,6 +440,7 @@ pub(super) struct SettingsRenderer {
     pub(super) _d2d_device: ID2D1Device,
     pub(super) dc: ID2D1DeviceContext,
     pub(super) target_bmp: Option<ID2D1Bitmap1>,
+    pub(super) brand_icon: Option<ID2D1Bitmap>,
     pub(super) dwrite: IDWriteFactory,
     pub(super) round_stroke: Option<ID2D1StrokeStyle>,
     pub(super) f_h1: IDWriteTextFormat,
@@ -800,6 +802,7 @@ pub fn open_or_focus(
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(settings_wnd_proc),
                 hInstance: hinst.into(),
+                hIcon: crate::win32::hooks::load_app_icon(false),
                 lpszClassName: PCWSTR(cls_w.as_ptr()),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 ..Default::default()
@@ -845,6 +848,10 @@ pub fn open_or_focus(
             None,
         ) {
             Ok(hwnd) => {
+                let big_ico = crate::win32::hooks::load_app_icon(false);
+                let sml_ico = crate::win32::hooks::load_app_icon(true);
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big_ico.0 as isize)));
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(sml_ico.0 as isize)));
                 if let Ok(mut g) = get_bridge().lock() {
                     g.settings_hwnd = hwnd.0 as usize;
                     g.window_anim.begin_open();
@@ -1304,6 +1311,16 @@ impl SettingsRenderer {
                 ID2D1Factory::CreateStrokeStyle(&d2d_factory, &props, None).ok()
             };
 
+            let brand_icon = dc
+                .cast::<ID2D1RenderTarget>()
+                .ok()
+                .and_then(|rt| {
+                    crate::render::geometry::decode_bitmap_from_bytes(
+                        &rt,
+                        include_bytes!("../../../docs/media/nens_icon_oled.png"),
+                    )
+                });
+
             Ok(Self {
                 _d3d: d3d,
                 swap_chain,
@@ -1311,6 +1328,7 @@ impl SettingsRenderer {
                 _d2d_device: d2d_device,
                 dc,
                 target_bmp: Some(target_bmp),
+                brand_icon,
                 dwrite: dwrite.clone(),
                 round_stroke,
                 f_h1: mk("Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 20.0)?,

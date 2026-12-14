@@ -8,6 +8,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD,
@@ -22,11 +23,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, DispatchMessageW, GetCursorPos,
-    GetMessageW, LoadIconW, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
-    PM_NOREMOVE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WH_MOUSE_LL, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+    GetMessageW, GetSystemMetrics, LoadIconW, LoadImageW, PeekMessageW, PostMessageW,
+    PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow, SetWindowsHookExW,
+    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
+    WM_QUIT, WM_RBUTTONDOWN,
 };
 
 use crate::config::{AppConfig, HotkeySpec};
@@ -219,6 +222,31 @@ pub fn register_taskbar_created_msg() -> u32 {
     unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
 }
 
+pub fn load_app_icon(small: bool) -> HICON {
+    unsafe {
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            let (cx, cy) = if small {
+                (GetSystemMetrics(SM_CXSMICON).max(16), GetSystemMetrics(SM_CYSMICON).max(16))
+            } else {
+                (GetSystemMetrics(SM_CXICON).max(32), GetSystemMetrics(SM_CYICON).max(32))
+            };
+            if let Ok(handle) = LoadImageW(
+                Some(hinst.into()),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !handle.is_invalid() {
+                    return HICON(handle.0);
+                }
+            }
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    }
+}
+
 pub fn add_tray_icon(hwnd: HWND) {
     unsafe {
         let mut nid = NOTIFYICONDATAW {
@@ -227,7 +255,7 @@ pub fn add_tray_icon(hwnd: HWND) {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_APP_TRAY,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: load_app_icon(true),
             ..Default::default()
         };
         let tip = "Nens — Adaptive Floating Notch\0";

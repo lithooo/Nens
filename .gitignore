@@ -1,5 +1,7 @@
 # Local AI Handoff Map & Scratch/Verify Files (never commit)
 AI_HANDOFF_MAP.md
+NensConcept.png
+/dist/
 verify*
 test_*
 **/verify*

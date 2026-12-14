@@ -403,16 +403,40 @@ pub(super) unsafe fn draw_page_shelf(
         body_y += 29.0;
     }
 
-    if app.shelf_mode == ShelfMode::Files {
+    if app.shelf_mode == ShelfMode::Files || app.shelf_mode == ShelfMode::Phone {
+        let is_phone = app.shelf_mode == ShelfMode::Phone;
+        let active_filter = if is_phone {
+            app.phone_file_filter
+        } else {
+            app.shelf_file_filter
+        };
+        let seg_val = if is_phone {
+            app.seg_phone_filter_t.value
+        } else {
+            app.seg_shelf_filter_t.value
+        };
+        let select_mode = if is_phone {
+            app.phone_select_mode
+        } else {
+            app.shelf_select_mode
+        };
+        let selected_count = if is_phone {
+            app.phone_selected_paths.len()
+        } else {
+            app.shelf_selected_paths.len()
+        };
+
         let bar_y = body_y;
-        let filter_items = [
-            (ShelfFileFilter::All.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::All)),
-            (ShelfFileFilter::Images.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Images)),
-            (ShelfFileFilter::Pdfs.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Pdfs)),
-            (ShelfFileFilter::Audio.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Audio)),
-            (ShelfFileFilter::Pinned.label(), UiAction::SetShelfFileFilter(ShelfFileFilter::Pinned)),
-        ];
-        let filter_right = if !app.shelf_selected_paths.is_empty() {
+        let filter_slice: &[ShelfFileFilter] = if is_phone {
+            &ShelfFileFilter::ALL_PHONE
+        } else {
+            &ShelfFileFilter::ALL
+        };
+        let filter_items: Vec<(&'static str, UiAction)> = filter_slice
+            .iter()
+            .map(|&f| (f.label(), UiAction::SetShelfFileFilter(f)))
+            .collect();
+        let filter_right = if selected_count > 0 {
             x + w - 134.0
         } else {
             x + w - 62.0
@@ -424,7 +448,7 @@ pub(super) unsafe fn draw_page_shelf(
             cx,
             sc,
             rect(x + 8.0, bar_y, filter_right.max(x + 120.0), bar_y + 21.0),
-            app.seg_shelf_filter_t.value,
+            seg_val,
             &filter_items,
             Some((acc_r, acc_g, acc_b)),
             None,
@@ -438,7 +462,7 @@ pub(super) unsafe fn draw_page_shelf(
             dc,
             sel_r,
             10.5,
-            if app.shelf_select_mode {
+            if select_mode {
                 rgba_f(acc_r, acc_g, acc_b, 0.30 * fade)
             } else {
                 rgba(26, 26, 29, 0.94 * fade)
@@ -447,7 +471,7 @@ pub(super) unsafe fn draw_page_shelf(
         draw_text_aligned(
             dc,
             &gpu.styles.caption,
-            if app.shelf_select_mode { "Done" } else { "Select" },
+            if select_mode { "Done" } else { "Select" },
             sel_r,
             rgba(244, 244, 245, 0.94 * fade),
             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -456,7 +480,7 @@ pub(super) unsafe fn draw_page_shelf(
         if allow_hits {
             push_hit(app, cx, sc, sel_r.left, sel_r.top, sel_w, 21.0, UiAction::ShelfToggleSelectMode);
         }
-        if !app.shelf_selected_paths.is_empty() {
+        if selected_count > 0 {
             let zip_l = sel_l + sel_w + 4.0;
             let zip_w = (x + w - 8.0 - zip_l).max(58.0);
             let zip_r = rect(zip_l, bar_y, zip_l + zip_w, bar_y + 21.0);
@@ -464,7 +488,7 @@ pub(super) unsafe fn draw_page_shelf(
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,
-                &format!("ZIP ({})", app.shelf_selected_paths.len()),
+                &format!("ZIP ({selected_count})"),
                 zip_r,
                 rgba(209, 250, 229, 0.98 * fade),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -474,6 +498,7 @@ pub(super) unsafe fn draw_page_shelf(
                 push_hit(app, cx, sc, zip_r.left, zip_r.top, zip_w, 21.0, UiAction::ShelfPackSelectedZip);
             }
         }
+        let _ = active_filter;
         body_y += 25.0;
     }
 
@@ -497,13 +522,40 @@ pub(super) unsafe fn draw_page_shelf(
     let gh = (list_r.bottom - list_r.top - 12.0).max(40.0);
 
     match app.shelf_mode {
-        ShelfMode::Files => {
-            if app.shelf.items.is_empty() {
+        ShelfMode::Files | ShelfMode::Phone => {
+            let is_phone = app.shelf_mode == ShelfMode::Phone;
+            let active_filter = if is_phone {
+                app.phone_file_filter
+            } else {
+                app.shelf_file_filter
+            };
+            let select_mode = if is_phone {
+                app.phone_select_mode
+            } else {
+                app.shelf_select_mode
+            };
+            let (is_empty_all, paths_snapshot): (bool, Vec<_>) = {
+                let items = app.active_shelf_items();
+                let snap = items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| active_filter.matches(&i.ext, i.pinned))
+                    .map(|(orig_idx, i)| (orig_idx, i.path.clone(), i.name.clone(), i.ext.clone(), i.pinned))
+                    .collect();
+                (items.is_empty(), snap)
+            };
+
+            if is_empty_all {
                 app.shelf_max_scroll = 0.0;
+                let empty_msg = if is_phone {
+                    "No files received from Phone Drop yet. Send photos, videos, PDFs, or files from your phone or tap Refresh."
+                } else {
+                    "Drop files onto Nens for Files Tray or instant Phone beam."
+                };
                 draw_text_aligned(
                     dc,
                     &gpu.styles.body,
-                    "Drop files onto Nens for Files Tray or instant Phone beam.",
+                    empty_msg,
                     rect(gx + 16.0, gy, gx + gw - 16.0, gy + gh),
                     rgba(255, 255, 255, 0.44 * fade),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -519,25 +571,21 @@ pub(super) unsafe fn draw_page_shelf(
             let card_w = (gw - gap * (cols as f32 - 1.0)) / cols as f32;
             let card_h = 84.0;
 
-            let paths_snapshot: Vec<_> = app
-                .shelf
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| app.shelf_file_filter.matches(&i.ext, i.pinned))
-                .map(|(orig_idx, i)| (orig_idx, i.path.clone(), i.name.clone(), i.ext.clone(), i.pinned))
-                .collect();
-
             let ft = smooth_step(0.0, 1.0, app.shelf_filter_trans_t.value.clamp(0.0, 1.0));
             let filter_fade = fade * lerp(0.18, 1.0, ft);
             let filter_dy = (1.0 - ft) * 4.5;
 
             if paths_snapshot.is_empty() {
                 app.shelf_max_scroll = 0.0;
+                let empty_filter_msg = if is_phone {
+                    format!("No {} files received from Phone.", active_filter.label())
+                } else {
+                    format!("No {} files in Shelf.", active_filter.label())
+                };
                 draw_text_aligned(
                     dc,
                     &gpu.styles.body,
-                    &format!("No {} files in Shelf.", app.shelf_file_filter.label()),
+                    &empty_filter_msg,
                     rect(gx + 16.0, gy + filter_dy, gx + gw - 16.0, gy + gh + filter_dy),
                     rgba(255, 255, 255, 0.44 * filter_fade),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -553,7 +601,11 @@ pub(super) unsafe fn draw_page_shelf(
             app.shelf_max_scroll = (total_h - gh).max(0.0);
             app.shelf_scroll = app.shelf_scroll.clamp(0.0, app.shelf_max_scroll);
 
-            let drop_pop = app.shelf_drop_bounce_t.value.clamp(0.72, 1.15);
+            let drop_pop = if is_phone {
+                1.0
+            } else {
+                app.shelf_drop_bounce_t.value.clamp(0.72, 1.15)
+            };
             let clip_box = rect(list_r.left - 2.0, list_r.top, list_r.right + 2.0, list_r.bottom);
             dc.PushAxisAlignedClip(&clip_box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             for (slot_idx, (idx, path, name, ext, item_pinned)) in paths_snapshot.into_iter().enumerate() {
@@ -565,17 +617,24 @@ pub(super) unsafe fn draw_page_shelf(
                     continue;
                 }
 
-                let card_key = idx as u64 + 1;
+                let card_key = if is_phone {
+                    0x4000_0000_0000_0000u64 | (idx as u64 + 1)
+                } else {
+                    idx as u64 + 1
+                };
                 if allow_hits {
                     let (dl, dt, dr, db) = scale_bounds_dip(app.notch_top_y_dip, cx, sc, cx_c, cy_c, cx_c + card_w, cy_c + card_h);
                     app.shelf_card_bounds_dip.push((card_key, dl, dt, dr, db));
                 }
 
-                let dismiss_t = app
-                    .shelf_dismiss_anims
-                    .get(&path)
-                    .map(|da| da.slide_t.value.clamp(0.0, 1.0))
-                    .unwrap_or(0.0);
+                let dismiss_t = if is_phone {
+                    0.0
+                } else {
+                    app.shelf_dismiss_anims
+                        .get(&path)
+                        .map(|da| da.slide_t.value.clamp(0.0, 1.0))
+                        .unwrap_or(0.0)
+                };
                 let card_fade = filter_fade * (1.0 - dismiss_t).clamp(0.0, 1.0);
                 let dismiss_sc = lerp(1.0, 0.78, dismiss_t);
                 if card_fade <= 0.02 {
@@ -607,7 +666,19 @@ pub(super) unsafe fn draw_page_shelf(
                 let thumb_r = rect(icon_x, icon_y, icon_x + icon_sz, icon_y + icon_sz);
                 let now_ms = get_tick_ms();
                 let preview_kind = classify_preview_path(&path);
-                if preview_kind == PreviewKind::Video {
+                if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&path, now_ms) {
+                    draw_rounded_bitmap(dc, &anim_bmp, thumb_r, 8.0, card_fade);
+                    if is_multi {
+                        app.dirty = true;
+                    }
+                } else if let Some(thumb) = gpu.get_or_load_shelf_thumb(&path, &ext) {
+                    draw_rounded_bitmap(dc, &thumb, thumb_r, 8.0, card_fade);
+                    if preview_kind == PreviewKind::Video {
+                        let play_r = rect(thumb_r.right - 15.0, thumb_r.bottom - 15.0, thumb_r.right - 2.0, thumb_r.bottom - 2.0);
+                        fill_rounded(dc, play_r, 6.5, rgba(0, 0, 0, 0.72 * card_fade));
+                        draw_vector_play(dc, (play_r.left + play_r.right) * 0.5, (play_r.top + play_r.bottom) * 0.5, rgba(255, 255, 255, 0.96 * card_fade));
+                    }
+                } else if preview_kind == PreviewKind::Video {
                     fill_rounded(dc, thumb_r, 8.0, rgba(26, 26, 29, card_fade));
                     draw_vector_play(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5 - 3.0, rgba(248, 250, 252, 0.94 * card_fade));
                     draw_text_aligned(
@@ -619,13 +690,6 @@ pub(super) unsafe fn draw_page_shelf(
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                         true,
                     );
-                } else if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&path, now_ms) {
-                    draw_rounded_bitmap(dc, &anim_bmp, thumb_r, 8.0, card_fade);
-                    if is_multi {
-                        app.dirty = true;
-                    }
-                } else if let Some(thumb) = gpu.get_or_load_shelf_thumb(&path, &ext) {
-                    draw_rounded_bitmap(dc, &thumb, thumb_r, 8.0, card_fade);
                 } else if let Some(bmp) = gpu.get_or_load_file_icon(&path) {
                     draw_fitted_bitmap(dc, &bmp, thumb_r, 4.0, card_fade, false);
                 } else {
@@ -644,8 +708,12 @@ pub(super) unsafe fn draw_page_shelf(
                     false,
                 );
 
-                let is_multi_sel = app.shelf_selected_paths.iter().any(|p| p == &path);
-                let single_click_act = if app.shelf_select_mode {
+                let is_multi_sel = if is_phone {
+                    app.phone_selected_paths.iter().any(|p| p == &path)
+                } else {
+                    app.shelf_selected_paths.iter().any(|p| p == &path)
+                };
+                let single_click_act = if select_mode {
                     UiAction::ShelfToggleSelectPath(path.clone())
                 } else {
                     UiAction::ShelfSelect(idx)
@@ -666,7 +734,7 @@ pub(super) unsafe fn draw_page_shelf(
                     );
                 }
 
-                if app.shelf_select_mode || is_multi_sel {
+                if select_mode || is_multi_sel {
                     let chk_r = rect(cx_c + card_w - 19.0, cy_c + 5.0, cx_c + card_w - 5.0, cy_c + 19.0);
                     fill_rounded(
                         dc,
@@ -1410,174 +1478,6 @@ pub(super) unsafe fn draw_page_shelf(
                 let thumb_w = (gw * (gw / (gw + app.clip_max_scroll_x))).clamp(28.0, gw);
                 let tx = gx + (app.clip_scroll_x / app.clip_max_scroll_x) * (gw - thumb_w);
                 fill_rounded(dc, rect(tx, strip_bot + 1.0, tx + thumb_w, strip_bot + 3.2), 1.1, rgba(255, 255, 255, 0.22 * fade));
-            }
-        }
-        ShelfMode::Phone => {
-            if app.config.phone_drop.paired_device.is_none() {
-                app.shelf_max_scroll = 0.0;
-                draw_text_aligned(
-                    dc,
-                    &gpu.styles.body,
-                    "Pair your Android phone in Settings → Phone Drop to browse recent phone photos here.",
-                    rect(gx + 16.0, gy + 18.0, gx + gw - 16.0, gy + gh - 34.0),
-                    rgba(255, 255, 255, 0.56 * fade),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                );
-                let btn_r = rect(cx - 80.0, gy + gh * 0.56, cx + 80.0, gy + gh * 0.56 + 26.0);
-                fill_rounded(dc, btn_r, 13.0, rgba(56, 189, 248, 0.24 * fade));
-                draw_text_aligned(dc, &gpu.styles.small, "Open Phone Drop Settings", btn_r, rgba(224, 242, 254, fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                if allow_hits {
-                    push_hit(app, cx, sc, btn_r.left, btn_r.top, 160.0, 26.0, UiAction::ShelfPhoneOpenSettings);
-                }
-            } else if app.phone_gallery_loading && app.phone_gallery_items.is_empty() {
-                app.shelf_max_scroll = 0.0;
-                let cols = 4;
-                let gap = 8.0_f32;
-                let cw = (gw - gap * (cols as f32 - 1.0)) / cols as f32;
-                let ch = (gh * 0.45).clamp(52.0, 74.0);
-                for slot in 0..8 {
-                    let r_i = slot / cols;
-                    let c_i = slot % cols;
-                    let sx = gx + c_i as f32 * (cw + gap);
-                    let sy = gy + r_i as f32 * (ch + 6.0);
-                    if sy + ch <= list_r.bottom {
-                        draw_oled_shimmer_rect(
-                            dc,
-                            rect(sx, sy, sx + cw, sy + ch),
-                            13.0,
-                            app.phase_radians as f32 + slot as f32 * 0.25,
-                            fade,
-                        );
-                    }
-                }
-            } else if let Some(err) = app.phone_gallery_error.clone().filter(|_| app.phone_gallery_items.is_empty()) {
-                app.shelf_max_scroll = 0.0;
-                let msg = if app.phone_gallery_perm_missing {
-                    "Grant Photos permission on your Android Nens Companion app to mirror recent gallery shots here."
-                } else {
-                    err.as_str()
-                };
-                draw_text_aligned(
-                    dc,
-                    &gpu.styles.small,
-                    msg,
-                    rect(gx + 16.0, gy + 14.0, gx + gw - 16.0, gy + gh - 38.0),
-                    rgba(253, 186, 116, 0.88 * fade),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                );
-                let rbtn = rect(cx - 56.0, gy + gh * 0.62, cx + 56.0, gy + gh * 0.62 + 24.0);
-                fill_rounded(dc, rbtn, 12.0, rgba(255, 255, 255, 0.14 * fade));
-                draw_text_aligned(dc, &gpu.styles.small, "Retry Sync", rbtn, rgba(255, 255, 255, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                if allow_hits {
-                    push_hit(app, cx, sc, rbtn.left, rbtn.top, 112.0, 24.0, UiAction::PhoneGalleryRefresh);
-                }
-            } else if app.phone_gallery_items.is_empty() {
-                app.shelf_max_scroll = 0.0;
-                draw_text_aligned(
-                    dc,
-                    &gpu.styles.small,
-                    "No recent photos found on phone yet. Tap Refresh or snap a Camera → Shelf shot.",
-                    rect(gx + 16.0, gy, gx + gw - 16.0, gy + gh),
-                    rgba(255, 255, 255, 0.52 * fade),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                );
-            } else {
-                let items = app.phone_gallery_items.clone();
-                let cols = 4;
-                let gap = 8.0;
-                let card_w = (gw - gap * (cols as f32 - 1.0)) / cols as f32;
-                let card_h = (card_w * 0.82).clamp(62.0, 88.0);
-                let total_rows = items.len().div_ceil(cols);
-                let total_h = (total_rows as f32) * (card_h + gap) - gap;
-                app.shelf_max_scroll = (total_h - gh).max(0.0);
-                app.shelf_scroll = app.shelf_scroll.clamp(0.0, app.shelf_max_scroll);
-
-                dc.PushAxisAlignedClip(&rect(list_r.left, list_r.top, list_r.right - 2.0, list_r.bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                for (idx, item) in items.iter().enumerate() {
-                    let row = idx / cols;
-                    let col = idx % cols;
-                    let cx_c = gx + col as f32 * (card_w + gap);
-                    let cy_c = gy + row as f32 * (card_h + gap) - app.shelf_scroll - app.shelf_scroll_overscroll;
-                    if cy_c + card_h < list_r.top || cy_c > list_r.bottom {
-                        continue;
-                    }
-                    let card_key = 0x4000_0000_0000_0000u64 | item.id;
-                    if allow_hits {
-                        let (dl, dt, dr, db) = scale_bounds_dip(app.notch_top_y_dip, cx, sc, cx_c, cy_c, cx_c + card_w, cy_c + card_h);
-                        app.shelf_card_bounds_dip.push((card_key, dl, dt, dr, db));
-                    }
-                    let hov = app.shelf_card_hover(card_key).clamp(0.0, 1.0);
-                    let lift_tx = scale_around_point(cx_c + card_w * 0.5, cy_c + card_h * 0.5, lerp(1.0, 1.02, hov)) * base_tx;
-                    dc.SetTransform(&lift_tx);
-
-                    let cr = rect(cx_c, cy_c, cx_c + card_w, cy_c + card_h);
-                    fill_rounded(dc, cr, 12.0, rgba(255, 255, 255, lerp(0.06, 0.13, hov) * fade));
-                    if let Some(bmp) = gpu.get_or_load_phone_gallery_thumb(item.id, &item.thumb_bytes) {
-                        draw_fitted_bitmap(dc, &bmp, cr, 12.0, fade, false);
-                    }
-
-                    if allow_hits {
-                        push_hit_phone_photo_drag(
-                            app,
-                            cx,
-                            sc,
-                            cx_c,
-                            cy_c,
-                            card_w,
-                            card_h,
-                            UiAction::PhonePhotoQuickLook(item.id),
-                            UiAction::PhonePhotoQuickLook(item.id),
-                            item.id,
-                        );
-                    }
-
-                    if hov > 0.08 {
-                        let tray_a = fade * hov;
-                        let strip_r = rect(cx_c + 4.0, cy_c + card_h - 24.0, cx_c + card_w - 4.0, cy_c + card_h - 4.0);
-                        fill_rounded(dc, strip_r, 8.0, rgba(10, 12, 18, 0.82 * tray_a));
-                        let bw = (strip_r.right - strip_r.left) / 3.0;
-                        let icons = [
-                            (strip_r.left + bw * 0.5, ShelfHoverIcon::Zoom, UiAction::PhonePhotoQuickLook(item.id), false),
-                            (strip_r.left + bw * 1.5, ShelfHoverIcon::WinShare, UiAction::PhonePhotoDownloadCopy(item.id), true),
-                            (strip_r.left + bw * 2.5, ShelfHoverIcon::Ai, UiAction::PhonePhotoSendToAi(item.id), true),
-                        ];
-                        for (ix, kind, act, accent_tint) in icons {
-                            draw_shelf_borderless_icon(
-                                dc,
-                                app,
-                                cx,
-                                sc,
-                                ix,
-                                strip_r.top + 10.0,
-                                kind,
-                                act,
-                                accent_tint,
-                                (acc_r, acc_g, acc_b),
-                                tray_a,
-                                allow_hits && hov > 0.25,
-                            );
-                        }
-                    }
-                    dc.SetTransform(&base_tx);
-                }
-                if app.shelf_max_scroll > 1.0 {
-                    draw_vertical_edge_fades(
-                        dc,
-                        list_r.left,
-                        list_r.top,
-                        list_r.right - list_r.left - 2.0,
-                        list_r.bottom - list_r.top,
-                        16.0,
-                        (0, 0, 0),
-                        fade,
-                        app.shelf_scroll > 2.0,
-                        app.shelf_scroll < app.shelf_max_scroll - 2.0,
-                    );
-                }
-                dc.PopAxisAlignedClip();
             }
         }
     }

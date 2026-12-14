@@ -232,19 +232,9 @@ pub(super) unsafe fn draw_page_widgets(
         dc,
         &gpu.styles.caption,
         &date_str,
-        rect(r_clock.left + 14.0, r_clock.top + 10.0, r_clock.right - 56.0, r_clock.top + 26.0),
+        rect(r_clock.left + 14.0, r_clock.top + 10.0, r_clock.right - 14.0, r_clock.top + 26.0),
         rgba(255, 255, 255, 0.56 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    );
-    draw_text_tabular(
-        gpu,
-        dc,
-        &gpu.styles.caption,
-        &format!("{}% day", (day_frac * 100.0).round() as u8),
-        rect(r_clock.right - 68.0, r_clock.top + 10.0, r_clock.right - 14.0, r_clock.top + 26.0),
-        rgba_f(acc_r, acc_g, acc_b, 0.88 * fade),
-        DWRITE_TEXT_ALIGNMENT_TRAILING,
         true,
     );
     draw_text_tabular(
@@ -294,8 +284,10 @@ pub(super) unsafe fn draw_page_widgets(
         ),
     ];
     let cell_w = (tile_w - 20.0) / 4.0;
-    let ring_r = ((tile_h - 46.0) * 0.34).clamp(11.0, 15.0);
-    let ring_cy = r_vitals.top + 22.0 + ring_r;
+    let ring_r = ((tile_h - 56.0) * 0.30).clamp(10.0, 13.5);
+    let ring_cy = r_vitals.top + 25.0 + ring_r;
+    let label_top = ring_cy + ring_r + 2.0;
+    let footer_top = r_vitals.bottom - 18.0;
     for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
         let vcx = r_vitals.left + 10.0 + cell_w * (vi as f32 + 0.5);
         let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);
@@ -315,8 +307,8 @@ pub(super) unsafe fn draw_page_widgets(
             dc,
             &gpu.styles.caption,
             lbl,
-            rect(vcx - 20.0, ring_cy + ring_r + 1.5, vcx + 20.0, r_vitals.bottom - 15.0),
-            rgba(255, 255, 255, 0.52 * fade),
+            rect(vcx - 20.0, label_top, vcx + 20.0, (label_top + 13.0).min(footer_top - 2.0)),
+            rgba(255, 255, 255, 0.54 * fade),
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
@@ -339,7 +331,7 @@ pub(super) unsafe fn draw_page_widgets(
         dc,
         &gpu.styles.caption,
         &nens_usage_str,
-        rect(r_vitals.left + 12.0, r_vitals.bottom - 16.0, r_vitals.right - 12.0, r_vitals.bottom - 3.0),
+        rect(r_vitals.left + 14.0, footer_top, r_vitals.right - 12.0, r_vitals.bottom - 4.0),
         rgba(161, 161, 170, 0.88 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,

@@ -408,7 +408,7 @@ pub(super) unsafe fn draw_clipboard_lightbox(
             }
         }
         LightboxTarget::Shelf(idx) => {
-            if let Some(item) = app.shelf.items.get(idx).cloned() {
+            if let Some(item) = app.active_shelf_items().get(idx).cloned() {
                 let kind = classify_preview_path(&item.path);
                 let title_hdr = format!("{}  ·  {}  ·  Esc / Space", item.name, item.formatted_size());
                 draw_text_aligned(dc, &gpu.styles.small, &title_hdr, header_r, rgba(255, 255, 255, 0.74 * vis_a), DWRITE_TEXT_ALIGNMENT_LEADING, true);

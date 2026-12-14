@@ -332,6 +332,7 @@ impl ShelfStore {
         self.save();
     }
 
+    #[allow(dead_code)]
     pub fn open_item(&self, index: usize) {
         if let Some(item) = self.items.get(index) {
             crate::logger::event(&format!("[shelf] shell open: {}", item.path.display()));
@@ -339,6 +340,7 @@ impl ShelfStore {
         }
     }
 
+    #[allow(dead_code)]
     pub fn reveal_in_explorer(&self, index: usize) {
         if let Some(item) = self.items.get(index) {
             reveal_path_in_explorer(&item.path);

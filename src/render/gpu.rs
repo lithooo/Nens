@@ -508,14 +508,27 @@ impl GpuRenderer {
         path: &PathBuf,
         ext_upper: &str,
     ) -> Option<ID2D1Bitmap> {
-        if !is_image_extension(ext_upper) {
-            return None;
-        }
         if let Some(entry) = self.shelf_thumbs.get(path) {
             return entry.clone();
         }
         let rt: ID2D1RenderTarget = self.dc.cast().unwrap();
-        let bmp = decode_scaled_thumbnail_file(&rt, path, 96);
+        let bmp = if is_image_extension(ext_upper) {
+            decode_scaled_thumbnail_file(&rt, path, 96)
+        } else {
+            let ext_low = ext_upper.trim().trim_start_matches('.').to_ascii_lowercase();
+            let is_vid_or_pdf = ext_low == "pdf"
+                || matches!(
+                    ext_low.as_str(),
+                    "mp4" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "m4v" | "3gp" | "flv"
+                );
+            if is_vid_or_pdf {
+                crate::widgets::phone_drop::extract_file_thumbnail_jpeg(path, 128)
+                    .ok()
+                    .and_then(|bytes| decode_bitmap_from_bytes(&rt, &bytes))
+            } else {
+                None
+            }
+        };
         if self.shelf_thumbs.len() > 48 {
             self.shelf_thumbs.clear();
         }
@@ -536,6 +549,7 @@ impl GpuRenderer {
         bmp
     }
 
+    #[allow(dead_code)]
     pub fn get_or_load_phone_gallery_thumb(&mut self, id: u64, bytes: &[u8]) -> Option<ID2D1Bitmap> {
         if bytes.is_empty() {
             return None;

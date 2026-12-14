@@ -257,12 +257,13 @@ impl AppState {
                 self.active_page = page;
                 self.ai_show_history_menu = false;
                 self.ai_show_model_menu = false;
+                self.rec_out_menu_open = false;
+                self.rec_in_menu_open = false;
                 if page_changed && self.config.motion_preset != MotionPreset::ReducedMotion {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
                     self.pill_w.impulse(24.0);
-                    self.pill_h.impulse(-14.0);
                 }
                 if page_changed {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
@@ -294,6 +295,8 @@ impl AppState {
                 self.active_page = page;
                 self.ai_show_history_menu = false;
                 self.ai_show_model_menu = false;
+                self.rec_out_menu_open = false;
+                self.rec_in_menu_open = false;
                 let keep_focus = (page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
                     || (page == CarouselPage::Focus
                         && self.focused_field == FocusedField::FocusCustomDuration)
@@ -309,7 +312,6 @@ impl AppState {
                     self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
                     self.pill_w.impulse(26.0);
-                    self.pill_h.impulse(-15.0);
                 }
                 let next_target = self.page_pos.target.round() - 1.0;
                 self.page_pos.set_target(next_target);
@@ -329,6 +331,8 @@ impl AppState {
                 self.active_page = page;
                 self.ai_show_history_menu = false;
                 self.ai_show_model_menu = false;
+                self.rec_out_menu_open = false;
+                self.rec_in_menu_open = false;
                 let keep_focus = (page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
                     || (page == CarouselPage::Focus
                         && self.focused_field == FocusedField::FocusCustomDuration)
@@ -344,7 +348,6 @@ impl AppState {
                     self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
                     self.pill_w.impulse(26.0);
-                    self.pill_h.impulse(-15.0);
                 }
                 let next_target = self.page_pos.target.round() + 1.0;
                 self.page_pos.set_target(next_target);
@@ -1023,6 +1026,49 @@ impl AppState {
                 );
                 let label = crate::widgets::audio_power::audio_device_label(next_id.as_deref(), &devs);
                 self.config.recorder.audio_input_device_id = next_id;
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("Mic: {label}"));
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleOutputMenu => {
+                self.rec_out_menu_open = !self.rec_out_menu_open;
+                self.rec_in_menu_open = false;
+                if self.rec_out_menu_open {
+                    self.rec_output_devices = crate::widgets::audio_power::enumerate_audio_outputs();
+                }
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleInputMenu => {
+                self.rec_in_menu_open = !self.rec_in_menu_open;
+                self.rec_out_menu_open = false;
+                if self.rec_in_menu_open {
+                    self.rec_input_devices = crate::widgets::audio_power::enumerate_audio_inputs();
+                }
+                self.dirty = true;
+            }
+            UiAction::RecorderSelectOutputDevice(dev_id) => {
+                let devs = if self.rec_output_devices.is_empty() {
+                    crate::widgets::audio_power::enumerate_audio_outputs()
+                } else {
+                    self.rec_output_devices.clone()
+                };
+                let label = crate::widgets::audio_power::audio_device_label(dev_id.as_deref(), &devs);
+                self.config.recorder.audio_output_device_id = dev_id.clone();
+                crate::widgets::audio_power::set_configured_loopback_device_id(dev_id);
+                self.rec_out_menu_open = false;
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("Audio Out: {label}"));
+                self.dirty = true;
+            }
+            UiAction::RecorderSelectInputDevice(dev_id) => {
+                let devs = if self.rec_input_devices.is_empty() {
+                    crate::widgets::audio_power::enumerate_audio_inputs()
+                } else {
+                    self.rec_input_devices.clone()
+                };
+                let label = crate::widgets::audio_power::audio_device_label(dev_id.as_deref(), &devs);
+                self.config.recorder.audio_input_device_id = dev_id;
+                self.rec_in_menu_open = false;
                 let _ = crate::config::save_config(&self.config);
                 self.set_status(format!("Mic: {label}"));
                 self.dirty = true;

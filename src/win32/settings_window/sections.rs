@@ -31,8 +31,22 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
         dc.DrawLine(Vector2::new(sidebar_w, 0.0), Vector2::new(sidebar_w, h), &div, 1.0, None);
     }
 
-    draw_text_aligned(&dc, &r.f_h2, "Nens", rect(20.0, 18.0, sidebar_w - 16.0, 42.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    draw_text_aligned(&dc, &r.f_small, "Control Studio", rect(20.0, 40.0, sidebar_w - 16.0, 58.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    if let Some(ref ico) = r.brand_icon {
+        let ir = rect(20.0, 18.0, 56.0, 54.0);
+        windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
+            &dc,
+            ico,
+            Some(&ir),
+            1.0,
+            windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
+        );
+        draw_text_aligned(&dc, &r.f_h2, "Nens", rect(66.0, 17.0, sidebar_w - 14.0, 40.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.0.0", rect(66.0, 38.0, sidebar_w - 14.0, 56.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    } else {
+        draw_text_aligned(&dc, &r.f_h2, "Nens", rect(20.0, 18.0, sidebar_w - 16.0, 42.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.0.0", rect(20.0, 40.0, sidebar_w - 16.0, 58.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    }
 
     let (cur_x, cur_y) = g.cursor_dip;
     let active_idx = SettingsSection::ALL.iter().position(|&s| s == g.section).unwrap_or(0);
@@ -1598,12 +1612,14 @@ pub(super) unsafe fn draw_active_section(
                 }
                 dx += slot_w + 6.0;
             }
-            let ft_r = rect(x + 30.0, y + 54.0, x + 178.0, y + 73.0);
+            let ft_r = rect(x + 30.0, y + 54.0, x + 236.0, y + 73.0);
             fill_rounded(dc, ft_r, 9.5, rgba(255, 255, 255, 0.06));
-            fill_rounded(dc, rect(ft_r.left + 2.0, ft_r.top + 2.0, ft_r.left + 72.0, ft_r.bottom - 2.0), 7.5, rgba(52, 211, 153, 0.26));
-            draw_text_aligned(dc, &r.f_small, "Timer", rect(ft_r.left, ft_r.top, ft_r.left + 74.0, ft_r.bottom), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-            draw_text_aligned(dc, &r.f_small, "Sounds", rect(ft_r.left + 74.0, ft_r.top, ft_r.right, ft_r.bottom), rgba(255, 255, 255, 0.62), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-            draw_text_aligned(dc, &r.f_small, "Inline dock capsule + split Focus Timer & Sounds sub-tabs", rect(ft_r.right + 12.0, y + 54.0, x + w - 24.0, y + 73.0), rgba(156, 164, 184, 0.88), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            let seg3_w = (ft_r.right - ft_r.left) / 3.0;
+            fill_rounded(dc, rect(ft_r.left + 2.0, ft_r.top + 2.0, ft_r.left + seg3_w - 2.0, ft_r.bottom - 2.0), 7.5, rgba(52, 211, 153, 0.26));
+            draw_text_aligned(dc, &r.f_small, "Pomodoro", rect(ft_r.left, ft_r.top, ft_r.left + seg3_w, ft_r.bottom), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            draw_text_aligned(dc, &r.f_small, "Timer", rect(ft_r.left + seg3_w, ft_r.top, ft_r.left + seg3_w * 2.0, ft_r.bottom), rgba(255, 255, 255, 0.62), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            draw_text_aligned(dc, &r.f_small, "Stopwatch", rect(ft_r.left + seg3_w * 2.0, ft_r.top, ft_r.right, ft_r.bottom), rgba(255, 255, 255, 0.62), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            draw_text_aligned(dc, &r.f_small, "Inline dock + Pomodoro / Timer / Stopwatch & 9-ch mixer", rect(ft_r.right + 12.0, y + 54.0, x + w - 24.0, y + 73.0), rgba(156, 164, 184, 0.88), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             y += 108.0;
         }
         SettingsSection::MusicLyrics => {
@@ -2664,8 +2680,8 @@ pub(super) unsafe fn draw_active_section(
                 x,
                 y + 90.0,
                 w,
-                &format!("Allow Inbound Port {} (TCP + UDP, All Profiles)", g.config.phone_drop.listen_port),
-                "Auto-Fix Windows Firewall",
+                &format!("Allow Nens in Windows Firewall (Port {})", g.config.phone_drop.listen_port),
+                "Allow Port",
                 SettingsAction::PhoneAddFirewallRule,
                 true,
             );

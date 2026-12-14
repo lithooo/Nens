@@ -208,7 +208,11 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
         (1.0, 1.0)
     };
     let pw = (app.pill_w.value * meniscus_x * (1.0 - ds * 0.28)).max(16.0);
-    let ph = (app.pill_h.value * dy * drop_elong_y + mag_y * 0.35).max(2.0);
+    let ph = if app.lifecycle == NotchLifecycle::Expanded && ex > 0.92 {
+        app.pill_h.value.max(2.0)
+    } else {
+        (app.pill_h.value * dy * drop_elong_y + mag_y * 0.35).max(2.0)
+    };
 
     let is_island = !is_eyes_isolated && app.config.shape_mode == NotchShapeMode::DynamicIsland;
     let island_y = if is_island {

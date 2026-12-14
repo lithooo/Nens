@@ -1212,6 +1212,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     let paths: Vec<std::path::PathBuf> =
                         files.iter().map(|f| f.path.clone()).collect();
                     c.app.shelf.add_paths(paths);
+                    c.app.refresh_phone_received_files();
                     c.app.shelf_mode = crate::app::ShelfMode::Files;
                     c.app.seg_shelf_t.snap(0.0);
                     let now = get_tick_ms();

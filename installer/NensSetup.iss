@@ -1,9 +1,9 @@
 ; Inno Setup 6 script for Nens (Windows Dynamic Island & Phone Continuity)
 ; Build locally or in CI:
-;   iscc /DMyAppVersion=0.90.2 installer\NensSetup.iss
+;   iscc /DMyAppVersion=1.0.0 installer\NensSetup.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.90.2"
+  #define MyAppVersion "1.0.0"
 #endif
 
 #ifndef MyOutputDir
@@ -11,7 +11,7 @@
 #endif
 
 #ifndef MyExeSource
-  #define MyExeSource "..\target\release\my_notch.exe"
+  #define MyExeSource "..\target\release\Nens.exe"
 #endif
 
 #define MyAppName "Nens"
@@ -37,6 +37,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir={#MyOutputDir}
 OutputBaseFilename=Nens-v{#MyAppVersion}-Setup
+SetupIconFile=..\assets\nens.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -55,6 +56,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "autostart"; Description: "Launch Nens automatically when signing in to Windows"; GroupDescription: "Startup:"
+Name: "firewall"; Description: "Allow Nens Phone Drop in Windows Firewall (Port 47821 TCP/UDP)"; GroupDescription: "Networking:"
 
 [Files]
 Source: "{#MyExeSource}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
@@ -64,9 +66,11 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MyNotch"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Nens"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Nens Phone Drop"" dir=in action=allow profile=domain,private,public protocol=TCP localport=47821"; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Nens Phone Drop UDP"" dir=in action=allow profile=domain,private,public protocol=UDP localport=47821"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

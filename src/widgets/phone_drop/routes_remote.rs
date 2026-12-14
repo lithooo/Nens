@@ -724,7 +724,7 @@ pub(super) fn classify_file_thumb_ext(ext: &str) -> FileThumbKind {
     }
 }
 
-pub(super) fn extract_file_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn extract_file_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
     let dim = clamp_file_thumb_dim(max_dim);
     let meta = fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
     let modified_sec = meta
@@ -1244,7 +1244,8 @@ pub(super) fn stream_loopback_audio(
 ) {
     use crate::widgets::audio_power::{
         configured_loopback_device_id, decode_wasapi_frame_to_stereo,
-        is_wasapi_device_lost_hresult, open_wasapi_capture_client, WasapiDefaultDeviceWatcher,
+        default_render_endpoint_id, is_wasapi_device_lost_hresult, open_wasapi_capture_client,
+        WasapiDefaultDeviceWatcher,
     };
     use windows::Win32::Media::Audio::{
         eRender, IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator,
@@ -1326,6 +1327,11 @@ pub(super) fn stream_loopback_audio(
             watcher,
         };
 
+        let mut active_device_id = if follow_default {
+            default_render_endpoint_id(&enumerator)
+        } else {
+            explicit_id.clone()
+        };
         let mut active = Some(
             match open_wasapi_capture_client(
                 &enumerator,
@@ -1348,18 +1354,49 @@ pub(super) fn stream_loopback_audio(
         let mut st_l = ImaAdpcmState::default();
         let mut st_r = ImaAdpcmState::default();
         let mut idle_ticks = 0u32;
+        let mut endpoint_poll_ticks = 0u32;
 
         while !stop.load(Ordering::Relaxed) {
+            if follow_default {
+                endpoint_poll_ticks += 1;
+                if endpoint_poll_ticks >= 25 {
+                    endpoint_poll_ticks = 0;
+                    let cur_def = default_render_endpoint_id(&enumerator);
+                    if cur_def.is_some() && cur_def != active_device_id {
+                        active_device_id = cur_def;
+                        device_changed.store(true, Ordering::Release);
+                    }
+                }
+            }
+
             if device_changed.swap(false, Ordering::AcqRel) || active.is_none() {
                 if let Some((client, _, _)) = active.take() {
                     let _ = client.Stop();
+                }
+                // Emit a silence keepalive frame before sleeping so Android never hits Read timed out during output switchover.
+                let keepalive_ok = if use_adpcm_48k {
+                    let silence = encode_adpcm_stereo_frame(&[], &[], &mut st_l, &mut st_r);
+                    send_audio_stream_chunk(stream, chunked_enc_key.as_ref(), &silence)
+                } else {
+                    let silent_chunk = [0u8; 960];
+                    send_audio_stream_chunk(stream, chunked_enc_key.as_ref(), &silent_chunk)
+                };
+                if !keepalive_ok {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(60));
                 let cur_id = configured_loopback_device_id();
                 match open_wasapi_capture_client(&enumerator, true, cur_id.as_deref(), 300_000) {
                     Ok(reopened) => {
                         active = Some(reopened);
+                        if follow_default {
+                            active_device_id = default_render_endpoint_id(&enumerator);
+                        }
                         frac_pos = 0.0;
+                        src_l.clear();
+                        src_r.clear();
+                        ring_l.clear();
+                        ring_r.clear();
                         logger::event("[phone-drop] hot-swapped PC loopback audio device seamlessly");
                     }
                     Err(e) => {

@@ -519,6 +519,8 @@ impl AppState {
         self.ai_show_model_menu = false;
         self.app_volume_drawer_open = false;
         self.audio_output_popover_open = false;
+        self.rec_out_menu_open = false;
+        self.rec_in_menu_open = false;
         self.notif_inbox_open = false;
         self.inbox_reply_id = None;
         self.inbox_reply_text.clear();
@@ -526,20 +528,12 @@ impl AppState {
         self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
         self.mascot_eyes.last_activity_ms = get_tick_ms();
-        if resolved == CarouselPage::Shelf
-            && self.shelf_mode == ShelfMode::Phone
-            && self.config.phone_drop.paired_device.is_some()
-        {
-            let now = get_tick_ms();
-            if !self.phone_gallery_loading
-                && (self.phone_gallery_items.is_empty()
-                    || now.saturating_sub(self.phone_gallery_last_fetch_ms) > 25_000)
-            {
-                let hwnd = windows::Win32::Foundation::HWND(self.notch_hwnd_raw as _);
-                if !hwnd.0.is_null() {
-                    self.request_phone_gallery_refresh(hwnd);
-                }
-            }
+        if resolved == CarouselPage::Shelf && self.shelf_mode == ShelfMode::Phone {
+            self.refresh_phone_received_files();
+        }
+        if resolved == CarouselPage::Record {
+            self.rec_output_devices = crate::widgets::audio_power::enumerate_audio_outputs();
+            self.rec_input_devices = crate::widgets::audio_power::enumerate_audio_inputs();
         }
         if resolved != CarouselPage::Shelf {
             self.close_lightbox();
@@ -560,7 +554,6 @@ impl AppState {
                 self.set_carousel_target_shortest(resolved);
                 if self.config.motion_preset != MotionPreset::ReducedMotion {
                     self.pill_w.impulse(24.0);
-                    self.pill_h.impulse(-14.0);
                 }
             }
         }
@@ -597,6 +590,8 @@ impl AppState {
         self.vol_popover_hover = false;
         self.ai_show_history_menu = false;
         self.ai_show_model_menu = false;
+        self.rec_out_menu_open = false;
+        self.rec_in_menu_open = false;
         let keep_focus = (target_page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
             || (target_page == CarouselPage::Focus
                 && self.focused_field == FocusedField::FocusCustomDuration)
@@ -615,7 +610,6 @@ impl AppState {
                 self.content_sharpness_t.set_target(1.0);
                 self.dock_icon_kicks[target_page as usize].impulse(11.5);
                 self.pill_w.impulse(28.0);
-                self.pill_h.impulse(-16.0);
             }
         }
         self.page_pos.set_target((cur_i + delta_steps) as f32);
@@ -650,6 +644,8 @@ impl AppState {
         self.ai_show_model_menu = false;
         self.app_volume_drawer_open = false;
         self.audio_output_popover_open = false;
+        self.rec_out_menu_open = false;
+        self.rec_in_menu_open = false;
         self.notif_inbox_open = false;
         self.inbox_reply_id = None;
         self.inbox_reply_text.clear();
@@ -1328,6 +1324,9 @@ impl AppState {
             || !self.brightness_bar_t.is_settled()
             || !self.seg_shelf_t.is_settled()
             || !self.seg_shelf_filter_t.is_settled()
+            || !self.seg_phone_filter_t.is_settled()
+            || !self.rec_out_menu_t.is_settled()
+            || !self.rec_in_menu_t.is_settled()
             || !self.seg_mirror_t.is_settled()
             || !self.seg_rec_target_t.is_settled()
             || !self.seg_rec_format_t.is_settled()
@@ -1370,6 +1369,9 @@ impl AppState {
             || !self.press_recoil_t.is_settled()
             || !self.seg_shelf_t.is_settled()
             || !self.seg_shelf_filter_t.is_settled()
+            || !self.seg_phone_filter_t.is_settled()
+            || !self.rec_out_menu_t.is_settled()
+            || !self.rec_in_menu_t.is_settled()
             || !self.seg_mirror_t.is_settled()
             || !self.seg_rec_target_t.is_settled()
             || !self.seg_rec_format_t.is_settled()
@@ -1555,6 +1557,9 @@ impl AppState {
             || !self.brightness_bar_t.is_settled()
             || !self.seg_shelf_t.is_settled()
             || !self.seg_shelf_filter_t.is_settled()
+            || !self.seg_phone_filter_t.is_settled()
+            || !self.rec_out_menu_t.is_settled()
+            || !self.rec_in_menu_t.is_settled()
             || !self.seg_mirror_t.is_settled()
             || !self.seg_rec_target_t.is_settled()
             || !self.seg_rec_format_t.is_settled()
@@ -1890,6 +1895,7 @@ impl AppState {
         moved |= self.press_recoil_t.step(dt);
         moved |= self.seg_shelf_t.step(dt);
         moved |= self.seg_shelf_filter_t.step(dt);
+        moved |= self.seg_phone_filter_t.step(dt);
         moved |= self.seg_mirror_t.step(dt);
         moved |= self.seg_rec_target_t.step(dt);
         moved |= self.seg_rec_format_t.step(dt);
@@ -1967,6 +1973,12 @@ impl AppState {
 
         self.audio_output_t.set_target(if self.audio_output_popover_open && music_visible { 1.0 } else { 0.0 });
         moved |= self.audio_output_t.step(dt);
+
+        let rec_visible = self.lifecycle == NotchLifecycle::Expanded && self.active_page == CarouselPage::Record;
+        self.rec_out_menu_t.set_target(if self.rec_out_menu_open && rec_visible { 1.0 } else { 0.0 });
+        moved |= self.rec_out_menu_t.step(dt);
+        self.rec_in_menu_t.set_target(if self.rec_in_menu_open && rec_visible { 1.0 } else { 0.0 });
+        moved |= self.rec_in_menu_t.step(dt);
 
         self.notif_inbox_t.set_target(if self.notif_inbox_open && self.lifecycle == NotchLifecycle::Expanded { 1.0 } else { 0.0 });
         moved |= self.notif_inbox_t.step(dt);

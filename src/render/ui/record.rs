@@ -406,39 +406,58 @@ pub(super) unsafe fn draw_page_record(
         interactive,
     );
 
-    // 5. Audio Output & Microphone Device Selectors (Default Follow Windows or Explicit Endpoint)
+    // 5. Audio Output & Microphone Device Selectors (OLED Dropdown Menus)
     let row4_y = row3_y + 27.0;
     let dev_w = (right_w - 8.0) * 0.5;
-    let out_lbl = match rec.audio_output_device_id.as_deref() {
-        None => "Out: Default (Win)".to_string(),
-        Some(_) => "Out: Custom".to_string(),
+    let out_name = crate::widgets::audio_power::audio_device_label(
+        rec.audio_output_device_id.as_deref(),
+        &app.rec_output_devices,
+    );
+    let in_name = crate::widgets::audio_power::audio_device_label(
+        rec.audio_input_device_id.as_deref(),
+        &app.rec_input_devices,
+    );
+    let out_short = if rec.audio_output_device_id.is_none() {
+        "Out: Default (Win) ▾".to_string()
+    } else {
+        format!("Out: {out_name} ▾")
     };
-    let in_lbl = match rec.audio_input_device_id.as_deref() {
-        None => "Mic: Default (Win)".to_string(),
-        Some(_) => "Mic: Custom".to_string(),
+    let in_short = if rec.audio_input_device_id.is_none() {
+        "Mic: Default (Win) ▾".to_string()
+    } else {
+        format!("Mic: {in_name} ▾")
     };
-    for (di, (lbl, act)) in [
-        (out_lbl, UiAction::RecorderCycleOutputDevice),
-        (in_lbl, UiAction::RecorderCycleInputDevice),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let dx = right_x + di as f32 * (dev_w + 8.0);
-        let dr = rect(dx, row4_y, dx + dev_w, row4_y + 22.0);
+    let menu_blocking_hits = app.rec_out_menu_open || app.rec_in_menu_open;
+    let out_btn_r = rect(right_x, row4_y, right_x + dev_w, row4_y + 22.0);
+    let in_btn_r = rect(right_x + dev_w + 8.0, row4_y, right_x + dev_w * 2.0 + 8.0, row4_y + 22.0);
+    for (dr, lbl, open, act) in [
+        (out_btn_r, out_short, app.rec_out_menu_open, UiAction::RecorderToggleOutputMenu),
+        (in_btn_r, in_short, app.rec_in_menu_open, UiAction::RecorderToggleInputMenu),
+    ] {
         let cid = action_control_id(&act);
         let (hov, _) = app.control_anim(cid);
-        fill_rounded(dc, dr, 11.0, rgba(22, 22, 26, lerp(0.92, 1.0, hov) * fade));
+        fill_rounded(
+            dc,
+            dr,
+            11.0,
+            if open {
+                rgba_f(acc_r, acc_g, acc_b, 0.24 * fade)
+            } else {
+                rgba(22, 22, 26, lerp(0.92, 1.0, hov) * fade)
+            },
+        );
         draw_text_aligned(
             dc,
             &gpu.styles.caption,
             &lbl,
             rect(dr.left + 8.0, dr.top, dr.right - 8.0, dr.bottom),
-            rgba(226, 232, 240, lerp(0.76, 0.96, hov) * fade),
+            rgba(226, 232, 240, if open { 0.98 } else { lerp(0.76, 0.96, hov) } * fade),
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
-        if interactive {
+        if interactive && !menu_blocking_hits {
+            push_hit(app, cx, sc, dr.left, dr.top, dev_w, 22.0, act);
+        } else if interactive && open {
             push_hit(app, cx, sc, dr.left, dr.top, dev_w, 22.0, act);
         }
     }
@@ -498,12 +517,123 @@ pub(super) unsafe fn draw_page_record(
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     true,
                 );
-                if interactive {
+                if interactive && !menu_blocking_hits {
                     push_hit(app, cx, sc, br.left, br.top, bw, 18.0, act);
                 }
                 bx += bw + 3.0;
             }
         }
+    }
+
+    // 7. Spring-Animated OLED Audio Device Dropdown Popovers (Audio Output / Microphone)
+    for (is_out, menu_t_val, anchor_r, selected_id, devs, toggle_act) in [
+        (
+            true,
+            app.rec_out_menu_t.value.clamp(0.0, 1.0),
+            out_btn_r,
+            rec.audio_output_device_id.clone(),
+            app.rec_output_devices.clone(),
+            UiAction::RecorderToggleOutputMenu,
+        ),
+        (
+            false,
+            app.rec_in_menu_t.value.clamp(0.0, 1.0),
+            in_btn_r,
+            rec.audio_input_device_id.clone(),
+            app.rec_input_devices.clone(),
+            UiAction::RecorderToggleInputMenu,
+        ),
+    ] {
+        if menu_t_val <= 0.015 {
+            continue;
+        }
+        let m_a = menu_t_val * fade;
+        let m_scale = lerp(0.92, 1.0, menu_t_val);
+        let m_slide = lerp(8.0, 0.0, menu_t_val);
+        let max_extra = devs.len().min(4);
+        let row_h = 24.0_f32;
+        let pop_w = (right_w * 0.66).clamp(210.0, 290.0);
+        let pop_h = 34.0 + (1 + max_extra) as f32 * (row_h + 3.0) + 4.0;
+        let pop_l = if is_out {
+            anchor_r.left.min(x + w - pop_w - 4.0).max(x + 4.0)
+        } else {
+            (anchor_r.right - pop_w).max(x + 4.0)
+        };
+        let pop_b = (anchor_r.top - 4.0).max(y_in + pop_h + 4.0);
+        let pop_t = (pop_b - pop_h).max(y_in + 2.0);
+        let pop_r = rect(pop_l, pop_t, pop_l + pop_w, pop_b);
+        let pop_tx = scale_around_point((pop_r.left + pop_r.right) * 0.5, (pop_r.top + pop_r.bottom) * 0.5, m_scale)
+            * Matrix3x2::translation(0.0, m_slide)
+            * base_tx;
+        dc.SetTransform(&pop_tx);
+        fill_rounded(dc, pop_r, 14.0, rgba(16, 16, 20, 0.98 * m_a));
+        stroke_rounded(dc, pop_r, 14.0, rgba(255, 255, 255, 0.12 * m_a), 0.9);
+        draw_text_aligned(
+            dc,
+            &gpu.styles.bold,
+            if is_out { "System Audio Output" } else { "Microphone Input" },
+            rect(pop_r.left + 12.0, pop_r.top + 6.0, pop_r.right - 34.0, pop_r.top + 26.0),
+            rgba(248, 250, 252, 0.96 * m_a),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        let cls_r = rect(pop_r.right - 26.0, pop_r.top + 7.0, pop_r.right - 8.0, pop_r.top + 25.0);
+        fill_rounded(dc, cls_r, 8.0, rgba(26, 26, 29, m_a));
+        draw_vector_close_x(dc, (cls_r.left + cls_r.right) * 0.5, (cls_r.top + cls_r.bottom) * 0.5, rgba(226, 232, 240, 0.92 * m_a));
+        if interactive && menu_t_val > 0.55 {
+            push_hit(app, cx, sc, cls_r.left, cls_r.top, 18.0, 18.0, toggle_act);
+        }
+
+        let mut rows: Vec<(Option<String>, String)> = Vec::with_capacity(1 + max_extra);
+        rows.push((None, "Default (Follow Windows)".to_string()));
+        for d in devs.into_iter().take(4) {
+            rows.push((Some(d.id), d.name));
+        }
+        for (ri, (dev_id, dev_label)) in rows.into_iter().enumerate() {
+            let ry = pop_r.top + 30.0 + ri as f32 * (row_h + 3.0);
+            let rr = rect(pop_r.left + 8.0, ry, pop_r.right - 8.0, ry + row_h);
+            let is_sel = selected_id.as_deref() == dev_id.as_deref();
+            let act = if is_out {
+                UiAction::RecorderSelectOutputDevice(dev_id)
+            } else {
+                UiAction::RecorderSelectInputDevice(dev_id)
+            };
+            let (rhov, _) = app.control_anim(action_control_id(&act));
+            fill_rounded(
+                dc,
+                rr,
+                9.0,
+                if is_sel {
+                    rgba_f(acc_r, acc_g, acc_b, 0.24 * m_a)
+                } else {
+                    rgba(26, 26, 30, lerp(0.90, 1.0, rhov) * m_a)
+                },
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &dev_label,
+                rect(rr.left + 10.0, ry, rr.right - 22.0, ry + row_h),
+                rgba(244, 244, 248, if is_sel { 0.98 } else { lerp(0.80, 0.96, rhov) } * m_a),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            if is_sel {
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    "✓",
+                    rect(rr.right - 22.0, ry, rr.right - 6.0, ry + row_h),
+                    rgba(52, 211, 153, m_a),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+            }
+            if interactive && menu_t_val > 0.55 {
+                push_hit(app, cx, sc, rr.left, rr.top, rr.right - rr.left, row_h, act);
+            }
+        }
+        dc.SetTransform(&base_tx);
     }
 }
 

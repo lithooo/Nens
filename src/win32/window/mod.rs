@@ -225,6 +225,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinst.into(),
+            hIcon: crate::win32::hooks::load_app_icon(false),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()

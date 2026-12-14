@@ -1059,4 +1059,327 @@ mod visual_wave4 {
             OleUninitialize();
         }
     }
+
+    fn capture_hwnd_cropped_bgra(hwnd: HWND, win_w: i32, win_h: i32, cx: i32, cy: i32, cw: i32, ch: i32) -> Vec<u8> {
+        let raw = hwnd.0 as usize;
+        let handle = std::thread::spawn(move || unsafe {
+            let h_win = HWND(raw as _);
+            let hdc = CreateCompatibleDC(None);
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: win_w,
+                biHeight: -win_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection failed");
+            if !bits.is_null() {
+                let slice = std::slice::from_raw_parts_mut(bits as *mut u32, (win_w * win_h) as usize);
+                slice.fill(0xFF0E1118);
+            }
+            let old = SelectObject(hdc, hbmp.into());
+            let ok = PrintWindow(h_win, hdc, 2);
+            assert!(ok != 0, "PrintWindow failed");
+            SelectObject(hdc, old);
+            let _ = DeleteDC(hdc);
+
+            let mut out = vec![0u8; (cw * ch * 4) as usize];
+            if !bits.is_null() {
+                let src = std::slice::from_raw_parts(bits as *const u8, (win_w * win_h * 4) as usize);
+                for row in 0..ch {
+                    let sy = (cy + row).clamp(0, win_h - 1) as usize;
+                    let sx = cx.clamp(0, win_w - 1) as usize;
+                    let copy_w = (cw as usize).min((win_w as usize).saturating_sub(sx));
+                    let s_off = (sy * win_w as usize + sx) * 4;
+                    let d_off = row as usize * cw as usize * 4;
+                    out[d_off..d_off + copy_w * 4].copy_from_slice(&src[s_off..s_off + copy_w * 4]);
+                }
+            }
+            let _ = DeleteObject(hbmp.into());
+            out
+        });
+        while !handle.is_finished() {
+            pump_messages(10);
+        }
+        handle.join().expect("capture thread panicked")
+    }
+
+    fn save_bgra_frames_as_gif(path: &PathBuf, w: usize, h: usize, delay_cs: u16, frames: &[Vec<u8>]) {
+        let pal = crate::widgets::screen_recorder::build_232_palette();
+        let mut buf = Vec::with_capacity(frames.len() * w * h / 4);
+        crate::widgets::screen_recorder::write_gif_header(&mut buf, w as u16, h as u16, &pal)
+            .expect("gif header");
+        let mut indexed = vec![0u8; w * h];
+        for frame in frames {
+            crate::widgets::screen_recorder::quantize_bgra_to_232(frame, w, h, 1, w, h, &mut indexed);
+            crate::widgets::screen_recorder::write_gif_frame(&mut buf, w as u16, h as u16, delay_cs, &indexed)
+                .expect("gif frame");
+        }
+        buf.push(0x3B);
+        std::fs::write(path, &buf).expect("write gif");
+        println!("Saved GIF {} ({w}x{h}, {} frames, {} KB)", path.display(), frames.len(), buf.len() / 1024);
+    }
+
+    #[test]
+    #[ignore]
+    fn visual_v1_0_0_gif_showcase() {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = OleInitialize(None);
+        }
+
+        let media_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs").join("media");
+        let _ = std::fs::create_dir_all(&media_dir);
+        let tmp_dir = std::env::temp_dir().join(format!("nens_gif_demo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let recv_dir = tmp_dir.join("Received");
+        let _ = std::fs::create_dir_all(&recv_dir);
+
+        // Create sample multi-type files for Shelf -> Phone showcase
+        let img_file = recv_dir.join("Vacation_Sunset.png");
+        let mut bgra = vec![0u8; 256 * 256 * 4];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                let i = (y * 256 + x) * 4;
+                bgra[i] = (230usize.saturating_sub(y / 2)) as u8;
+                bgra[i + 1] = ((x + y) / 3).min(220) as u8;
+                bgra[i + 2] = (90 + x / 2).min(255) as u8;
+                bgra[i + 3] = 255;
+            }
+        }
+        if let Ok(png) = crate::win32::ocr::bgra_to_png_bytes(256, 256, &bgra) {
+            let _ = std::fs::write(&img_file, png);
+        }
+        let pdf_file = recv_dir.join("Quarterly_Report.pdf");
+        let _ = std::fs::write(&pdf_file, b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF");
+        let vid_file = recv_dir.join("Demo_Clip.mp4");
+        let _ = std::fs::write(&vid_file, b"mp4");
+        let aud_file = recv_dir.join("Voice_Beat.mp3");
+        let _ = std::fs::write(&aud_file, b"mp3");
+
+        let mut cfg = AppConfig::default();
+        cfg.scale_auto = false;
+        cfg.notch_scale = 1.0;
+        cfg.daily_glance_enabled = false;
+        cfg.lyrics_mode = true;
+        cfg.media_ambient_glow = true;
+        cfg.phone_drop.receive_dir = recv_dir.to_string_lossy().into_owned();
+        cfg.phone_drop.pair_token = "demo_token".into();
+        cfg.phone_drop.paired_device = Some(crate::config::PairedPhoneDevice {
+            phone_name: "Pixel 9 Pro".into(),
+            phone_lan_ip: "127.0.0.1".into(),
+            phone_tailscale_ip: String::new(),
+            phone_port: 47821,
+            paired_at_epoch: 1700000000,
+        });
+
+        let monitors = enumerate_monitors();
+        let app = AppState::new(cfg, String::new(), monitors, 1.0);
+        let ctx = crate::win32::window::register_and_create_window(app).expect("window init");
+        let hwnd = ctx.borrow().hwnd;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
+
+        let cw = 760i32;
+        let ch = 360i32;
+        let cx = (1120 - cw) / 2;
+        let cy = 0i32;
+
+        let step_and_render = |steps: usize| {
+            for _ in 0..steps {
+                let mut g = ctx.borrow_mut();
+                let _ = g.app.step_frame();
+                g.sync_window_geometry();
+                let gr = &mut *g;
+                crate::render::ui::render_app(&mut gr.gpu, &mut gr.app);
+                drop(g);
+                pump_messages(16);
+            }
+        };
+
+        // 1. Media + Synced Lyrics Split View
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.media.has_session = true;
+            g.app.media.is_playing = true;
+            g.app.media.app_id = "Spotify.exe".into();
+            g.app.media.title = "Blinding Lights".into();
+            g.app.media.artist = "The Weeknd".into();
+            g.app.media.album = "After Hours".into();
+            g.app.media.duration_ms = 200_000;
+            g.app.media.position_ms = 52_000;
+            g.app.media.artwork_revision = 1;
+            g.app.media.thumbnail_bytes = make_test_bmp_bytes();
+            g.app.current_lyrics = crate::widgets::lyrics::TrackLyrics {
+                key: crate::widgets::lyrics::make_track_key("Blinding Lights", "The Weeknd"),
+                state: crate::widgets::lyrics::LyricsState::Synced,
+                lines: vec![
+                    crate::widgets::lyrics::LrcLine { time_ms: 46_000, text: "I've been tryna call".into() },
+                    crate::widgets::lyrics::LrcLine { time_ms: 50_000, text: "I've been on my own for long enough".into() },
+                    crate::widgets::lyrics::LrcLine { time_ms: 54_000, text: "Maybe you can show me how to love, maybe".into() },
+                    crate::widgets::lyrics::LrcLine { time_ms: 59_000, text: "I'm going through withdrawals".into() },
+                ],
+                plain_lines: Vec::new(),
+            };
+            g.app.pinned = true;
+            g.app.expand_page(CarouselPage::Music);
+            g.app.expand_t.snap(1.0);
+            g.app.visibility_t.snap(1.0);
+            g.app.recompute_targets();
+            let pw = g.app.pill_w.target;
+            let ph = g.app.pill_h.target;
+            g.app.pill_w.snap(pw);
+            g.app.pill_h.snap(ph);
+        }
+        step_and_render(24);
+        let mut frames = Vec::new();
+        for i in 0..18 {
+            {
+                let mut g = ctx.borrow_mut();
+                let t = i as f32 * 0.35;
+                g.app.media.position_ms = 50_500 + (i as i64) * 320;
+                g.app.spectrum = [
+                    0.35 + 0.55 * (t).sin().abs(),
+                    0.45 + 0.50 * (t + 0.9).sin().abs(),
+                    0.30 + 0.65 * (t + 1.8).sin().abs(),
+                    0.40 + 0.52 * (t + 2.7).sin().abs(),
+                    0.28 + 0.58 * (t + 3.4).sin().abs(),
+                ];
+            }
+            step_and_render(2);
+            frames.push(capture_hwnd_cropped_bgra(hwnd, 1120, 540, cx, cy, cw, ch));
+        }
+        save_bgra_frames_as_gif(&media_dir.join("showcase_media_lyrics.gif"), cw as usize, ch as usize, 7, &frames);
+
+        // 2. Shelf -> Files & Phone Sub-Tab Switch
+        {
+            use crate::app::UiAction;
+            let mut g = ctx.borrow_mut();
+            g.app.shelf.add_paths(vec![img_file.clone(), pdf_file.clone(), vid_file.clone(), aud_file.clone()]);
+            g.app.refresh_phone_received_files();
+            g.app.execute_action(hwnd, UiAction::SelectPage(CarouselPage::Shelf));
+            g.app.execute_action(hwnd, UiAction::SetShelfMode(crate::app::ShelfMode::Files));
+        }
+        step_and_render(24);
+        frames.clear();
+        for i in 0..18 {
+            if i == 5 {
+                let mut g = ctx.borrow_mut();
+                g.app.execute_action(hwnd, crate::app::UiAction::SetShelfMode(crate::app::ShelfMode::Phone));
+            } else if i == 12 {
+                let mut g = ctx.borrow_mut();
+                g.app.execute_action(hwnd, crate::app::UiAction::SetShelfFileFilter(crate::app::ShelfFileFilter::Images));
+            }
+            step_and_render(2);
+            frames.push(capture_hwnd_cropped_bgra(hwnd, 1120, 540, cx, cy, cw, ch));
+        }
+        save_bgra_frames_as_gif(&media_dir.join("showcase_shelf_phone.gif"), cw as usize, ch as usize, 8, &frames);
+
+        // 3. Widgets Bento (Weather, Clock, System Vitals, Quick Actions)
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.local_weather = Some(crate::widgets::hud_monitors::LocalWeatherSnapshot {
+                temp_c: 24.0,
+                label: "Clear Sky".into(),
+            });
+            g.app.system_vitals = crate::widgets::hud_monitors::SystemVitals {
+                cpu_pct: 18,
+                ram_pct: 42,
+                gpu_pct: Some(12),
+                battery_pct: Some(86),
+                charging: true,
+            };
+            g.app.system_stats = Some(crate::widgets::hud_monitors::SystemStats {
+                cpu_tenths: 14,
+                ram_mb: 34,
+                proc_gpu_tenths: 11,
+                net_down_bps: 0,
+                net_up_bps: 0,
+            });
+            g.app.tele_ram_anim = 34.0;
+            g.app.execute_action(hwnd, crate::app::UiAction::SelectPage(CarouselPage::Widgets));
+        }
+        step_and_render(26);
+        frames.clear();
+        for _ in 0..14 {
+            step_and_render(3);
+            frames.push(capture_hwnd_cropped_bgra(hwnd, 1120, 540, cx, cy, cw, ch));
+        }
+        save_bgra_frames_as_gif(&media_dir.join("showcase_widgets.gif"), cw as usize, ch as usize, 10, &frames);
+
+        // 4. Ask AI (Markdown + Code block)
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.ai_history.clear();
+            g.app.ai_history.push_back(crate::widgets::gemini::AiTurn {
+                prompt: "Summarize this Rust async pattern concisely".into(),
+                attachment_labels: Vec::new(),
+                has_image: false,
+                has_voice: false,
+                response: Some(Ok("Use **`std::sync::mpsc::sync_channel`** with a background worker and `PostMessageW` to keep the **60 FPS Direct2D UI thread** completely lock-free:\n```rust\nlet (tx, rx) = sync_channel(64);\ntx.try_send(event);\n```".into())),
+                model_used: "gemini-3.5-flash-lite".into(),
+                fallback_from: None,
+                web_grounded: false,
+                latency_ms: Some(420),
+                input_tokens: Some(48),
+                output_tokens: Some(64),
+                sources: Vec::new(),
+            });
+            g.app.execute_action(hwnd, crate::app::UiAction::SelectPage(CarouselPage::Ai));
+        }
+        step_and_render(26);
+        frames.clear();
+        for _ in 0..12 {
+            step_and_render(2);
+            frames.push(capture_hwnd_cropped_bgra(hwnd, 1120, 540, cx, cy, cw, ch));
+        }
+        save_bgra_frames_as_gif(&media_dir.join("showcase_ask_ai.gif"), cw as usize, ch as usize, 10, &frames);
+
+        // 5. Screen & GIF Recorder + OLED Audio Output Dropdown
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.execute_action(hwnd, crate::app::UiAction::SelectPage(CarouselPage::Record));
+        }
+        step_and_render(24);
+        frames.clear();
+        for i in 0..16 {
+            if i == 4 {
+                let mut g = ctx.borrow_mut();
+                g.app.execute_action(hwnd, crate::app::UiAction::RecorderToggleOutputMenu);
+            }
+            step_and_render(2);
+            frames.push(capture_hwnd_cropped_bgra(hwnd, 1120, 540, cx, cy, cw, ch));
+        }
+        save_bgra_frames_as_gif(&media_dir.join("showcase_recorder.gif"), cw as usize, ch as usize, 8, &frames);
+
+        // 6. Celestial Prayer Arc
+        {
+            let mut g = ctx.borrow_mut();
+            g.app.execute_action(hwnd, crate::app::UiAction::SelectPage(CarouselPage::Prayer));
+        }
+        step_and_render(26);
+        frames.clear();
+        for _ in 0..14 {
+            step_and_render(2);
+            frames.push(capture_hwnd_cropped_bgra(hwnd, 1120, 540, cx, cy, cw, ch));
+        }
+        save_bgra_frames_as_gif(&media_dir.join("showcase_prayer.gif"), cw as usize, ch as usize, 9, &frames);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump_messages(20);
+        drop(ctx);
+        crate::win32::window::clear_tls_context();
+        unsafe {
+            OleUninitialize();
+        }
+    }
 }

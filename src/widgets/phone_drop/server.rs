@@ -1408,6 +1408,8 @@ pub(super) fn handle_daemon_tcp_client(
             .unwrap_or_default();
 
         let save_notif_media_b64 = |b64: &str, prefix: &str, ext: &str| -> Option<PathBuf> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NOTIF_MEDIA_SEQ: AtomicU64 = AtomicU64::new(1);
             let raw = crate::util::base64::decode(b64)?;
             if raw.is_empty() || raw.len() > 1_500_000 {
                 return None;
@@ -1423,15 +1425,29 @@ pub(super) fn handle_daemon_tcp_client(
                         Some((mod_t, p))
                     })
                     .collect();
-                if existing.len() >= 24 {
+                if existing.len() >= 28 {
                     existing.sort_by_key(|(t, _)| *t);
-                    for (_, old_p) in existing.iter().take(existing.len() - 20) {
+                    for (_, old_p) in existing.iter().take(existing.len() - 24) {
                         let _ = fs::remove_file(old_p);
                     }
                 }
             }
+            let detected_ext = if prefix == "img" {
+                if raw.starts_with(b"GIF8") {
+                    "gif"
+                } else if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
+                    "webp"
+                } else if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    "png"
+                } else {
+                    ext
+                }
+            } else {
+                ext
+            };
+            let seq = NOTIF_MEDIA_SEQ.fetch_add(1, Ordering::Relaxed);
             let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-            let dst = dir.join(format!("{prefix}_{stamp}.{ext}"));
+            let dst = dir.join(format!("{prefix}_{stamp}_{seq}.{detected_ext}"));
             fs::write(&dst, &raw).ok()?;
             Some(dst)
         };

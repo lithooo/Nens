@@ -482,6 +482,14 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                         g.config.spring_speed_scale = 0.50 + r * (2.00 - 0.50);
                         g.sync_motion_preview_tuning();
                     }
+                    SliderKind::SpringDampingScale => {
+                        g.config.spring_damping_scale = 0.75 + r * (1.35 - 0.75);
+                        g.sync_motion_preview_tuning();
+                    }
+                    SliderKind::DockRevealSpeed => {
+                        g.config.dock_reveal_speed = 0.50 + r * (2.50 - 0.50);
+                        g.sync_motion_preview_tuning();
+                    }
                     SliderKind::MagneticPullStrength => {
                         g.config.magnetic_edge_pull_strength = r * 2.50;
                     }

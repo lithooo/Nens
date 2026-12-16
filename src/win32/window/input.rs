@@ -1033,7 +1033,7 @@ pub(super) unsafe fn try_handle_input_msg(
                             c.handle_action(UiAction::LightboxScrollDelta(-delta * 28.0));
                         }
                         WheelZone::ScrollNotifInbox => {
-                            c.app.notif_inbox_scroll = (c.app.notif_inbox_scroll - delta * 26.0)
+                            c.app.notif_inbox_scroll = (c.app.notif_inbox_scroll - delta * 34.0)
                                 .clamp(0.0, c.app.notif_inbox_max_scroll);
                             c.app.dirty = true;
                         }

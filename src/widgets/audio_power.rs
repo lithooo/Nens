@@ -1130,6 +1130,30 @@ pub unsafe fn open_wasapi_capture_client(
     Ok((client, cap, spec))
 }
 
+static AUDIO_OUTPUT_SWITCH_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static AUDIO_OUTPUT_SWITCH_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Signals `stream_loopback_audio` and any endpoint watchers immediately that Windows default
+/// audio output was switched cleanly to `device_id`.
+pub fn notify_audio_output_switched(device_id: &str) {
+    if let Ok(mut guard) = AUDIO_OUTPUT_SWITCH_ID.lock() {
+        *guard = Some(device_id.trim().to_string());
+    }
+    AUDIO_OUTPUT_SWITCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Returns `(switch_epoch, last_switched_endpoint_id)` so `stream_loopback_audio` detects
+/// Realtek/Sonar switches within 10ms without waiting for polling or COM invalidation callbacks.
+pub fn current_audio_output_switch_state() -> (u64, Option<String>) {
+    let epoch = AUDIO_OUTPUT_SWITCH_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let id = AUDIO_OUTPUT_SWITCH_ID
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    (epoch, id)
+}
+
 /// Switches the default Windows audio output endpoint across Console, Multimedia, and Communications roles.
 pub fn set_default_audio_output(device_id: &str) -> Result<(), String> {
     let trimmed = device_id.trim();
@@ -1163,8 +1187,9 @@ pub fn set_default_audio_output(device_id: &str) -> Result<(), String> {
             .map_err(|e| format!("SetDefaultEndpoint(eConsole) failed: {e}"))?;
         let _ = policy.set_default_endpoint(pcw, eMultimedia);
         let _ = policy.set_default_endpoint(pcw, eCommunications);
-        Ok(())
     }
+    notify_audio_output_switched(trimmed);
+    Ok(())
 }
 
 #[cfg(test)]

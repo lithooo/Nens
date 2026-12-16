@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows_core::Interface;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
@@ -56,6 +56,93 @@ use crate::widgets::prayer::{
 use crate::win32::settings_window::SettingsSection;
 
 use super::*;
+
+pub(crate) struct PooledBrush {
+    dc_key: usize,
+    brush: Option<ID2D1SolidColorBrush>,
+}
+
+impl std::ops::Deref for PooledBrush {
+    type Target = ID2D1SolidColorBrush;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.brush.as_ref().expect("PooledBrush always populated until drop")
+    }
+}
+
+impl Drop for PooledBrush {
+    fn drop(&mut self) {
+        if let Some(brush) = self.brush.take() {
+            unsafe {
+                let _ = brush.SetOpacity(1.0);
+            }
+            BRUSH_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 16 {
+                    pool.push((self.dc_key, brush));
+                }
+            });
+        }
+    }
+}
+
+thread_local! {
+    static BRUSH_POOL: std::cell::RefCell<Vec<(usize, ID2D1SolidColorBrush)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static UTF16_POOL: std::cell::RefCell<Vec<Vec<u16>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static ROUND_STROKE_CACHE: std::cell::RefCell<Option<(usize, ID2D1StrokeStyle)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Returns a pooled `ID2D1SolidColorBrush` configured to `color` (and opacity 1.0) for `dc`,
+/// avoiding per-draw `CreateSolidColorBrush` COM allocations while remaining nesting-safe.
+pub(crate) unsafe fn solid_brush(
+    dc: &ID2D1DeviceContext,
+    color: D2D1_COLOR_F,
+) -> Option<PooledBrush> {
+    let dc_key = dc.as_raw() as usize;
+    let cached = BRUSH_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.iter()
+            .rposition(|(k, _)| *k == dc_key)
+            .map(|idx| pool.swap_remove(idx).1)
+    });
+    let brush = if let Some(b) = cached {
+        b.SetColor(&color);
+        let _ = b.SetOpacity(1.0);
+        b
+    } else {
+        dc.CreateSolidColorBrush(&color, None).ok()?
+    };
+    Some(PooledBrush {
+        dc_key,
+        brush: Some(brush),
+    })
+}
+
+/// Encodes `text` into a reusable thread-local UTF-16 buffer for DirectWrite calls without
+/// allocating a fresh `Vec<u16>` on every draw call.
+#[inline]
+pub(crate) fn with_utf16_buf<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut buf = UTF16_POOL.with(|pool| {
+        pool.borrow_mut()
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(128))
+    });
+    buf.clear();
+    buf.extend(text.encode_utf16());
+    let out = f(&buf);
+    if buf.capacity() <= 8192 {
+        UTF16_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 4 {
+                pool.push(buf);
+            }
+        });
+    }
+    out
+}
 
 pub(super) fn scale_around_top_center(cx: f32, sc: f32) -> Matrix3x2 {
     Matrix3x2 {
@@ -928,14 +1015,15 @@ pub(super) unsafe fn measure_single_line_w(
     let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    let w: Vec<u16> = text.encode_utf16().collect();
-    if let Ok(layout) = dwrite.CreateTextLayout(&w, fmt, 2000.0, max_h.max(12.0)) {
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        if layout.GetMetrics(&mut metrics).is_ok() {
-            return metrics.widthIncludingTrailingWhitespace;
+    with_utf16_buf(text, |w| {
+        if let Ok(layout) = dwrite.CreateTextLayout(w, fmt, 2000.0, max_h.max(12.0)) {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                return metrics.widthIncludingTrailingWhitespace;
+            }
         }
-    }
-    text.chars().count() as f32 * 7.5
+        text.chars().count() as f32 * 7.5
+    })
 }
 
 pub(super) unsafe fn draw_mini_spinner(
@@ -946,7 +1034,7 @@ pub(super) unsafe fn draw_mini_spinner(
     angle: f32,
     color: D2D1_COLOR_F,
 ) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         for i in 0..4 {
             let a = angle + i as f32 * std::f32::consts::FRAC_PI_2;
             let (s, c) = a.sin_cos();
@@ -955,7 +1043,7 @@ pub(super) unsafe fn draw_mini_spinner(
             dc.DrawLine(
                 Vector2::new(cx + c * (r * 0.45), cy + s * (r * 0.45)),
                 Vector2::new(cx + c * r, cy + s * r),
-                &b,
+                &*b,
                 1.5,
                 None,
             );
@@ -974,14 +1062,14 @@ pub(super) unsafe fn draw_circular_progress_ring(
     fg: D2D1_COLOR_F,
     bg: D2D1_COLOR_F,
 ) {
-    if let Ok(bg_b) = dc.CreateSolidColorBrush(&bg, None) {
+    if let Some(bg_b) = solid_brush(dc, bg) {
         dc.DrawEllipse(
             &D2D1_ELLIPSE {
                 point: Vector2::new(cx, cy),
                 radiusX: r,
                 radiusY: r,
             },
-            &bg_b,
+            &*bg_b,
             stroke_w,
             None,
         );
@@ -990,7 +1078,7 @@ pub(super) unsafe fn draw_circular_progress_ring(
     if f <= 0.01 {
         return;
     }
-    if let Ok(fg_b) = dc.CreateSolidColorBrush(&fg, None) {
+    if let Some(fg_b) = solid_brush(dc, fg) {
         let steps = 28usize;
         let max_step = ((steps as f32) * f).ceil() as usize;
         for i in 0..max_step {
@@ -999,7 +1087,7 @@ pub(super) unsafe fn draw_circular_progress_ring(
                 + std::f32::consts::TAU * (((i + 1) as f32 / steps as f32).min(f));
             let p0 = Vector2::new(cx + r * a0.cos(), cy + r * a0.sin());
             let p1 = Vector2::new(cx + r * a1.cos(), cy + r * a1.sin());
-            dc.DrawLine(p0, p1, &fg_b, stroke_w, None);
+            dc.DrawLine(p0, p1, &*fg_b, stroke_w, None);
         }
     }
 }
@@ -1078,11 +1166,11 @@ pub(super) unsafe fn draw_mic_privacy_dot(
     }
     fill_rounded(dc, rect(px - r, py - r, px + r, py + r), r, dot_col);
     if muted {
-        if let Ok(b) = dc.CreateSolidColorBrush(&rgba(254, 202, 202, 0.95 * fade), None) {
+        if let Some(b) = solid_brush(dc, rgba(254, 202, 202, 0.95 * fade)) {
             dc.DrawLine(
                 Vector2::new(px - r - 1.5, py + r + 1.5),
                 Vector2::new(px + r + 1.5, py - r - 1.5),
-                &b,
+                &*b,
                 1.35,
                 None,
             );
@@ -1098,18 +1186,18 @@ pub fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
 }
 
 pub unsafe fn fill_rounded(dc: &ID2D1DeviceContext, r: D2D_RECT_F, rad: f32, color: D2D1_COLOR_F) {
-    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(brush) = solid_brush(dc, color) {
         if rad >= 4.0 && (r.right - r.left) >= 12.0 && (r.bottom - r.top) >= 12.0 {
             if let Ok(factory) = dc.GetFactory() {
                 if let Ok(f1) = factory.cast::<ID2D1Factory1>() {
                     if let Ok(path) = create_squircle_rect_path(&f1, r.left, r.top, r.right, r.bottom, rad) {
-                        dc.FillGeometry(&path, &brush, None);
+                        dc.FillGeometry(&path, &*brush, None);
                         return;
                     }
                 }
             }
         }
-        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &brush);
+        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &*brush);
     }
 }
 
@@ -1131,8 +1219,8 @@ pub(super) unsafe fn stroke_rounded_style(
     width: f32,
     style: Option<&windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
 ) {
-    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &brush, width, style);
+    if let Some(brush) = solid_brush(dc, color) {
+        dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, &*brush, width, style);
     }
 }
 
@@ -1216,7 +1304,7 @@ pub unsafe fn draw_rounded_bitmap(
 /// Apple Music-style speech-bubble outline with quotation marks glyph for Synced Lyrics
 pub(super) unsafe fn draw_vector_lyrics_quote(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
     let Ok(factory) = dc.GetFactory() else { return };
-    if let (Ok(path), Ok(b)) = (factory.CreatePathGeometry(), dc.CreateSolidColorBrush(&color, None)) {
+    if let (Ok(path), Some(b)) = (factory.CreatePathGeometry(), solid_brush(dc, color)) {
         if let Ok(sink) = path.Open() {
             // Rounded speech bubble silhouette + crisp lower-left tail
             let l = cx - 7.5;
@@ -1253,7 +1341,7 @@ pub(super) unsafe fn draw_vector_lyrics_quote(dc: &ID2D1DeviceContext, cx: f32, 
             });
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             let _ = sink.Close();
-            dc.DrawGeometry(&path, &b, 1.35, None);
+            dc.DrawGeometry(&path, &*b, 1.35, None);
         }
 
         // Crisp double quotation marks (" ") centered inside the bubble
@@ -1264,12 +1352,12 @@ pub(super) unsafe fn draw_vector_lyrics_quote(dc: &ID2D1DeviceContext, cx: f32, 
                     radiusX: 1.35,
                     radiusY: 1.35,
                 },
-                &b,
+                &*b,
             );
             dc.DrawLine(
                 Vector2::new(qx + 0.8, cy - 1.8),
                 Vector2::new(qx - 0.8, cy + 1.4),
-                &b,
+                &*b,
                 1.35,
                 None,
             );
@@ -1280,17 +1368,17 @@ pub(super) unsafe fn draw_vector_lyrics_quote(dc: &ID2D1DeviceContext, cx: f32, 
 pub(super) unsafe fn draw_vector_note(dc: &ID2D1DeviceContext, box_r: D2D_RECT_F, color: D2D1_COLOR_F) {
     let cx = (box_r.left + box_r.right) * 0.5;
     let cy = (box_r.top + box_r.bottom) * 0.5;
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         dc.FillEllipse(
             &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: Vector2::new(cx - 3.0, cy + 5.0),
                 radiusX: 4.5,
                 radiusY: 3.4,
             },
-            &b,
+            &*b,
         );
-        dc.DrawLine(Vector2::new(cx + 1.0, cy + 5.0), Vector2::new(cx + 1.0, cy - 8.0), &b, 2.0, None);
-        dc.DrawLine(Vector2::new(cx + 1.0, cy - 8.0), Vector2::new(cx + 8.0, cy - 5.5), &b, 2.4, None);
+        dc.DrawLine(Vector2::new(cx + 1.0, cy + 5.0), Vector2::new(cx + 1.0, cy - 8.0), &*b, 2.0, None);
+        dc.DrawLine(Vector2::new(cx + 1.0, cy - 8.0), Vector2::new(cx + 8.0, cy - 5.5), &*b, 2.4, None);
     }
 }
 
@@ -1303,8 +1391,8 @@ pub(super) unsafe fn draw_vector_play(dc: &ID2D1DeviceContext, cx: f32, cy: f32,
     sink.AddLine(Vector2::new(cx - 4.0, cy + 6.0));
     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
     let _ = sink.Close();
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.FillGeometry(&path, &b, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.FillGeometry(&path, &*b, None);
     }
 }
 
@@ -1330,7 +1418,7 @@ pub(super) unsafe fn draw_vector_play_pause_morph(
         return;
     }
     let Ok(factory) = dc.GetFactory() else { return };
-    let Ok(b) = dc.CreateSolidColorBrush(&color, None) else { return };
+    let Some(b) = solid_brush(dc, color) else { return };
 
     // Left quad morphs from left half of Play triangle into left Pause bar
     if let Ok(p1) = factory.CreatePathGeometry() {
@@ -1353,7 +1441,7 @@ pub(super) unsafe fn draw_vector_play_pause_morph(
             ));
             s1.EndFigure(D2D1_FIGURE_END_CLOSED);
             let _ = s1.Close();
-            dc.FillGeometry(&p1, &b, None);
+            dc.FillGeometry(&p1, &*b, None);
         }
     }
 
@@ -1378,7 +1466,7 @@ pub(super) unsafe fn draw_vector_play_pause_morph(
             ));
             s2.EndFigure(D2D1_FIGURE_END_CLOSED);
             let _ = s2.Close();
-            dc.FillGeometry(&p2, &b, None);
+            dc.FillGeometry(&p2, &*b, None);
         }
     }
 }
@@ -1393,8 +1481,8 @@ pub(super) unsafe fn draw_vector_prev(dc: &ID2D1DeviceContext, cx: f32, cy: f32,
     sink.AddLine(Vector2::new(cx + 5.5, cy + 5.0));
     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
     let _ = sink.Close();
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.FillGeometry(&path, &b, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.FillGeometry(&path, &*b, None);
     }
 }
 
@@ -1408,57 +1496,57 @@ pub(super) unsafe fn draw_vector_next(dc: &ID2D1DeviceContext, cx: f32, cy: f32,
     sink.AddLine(Vector2::new(cx - 5.5, cy + 5.0));
     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
     let _ = sink.Close();
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.FillGeometry(&path, &b, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.FillGeometry(&path, &*b, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_mic(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
     fill_rounded(dc, rect(cx - 2.4, cy - 5.5, cx + 2.4, cy + 1.5), 2.4, color);
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx - 4.2, cy), Vector2::new(cx - 4.2, cy + 2.5), &b, 1.3, None);
-        dc.DrawLine(Vector2::new(cx + 4.2, cy), Vector2::new(cx + 4.2, cy + 2.5), &b, 1.3, None);
-        dc.DrawLine(Vector2::new(cx - 4.2, cy + 2.5), Vector2::new(cx + 4.2, cy + 2.5), &b, 1.3, None);
-        dc.DrawLine(Vector2::new(cx, cy + 2.5), Vector2::new(cx, cy + 5.8), &b, 1.3, None);
-        dc.DrawLine(Vector2::new(cx - 2.8, cy + 5.8), Vector2::new(cx + 2.8, cy + 5.8), &b, 1.3, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.DrawLine(Vector2::new(cx - 4.2, cy), Vector2::new(cx - 4.2, cy + 2.5), &*b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx + 4.2, cy), Vector2::new(cx + 4.2, cy + 2.5), &*b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx - 4.2, cy + 2.5), Vector2::new(cx + 4.2, cy + 2.5), &*b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx, cy + 2.5), Vector2::new(cx, cy + 5.8), &*b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx - 2.8, cy + 5.8), Vector2::new(cx + 2.8, cy + 5.8), &*b, 1.3, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_snip(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx - 3.8, cy - 4.5), Vector2::new(cx - 3.8, cy + 2.8), &b, 1.4, None);
-        dc.DrawLine(Vector2::new(cx - 5.5, cy - 2.8), Vector2::new(cx + 2.8, cy - 2.8), &b, 1.4, None);
-        dc.DrawLine(Vector2::new(cx - 3.8, cy + 2.8), Vector2::new(cx + 4.5, cy + 2.8), &b, 1.4, None);
-        dc.DrawLine(Vector2::new(cx + 2.8, cy - 2.8), Vector2::new(cx + 2.8, cy + 4.5), &b, 1.4, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.DrawLine(Vector2::new(cx - 3.8, cy - 4.5), Vector2::new(cx - 3.8, cy + 2.8), &*b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx - 5.5, cy - 2.8), Vector2::new(cx + 2.8, cy - 2.8), &*b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx - 3.8, cy + 2.8), Vector2::new(cx + 4.5, cy + 2.8), &*b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx + 2.8, cy - 2.8), Vector2::new(cx + 2.8, cy + 4.5), &*b, 1.4, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_pin(dc: &ID2D1DeviceContext, cx: f32, cy: f32, pinned: bool, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx - 3.2, cy - 3.8), Vector2::new(cx + 3.2, cy - 3.8), &b, if pinned { 1.8 } else { 1.3 }, None);
-        dc.DrawLine(Vector2::new(cx - 1.8, cy - 3.8), Vector2::new(cx - 3.2, cy + 1.3), &b, 1.3, None);
-        dc.DrawLine(Vector2::new(cx + 1.8, cy - 3.8), Vector2::new(cx + 3.2, cy + 1.3), &b, 1.3, None);
-        dc.DrawLine(Vector2::new(cx - 4.0, cy + 1.3), Vector2::new(cx + 4.0, cy + 1.3), &b, 1.4, None);
-        dc.DrawLine(Vector2::new(cx, cy + 1.3), Vector2::new(cx, cy + 5.0), &b, 1.5, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.DrawLine(Vector2::new(cx - 3.2, cy - 3.8), Vector2::new(cx + 3.2, cy - 3.8), &*b, if pinned { 1.8 } else { 1.3 }, None);
+        dc.DrawLine(Vector2::new(cx - 1.8, cy - 3.8), Vector2::new(cx - 3.2, cy + 1.3), &*b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx + 1.8, cy - 3.8), Vector2::new(cx + 3.2, cy + 1.3), &*b, 1.3, None);
+        dc.DrawLine(Vector2::new(cx - 4.0, cy + 1.3), Vector2::new(cx + 4.0, cy + 1.3), &*b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx, cy + 1.3), Vector2::new(cx, cy + 5.0), &*b, 1.5, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_gear(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         dc.DrawEllipse(
             &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: Vector2::new(cx, cy),
                 radiusX: 3.1,
                 radiusY: 3.1,
             },
-            &b,
+            &*b,
             1.35,
             None,
         );
         for i in 0..6 {
             let ang = (i as f32) * std::f32::consts::FRAC_PI_3;
             let (s, c) = ang.sin_cos();
-            dc.DrawLine(Vector2::new(cx + c * 3.5, cy + s * 3.5), Vector2::new(cx + c * 5.2, cy + s * 5.2), &b, 1.45, None);
+            dc.DrawLine(Vector2::new(cx + c * 3.5, cy + s * 3.5), Vector2::new(cx + c * 5.2, cy + s * 5.2), &*b, 1.45, None);
         }
     }
 }
@@ -1475,14 +1563,14 @@ pub(super) unsafe fn draw_vector_speaker(dc: &ID2D1DeviceContext, cx: f32, cy: f
             sink.AddLine(Vector2::new(cx - 4.5, cy + 2.3));
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             let _ = sink.Close();
-            if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-                dc.FillGeometry(&path, &b, None);
+            if let Some(b) = solid_brush(dc, color) {
+                dc.FillGeometry(&path, &*b, None);
                 if muted {
-                    dc.DrawLine(Vector2::new(cx + 3.8, cy - 2.8), Vector2::new(cx + 7.4, cy + 2.8), &b, 1.35, None);
-                    dc.DrawLine(Vector2::new(cx + 7.4, cy - 2.8), Vector2::new(cx + 3.8, cy + 2.8), &b, 1.35, None);
+                    dc.DrawLine(Vector2::new(cx + 3.8, cy - 2.8), Vector2::new(cx + 7.4, cy + 2.8), &*b, 1.35, None);
+                    dc.DrawLine(Vector2::new(cx + 7.4, cy - 2.8), Vector2::new(cx + 3.8, cy + 2.8), &*b, 1.35, None);
                 } else {
-                    dc.DrawLine(Vector2::new(cx + 4.2, cy - 2.2), Vector2::new(cx + 4.2, cy + 2.2), &b, 1.35, None);
-                    dc.DrawLine(Vector2::new(cx + 6.5, cy - 4.0), Vector2::new(cx + 6.5, cy + 4.0), &b, 1.35, None);
+                    dc.DrawLine(Vector2::new(cx + 4.2, cy - 2.2), Vector2::new(cx + 4.2, cy + 2.2), &*b, 1.35, None);
+                    dc.DrawLine(Vector2::new(cx + 6.5, cy - 4.0), Vector2::new(cx + 6.5, cy + 4.0), &*b, 1.35, None);
                 }
             }
         }
@@ -1490,39 +1578,39 @@ pub(super) unsafe fn draw_vector_speaker(dc: &ID2D1DeviceContext, cx: f32, cy: f
 }
 
 pub(super) unsafe fn draw_vector_sun(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         dc.FillEllipse(
             &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: Vector2::new(cx, cy),
                 radiusX: 3.0,
                 radiusY: 3.0,
             },
-            &b,
+            &*b,
         );
         for i in 0..8 {
             let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
             let (s, c) = ang.sin_cos();
-            dc.DrawLine(Vector2::new(cx + c * 4.3, cy + s * 4.3), Vector2::new(cx + c * 6.1, cy + s * 6.1), &b, 1.25, None);
+            dc.DrawLine(Vector2::new(cx + c * 4.3, cy + s * 4.3), Vector2::new(cx + c * 6.1, cy + s * 6.1), &*b, 1.25, None);
         }
     }
 }
 
 pub(super) unsafe fn draw_vector_zoom(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         dc.DrawEllipse(
             &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: Vector2::new(cx - 1.2, cy - 1.2),
                 radiusX: 3.8,
                 radiusY: 3.8,
             },
-            &b,
+            &*b,
             1.25,
             None,
         );
         dc.DrawLine(
             Vector2::new(cx + 1.6, cy + 1.6),
             Vector2::new(cx + 4.8, cy + 4.8),
-            &b,
+            &*b,
             1.4,
             None,
         );
@@ -1530,14 +1618,14 @@ pub(super) unsafe fn draw_vector_zoom(dc: &ID2D1DeviceContext, cx: f32, cy: f32,
 }
 
 pub(super) unsafe fn draw_vector_globe(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         dc.DrawEllipse(
             &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: Vector2::new(cx, cy),
                 radiusX: 5.0,
                 radiusY: 5.0,
             },
-            &b,
+            &*b,
             1.15,
             None,
         );
@@ -1547,19 +1635,19 @@ pub(super) unsafe fn draw_vector_globe(dc: &ID2D1DeviceContext, cx: f32, cy: f32
                 radiusX: 2.3,
                 radiusY: 5.0,
             },
-            &b,
+            &*b,
             1.0,
             None,
         );
-        dc.DrawLine(Vector2::new(cx - 4.8, cy), Vector2::new(cx + 4.8, cy), &b, 1.0, None);
+        dc.DrawLine(Vector2::new(cx - 4.8, cy), Vector2::new(cx + 4.8, cy), &*b, 1.0, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_chevron(dc: &ID2D1DeviceContext, cx: f32, cy: f32, left: bool, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         let dir = if left { -1.0 } else { 1.0 };
-        dc.DrawLine(Vector2::new(cx - dir * 2.8, cy - 4.5), Vector2::new(cx + dir * 2.2, cy), &b, 1.5, None);
-        dc.DrawLine(Vector2::new(cx + dir * 2.2, cy), Vector2::new(cx - dir * 2.8, cy + 4.5), &b, 1.5, None);
+        dc.DrawLine(Vector2::new(cx - dir * 2.8, cy - 4.5), Vector2::new(cx + dir * 2.2, cy), &*b, 1.5, None);
+        dc.DrawLine(Vector2::new(cx + dir * 2.2, cy), Vector2::new(cx - dir * 2.8, cy + 4.5), &*b, 1.5, None);
     }
 }
 
@@ -1621,6 +1709,15 @@ pub(super) unsafe fn draw_vector_refresh(dc: &ID2D1DeviceContext, cx: f32, cy: f
 
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn sf_round_stroke_style(dc: &ID2D1DeviceContext) -> Option<ID2D1StrokeStyle> {
+    let dc_key = dc.as_raw() as usize;
+    if let Some(cached) = ROUND_STROKE_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(k, _)| *k == dc_key)
+            .map(|(_, s)| s.clone())
+    }) {
+        return Some(cached);
+    }
     let factory = dc.GetFactory().ok()?;
     let props = D2D1_STROKE_STYLE_PROPERTIES {
         startCap: D2D1_CAP_STYLE_ROUND,
@@ -1631,7 +1728,11 @@ pub(super) unsafe fn sf_round_stroke_style(dc: &ID2D1DeviceContext) -> Option<ID
         dashStyle: D2D1_DASH_STYLE_SOLID,
         dashOffset: 0.0,
     };
-    factory.CreateStrokeStyle(&props, None).ok()
+    let created = factory.CreateStrokeStyle(&props, None).ok()?;
+    ROUND_STROKE_CACHE.with(|c| {
+        *c.borrow_mut() = Some((dc_key, created.clone()));
+    });
+    Some(created)
 }
 
 pub(crate) unsafe fn draw_page_dock_icon(
@@ -2028,15 +2129,15 @@ pub(super) unsafe fn draw_vector_bell(
     cy: f32,
     color: D2D1_COLOR_F,
 ) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         // Dome & body
-        dc.DrawLine(Vector2::new(cx - 4.0, cy + 2.5), Vector2::new(cx - 3.6, cy - 2.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 3.6, cy - 2.0), Vector2::new(cx - 1.8, cy - 4.6), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 1.8, cy - 4.6), Vector2::new(cx + 1.8, cy - 4.6), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx + 1.8, cy - 4.6), Vector2::new(cx + 3.6, cy - 2.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx + 3.6, cy - 2.0), Vector2::new(cx + 4.0, cy + 2.5), &b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 4.0, cy + 2.5), Vector2::new(cx - 3.6, cy - 2.0), &*b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 3.6, cy - 2.0), Vector2::new(cx - 1.8, cy - 4.6), &*b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 1.8, cy - 4.6), Vector2::new(cx + 1.8, cy - 4.6), &*b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 1.8, cy - 4.6), Vector2::new(cx + 3.6, cy - 2.0), &*b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 3.6, cy - 2.0), Vector2::new(cx + 4.0, cy + 2.5), &*b, 1.35, None);
         // Bottom rim flare
-        dc.DrawLine(Vector2::new(cx - 5.2, cy + 2.5), Vector2::new(cx + 5.2, cy + 2.5), &b, 1.4, None);
+        dc.DrawLine(Vector2::new(cx - 5.2, cy + 2.5), Vector2::new(cx + 5.2, cy + 2.5), &*b, 1.4, None);
         // Clapper dot
         dc.FillEllipse(
             &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
@@ -2044,7 +2145,7 @@ pub(super) unsafe fn draw_vector_bell(
                 radiusX: 1.35,
                 radiusY: 1.35,
             },
-            &b,
+            &*b,
         );
     }
 }
@@ -2094,10 +2195,11 @@ pub unsafe fn draw_text_aligned_rtl(
     } else {
         DWRITE_WORD_WRAPPING_WRAP
     });
-    let w: Vec<u16> = text.encode_utf16().collect();
-    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawText(&w, fmt, &dst, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-    }
+    with_utf16_buf(text, |w| {
+        if let Some(brush) = solid_brush(dc, color) {
+            dc.DrawText(w, fmt, &dst, &*brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
@@ -2234,74 +2336,74 @@ pub(super) fn smooth_step(e0: f32, e1: f32, x: f32) -> f32 {
 }
 
 pub(super) unsafe fn draw_vector_trash(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         // Lid + handle
-        dc.DrawLine(Vector2::new(cx - 5.0, cy - 3.0), Vector2::new(cx + 5.0, cy - 3.0), &b, 1.25, None);
-        dc.DrawLine(Vector2::new(cx - 2.0, cy - 4.8), Vector2::new(cx + 2.0, cy - 4.8), &b, 1.2, None);
+        dc.DrawLine(Vector2::new(cx - 5.0, cy - 3.0), Vector2::new(cx + 5.0, cy - 3.0), &*b, 1.25, None);
+        dc.DrawLine(Vector2::new(cx - 2.0, cy - 4.8), Vector2::new(cx + 2.0, cy - 4.8), &*b, 1.2, None);
         // Bucket
         stroke_rounded(dc, rect(cx - 3.8, cy - 2.6, cx + 3.8, cy + 5.0), 1.3, color, 1.2);
-        dc.DrawLine(Vector2::new(cx - 1.3, cy - 0.5), Vector2::new(cx - 1.3, cy + 3.0), &b, 0.95, None);
-        dc.DrawLine(Vector2::new(cx + 1.3, cy - 0.5), Vector2::new(cx + 1.3, cy + 3.0), &b, 0.95, None);
+        dc.DrawLine(Vector2::new(cx - 1.3, cy - 0.5), Vector2::new(cx - 1.3, cy + 3.0), &*b, 0.95, None);
+        dc.DrawLine(Vector2::new(cx + 1.3, cy - 0.5), Vector2::new(cx + 1.3, cy + 3.0), &*b, 0.95, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_plus(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx - 4.5, cy), Vector2::new(cx + 4.5, cy), &b, 1.45, None);
-        dc.DrawLine(Vector2::new(cx, cy - 4.5), Vector2::new(cx, cy + 4.5), &b, 1.45, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.DrawLine(Vector2::new(cx - 4.5, cy), Vector2::new(cx + 4.5, cy), &*b, 1.45, None);
+        dc.DrawLine(Vector2::new(cx, cy - 4.5), Vector2::new(cx, cy + 4.5), &*b, 1.45, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_arrow_up(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx, cy - 4.5), Vector2::new(cx, cy + 4.5), &b, 1.6, None);
-        dc.DrawLine(Vector2::new(cx - 3.6, cy - 0.8), Vector2::new(cx, cy - 4.5), &b, 1.6, None);
-        dc.DrawLine(Vector2::new(cx + 3.6, cy - 0.8), Vector2::new(cx, cy - 4.5), &b, 1.6, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.DrawLine(Vector2::new(cx, cy - 4.5), Vector2::new(cx, cy + 4.5), &*b, 1.6, None);
+        dc.DrawLine(Vector2::new(cx - 3.6, cy - 0.8), Vector2::new(cx, cy - 4.5), &*b, 1.6, None);
+        dc.DrawLine(Vector2::new(cx + 3.6, cy - 0.8), Vector2::new(cx, cy - 4.5), &*b, 1.6, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_history(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         dc.DrawEllipse(
             &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: Vector2::new(cx, cy),
                 radiusX: 5.0,
                 radiusY: 5.0,
             },
-            &b,
+            &*b,
             1.2,
             None,
         );
-        dc.DrawLine(Vector2::new(cx, cy - 2.6), Vector2::new(cx, cy + 0.4), &b, 1.2, None);
-        dc.DrawLine(Vector2::new(cx, cy + 0.4), Vector2::new(cx + 2.2, cy + 1.6), &b, 1.2, None);
+        dc.DrawLine(Vector2::new(cx, cy - 2.6), Vector2::new(cx, cy + 0.4), &*b, 1.2, None);
+        dc.DrawLine(Vector2::new(cx, cy + 0.4), Vector2::new(cx + 2.2, cy + 1.6), &*b, 1.2, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_ocr(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         // Minimal scan viewfinder corners + T stroke
         for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
             let x0 = cx + sx * 4.8;
             let y0 = cy + sy * 4.2;
-            dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x0 - sx * 2.2, y0), &b, 1.15, None);
-            dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x0, y0 - sy * 2.0), &b, 1.15, None);
+            dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x0 - sx * 2.2, y0), &*b, 1.15, None);
+            dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x0, y0 - sy * 2.0), &*b, 1.15, None);
         }
-        dc.DrawLine(Vector2::new(cx - 2.2, cy - 1.8), Vector2::new(cx + 2.2, cy - 1.8), &b, 1.15, None);
-        dc.DrawLine(Vector2::new(cx, cy - 1.8), Vector2::new(cx, cy + 2.2), &b, 1.15, None);
+        dc.DrawLine(Vector2::new(cx - 2.2, cy - 1.8), Vector2::new(cx + 2.2, cy - 1.8), &*b, 1.15, None);
+        dc.DrawLine(Vector2::new(cx, cy - 1.8), Vector2::new(cx, cy + 2.2), &*b, 1.15, None);
     }
 }
 
 pub(super) unsafe fn draw_vector_copy(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
+    if let Some(b) = solid_brush(dc, color) {
         dc.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT { rect: rect(cx - 4.0, cy - 4.5, cx + 1.5, cy + 2.0), radiusX: 1.2, radiusY: 1.2 },
-            &b,
+            &*b,
             1.1,
             None,
         );
         dc.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT { rect: rect(cx - 1.5, cy - 2.0, cx + 4.0, cy + 4.5), radiusX: 1.2, radiusY: 1.2 },
-            &b,
+            &*b,
             1.1,
             None,
         );
@@ -2309,10 +2411,10 @@ pub(super) unsafe fn draw_vector_copy(dc: &ID2D1DeviceContext, cx: f32, cy: f32,
 }
 
 pub(super) unsafe fn draw_vector_wand(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx - 4.0, cy + 4.0), Vector2::new(cx + 3.0, cy - 3.0), &b, 1.5, None);
-        dc.DrawLine(Vector2::new(cx + 2.5, cy - 5.2), Vector2::new(cx + 2.5, cy - 1.2), &b, 1.1, None);
-        dc.DrawLine(Vector2::new(cx + 0.5, cy - 3.2), Vector2::new(cx + 4.5, cy - 3.2), &b, 1.1, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.DrawLine(Vector2::new(cx - 4.0, cy + 4.0), Vector2::new(cx + 3.0, cy - 3.0), &*b, 1.5, None);
+        dc.DrawLine(Vector2::new(cx + 2.5, cy - 5.2), Vector2::new(cx + 2.5, cy - 1.2), &*b, 1.1, None);
+        dc.DrawLine(Vector2::new(cx + 0.5, cy - 3.2), Vector2::new(cx + 4.5, cy - 3.2), &*b, 1.1, None);
     }
 }
 
@@ -2471,17 +2573,18 @@ pub unsafe fn draw_text_aligned(
     } else {
         DWRITE_WORD_WRAPPING_WRAP
     });
-    let w: Vec<u16> = localized.encode_utf16().collect();
-    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawText(
-            &w,
-            fmt,
-            &dst,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
+    with_utf16_buf(&localized, |w| {
+        if let Some(brush) = solid_brush(dc, color) {
+            dc.DrawText(
+                w,
+                fmt,
+                &dst,
+                &*brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
@@ -2509,28 +2612,33 @@ pub unsafe fn draw_text_tabular(
     } else {
         DWRITE_WORD_WRAPPING_WRAP
     });
-    let w: Vec<u16> = text.encode_utf16().collect();
     let max_w = (dst.right - dst.left).max(1.0);
     let max_h = (dst.bottom - dst.top).max(1.0);
-    if let Ok(layout) = gpu.dwrite.CreateTextLayout(&w, fmt, max_w, max_h) {
-        if let Some(tnum) = &gpu.tnum_typography {
-            let _ = layout.SetTypography(
-                tnum,
-                DWRITE_TEXT_RANGE {
-                    startPosition: 0,
-                    length: w.len() as u32,
-                },
-            );
+    let drew_layout = with_utf16_buf(text, |w| {
+        if let Ok(layout) = gpu.dwrite.CreateTextLayout(w, fmt, max_w, max_h) {
+            if let Some(tnum) = &gpu.tnum_typography {
+                let _ = layout.SetTypography(
+                    tnum,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: w.len() as u32,
+                    },
+                );
+            }
+            if let Some(brush) = solid_brush(dc, color) {
+                dc.DrawTextLayout(
+                    Vector2::new(dst.left, dst.top),
+                    &layout,
+                    &*brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+            true
+        } else {
+            false
         }
-        if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-            dc.DrawTextLayout(
-                Vector2::new(dst.left, dst.top),
-                &layout,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            );
-        }
-    } else {
+    });
+    if !drew_layout {
         draw_text_aligned(dc, fmt, text, dst, color, align, single_line);
     }
 }
@@ -2555,17 +2663,18 @@ pub(super) unsafe fn draw_wrapped_text_rtl(
     });
     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    let w: Vec<u16> = text.encode_utf16().collect();
-    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawText(
-            &w,
-            fmt,
-            &dst,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
+    with_utf16_buf(text, |w| {
+        if let Some(brush) = solid_brush(dc, color) {
+            dc.DrawText(
+                w,
+                fmt,
+                &dst,
+                &*brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
@@ -2592,30 +2701,30 @@ pub(super) unsafe fn draw_styled_layout_rtl(
     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
 
-    let w: Vec<u16> = plain_text.encode_utf16().collect();
     let max_w = (dst.right - dst.left).max(40.0);
     let max_h = (dst.bottom - dst.top).max(16.0);
-    let Ok(layout) = gpu.dwrite.CreateTextLayout(&w, fmt, max_w, max_h) else {
-        let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
-        return;
-    };
-    for &(start, len) in bold_spans {
-        let _ = layout.SetFontWeight(
-            DWRITE_FONT_WEIGHT_BOLD,
-            DWRITE_TEXT_RANGE {
-                startPosition: start,
-                length: len,
-            },
-        );
-    }
-    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawTextLayout(
-            Vector2::new(dst.left, dst.top),
-            &layout,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        );
-    }
+    with_utf16_buf(plain_text, |w| {
+        let Ok(layout) = gpu.dwrite.CreateTextLayout(w, fmt, max_w, max_h) else {
+            return;
+        };
+        for &(start, len) in bold_spans {
+            let _ = layout.SetFontWeight(
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_RANGE {
+                    startPosition: start,
+                    length: len,
+                },
+            );
+        }
+        if let Some(brush) = solid_brush(dc, color) {
+            dc.DrawTextLayout(
+                Vector2::new(dst.left, dst.top),
+                &layout,
+                &*brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
@@ -2630,10 +2739,11 @@ pub(super) unsafe fn draw_text_scrolled(
     let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    let w: Vec<u16> = text.encode_utf16().collect();
-    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawText(&w, fmt, &dst, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-    }
+    with_utf16_buf(text, |w| {
+        if let Some(brush) = solid_brush(dc, color) {
+            dc.DrawText(w, fmt, &dst, &*brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    });
 }
 
 pub(super) unsafe fn measure_wrapped_height(
@@ -2646,16 +2756,17 @@ pub(super) unsafe fn measure_wrapped_height(
     let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    let w: Vec<u16> = text.encode_utf16().collect();
-    let Ok(layout) = gpu.dwrite.CreateTextLayout(&w, fmt, max_w.max(40.0), 10000.0) else {
-        return 40.0;
-    };
-    let mut metrics = DWRITE_TEXT_METRICS::default();
-    if layout.GetMetrics(&mut metrics).is_ok() {
-        metrics.height
-    } else {
-        40.0
-    }
+    with_utf16_buf(text, |w| {
+        let Ok(layout) = gpu.dwrite.CreateTextLayout(w, fmt, max_w.max(40.0), 10000.0) else {
+            return 40.0;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.height
+        } else {
+            40.0
+        }
+    })
 }
 
 /// Mirrors a rectangle horizontally inside a container centered at `cx` when `rtl` is true.
@@ -2706,17 +2817,18 @@ pub unsafe fn draw_text_bi(
     } else {
         DWRITE_WORD_WRAPPING_WRAP
     });
-    let w: Vec<u16> = text.encode_utf16().collect();
-    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawText(
-            &w,
-            fmt,
-            &dst,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
+    with_utf16_buf(text, |w| {
+        if let Some(brush) = solid_brush(dc, color) {
+            dc.DrawText(
+                w,
+                fmt,
+                &dst,
+                &*brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
@@ -2750,17 +2862,18 @@ pub(super) unsafe fn draw_text_content_bidi(
     } else {
         DWRITE_WORD_WRAPPING_WRAP
     });
-    let w: Vec<u16> = text.encode_utf16().collect();
-    if let Ok(brush) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawText(
-            &w,
-            fmt,
-            &dst,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
+    with_utf16_buf(text, |w| {
+        if let Some(brush) = solid_brush(dc, color) {
+            dc.DrawText(
+                w,
+                fmt,
+                &dst,
+                &*brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
@@ -2791,41 +2904,43 @@ pub(super) unsafe fn draw_notif_app_avatar(
     let low = app_name.trim().to_ascii_lowercase();
 
     if is_call {
-        if let Ok(pbr) = dc.CreateSolidColorBrush(&fg, None) {
-            dc.DrawLine(Vector2::new(cx - 4.5, cy - 4.0), Vector2::new(cx - 2.0, cy - 1.5), &pbr, 1.8, None);
-            dc.DrawLine(Vector2::new(cx - 2.0, cy - 1.5), Vector2::new(cx + 1.5, cy + 2.0), &pbr, 2.0, None);
-            dc.DrawLine(Vector2::new(cx + 1.5, cy + 2.0), Vector2::new(cx + 4.0, cy + 4.5), &pbr, 1.8, None);
+        if let Some(pbr) = solid_brush(dc, fg) {
+            dc.DrawLine(Vector2::new(cx - 4.5, cy - 4.0), Vector2::new(cx - 2.0, cy - 1.5), &*pbr, 1.8, None);
+            dc.DrawLine(Vector2::new(cx - 2.0, cy - 1.5), Vector2::new(cx + 1.5, cy + 2.0), &*pbr, 2.0, None);
+            dc.DrawLine(Vector2::new(cx + 1.5, cy + 2.0), Vector2::new(cx + 4.0, cy + 4.5), &*pbr, 1.8, None);
         }
     } else if low.contains("mail") || low.contains("gmail") || low.contains("outlook") {
         let er = rect(cx - 6.0, cy - 4.2, cx + 6.0, cy + 4.2);
         stroke_rounded(dc, er, 1.8, fg, 1.4);
-        if let Ok(ebr) = dc.CreateSolidColorBrush(&fg, None) {
-            dc.DrawLine(Vector2::new(er.left + 1.0, er.top + 1.0), Vector2::new(cx, cy + 0.6), &ebr, 1.3, None);
-            dc.DrawLine(Vector2::new(er.right - 1.0, er.top + 1.0), Vector2::new(cx, cy + 0.6), &ebr, 1.3, None);
+        if let Some(ebr) = solid_brush(dc, fg) {
+            dc.DrawLine(Vector2::new(er.left + 1.0, er.top + 1.0), Vector2::new(cx, cy + 0.6), &*ebr, 1.3, None);
+            dc.DrawLine(Vector2::new(er.right - 1.0, er.top + 1.0), Vector2::new(cx, cy + 0.6), &*ebr, 1.3, None);
         }
     } else {
-        let initial = app_name
+        let initial_ch = app_name
             .trim()
             .chars()
             .find(|c| c.is_alphanumeric())
             .unwrap_or('N')
-            .to_ascii_uppercase()
-            .to_string();
+            .to_ascii_uppercase();
+        let mut ch_buf = [0u8; 4];
+        let initial = initial_ch.encode_utf8(&mut ch_buf);
         let _ = gpu.styles.bold.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
         let _ = gpu.styles.bold.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = gpu.styles.bold.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let _ = gpu.styles.bold.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        let w_u16: Vec<u16> = initial.encode_utf16().collect();
-        if let Ok(tbr) = dc.CreateSolidColorBrush(&fg, None) {
-            dc.DrawText(
-                &w_u16,
-                &gpu.styles.bold,
-                &r,
-                &tbr,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
+        with_utf16_buf(initial, |w_u16| {
+            if let Some(tbr) = solid_brush(dc, fg) {
+                dc.DrawText(
+                    w_u16,
+                    &gpu.styles.bold,
+                    &r,
+                    &*tbr,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        });
     }
 }
 

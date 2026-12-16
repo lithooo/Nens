@@ -58,6 +58,77 @@ use super::*;
 // Compact Collapsed Pill & Smart HUD Popups
 // =================================================================================================
 
+/// Draws emerald Camera / amber Mic Privacy Guardian dots along the right edge of the closed pill
+/// and returns the reserved horizontal width so adjacent text/visualizers never overlap them.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_compact_privacy_dots(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    left: f32,
+    pw: f32,
+    ph: f32,
+    fade: f32,
+) -> f32 {
+    let show_cam = app.config.privacy_indicators_enabled && app.privacy.camera_active;
+    let show_mic = app.config.privacy_indicators_enabled && app.privacy.mic_active;
+    let mut priv_reserve = 0.0_f32;
+    if show_mic {
+        let px = left + pw - 14.0 - priv_reserve;
+        draw_mic_privacy_dot(dc, app, cx, sc, px, ph * 0.5, 3.0, app.privacy.mic_muted, fade);
+        priv_reserve += 11.0;
+    }
+    if show_cam {
+        let px = left + pw - 14.0 - priv_reserve;
+        paint_radial_glow(dc, px, ph * 0.5, 6.5, 6.5, rgba(48, 209, 88, 0.30 * fade));
+        fill_rounded(
+            dc,
+            rect(px - 3.0, ph * 0.5 - 3.0, px + 3.0, ph * 0.5 + 3.0),
+            3.0,
+            rgba(48, 209, 88, fade),
+        );
+        push_hit(app, cx, sc, px - 9.0, ph * 0.5 - 9.0, 18.0, 18.0, UiAction::TogglePrivacyTooltip);
+        priv_reserve += 11.0;
+    }
+    if (show_mic || show_cam) && app.privacy_tooltip_open {
+        let mut tip_parts: Vec<String> = Vec::new();
+        if show_mic {
+            tip_parts.push(app.privacy.mic_app.clone().unwrap_or_else(|| "Mic".to_string()));
+        }
+        if show_cam {
+            let cam_n = app.privacy.camera_app.clone().unwrap_or_else(|| "Cam".to_string());
+            if !tip_parts.iter().any(|p| p == &cam_n) {
+                tip_parts.push(cam_n);
+            }
+        }
+        let tip_txt = tip_parts.join(" · ");
+        let tip_w = (tip_txt.chars().count() as f32 * 5.8).clamp(32.0, (pw * 0.36).max(40.0)) + 12.0;
+        let tip_r = rect(
+            (left + pw - 12.0 - priv_reserve - tip_w).max(left + 44.0),
+            ph * 0.5 - 9.0,
+            left + pw - 12.0 - priv_reserve,
+            ph * 0.5 + 9.0,
+        );
+        if tip_r.right - tip_r.left >= 28.0 {
+            fill_rounded(dc, tip_r, 9.0, rgba(26, 26, 29, 0.96 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &tip_txt,
+                rect(tip_r.left + 5.0, tip_r.top, tip_r.right - 5.0, tip_r.bottom),
+                rgba(244, 244, 245, 0.94 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            push_hit(app, cx, sc, tip_r.left, tip_r.top, tip_r.right - tip_r.left, 18.0, UiAction::TogglePrivacyTooltip);
+            priv_reserve += (tip_r.right - tip_r.left) + 5.0;
+        }
+    }
+    priv_reserve
+}
+
 pub(super) unsafe fn draw_compact_content(
     gpu: &mut GpuRenderer,
     dc: &ID2D1DeviceContext,
@@ -505,6 +576,7 @@ pub(super) unsafe fn draw_compact_content(
             (acc_r, acc_g, acc_b),
         );
         dc.PopAxisAlignedClip();
+        let _ = draw_compact_privacy_dots(gpu, dc, app, cx, sc, left, pw, ph, fade);
         return;
     }
 
@@ -524,63 +596,16 @@ pub(super) unsafe fn draw_compact_content(
             dc,
             &gpu.styles.small,
             &format!("Listening {:.1}s", app.voice_visual.duration_secs),
-            rect(art_x + 14.0, 0.0, left + pw - 16.0, ph),
+            rect(art_x + 14.0, 0.0, left + pw - 34.0, ph),
             rgba(254, 205, 211, fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
+        let _ = draw_compact_privacy_dots(gpu, dc, app, cx, sc, left, pw, ph, fade);
         return;
     }
 
-    let show_cam = app.config.privacy_indicators_enabled && app.privacy.camera_active;
-    let show_mic = app.config.privacy_indicators_enabled && app.privacy.mic_active;
-    let mut priv_reserve = 0.0_f32;
-    if show_mic {
-        let px = left + pw - 14.0 - priv_reserve;
-        draw_mic_privacy_dot(dc, app, cx, sc, px, ph * 0.5, 3.0, app.privacy.mic_muted, fade);
-        priv_reserve += 11.0;
-    }
-    if show_cam {
-        let px = left + pw - 14.0 - priv_reserve;
-        paint_radial_glow(dc, px, ph * 0.5, 6.5, 6.5, rgba(48, 209, 88, 0.30 * fade));
-        fill_rounded(dc, rect(px - 3.0, ph * 0.5 - 3.0, px + 3.0, ph * 0.5 + 3.0), 3.0, rgba(48, 209, 88, fade));
-        push_hit(app, cx, sc, px - 9.0, ph * 0.5 - 9.0, 18.0, 18.0, UiAction::TogglePrivacyTooltip);
-        priv_reserve += 11.0;
-    }
-    if (show_mic || show_cam) && app.privacy_tooltip_open {
-        let mut tip_parts: Vec<String> = Vec::new();
-        if show_mic {
-            tip_parts.push(app.privacy.mic_app.clone().unwrap_or_else(|| "Mic".to_string()));
-        }
-        if show_cam {
-            let cam_n = app.privacy.camera_app.clone().unwrap_or_else(|| "Cam".to_string());
-            if !tip_parts.iter().any(|p| p == &cam_n) {
-                tip_parts.push(cam_n);
-            }
-        }
-        let tip_txt = tip_parts.join(" · ");
-        let tip_w = (tip_txt.chars().count() as f32 * 5.8).clamp(32.0, (pw * 0.36).max(40.0)) + 12.0;
-        let tip_r = rect(
-            (left + pw - 12.0 - priv_reserve - tip_w).max(art_x + 48.0),
-            ph * 0.5 - 9.0,
-            left + pw - 12.0 - priv_reserve,
-            ph * 0.5 + 9.0,
-        );
-        if tip_r.right - tip_r.left >= 28.0 {
-            fill_rounded(dc, tip_r, 9.0, rgba(26, 26, 29, 0.96 * fade));
-            draw_text_aligned(
-                dc,
-                &gpu.styles.caption,
-                &tip_txt,
-                rect(tip_r.left + 5.0, tip_r.top, tip_r.right - 5.0, tip_r.bottom),
-                rgba(244, 244, 245, 0.94 * fade),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
-            push_hit(app, cx, sc, tip_r.left, tip_r.top, tip_r.right - tip_r.left, 18.0, UiAction::TogglePrivacyTooltip);
-            priv_reserve += (tip_r.right - tip_r.left) + 5.0;
-        }
-    }
+    let priv_reserve = draw_compact_privacy_dots(gpu, dc, app, cx, sc, left, pw, ph, fade);
 
     // Main Central Closed Notch Ownership: Media > Focus > Recording > Idle
     let owner = app.main_notch_owner();

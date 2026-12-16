@@ -188,6 +188,7 @@ pub struct SmartHudMonitors {
     // Event-driven device notifications & Bluetooth state diff
     dev_notify: Option<HDEVNOTIFY>,
     connected_bt: HashSet<String>,
+    bt_seeded: bool,
     last_device_event_ms: u64,
 }
 
@@ -215,7 +216,7 @@ impl SmartHudMonitors {
             Some((hwnd, hkl)) => (Some(hwnd), Some(hkl)),
             None => (None, None),
         };
-        let mut mon = Self {
+        let mon = Self {
             last_foreground_hwnd: initial_hwnd,
             last_hkl: initial_hkl,
             last_caps: Some(initial_caps),
@@ -233,11 +234,17 @@ impl SmartHudMonitors {
             num_cpus: read_logical_cpu_count(),
             proc_gpu: ProcessGpuMonitor::default(),
             dev_notify: None,
-            connected_bt: query_connected_bt_devices().into_keys().collect(),
+            connected_bt: HashSet::new(),
+            bt_seeded: false,
             last_device_event_ms: 0,
         };
-        mon.last_brightness = mon.read_brightness();
         mon
+    }
+
+    /// Seeds the initial connected Bluetooth device set computed asynchronously on the telemetry worker.
+    pub fn seed_connected_bt(&mut self, set: HashSet<String>) {
+        self.connected_bt = set;
+        self.bt_seeded = true;
     }
 
     pub fn register_device_notifications(&mut self, hwnd: HWND) {
@@ -491,34 +498,36 @@ impl SmartHudMonitors {
         }
         let connected = code == DBT_DEVICEARRIVAL;
 
-        // 1. Check Bluetooth connected device state diff (very fast OS cache lookup)
-        let cur_bt_map = query_connected_bt_devices();
-        let cur_bt: HashSet<String> = cur_bt_map.keys().cloned().collect();
-        if cur_bt != self.connected_bt {
-            let added = cur_bt.difference(&self.connected_bt).next().cloned();
-            let removed = self.connected_bt.difference(&cur_bt).next().cloned();
-            self.connected_bt = cur_bt;
-            if let Some(name) = added {
-                let bt_addr = cur_bt_map.get(&name).copied().unwrap_or(0);
-                let battery_pct = query_bluetooth_device_battery_pct(&name, bt_addr);
-                self.last_device_event_ms = now_ms;
-                return Some(DeviceEventInfo {
-                    kind: DeviceKind::Bluetooth,
-                    name,
-                    connected: true,
-                    battery_pct,
-                    charging: false,
-                });
-            }
-            if let Some(name) = removed {
-                self.last_device_event_ms = now_ms;
-                return Some(DeviceEventInfo {
-                    kind: DeviceKind::Bluetooth,
-                    name,
-                    connected: false,
-                    battery_pct: None,
-                    charging: false,
-                });
+        // 1. Check Bluetooth connected device state diff once initial baseline has been seeded
+        if self.bt_seeded {
+            let cur_bt_map = query_connected_bt_devices();
+            let cur_bt: HashSet<String> = cur_bt_map.keys().cloned().collect();
+            if cur_bt != self.connected_bt {
+                let added = cur_bt.difference(&self.connected_bt).next().cloned();
+                let removed = self.connected_bt.difference(&cur_bt).next().cloned();
+                self.connected_bt = cur_bt;
+                if let Some(name) = added {
+                    let bt_addr = cur_bt_map.get(&name).copied().unwrap_or(0);
+                    let battery_pct = query_bluetooth_device_battery_pct(&name, bt_addr);
+                    self.last_device_event_ms = now_ms;
+                    return Some(DeviceEventInfo {
+                        kind: DeviceKind::Bluetooth,
+                        name,
+                        connected: true,
+                        battery_pct,
+                        charging: false,
+                    });
+                }
+                if let Some(name) = removed {
+                    self.last_device_event_ms = now_ms;
+                    return Some(DeviceEventInfo {
+                        kind: DeviceKind::Bluetooth,
+                        name,
+                        connected: false,
+                        battery_pct: None,
+                        charging: false,
+                    });
+                }
             }
         }
 
@@ -1093,20 +1102,23 @@ fn find_active_consent_app(cap: &str) -> Option<String> {
     let non_pkg = format!(
         "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}\\NonPackaged\0"
     );
-    if let Some(app) = scan_consent_key(&non_pkg) {
+    if let Some(app) = scan_consent_key(HKEY_CURRENT_USER, &non_pkg)
+        .or_else(|| scan_consent_key(HKEY_LOCAL_MACHINE, &non_pkg))
+    {
         return Some(app);
     }
     let base_path = format!(
         "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}\0"
     );
-    scan_consent_key(&base_path)
+    scan_consent_key(HKEY_CURRENT_USER, &base_path)
+        .or_else(|| scan_consent_key(HKEY_LOCAL_MACHINE, &base_path))
 }
 
-fn scan_consent_key(subkey_nul: &str) -> Option<String> {
+fn scan_consent_key(root: HKEY, subkey_nul: &str) -> Option<String> {
     unsafe {
         let w: Vec<u16> = subkey_nul.encode_utf16().collect();
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()), Some(0), KEY_READ, &mut hkey).0 != 0 {
+        if RegOpenKeyExW(root, PCWSTR(w.as_ptr()), Some(0), KEY_READ, &mut hkey).0 != 0 {
             return None;
         }
         let mut active_app = None;
@@ -2092,5 +2104,214 @@ mod tests {
         assert_eq!(bt_addr_hex_u64(0), "000000000000");
         // Safe on any machine even with no matching BT device attached
         assert!(query_bluetooth_device_battery_pct("__NonExistent_Nens_BT_Device__", 0).is_none());
+    }
+}
+
+/// Active telemetry demands pushed from the UI thread without blocking it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TelemetryDemand {
+    pub privacy_enabled: bool,
+    pub vitals_active: bool,
+    pub stats_active: bool,
+    pub stats_net_enabled: bool,
+    pub proc_mon_enabled: bool,
+    pub brightness_enabled: bool,
+}
+
+/// Snapshot of updated background process monitor state pushed from `TelemetryWorker`.
+#[derive(Clone, Debug)]
+pub struct TelemetryProcessUpdate {
+    pub active: Option<(crate::widgets::process_monitor::TrackedProcKind, u64)>,
+    pub finished_banner: Option<(crate::widgets::process_monitor::TrackedProcKind, u64, u64)>,
+    pub just_finished: Option<crate::widgets::process_monitor::TrackedProcKind>,
+}
+
+/// Latest hardware, COM privacy, PDH GPU, brightness, and process telemetry sampled off-thread.
+#[derive(Clone, Debug, Default)]
+pub struct TelemetrySnapshot {
+    pub initial_bt: Option<HashSet<String>>,
+    pub privacy: Option<PrivacyState>,
+    pub vitals: Option<SystemVitals>,
+    pub stats: Option<SystemStats>,
+    pub brightness_changed: Option<u8>,
+    pub process_update: Option<TelemetryProcessUpdate>,
+}
+
+/// Dedicated background worker thread (`NensTelemetryWorker`) that owns blocking COM, PDH,
+/// DXVA2/WMI, ToolHelp32, and Bluetooth SetupAPI queries so UI threads never stall.
+pub struct TelemetryWorker {
+    demand: std::sync::Arc<(std::sync::Mutex<TelemetryDemand>, std::sync::Condvar)>,
+    snapshot: std::sync::Arc<std::sync::RwLock<TelemetrySnapshot>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TelemetryWorker {
+    pub fn spawn(hwnd: HWND, notify_msg: u32) -> Self {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Condvar, Mutex, RwLock,
+        };
+        let demand = Arc::new((Mutex::new(TelemetryDemand::default()), Condvar::new()));
+        let snapshot = Arc::new(RwLock::new(TelemetrySnapshot::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hwnd_raw = hwnd.0 as usize;
+
+        let d_bg = demand.clone();
+        let s_bg = snapshot.clone();
+        let stop_bg = stop.clone();
+
+        let join = std::thread::Builder::new()
+            .name("NensTelemetryWorker".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{
+                    CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+                };
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+                let mut monitors = SmartHudMonitors::new();
+                let mut proc_mon = crate::widgets::process_monitor::ProcessMonitorState::new();
+
+                // Populate expensive Bluetooth + DXVA2/WMI baselines off the UI thread.
+                let init_bt: HashSet<String> = query_connected_bt_devices().into_keys().collect();
+                monitors.last_brightness = monitors.read_brightness();
+                if let Ok(mut snap) = s_bg.write() {
+                    snap.initial_bt = Some(init_bt);
+                }
+                unsafe {
+                    let target = HWND(hwnd_raw as *mut _);
+                    let _ = PostMessageW(Some(target), notify_msg, WPARAM(0), LPARAM(0));
+                }
+
+                let mut prev_demand = TelemetryDemand::default();
+                let mut last_proc_poll_ms = 0u64;
+
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let cur_demand = {
+                        let (lock, cvar) = &*d_bg;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let wait_ms = if guard.vitals_active
+                            || guard.stats_active
+                            || guard.privacy_enabled
+                            || guard.brightness_enabled
+                        {
+                            150
+                        } else {
+                            450
+                        };
+                        let (guard, _) = cvar
+                            .wait_timeout(guard, std::time::Duration::from_millis(wait_ms))
+                            .unwrap_or_else(|e| e.into_inner());
+                        *guard
+                    };
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    if cur_demand.vitals_active && !prev_demand.vitals_active {
+                        monitors.last_vitals_ms = 0;
+                    }
+                    if cur_demand.stats_active && !prev_demand.stats_active {
+                        monitors.last_sys_ms = 0;
+                    }
+                    prev_demand = cur_demand;
+
+                    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+                    let priv_upd = monitors.poll_privacy_if_enabled(cur_demand.privacy_enabled, now);
+                    let vitals_upd = monitors.poll_system_vitals(cur_demand.vitals_active, now);
+                    let stats_upd = monitors.poll_system_stats(
+                        cur_demand.stats_active,
+                        cur_demand.stats_net_enabled,
+                        now,
+                    );
+                    let br_upd = if cur_demand.brightness_enabled {
+                        monitors.poll_brightness_changed()
+                    } else {
+                        None
+                    };
+                    let proc_upd = if now.saturating_sub(last_proc_poll_ms) >= 950 {
+                        last_proc_poll_ms = now;
+                        let (changed, just_finished) =
+                            proc_mon.poll(cur_demand.proc_mon_enabled, now);
+                        if changed || just_finished.is_some() {
+                            Some(TelemetryProcessUpdate {
+                                active: proc_mon.active,
+                                finished_banner: proc_mon.finished_banner,
+                                just_finished,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if priv_upd.is_some()
+                        || vitals_upd.is_some()
+                        || stats_upd.is_some()
+                        || br_upd.is_some()
+                        || proc_upd.is_some()
+                    {
+                        if let Ok(mut snap) = s_bg.write() {
+                            if let Some(p) = priv_upd {
+                                snap.privacy = Some(p);
+                            }
+                            if let Some(v) = vitals_upd {
+                                snap.vitals = Some(v);
+                            }
+                            if let Some(s) = stats_upd {
+                                snap.stats = Some(s);
+                            }
+                            if let Some(b) = br_upd {
+                                snap.brightness_changed = Some(b);
+                            }
+                            if let Some(pu) = proc_upd {
+                                snap.process_update = Some(pu);
+                            }
+                        }
+                        unsafe {
+                            let target = HWND(hwnd_raw as *mut _);
+                            let _ = PostMessageW(Some(target), notify_msg, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+                if com_ok {
+                    unsafe { CoUninitialize(); }
+                }
+            })
+            .ok();
+
+        Self {
+            demand,
+            snapshot,
+            stop,
+            join,
+        }
+    }
+
+    pub fn update_demand(&self, next: TelemetryDemand) {
+        let (lock, cvar) = &*self.demand;
+        if let Ok(mut guard) = lock.lock() {
+            if *guard != next {
+                *guard = next;
+                cvar.notify_one();
+            }
+        }
+    }
+
+    pub fn take_snapshot(&self) -> TelemetrySnapshot {
+        match self.snapshot.write() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(e) => std::mem::take(&mut *e.into_inner()),
+        }
+    }
+}
+
+impl Drop for TelemetryWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.demand.1.notify_one();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
     }
 }

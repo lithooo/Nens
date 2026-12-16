@@ -235,6 +235,8 @@ pub(super) enum SliderKind {
     TopEdgeHintOpacity,
     MascotEyeSize,
     SpringSpeedScale,
+    SpringDampingScale,
+    DockRevealSpeed,
     MagneticPullStrength,
     SnapBreakDistance,
     DropletRippleIntensity,
@@ -589,10 +591,11 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
 impl SettingsBridge {
     pub(super) fn sync_motion_preview_tuning(&mut self) {
         let speed = self.config.spring_speed_scale.clamp(0.5, 2.0);
+        let damp = self.config.spring_damping_scale.clamp(0.75, 1.35);
         match self.config.motion_preset {
-            MotionPreset::FluidIos => self.motion_preview_spring.tune_freq_damping(20.0 * speed, 0.66),
-            MotionPreset::Snappy => self.motion_preview_spring.tune_freq_damping(30.0 * speed, 0.88),
-            MotionPreset::Silky => self.motion_preview_spring.tune_freq_damping(12.5 * speed, 0.94),
+            MotionPreset::FluidIos => self.motion_preview_spring.tune_freq_damping(20.0 * speed, (0.66 * damp).clamp(0.50, 1.05)),
+            MotionPreset::Snappy => self.motion_preview_spring.tune_freq_damping(30.0 * speed, (0.88 * damp).clamp(0.55, 1.05)),
+            MotionPreset::Silky => self.motion_preview_spring.tune_freq_damping(12.5 * speed, (0.94 * damp).clamp(0.60, 1.05)),
             MotionPreset::ReducedMotion => {
                 self.motion_preview_spring.tune_freq_damping(60.0, 1.0);
                 self.motion_preview_spring.snap(self.motion_preview_spring.target);

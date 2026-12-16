@@ -449,6 +449,11 @@ impl GpuRenderer {
         let _ = self.content_visual.SetSize(sz);
     }
 
+    #[inline]
+    pub fn needs_media_art_sync(&self, media_rev: u64) -> bool {
+        self.media_art_rev != media_rev
+    }
+
     pub fn sync_cached_bitmaps(
         &mut self,
         media_rev: u64,
@@ -644,7 +649,18 @@ impl GpuRenderer {
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        if !is_animated_image_extension(ext) {
+        let mut maybe_anim = is_animated_image_extension(ext);
+        if !maybe_anim {
+            if let Ok(mut f) = std::fs::File::open(path) {
+                use std::io::Read;
+                let mut hdr = [0u8; 12];
+                if f.read_exact(&mut hdr).is_ok() {
+                    maybe_anim = hdr.starts_with(b"GIF8")
+                        || (&hdr[..4] == b"RIFF" && &hdr[8..12] == b"WEBP");
+                }
+            }
+        }
+        if !maybe_anim {
             return None;
         }
         if !self.animated_images.contains_key(path) {

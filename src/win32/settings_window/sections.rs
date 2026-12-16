@@ -42,10 +42,10 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
             None,
         );
         draw_text_aligned(&dc, &r.f_h2, "Nens", rect(66.0, 17.0, sidebar_w - 14.0, 40.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.0.0", rect(66.0, 38.0, sidebar_w - 14.0, 56.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.1.0", rect(66.0, 38.0, sidebar_w - 14.0, 56.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     } else {
         draw_text_aligned(&dc, &r.f_h2, "Nens", rect(20.0, 18.0, sidebar_w - 16.0, 42.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.0.0", rect(20.0, 40.0, sidebar_w - 16.0, 58.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.1.0", rect(20.0, 40.0, sidebar_w - 16.0, 58.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     }
 
     let (cur_x, cur_y) = g.cursor_dip;
@@ -872,8 +872,13 @@ pub(super) unsafe fn draw_active_section(
                     let by_mid = nt + nh * 0.5;
                     fill_rounded(dc, rect(bx, by_mid - bh * 0.5, bx + 2.0, by_mid + bh * 0.5), 1.0, rgba(139, 92, 246, 0.55 + 0.45 * morph));
                 }
-                if let Ok(dot) = dc.CreateSolidColorBrush(&rgba(52, 211, 153, 0.75 + 0.25 * morph), None) {
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ncx - nw * 0.5 + 10.0, nt + nh * 0.5), radiusX: 2.2, radiusY: 2.2 }, &dot);
+                if g.config.privacy_indicators_enabled {
+                    if let Ok(cam_dot) = dc.CreateSolidColorBrush(&rgba(48, 209, 88, 0.88 + 0.12 * morph), None) {
+                        dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ncx - nw * 0.5 + 10.0, nt + nh * 0.5), radiusX: 2.2, radiusY: 2.2 }, &cam_dot);
+                    }
+                    if let Ok(mic_dot) = dc.CreateSolidColorBrush(&rgba(255, 159, 10, 0.86), None) {
+                        dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ncx - nw * 0.5 + 17.5, nt + nh * 0.5), radiusX: 2.2, radiusY: 2.2 }, &mic_dot);
+                    }
                 }
                 draw_text_aligned(dc, &r.f_bold, title_lbl, rect(cx0 + 14.0, y + 76.0, cx0 + card_w - 14.0, y + 97.0), rgba(248, 250, 252, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
                 draw_text_aligned(dc, &r.f_small, sub_lbl, rect(cx0 + 14.0, y + 97.0, cx0 + card_w - 14.0, y + 118.0), rgba(162, 168, 186, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
@@ -1198,7 +1203,7 @@ pub(super) unsafe fn draw_active_section(
             y += 456.0;
 
             y = draw_card_header(dc, r, x, y, "Motion, Physics & Live Spring Preview");
-            draw_card_box(dc, rect(x, y, x + w, y + 314.0));
+            draw_card_box(dc, rect(x, y, x + w, y + 410.0));
             let mw4 = (w - 36.0) / 4.0;
             for (idx, mp) in MotionPreset::all().into_iter().enumerate() {
                 let bx = x + 12.0 + idx as f32 * (mw4 + 4.0);
@@ -1246,6 +1251,22 @@ pub(super) unsafe fn draw_active_section(
             );
             draw_slider_row(
                 dc, r, g, x, y + 164.0, w,
+                "Spring Damping Multiplier",
+                ((g.config.spring_damping_scale - 0.75) / (1.35 - 0.75)).clamp(0.0, 1.0),
+                &format!("{:.2}x", g.config.spring_damping_scale),
+                SliderKind::SpringDampingScale,
+                true,
+            );
+            draw_slider_row(
+                dc, r, g, x, y + 212.0, w,
+                "Dock Hover Reveal Speed",
+                ((g.config.dock_reveal_speed - 0.50) / (2.50 - 0.50)).clamp(0.0, 1.0),
+                &format!("{:.2}x", g.config.dock_reveal_speed),
+                SliderKind::DockRevealSpeed,
+                true,
+            );
+            draw_slider_row(
+                dc, r, g, x, y + 260.0, w,
                 "Magnetic Edge Pull Strength",
                 (g.config.magnetic_edge_pull_strength / 2.50).clamp(0.0, 1.0),
                 &format!("{}%", (g.config.magnetic_edge_pull_strength * 100.0).round() as i32),
@@ -1253,7 +1274,7 @@ pub(super) unsafe fn draw_active_section(
                 true,
             );
             draw_slider_row(
-                dc, r, g, x, y + 212.0, w,
+                dc, r, g, x, y + 308.0, w,
                 "Snap-Break Distance",
                 ((g.config.snap_break_distance_px - 10.0) / (100.0 - 10.0)).clamp(0.0, 1.0),
                 &format!("{}px", g.config.snap_break_distance_px.round() as i32),
@@ -1261,14 +1282,14 @@ pub(super) unsafe fn draw_active_section(
                 true,
             );
             draw_slider_row(
-                dc, r, g, x, y + 260.0, w,
+                dc, r, g, x, y + 356.0, w,
                 "Droplet / Ripple Intensity",
                 (g.config.droplet_ripple_intensity / 2.00).clamp(0.0, 1.0),
                 &format!("{}%", (g.config.droplet_ripple_intensity * 100.0).round() as i32),
                 SliderKind::DropletRippleIntensity,
                 false,
             );
-            y += 330.0;
+            y += 426.0;
 
             y = draw_card_header(dc, r, x, y, "Dreamy Liquid-Blurred Album Background & Visual Polish");
             draw_card_box(dc, rect(x, y, x + w, y + 296.0));
@@ -1487,7 +1508,7 @@ pub(super) unsafe fn draw_active_section(
             }
             y += bg_card_h + 16.0;
 
-            y = draw_card_header(dc, r, x, y, "Wave 3 Visual Craftsmanship & Interactions");
+            y = draw_card_header(dc, r, x, y, "Visual Craftsmanship & Interactions");
             draw_card_box(dc, rect(x, y, x + w, y + 192.0));
             draw_toggle_row(
                 dc, r, g, x, y, w,
@@ -1590,39 +1611,85 @@ pub(super) unsafe fn draw_active_section(
             y += 64.0;
 
             let dock_anim_s = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;
-            y = draw_card_header(dc, r, x, y, "Redesigned Minimal Bottom Dock & Focus Sub-Tabs · Live Preview");
-            draw_card_box(dc, rect(x, y, x + w, y + 92.0));
-            let pill_shell = rect(x + 14.0, y + 12.0, x + w - 14.0, y + 80.0);
+            y = draw_card_header(dc, r, x, y, "Minimal Centered Bottom Dock & Focus Sub-Tabs · Live Preview");
+            draw_card_box(dc, rect(x, y, x + w, y + 96.0));
+            let pill_shell = rect(x + 14.0, y + 10.0, x + w - 14.0, y + 86.0);
             fill_rounded(dc, pill_shell, 18.0, rgba(0, 0, 0, 1.0));
-            let active_slot = ((dock_anim_s / 1.8) as usize) % enabled_pages.len().max(1);
-            let mut dx = x + 30.0;
-            let dock_cy = y + 34.0;
-            let empty_spec = [0.4_f32; 5];
+            let shown_pages: Vec<_> = enabled_pages.iter().take(7).collect();
+            let n_pages = shown_pages.len().max(1);
+            let active_slot = ((dock_anim_s / 1.8) as usize) % n_pages;
+            let dock_w = (n_pages as f32) * 34.0 + (n_pages.saturating_sub(1) as f32) * 8.0;
+            let dock_start_x = (pill_shell.left + pill_shell.right) * 0.5 - dock_w * 0.5;
+            let dock_cy = y + 32.0;
+            let empty_spec = [0.45_f32, 0.80, 0.58, 0.90, 0.42];
             let id_tx = Matrix3x2::identity();
-            for (slot_i, pc) in enabled_pages.iter().take(7).enumerate() {
+            for (slot_i, pc) in shown_pages.iter().enumerate() {
                 let page = crate::app::CarouselPage::from_page_id(pc.id);
                 let is_act = slot_i == active_slot;
-                let slot_w = if is_act { 74.0 } else { 26.0 };
+                let sx = dock_start_x + slot_i as f32 * 42.0;
                 if is_act {
-                    fill_rounded(dc, rect(dx, dock_cy - 11.0, dx + slot_w, dock_cy + 11.0), 11.0, rgba(28, 28, 32, 0.98));
-                    draw_page_dock_icon(dc, &id_tx, page, dx + 13.0, dock_cy, rgba(248, 250, 252, 0.98), true, 0.0, &empty_spec, false);
-                    draw_text_aligned(dc, &r.f_small, page.label(), rect(dx + 22.0, dock_cy - 9.0, dx + slot_w - 6.0, dock_cy + 9.0), rgba(248, 250, 252, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                } else {
-                    draw_page_dock_icon(dc, &id_tx, page, dx + slot_w * 0.5, dock_cy, rgba(255, 255, 255, 0.54), false, 0.0, &empty_spec, false);
+                    fill_rounded(dc, rect(sx, dock_cy - 13.0, sx + 34.0, dock_cy + 13.0), 10.0, rgba(28, 28, 32, 0.98));
+                    stroke_rounded(dc, rect(sx, dock_cy - 13.0, sx + 34.0, dock_cy + 13.0), 10.0, rgba(255, 255, 255, 0.12), 0.5);
                 }
-                dx += slot_w + 6.0;
+                draw_page_dock_icon(
+                    dc,
+                    &id_tx,
+                    page,
+                    sx + 17.0,
+                    dock_cy,
+                    if is_act { rgba(248, 250, 252, 0.98) } else { rgba(255, 255, 255, 0.50) },
+                    g.config.animated_tab_icons_enabled,
+                    0.0,
+                    &empty_spec,
+                    is_act && page == crate::app::CarouselPage::Music,
+                );
             }
-            let ft_r = rect(x + 30.0, y + 54.0, x + 236.0, y + 73.0);
-            fill_rounded(dc, ft_r, 9.5, rgba(255, 255, 255, 0.06));
+            let ft_r = rect(x + 28.0, y + 56.0, x + 236.0, y + 76.0);
+            fill_rounded(dc, ft_r, 10.0, rgba(20, 20, 24, 1.0));
             let seg3_w = (ft_r.right - ft_r.left) / 3.0;
-            fill_rounded(dc, rect(ft_r.left + 2.0, ft_r.top + 2.0, ft_r.left + seg3_w - 2.0, ft_r.bottom - 2.0), 7.5, rgba(52, 211, 153, 0.26));
+            fill_rounded(dc, rect(ft_r.left + 2.0, ft_r.top + 2.0, ft_r.left + seg3_w - 2.0, ft_r.bottom - 2.0), 8.0, rgba(52, 211, 153, 0.26));
             draw_text_aligned(dc, &r.f_small, "Pomodoro", rect(ft_r.left, ft_r.top, ft_r.left + seg3_w, ft_r.bottom), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_CENTER, true);
             draw_text_aligned(dc, &r.f_small, "Timer", rect(ft_r.left + seg3_w, ft_r.top, ft_r.left + seg3_w * 2.0, ft_r.bottom), rgba(255, 255, 255, 0.62), DWRITE_TEXT_ALIGNMENT_CENTER, true);
             draw_text_aligned(dc, &r.f_small, "Stopwatch", rect(ft_r.left + seg3_w * 2.0, ft_r.top, ft_r.right, ft_r.bottom), rgba(255, 255, 255, 0.62), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-            draw_text_aligned(dc, &r.f_small, "Inline dock + Pomodoro / Timer / Stopwatch & 9-ch mixer", rect(ft_r.right + 12.0, y + 54.0, x + w - 24.0, y + 73.0), rgba(156, 164, 184, 0.88), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            y += 108.0;
+            draw_text_aligned(dc, &r.f_small, "Centered dock · Pomodoro, Timer, Stopwatch & 9-ch mixer", rect(ft_r.right + 12.0, y + 56.0, x + w - 24.0, y + 76.0), rgba(156, 164, 184, 0.88), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            y += 112.0;
         }
         SettingsSection::MusicLyrics => {
+            let m_anim = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;
+            y = draw_card_header(dc, r, x, y, "Media Tab, Transport & OLED Volume Capsule · Live Preview");
+            draw_card_box(dc, rect(x, y, x + w, y + 114.0));
+            let pv = rect(x + 12.0, y + 10.0, x + w - 12.0, y + 104.0);
+            fill_rounded(dc, pv, 16.0, rgba(0, 0, 0, 1.0));
+            let art_r = rect(pv.left + 12.0, pv.top + 12.0, pv.left + 82.0, pv.bottom - 12.0);
+            fill_rounded(dc, art_r, 11.0, rgba(24, 24, 30, 1.0));
+            draw_text_aligned(dc, &r.f_h2, "♫", art_r, rgba(248, 250, 252, 0.90), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            draw_text_aligned(dc, &r.f_bold, "Blinding Lights", rect(art_r.right + 14.0, pv.top + 12.0, pv.right - 130.0, pv.top + 32.0), rgba(248, 250, 252, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            draw_text_aligned(dc, &r.f_small, "Locked transport · Pure #141418 volume pill", rect(art_r.right + 14.0, pv.top + 31.0, pv.right - 130.0, pv.top + 48.0), rgba(156, 164, 184, 0.86), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            // Visualizer bars reflecting config toggle
+            for b in 0..5usize {
+                let bh = if g.config.visualizer_enabled {
+                    4.0 + 12.0 * ((m_anim * 5.8 + b as f32 * 1.1).sin().abs())
+                } else {
+                    4.0
+                };
+                let bx = pv.right - 38.0 + b as f32 * 5.0;
+                fill_rounded(dc, rect(bx, pv.top + 28.0 - bh, bx + 2.6, pv.top + 28.0), 1.3, rgba(167, 139, 250, if g.config.visualizer_enabled { 0.92 } else { 0.35 }));
+            }
+            // Locked transport + #141418 volume slider pill
+            let t_row_y = pv.bottom - 26.0;
+            draw_text_aligned(dc, &r.f_small, "-10s   ◀◀    ▶    ▶▶   +10s", rect(art_r.right + 14.0, t_row_y - 11.0, art_r.right + 204.0, t_row_y + 11.0), rgba(244, 244, 248, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            let vol_pill = rect(pv.right - 168.0, t_row_y - 12.0, pv.right - 12.0, t_row_y + 12.0);
+            fill_rounded(dc, vol_pill, 12.0, rgba(20, 20, 24, 0.96));
+            stroke_rounded(dc, vol_pill, 12.0, rgba(255, 255, 255, 0.14), 0.5);
+            let vt_l = vol_pill.left + 14.0;
+            let vt_r = vol_pill.right - 36.0;
+            fill_rounded(dc, rect(vt_l, t_row_y - 1.5, vt_r, t_row_y + 1.5), 1.5, rgba(255, 255, 255, 0.14));
+            let vfill = vt_l + (vt_r - vt_l) * 0.72;
+            fill_rounded(dc, rect(vt_l, t_row_y - 1.5, vfill, t_row_y + 1.5), 1.5, rgba(255, 255, 255, 0.94));
+            fill_rounded(dc, rect(vfill - 3.5, t_row_y - 3.5, vfill + 3.5, t_row_y + 3.5), 3.5, rgba(255, 255, 255, 0.98));
+            draw_text_aligned(dc, &r.f_small, "72%", rect(vt_r + 4.0, t_row_y - 9.0, vol_pill.right - 8.0, t_row_y + 9.0), rgba(203, 213, 225, 0.90), DWRITE_TEXT_ALIGNMENT_TRAILING, true);
+            y += 130.0;
+
             y = draw_card_header(dc, r, x, y, "Media Player & Audio Visualizer");
             draw_card_box(dc, rect(x, y, x + w, y + 144.0));
             draw_toggle_row(dc, r, g, x, y, w, "Real-Time Audio Visualizer Bars (WASAPI Loopback)", g.config.visualizer_enabled, SettingsAction::ToggleVisualizerEnabled, true);
@@ -2159,7 +2226,7 @@ pub(super) unsafe fn draw_active_section(
             draw_toggle_row(dc, r, g, x, y + 246.0, w, "Show Next Prayer Countdown in Collapsed Pill", g.config.show_prayer_in_idle_pill, SettingsAction::TogglePrayerIdlePill, false);
             y += 308.0;
 
-            y = draw_card_header(dc, r, x, y, "Nusa OLED Celestial Prayer Preview (Sakkal Majalla)");
+            y = draw_card_header(dc, r, x, y, "Nens OLED Celestial Prayer Preview (Sakkal Majalla)");
             draw_card_box(dc, rect(x, y, x + w, y + 132.0));
             let pv_shell = rect(x + 12.0, y + 10.0, x + w - 12.0, y + 122.0);
             fill_rounded(dc, pv_shell, 16.0, rgba(0, 0, 0, 1.0));
@@ -2237,15 +2304,15 @@ pub(super) unsafe fn draw_active_section(
                 fill_rounded(dc, tr, 6.0, if ti == active_tile { tile_cols[ti] } else { rgba(24, 24, 28, 1.0) });
                 draw_text_aligned(dc, &r.f_small, tile_lbls[ti], tr, rgba(244, 244, 248, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER, true);
             }
-            draw_text_aligned(dc, &r.f_small, "Shake dragged files to pop open", rect(left_r.left + 10.0, left_r.bottom - 24.0, left_r.left + 165.0, left_r.bottom - 6.0), rgba(148, 163, 184, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            draw_text_aligned(dc, &r.f_small, "Shake dragged files for Basket · Spacebar to Quick Look", rect(left_r.left + 10.0, left_r.bottom - 24.0, left_r.right - 10.0, left_r.bottom - 6.0), rgba(148, 163, 184, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
 
             // Right Preview: Smart Shelf & Clipboard
             let right_r = rect(left_r.right + 10.0, y + 12.0, x + w - 12.0, y + prev_h - 12.0);
             fill_rounded(dc, right_r, 12.0, rgba(0, 0, 0, 1.0));
-            draw_text_aligned(dc, &r.f_bold, "Smart Shelf & Clipboard", rect(right_r.left + 10.0, right_r.top + 6.0, right_r.right - 10.0, right_r.top + 24.0), rgba(226, 232, 240, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            draw_text_aligned(dc, &r.f_bold, "Smart Shelf, Phone Files & Clipboard", rect(right_r.left + 10.0, right_r.top + 6.0, right_r.right - 10.0, right_r.top + 24.0), rgba(226, 232, 240, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             let pin_r = rect(right_r.left + 12.0, right_r.top + 34.0, right_r.right - 12.0, right_r.top + 64.0);
-            fill_rounded(dc, pin_r, 9.0, rgba(22, 24, 30, 1.0));
-            draw_text_aligned(dc, &r.f_small, "📌  invoice.pdf  ·  Pinned", rect(pin_r.left + 10.0, pin_r.top, pin_r.right - 10.0, pin_r.bottom), rgba(244, 244, 248, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            fill_rounded(dc, pin_r, 9.0, rgba(20, 20, 24, 1.0));
+            draw_text_aligned(dc, &r.f_small, "📌  invoice.pdf · Quick Look Shared-Element Zoom", rect(pin_r.left + 10.0, pin_r.top, pin_r.right - 10.0, pin_r.bottom), rgba(244, 244, 248, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING, true);
 
             let clip_r = rect(right_r.left + 12.0, right_r.top + 72.0, right_r.right - 12.0, right_r.top + 102.0);
             fill_rounded(dc, clip_r, 9.0, rgba(22, 24, 30, 1.0));
@@ -2394,10 +2461,19 @@ pub(super) unsafe fn draw_active_section(
             let pill_top = stage_r.top + 16.0;
             let pill_bot = pill_top + 32.0;
 
-            // Closed Notch in center + Recording Side Island strictly on the RIGHT (aligned baseline)
+            // Left Focus Side Island + Center Notch + Right Recording Side Island (aligned baseline)
+            let focus_r = rect(scx - 208.0, pill_top, scx - 98.0, pill_bot);
+            fill_rounded(dc, focus_r, 16.0, rgba(0, 0, 0, 1.0));
+            draw_text_aligned(dc, &r.f_small, "Focus  24:12", focus_r, rgba(52, 211, 153, 0.88), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+
             let notch_r = rect(scx - 86.0, pill_top, scx + 86.0, pill_bot);
             fill_rounded(dc, notch_r, 16.0, rgba(0, 0, 0, 1.0));
             draw_text_aligned(dc, &r.f_small, "Nens Notch", notch_r, rgba(148, 163, 184, 0.72), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            if g.config.privacy_indicators_enabled {
+                if let Ok(cam_dot) = dc.CreateSolidColorBrush(&rgba(48, 209, 88, 0.95), None) {
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(notch_r.right - 14.0, (pill_top + pill_bot) * 0.5), radiusX: 3.0, radiusY: 3.0 }, &cam_dot);
+                }
+            }
 
             let rec_r = rect(notch_r.right + 12.0, pill_top, notch_r.right + 128.0, pill_bot);
             fill_rounded(dc, rec_r, 16.0, rgba(0, 0, 0, 1.0));

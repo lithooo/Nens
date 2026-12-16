@@ -278,6 +278,7 @@ pub(super) unsafe fn draw_clipboard_lightbox(
     ph: f32,
     fade: f32,
 ) {
+    app.lightbox_has_animated_media = false;
     let Some(target) = app.lightbox_target.clone().or_else(|| app.last_lightbox_target.clone()) else {
         return;
     };
@@ -415,7 +416,14 @@ pub(super) unsafe fn draw_clipboard_lightbox(
 
                 match kind {
                     PreviewKind::Image => {
-                        if let Some(bmp) = gpu.get_or_load_lightbox_file_image(&item.path) {
+                        let now_ms = get_tick_ms();
+                        if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&item.path, now_ms) {
+                            draw_fitted_bitmap(dc, &anim_bmp, box_r, 8.0, vis_a, false);
+                            if is_multi {
+                                app.lightbox_has_animated_media = true;
+                                app.dirty = true;
+                            }
+                        } else if let Some(bmp) = gpu.get_or_load_lightbox_file_image(&item.path) {
                             draw_fitted_bitmap(dc, &bmp, box_r, 8.0, vis_a, false);
                         }
                         draw_lightbox_action_bar(
@@ -632,7 +640,14 @@ pub(super) unsafe fn draw_clipboard_lightbox(
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             );
-            if let Some(bmp) = gpu.get_or_load_lightbox_file_image(&path) {
+            let now_ms = get_tick_ms();
+            if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&path, now_ms) {
+                draw_fitted_bitmap(dc, &anim_bmp, box_r, 8.0, vis_a, false);
+                if is_multi {
+                    app.lightbox_has_animated_media = true;
+                    app.dirty = true;
+                }
+            } else if let Some(bmp) = gpu.get_or_load_lightbox_file_image(&path) {
                 draw_fitted_bitmap(dc, &bmp, box_r, 8.0, vis_a, false);
             } else {
                 draw_text_aligned(dc, &gpu.styles.small, "Preparing photo...", box_r, rgba(255, 255, 255, 0.62 * vis_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
@@ -973,18 +988,23 @@ fn notif_accent_rgb_u8(app_name: &str, is_call: bool) -> (u8, u8, u8) {
     }
 }
 
-/// Groups consecutive notifications belonging to the same conversation (`group_key`, or
-/// `(app_name, title)` fallback when `group_key` is empty).
+/// Groups consecutive notifications belonging to the same conversation (`(app_name, title)`, or
+/// `group_key` fallback only when titles are empty) so distinct senders never merge.
 fn group_inbox_notifications<'a>(
     items: &'a std::collections::VecDeque<crate::app::StoredNotification>,
 ) -> Vec<InboxGroup<'a>> {
     let mut groups: Vec<InboxGroup<'a>> = Vec::new();
     for it in items.iter() {
         if let Some(last) = groups.last_mut() {
-            let same_group = if !last.lead.group_key.is_empty() && !it.group_key.is_empty() {
-                last.lead.group_key == it.group_key
+            let same_group = if !last.lead.title.is_empty() || !it.title.is_empty() {
+                last.lead.app_name.eq_ignore_ascii_case(&it.app_name)
+                    && last.lead.title.eq_ignore_ascii_case(&it.title)
+            } else if !last.lead.group_key.is_empty() && !it.group_key.is_empty() {
+                last.lead.app_name.eq_ignore_ascii_case(&it.app_name)
+                    && last.lead.group_key == it.group_key
             } else {
-                last.lead.app_name == it.app_name && last.lead.title == it.title
+                last.lead.app_name.eq_ignore_ascii_case(&it.app_name)
+                    && last.lead.title == it.title
             };
             if same_group && last.items.len() < 4 {
                 last.items.push(it);
@@ -1017,27 +1037,38 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
     acc_g: f32,
     acc_b: f32,
 ) {
+    app.notif_inbox_has_animated_media = false;
     let t = app.notif_inbox_t.value.clamp(0.0, 1.0);
     if t <= 0.015 {
         app.notif_inbox_bounds_dip = None;
         return;
     }
+    let inbox_interactive = t > 0.55 && app.lightbox_target.is_none();
+    let hdr_interactive = t > 0.25 && app.lightbox_target.is_none();
     let a = t * fade;
     let slide_y = lerp(12.0, 0.0, t);
     let dr = rect(left + 4.0, 36.0, left + pw - 4.0, (ph - 4.0).max(160.0));
     let base_tx = notch_base_tx(app, cx, sc);
     let drawer_tx = Matrix3x2::translation(0.0, slide_y) * base_tx;
     dc.SetTransform(&drawer_tx);
-    if app.notif_inbox_open {
-        app.notif_inbox_bounds_dip = Some(scale_bounds_dip(app.notch_top_y_dip, cx, sc, dr.left, dr.top, dr.right, dr.bottom));
+    if app.notif_inbox_open && app.lightbox_target.is_none() {
+        app.notif_inbox_bounds_dip = Some(scale_bounds_dip(
+            app.notch_top_y_dip,
+            cx,
+            sc,
+            left,
+            0.0,
+            left + pw,
+            ph.max(160.0),
+        ));
     } else {
         app.notif_inbox_bounds_dip = None;
     }
 
     // Exclusive 100% opaque #000000 OLED drawer backdrop — completely isolates background tabs
     fill_rounded(dc, dr, 18.0, rgba(0, 0, 0, a));
-    if let Ok(spec) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.07 * a), None) {
-        dc.DrawLine(Vector2::new(dr.left + 20.0, dr.top + 0.5), Vector2::new(dr.right - 20.0, dr.top + 0.5), &spec, 1.0, None);
+    if let Some(spec) = solid_brush(dc, rgba(255, 255, 255, 0.07 * a)) {
+        dc.DrawLine(Vector2::new(dr.left + 20.0, dr.top + 0.5), Vector2::new(dr.right - 20.0, dr.top + 0.5), &*spec, 1.0, None);
     }
 
     let items = app.notif_inbox.clone();
@@ -1067,14 +1098,14 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
     draw_text_aligned(dc, &gpu.styles.caption, "Clear", clr_r, rgba(248, 113, 113, 0.94 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
     draw_text_aligned(dc, &gpu.styles.small, "×", cls_r, rgba(248, 250, 252, 0.96 * a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
 
-    if t > 0.25 {
+    if hdr_interactive {
         push_hit(app, cx, sc, dr.left, dr.top, dr.right - dr.left, dr.bottom - dr.top, UiAction::NoOp);
         push_hit(app, cx, sc, read_r.left, read_r.top, read_r.right - read_r.left, 22.0, UiAction::NotifInboxMarkAllRead);
         push_hit(app, cx, sc, clr_r.left, clr_r.top, clr_r.right - clr_r.left, 22.0, UiAction::NotifInboxClearAll);
         push_hit(app, cx, sc, cls_r.left, cls_r.top, 24.0, 22.0, UiAction::ToggleNotifInbox);
     }
 
-    let vp = rect(dr.left + 8.0, dr.top + 40.0, dr.right - 8.0, dr.bottom - 30.0);
+    let vp = rect(dr.left + 8.0, dr.top + 40.0, dr.right - 10.0, dr.bottom - 8.0);
     let vp_h = (vp.bottom - vp.top).max(40.0);
     if items.is_empty() {
         app.notif_inbox_max_scroll = 0.0;
@@ -1129,7 +1160,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
         })
         .collect();
     let card_gap = 8.0_f32;
-    let total_h: f32 = row_heights.iter().map(|(h, c)| (*h + card_gap) * *c).sum();
+    let total_h: f32 = row_heights.iter().map(|(h, c)| (*h + card_gap) * *c).sum::<f32>() + 6.0;
     app.notif_inbox_max_scroll = (total_h - vp_h).max(0.0);
     app.notif_inbox_scroll = app.notif_inbox_scroll.clamp(0.0, app.notif_inbox_max_scroll);
 
@@ -1152,10 +1183,10 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
 
         if eff_h > 4.0 && card_a > 0.02 && cy + eff_h >= vp.top && cy <= vp.bottom {
             dc.SetTransform(&(Matrix3x2::translation(card_dx, 0.0) * drawer_tx));
-            let rr = rect(vp.left + 2.0, cy, vp.right - 2.0, cy + rh);
+            let rr = rect(vp.left + 2.0, cy, vp.right - 6.0, cy + rh);
             // Borderless #121214 OLED squircle card
             fill_rounded(dc, rr, 16.0, rgba(18, 18, 20, 0.98 * card_a));
-            if t > 0.55 && !dismissing {
+            if inbox_interactive && !dismissing {
                 push_hit_swipe_card(
                     app,
                     cx,
@@ -1179,7 +1210,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             let d_r = rect(rr.right - 30.0, rr.top + 10.0, rr.right - 10.0, rr.top + 30.0);
             fill_rounded(dc, d_r, 10.0, rgba(26, 26, 29, 0.90 * card_a));
             draw_text_aligned(dc, &gpu.styles.small, "×", d_r, rgba(186, 194, 210, 0.92 * card_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-            if t > 0.55 && !dismissing {
+            if inbox_interactive && !dismissing {
                 push_hit(app, cx, sc, d_r.left, d_r.top, 20.0, 20.0, UiAction::NotifInboxDismiss(it.id));
             }
 
@@ -1188,7 +1219,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                 let rep_r = rect(meta_right - 50.0, rr.top + 10.0, meta_right, rr.top + 30.0);
                 fill_rounded(dc, rep_r, 10.0, rgba(26, 26, 29, card_a));
                 draw_text_aligned(dc, &gpu.styles.caption, "Reply", rep_r, rgba(248, 250, 252, 0.96 * card_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                if t > 0.55 && !dismissing {
+                if inbox_interactive && !dismissing {
                     push_hit(app, cx, sc, rep_r.left, rep_r.top, 50.0, 20.0, UiAction::NotifInboxOpenReply(it.id));
                 }
                 meta_right = rep_r.left - 6.0;
@@ -1266,6 +1297,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                 } else if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(img_p, now_ms) {
                     draw_rounded_bitmap(dc, &anim_bmp, th_r, 10.0, card_a);
                     if is_multi {
+                        app.notif_inbox_has_animated_media = true;
                         app.dirty = true;
                     }
                 } else if let Some(bmp) = gpu.get_or_load_lightbox_file_image(img_p) {
@@ -1273,7 +1305,11 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                 } else {
                     fill_rounded(dc, th_r, 10.0, rgba(26, 26, 29, card_a));
                 }
-                if t > 0.55 && !dismissing {
+                let (tdl, tdt, tdr, tdb) =
+                    scale_bounds_dip(app.notch_top_y_dip, cx, sc, th_r.left, th_r.top + slide_y, th_r.right, th_r.bottom + slide_y);
+                app.shelf_card_bounds_dip
+                    .push((0x2000_0000_0000_0000u64 | it.id, tdl, tdt, tdr, tdb));
+                if inbox_interactive && !dismissing {
                     push_hit(app, cx, sc, th_r.left, th_r.top, 44.0, 44.0, UiAction::NotifInboxPreviewImage(it.id));
                 }
             }
@@ -1333,10 +1369,12 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             if it.is_voice_note || it.voice_note_secs.is_some() || it.audio_path.is_some() {
                 let vy = body_top + msg_h + 4.0;
                 let has_audio = it.audio_path.is_some();
-                let is_this_audio = it
-                    .audio_path
-                    .as_ref()
-                    .is_some_and(|ap| app.media_preview.path.as_ref() == Some(ap));
+                let is_this_audio = (app.active_voice_notif_id.is_none()
+                    || app.active_voice_notif_id == Some(it.id))
+                    && it
+                        .audio_path
+                        .as_ref()
+                        .is_some_and(|ap| app.media_preview.path.as_ref() == Some(ap));
                 let is_playing = is_this_audio && app.media_preview.playing;
                 let play_frac = if is_this_audio && app.media_preview.duration_secs > 0.05 {
                     (app.media_preview.position_secs / app.media_preview.duration_secs).clamp(0.0, 1.0)
@@ -1403,7 +1441,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                     true,
                 );
-                if t > 0.55 && !dismissing {
+                if inbox_interactive && !dismissing {
                     push_hit(
                         app,
                         cx,
@@ -1465,7 +1503,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     true,
                 );
-                if t > 0.55 && !dismissing {
+                if inbox_interactive && !dismissing {
                     push_hit(app, cx, sc, send_r.left, send_r.top, 64.0, 28.0, UiAction::NotifInboxSendReply(it.id));
                 }
             }
@@ -1486,20 +1524,21 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             app.notif_inbox_scroll > 2.0,
             app.notif_inbox_scroll < app.notif_inbox_max_scroll - 2.0,
         );
+        // Subtle thin pure-OLED scrollbar indicator
+        let sb_track = rect(vp.right - 3.5, vp.top + 4.0, vp.right, vp.bottom - 4.0);
+        let track_h = (sb_track.bottom - sb_track.top).max(20.0);
+        let thumb_h = ((vp_h / (vp_h + app.notif_inbox_max_scroll)) * track_h).clamp(22.0, track_h);
+        let frac = (app.notif_inbox_scroll / app.notif_inbox_max_scroll).clamp(0.0, 1.0);
+        let ty = sb_track.top + frac * (track_h - thumb_h);
+        fill_rounded(dc, sb_track, 1.75, rgba(255, 255, 255, 0.06 * a));
+        fill_rounded(
+            dc,
+            rect(sb_track.left, ty, sb_track.right, ty + thumb_h),
+            1.75,
+            rgba(226, 232, 240, 0.34 * a),
+        );
     }
     dc.PopAxisAlignedClip();
-
-    let foot_y = dr.bottom - 24.0;
-    let diag_w = 124.0;
-    let rep_w = 96.0;
-    let diag_r = rect(dr.left + 12.0, foot_y, dr.left + 12.0 + diag_w, foot_y + 18.0);
-    let rep_r = rect(diag_r.right + 10.0, foot_y, diag_r.right + 10.0 + rep_w, foot_y + 18.0);
-    draw_text_aligned(dc, &gpu.styles.caption, "Export Diagnostics", diag_r, rgba(167, 243, 208, 0.80 * a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    draw_text_aligned(dc, &gpu.styles.caption, "Report Issue", rep_r, rgba(148, 163, 184, 0.80 * a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    if t > 0.55 {
-        push_hit(app, cx, sc, diag_r.left, diag_r.top, diag_w, 18.0, UiAction::ExportDiagnosticsZip);
-        push_hit(app, cx, sc, rep_r.left, rep_r.top, rep_w, 18.0, UiAction::ReportGithubIssue);
-    }
 
     dc.SetTransform(&base_tx);
 }

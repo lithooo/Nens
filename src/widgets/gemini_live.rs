@@ -118,10 +118,62 @@ impl Default for LiveUiSnapshot {
     }
 }
 
-#[derive(Default)]
+/// ~100ms 24 kHz mono pre-buffer before initial playback starts so bursty WS frames never underrun.
+pub(crate) const LIVE_PREBUFFER_SAMPLES: usize = (SPK_SAMPLE_RATE as usize * 100) / 1000;
+/// 40ms ring slot size at 24 kHz mono = 960 i16 samples (1920 bytes).
+pub(crate) const LIVE_SLOT_SAMPLES: usize = (SPK_SAMPLE_RATE as usize * 40) / 1000;
+/// Loudspeaker echo suppression thresholds for Gemini Live VAD barge-in gating.
+const BARGE_IN_RMS_THRESHOLD: f32 = 0.24;
+const BARGE_IN_CONSECUTIVE_CHUNKS: u8 = 2;
+const SPEAKER_ECHO_TAIL_MS: u64 = 240;
+
+#[inline]
+fn now_tick_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+pub(crate) fn should_forward_mic_chunk(
+    rms: f32,
+    speaker_busy_or_tail: bool,
+    hot_streak: &mut u8,
+) -> bool {
+    if !speaker_busy_or_tail {
+        *hot_streak = 0;
+        return true;
+    }
+    if rms >= BARGE_IN_RMS_THRESHOLD {
+        *hot_streak = hot_streak.saturating_add(1);
+        if *hot_streak >= BARGE_IN_CONSECUTIVE_CHUNKS {
+            return true;
+        }
+    } else {
+        *hot_streak = 0;
+    }
+    false
+}
+
 struct LiveAudioQueue {
-    bytes: VecDeque<u8>,
+    samples: VecDeque<i16>,
+    pending_odd_byte: Option<u8>,
     reset_requested: bool,
+    prebuffering: bool,
+    turn_complete: bool,
+    speaker_active: bool,
+    speaker_tail_until_ms: u64,
+}
+
+impl Default for LiveAudioQueue {
+    fn default() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(LIVE_PREBUFFER_SAMPLES * 4),
+            pending_odd_byte: None,
+            reset_requested: false,
+            prebuffering: true,
+            turn_complete: false,
+            speaker_active: false,
+            speaker_tail_until_ms: 0,
+        }
+    }
 }
 
 impl LiveAudioQueue {
@@ -129,18 +181,89 @@ impl LiveAudioQueue {
         if data.is_empty() {
             return;
         }
-        // Cap backlog softly (~8 seconds) so extreme jitter never blows RAM
-        const MAX_QUEUE_BYTES: usize = SPK_SAMPLE_RATE as usize * 2 * 8;
-        if self.bytes.len() > MAX_QUEUE_BYTES {
-            let trim = self.bytes.len() - MAX_QUEUE_BYTES / 2;
-            self.bytes.drain(..(trim & !1));
+        // Soft backlog cap (~8 seconds) so extreme jitter never blows RAM
+        const MAX_QUEUE_SAMPLES: usize = SPK_SAMPLE_RATE as usize * 8;
+        if self.samples.len() > MAX_QUEUE_SAMPLES {
+            let trim = self.samples.len() - MAX_QUEUE_SAMPLES / 2;
+            self.samples.drain(..trim);
         }
-        self.bytes.extend(data);
+        let mut idx = 0usize;
+        if let Some(prev) = self.pending_odd_byte.take() {
+            let s = i16::from_le_bytes([prev, data[0]]);
+            self.samples.push_back(s);
+            idx = 1;
+        }
+        while idx + 1 < data.len() {
+            let s = i16::from_le_bytes([data[idx], data[idx + 1]]);
+            self.samples.push_back(s);
+            idx += 2;
+        }
+        if idx < data.len() {
+            self.pending_odd_byte = Some(data[idx]);
+        }
+        self.turn_complete = false;
+    }
+
+    fn mark_turn_complete(&mut self) {
+        self.turn_complete = true;
+        self.prebuffering = false;
     }
 
     fn clear_on_interrupt(&mut self) {
-        self.bytes.clear();
+        self.samples.clear();
+        self.pending_odd_byte = None;
         self.reset_requested = true;
+        self.prebuffering = true;
+        self.turn_complete = false;
+        self.speaker_active = false;
+        self.speaker_tail_until_ms = 0;
+    }
+
+    fn is_speaker_busy_or_tail(&self, now_ms: u64) -> bool {
+        self.speaker_active || !self.samples.is_empty() || now_ms < self.speaker_tail_until_ms
+    }
+
+    fn pop_slot_into(&mut self, out_bytes: &mut Vec<u8>, hw_slots_busy: bool) -> bool {
+        if self.prebuffering {
+            if self.samples.len() < LIVE_PREBUFFER_SAMPLES && !self.turn_complete {
+                return false;
+            }
+            self.prebuffering = false;
+        }
+        let avail = self.samples.len();
+        let ready = if self.turn_complete {
+            avail > 0
+        } else if !hw_slots_busy {
+            avail >= (LIVE_SLOT_SAMPLES / 2)
+        } else {
+            avail >= LIVE_SLOT_SAMPLES
+        };
+        if !ready {
+            return false;
+        }
+        let take = avail.min(LIVE_SLOT_SAMPLES);
+        out_bytes.clear();
+        for _ in 0..take {
+            if let Some(s) = self.samples.pop_front() {
+                out_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        // Pad short final turn tail cleanly with silence so Windows waveOut never drops sub-5ms words
+        if self.turn_complete && self.samples.is_empty() && take < 240 {
+            let pad_samples = 240 - take;
+            out_bytes.resize(out_bytes.len() + pad_samples * 2, 0);
+        }
+        self.speaker_active = true;
+        true
+    }
+
+    fn on_hw_idle(&mut self, now_ms: u64) {
+        if self.speaker_active {
+            self.speaker_active = false;
+            self.speaker_tail_until_ms = now_ms.saturating_add(SPEAKER_ECHO_TAIL_MS);
+        }
+        self.prebuffering = true;
+        self.turn_complete = false;
     }
 }
 
@@ -811,9 +934,17 @@ fn handle_server_json_text(
                 dirty_ui = true;
             }
             LiveServerEvent::TurnComplete => {
+                if let Ok(mut q) = audio_q.0.lock() {
+                    q.mark_turn_complete();
+                    audio_q.1.notify_all();
+                }
                 if let Ok(mut g) = state.lock() {
                     if g.active && g.conn_state == LiveConnectionState::Speaking {
-                        let empty_q = audio_q.0.lock().map(|q| q.bytes.is_empty()).unwrap_or(true);
+                        let empty_q = audio_q
+                            .0
+                            .lock()
+                            .map(|q| q.samples.is_empty() && !q.speaker_active)
+                            .unwrap_or(true);
                         if empty_q {
                             g.conn_state = LiveConnectionState::Listening;
                         }
@@ -1016,6 +1147,7 @@ fn run_live_mic_streamer(
         }
         let _ = waveInStart(hwi);
         let mut last_amp_tick = Instant::now();
+        let mut hot_barge_streak = 0u8;
 
         while !stop.load(Ordering::Relaxed) {
             let _ = WaitForSingleObject(event, 45);
@@ -1027,20 +1159,32 @@ fn run_live_mic_streamer(
                         let slice = std::slice::from_raw_parts(hdr.lpData.0, recorded);
                         if !mic_muted.load(Ordering::Relaxed) {
                             let rms = compute_pcm_rms(slice);
-                            let _ = tx.send(build_live_audio_chunk_json(slice));
-                            if let Ok(mut g) = state.lock() {
-                                g.audio_chunks_sent += 1;
+                            let now_ms = now_tick_ms();
+                            let (speaker_busy, spk_empty) = audio_q
+                                .0
+                                .lock()
+                                .map(|q| (q.is_speaker_busy_or_tail(now_ms), q.samples.is_empty()))
+                                .unwrap_or((false, true));
+                            if should_forward_mic_chunk(rms, speaker_busy, &mut hot_barge_streak) {
+                                let _ = tx.send(build_live_audio_chunk_json(slice));
+                                if let Ok(mut g) = state.lock() {
+                                    g.audio_chunks_sent += 1;
+                                    if g.conn_state != LiveConnectionState::Speaking {
+                                        g.voice_amp = g.voice_amp * 0.55 + rms * 0.45;
+                                    }
+                                }
+                            } else if let Ok(mut g) = state.lock() {
                                 if g.conn_state != LiveConnectionState::Speaking {
-                                    g.voice_amp = g.voice_amp * 0.55 + rms * 0.45;
+                                    g.voice_amp *= 0.72;
                                 }
                             }
                             // Only gently post meter ticks when speaker isn't actively driving meter
-                            let spk_empty = audio_q.0.lock().map(|q| q.bytes.is_empty()).unwrap_or(true);
                             if spk_empty && last_amp_tick.elapsed().as_millis() >= 65 {
                                 last_amp_tick = Instant::now();
                                 notify_ui(hwnd_raw);
                             }
                         } else if last_amp_tick.elapsed().as_millis() >= 120 {
+                            hot_barge_streak = 0;
                             last_amp_tick = Instant::now();
                             if let Ok(mut g) = state.lock() {
                                 if g.conn_state != LiveConnectionState::Speaking {
@@ -1101,10 +1245,10 @@ fn run_live_speaker_player(
             return;
         }
 
-        // 4 x 96ms slots (~384ms ring) for ultra-smooth 24kHz Gemini native voice
-        const RING_SLOTS: usize = 4;
+        // 6 x 40ms slots (~240ms hardware ring fed from 100ms sample-aligned pre-buffered ring buffer)
+        const RING_SLOTS: usize = 6;
         const WHDR_DONE_BIT: u32 = 0x0000_0001;
-        const SLOT_BYTES: usize = (SPK_SAMPLE_RATE as usize * 96 / 1000) * 2;
+        const SLOT_BYTES: usize = LIVE_SLOT_SAMPLES * 2;
         let hdr_sz = std::mem::size_of::<WAVEHDR>() as u32;
 
         struct Slot {
@@ -1143,28 +1287,28 @@ fn run_live_speaker_player(
                 cur_rms = 0.0;
             }
 
-            // 2. Reclaim finished slots & feed queued PCM
-            let mut any_active = false;
+            // 2. Reclaim finished slots first so hw_slots_busy reflects true in-flight hardware buffers
+            let mut any_hw_busy = false;
             for slot in &mut slots {
                 if slot.active && (slot.hdr.dwFlags & WHDR_DONE_BIT) != 0 {
                     let _ = waveOutUnprepareHeader(hwo, slot.hdr.as_mut(), hdr_sz);
                     slot.active = false;
                 }
+                if slot.active {
+                    any_hw_busy = true;
+                }
+            }
+
+            // 3. Feed empty ring slots from pre-buffered sample-aligned deque
+            let mut any_active = false;
+            for slot in &mut slots {
                 if !slot.active {
                     let popped = if let Ok(mut q) = audio_q.0.lock() {
-                        let avail = q.bytes.len() & !1;
-                        if avail >= 640 {
-                            let take = avail.min(SLOT_BYTES);
-                            slot.buf.clear();
-                            slot.buf.extend(q.bytes.drain(..take));
-                            true
-                        } else {
-                            false
-                        }
+                        q.pop_slot_into(&mut slot.buf, any_hw_busy)
                     } else {
                         false
                     };
-                    if popped {
+                    if popped && !slot.buf.is_empty() {
                         let rms = compute_pcm_rms(&slot.buf);
                         cur_rms = cur_rms * 0.40 + rms * 0.60;
                         *slot.hdr = WAVEHDR {
@@ -1176,6 +1320,7 @@ fn run_live_speaker_player(
                             && waveOutWrite(hwo, slot.hdr.as_mut(), hdr_sz) == 0
                         {
                             slot.active = true;
+                            any_hw_busy = true;
                         }
                     }
                 }
@@ -1194,7 +1339,18 @@ fn run_live_speaker_player(
                 }
                 notify_ui(hwnd_raw);
             } else if !any_active {
-                let q_empty = audio_q.0.lock().map(|q| q.bytes.is_empty()).unwrap_or(true);
+                let q_empty = audio_q
+                    .0
+                    .lock()
+                    .map(|mut q| {
+                        if q.samples.is_empty() {
+                            q.on_hw_idle(now_tick_ms());
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(true);
                 if q_empty {
                     let changed = state
                         .lock()
@@ -1212,7 +1368,7 @@ fn run_live_speaker_player(
                         notify_ui(hwnd_raw);
                     }
                     if let Ok(g) = audio_q.0.lock() {
-                        if g.bytes.is_empty() && !g.reset_requested && !stop.load(Ordering::Relaxed) {
+                        if g.samples.is_empty() && !g.reset_requested && !stop.load(Ordering::Relaxed) {
                             let _ = audio_q.1.wait_timeout(g, Duration::from_millis(60));
                         }
                     }
@@ -1220,7 +1376,7 @@ fn run_live_speaker_player(
                 }
             }
 
-            let _ = WaitForSingleObject(event, 24);
+            let _ = WaitForSingleObject(event, 20);
         }
 
         let _ = waveOutReset(hwo);
@@ -1460,10 +1616,48 @@ mod tests {
     fn live_audio_queue_clears_cleanly_on_interrupt() {
         let mut q = LiveAudioQueue::default();
         q.push_pcm_bytes(&vec![42u8; 4096]);
-        assert_eq!(q.bytes.len(), 4096);
+        assert_eq!(q.samples.len(), 2048);
         q.clear_on_interrupt();
-        assert!(q.bytes.is_empty());
+        assert!(q.samples.is_empty());
         assert!(q.reset_requested);
+    }
+
+    #[test]
+    fn live_audio_queue_prebuffers_and_flushes_turn_tail() {
+        let mut q = LiveAudioQueue::default();
+        let mut out = Vec::new();
+        // Push 50ms (1200 samples = 2400 bytes) -> still prebuffering until 100ms
+        q.push_pcm_bytes(&vec![1u8; 2400]);
+        assert!(!q.pop_slot_into(&mut out, false));
+
+        // Push another 60ms (1440 samples = 2880 bytes -> total 2640 > 2400 samples) -> starts playing 40ms slot
+        q.push_pcm_bytes(&vec![2u8; 2880]);
+        assert!(q.pop_slot_into(&mut out, false));
+        assert_eq!(out.len(), LIVE_SLOT_SAMPLES * 2);
+
+        // Drain full slots, leave short <40ms tail -> held until TurnComplete, then flushed with pad
+        let _ = q.pop_slot_into(&mut out, true);
+        let rem = q.samples.len();
+        assert!(rem > 0 && rem < LIVE_SLOT_SAMPLES);
+        q.mark_turn_complete();
+        assert!(q.pop_slot_into(&mut out, true));
+        assert!(out.len() >= rem * 2);
+        assert!(q.samples.is_empty());
+    }
+
+    #[test]
+    fn live_mic_vad_gates_speaker_echo_until_barge_in() {
+        let mut streak = 0u8;
+        // Normal speaker echo below barge-in threshold is suppressed while speaker is active
+        assert!(!should_forward_mic_chunk(0.14, true, &mut streak));
+        assert!(!should_forward_mic_chunk(0.18, true, &mut streak));
+        // Single loud transient shouldn't trigger barge-in
+        assert!(!should_forward_mic_chunk(0.30, true, &mut streak));
+        // Two consecutive loud chunks confirm true user barge-in
+        assert!(should_forward_mic_chunk(0.30, true, &mut streak));
+        // Once speaker stops, normal soft voice forwards immediately
+        assert!(should_forward_mic_chunk(0.05, false, &mut streak));
+        assert_eq!(streak, 0);
     }
 
     #[test]

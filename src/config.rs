@@ -530,6 +530,14 @@ fn default_spring_speed() -> f32 {
     0.50
 }
 
+fn default_dock_reveal_speed() -> f32 {
+    1.0
+}
+
+fn default_spring_damping() -> f32 {
+    1.0
+}
+
 fn default_magnetic_strength() -> f32 {
     1.46
 }
@@ -1811,6 +1819,10 @@ pub struct AppConfig {
     pub specular_rim_intensity: f32,
     #[serde(default = "default_spring_speed")]
     pub spring_speed_scale: f32,
+    #[serde(default = "default_dock_reveal_speed")]
+    pub dock_reveal_speed: f32,
+    #[serde(default = "default_spring_damping")]
+    pub spring_damping_scale: f32,
     #[serde(default = "default_magnetic_strength")]
     pub magnetic_edge_pull_strength: f32,
     #[serde(default = "default_snap_break_distance")]
@@ -2018,6 +2030,8 @@ impl Default for AppConfig {
             monitor_droplet_transition: true,
             specular_rim_intensity: default_specular_rim(),
             spring_speed_scale: default_spring_speed(),
+            dock_reveal_speed: default_dock_reveal_speed(),
+            spring_damping_scale: default_spring_damping(),
             magnetic_edge_pull_strength: default_magnetic_strength(),
             snap_break_distance_px: default_snap_break_distance(),
             droplet_ripple_intensity: default_droplet_ripple(),
@@ -2350,6 +2364,8 @@ pub fn load_config_and_key() -> (AppConfig, String) {
     cfg.hidden_trigger_height_px = cfg.hidden_trigger_height_px.clamp(3.0, 10.0);
     cfg.specular_rim_intensity = cfg.specular_rim_intensity.clamp(0.0, 2.0);
     cfg.spring_speed_scale = cfg.spring_speed_scale.clamp(0.5, 2.0);
+    cfg.dock_reveal_speed = cfg.dock_reveal_speed.clamp(0.5, 2.5);
+    cfg.spring_damping_scale = cfg.spring_damping_scale.clamp(0.75, 1.35);
     cfg.magnetic_edge_pull_strength = cfg.magnetic_edge_pull_strength.clamp(0.0, 2.50);
     cfg.snap_break_distance_px = cfg.snap_break_distance_px.clamp(10.0, 100.0);
     cfg.droplet_ripple_intensity = cfg.droplet_ripple_intensity.clamp(0.0, 2.0);
@@ -2528,6 +2544,8 @@ pub fn sanitize_loaded_config(cfg: &mut AppConfig) {
     cfg.hidden_trigger_height_px = cfg.hidden_trigger_height_px.clamp(3.0, 10.0);
     cfg.specular_rim_intensity = cfg.specular_rim_intensity.clamp(0.0, 2.0);
     cfg.spring_speed_scale = cfg.spring_speed_scale.clamp(0.5, 2.0);
+    cfg.dock_reveal_speed = cfg.dock_reveal_speed.clamp(0.5, 2.5);
+    cfg.spring_damping_scale = cfg.spring_damping_scale.clamp(0.75, 1.35);
     cfg.magnetic_edge_pull_strength = cfg.magnetic_edge_pull_strength.clamp(0.0, 2.50);
     cfg.snap_break_distance_px = cfg.snap_break_distance_px.clamp(10.0, 100.0);
     cfg.droplet_ripple_intensity = cfg.droplet_ripple_intensity.clamp(0.0, 2.0);

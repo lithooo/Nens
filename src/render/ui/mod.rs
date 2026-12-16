@@ -95,8 +95,10 @@ static LOGGED_END_DRAW_ERR: std::sync::atomic::AtomicBool =
 pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     crate::i18n::set_active_language(app.config.language);
     let media_rev = app.media.artwork_revision;
-    let media_bytes = app.media.thumbnail_bytes.clone();
-    gpu.sync_cached_bitmaps(media_rev, &media_bytes, 0, None);
+    if gpu.needs_media_art_sync(media_rev) {
+        let media_bytes = app.media.thumbnail_bytes.clone();
+        gpu.sync_cached_bitmaps(media_rev, &media_bytes, 0, None);
+    }
     if gpu.media_art_just_changed {
         gpu.media_art_just_changed = false;
         if app.config.motion_preset != MotionPreset::ReducedMotion {
@@ -222,8 +224,8 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     };
 
     let base_cx = CANVAS_LOGICAL_W * 0.5 + mag_x * (1.0 - ex).clamp(0.0, 1.0);
-    let center_x = if !is_eyes_isolated && app.lifecycle == NotchLifecycle::Expanded && ex < 0.99 {
-        lerp(app.expand_origin_x.value, base_cx, (0.36 + ex * 0.64).clamp(0.0, 1.0))
+    let center_x = if !is_eyes_isolated && ex > 0.01 && ex < 0.99 {
+        lerp(app.expand_origin_x.value, base_cx, smooth_step(0.0, 1.0, ex))
     } else {
         base_cx
     };
@@ -555,9 +557,15 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
 
             if ex > 0.16 {
                 let sharp = app.content_sharpness_t.value.clamp(0.0, 1.0);
+                let morph_sc = if ex < 0.995 && app.config.motion_preset != MotionPreset::ReducedMotion {
+                    lerp(0.92, 1.0, smooth_step(0.0, 1.0, ex))
+                } else {
+                    1.0
+                };
+                let eff_exp_sc = sc * morph_sc;
                 dc.SetTransform(&content_tx);
                 let fade = ((ex - 0.16) / 0.65).clamp(0.0, 1.0) * (vis / 0.15).clamp(0.0, 1.0) * (1.0 - ds * 1.8).max(0.0);
-                draw_expanded_content(gpu, &dc, app, center_x, sc, base_left, base_w, base_h, fade, sharp);
+                draw_expanded_content(gpu, &dc, app, center_x, eff_exp_sc, base_left, base_w, base_h, fade, sharp);
             }
 
             // Matched-Geometry Album Art glide when expanding/collapsing Music tab

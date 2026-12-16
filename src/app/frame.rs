@@ -356,7 +356,7 @@ impl AppState {
             let (bx, _by, bw, _bh) = self.last_pill_bounds;
             let cx = bx + bw * 0.5;
             let bias = ((click_x - cx) / (bw * 0.5).max(24.0)).clamp(-1.0, 1.0);
-            self.expand_origin_x.snap(click_x.clamp(240.0, CANVAS_LOGICAL_W - 240.0));
+            self.expand_origin_x.snap(click_x.clamp(120.0, CANVAS_LOGICAL_W - 120.0));
             self.expand_origin_y.snap(click_y.clamp(0.0, 72.0));
             self.expand_origin_x.set_target(CANVAS_LOGICAL_W * 0.5);
             self.expand_origin_y.set_target(0.0);
@@ -1224,19 +1224,26 @@ impl AppState {
         // Calibrated Liquid Water-Droplet & Dynamic Island spring curves:
         // Opening/appearing gets juicy underdamped water-droplet bounce; hiding sucks crisp up into bezel
         let spd = self.config.spring_speed_scale.clamp(0.5, 2.0);
+        let damp = self.config.spring_damping_scale.clamp(0.75, 1.35);
+        let dock_spd = self.config.dock_reveal_speed.clamp(0.5, 2.5);
         let opening_or_expanding = self.lifecycle == NotchLifecycle::Expanded
             || (self.lifecycle != NotchLifecycle::Hidden && vis > 0.5);
-        let (omega, zeta) = match self.config.motion_preset {
+        let (omega, raw_zeta) = match self.config.motion_preset {
             MotionPreset::ReducedMotion => (28.0, 1.0),
             MotionPreset::Snappy => if opening_or_expanding { (20.0, 0.70) } else { (22.0, 0.88) },
             MotionPreset::Silky => if opening_or_expanding { (15.5, 0.68) } else { (17.5, 0.85) },
             MotionPreset::FluidIos => if opening_or_expanding { (17.5, 0.68) } else { (19.5, 0.86) },
         };
+        let zeta = if self.config.motion_preset == MotionPreset::ReducedMotion {
+            1.0
+        } else {
+            (raw_zeta * damp).clamp(0.54, 1.05)
+        };
         let eff_omega = omega * spd.sqrt();
         let drop_zeta: f32 = if opening_or_expanding && self.config.motion_preset != MotionPreset::ReducedMotion {
-            (zeta - 0.04_f32).clamp(0.62, 0.95)
+            (zeta - 0.04_f32).clamp(0.54, 1.05)
         } else {
-            0.90
+            (0.90 * damp).clamp(0.68, 1.05)
         };
         self.pill_w.tune_freq_damping(eff_omega, drop_zeta);
         self.pill_h.tune_freq_damping(eff_omega * 1.06, drop_zeta);
@@ -1247,7 +1254,7 @@ impl AppState {
         );
         self.ear_r.tune_freq_damping(eff_omega, zeta);
         self.bottom_r.tune_freq_damping(eff_omega, zeta);
-        self.dock_t.tune_freq_damping(12.0 * spd.sqrt(), 0.80);
+        self.dock_t.tune_freq_damping(12.0 * dock_spd * spd.sqrt(), (0.80 * damp).clamp(0.55, 1.02));
         self.edge_bulge_x.tune_freq_damping(22.0 * spd.sqrt(), 0.55);
         self.edge_bulge_y.tune_freq_damping(22.0 * spd.sqrt(), 0.55);
         self.edge_ripple_amp.tune_freq_damping(12.0 * spd.sqrt(), 0.48);
@@ -1470,17 +1477,33 @@ impl AppState {
             && self.media.is_playing
             && media_visible
             && (self.lifecycle != NotchLifecycle::Collapsed || !self.drag_hover);
-        let live_mascot_anim = !reduced
-            && visible_now
-            && self.config.mascot_eyes_enabled
-            && (self.lifecycle == NotchLifecycle::EyesPeek
-                || (self.lifecycle == NotchLifecycle::Collapsed
-                    && !self.media.has_session
-                    && !self.rec_state.active
-                    && !self.drag_hover
-                    && !self.is_hud_active(now)
-                    && !self.has_prayer_reminder(now)
-                    && !self.has_active_notification(now)));
+        let mascot_expr_animated = matches!(
+            self.mascot_eyes.active_expr,
+            MascotExpression::CuriousLook
+                | MascotExpression::CuriousLookAround
+                | MascotExpression::CheekySideEye
+                | MascotExpression::BouncyJoy
+                | MascotExpression::HappyBounce
+        );
+        let mascot_eyes_visible = self.lifecycle == NotchLifecycle::EyesPeek
+            || (self.lifecycle == NotchLifecycle::Collapsed
+                && !self.media.has_session
+                && !self.rec_state.active
+                && !self.drag_hover
+                && !self.is_hud_active(now)
+                && !self.has_prayer_reminder(now)
+                && !self.has_active_notification(now));
+        let mascot_needs_step = mascot_expr_animated
+            || self.mascot_eyes.blink_active
+            || now >= self.mascot_eyes.next_blink_ms
+            || (self.mascot_eyes.expr_settle_until_ms > 0
+                && now >= self.mascot_eyes.expr_settle_until_ms)
+            || (self.mascot_eyes.active_expr != MascotExpression::SoftBlink
+                && now >= self.mascot_eyes.expression_timer_ms)
+            || (self.config.mascot_cursor_tracking && self.mouse_inside_notch)
+            || self.drag_hover;
+        let live_mascot_anim =
+            !reduced && visible_now && self.config.mascot_eyes_enabled && mascot_eyes_visible && mascot_needs_step;
         let live_ai_anim = self.ai_busy
             || self.voice_visual.active
             || self.dictation_active
@@ -1493,12 +1516,10 @@ impl AppState {
             || self.rec_banner_until_ms.is_some_and(|u| now < u);
         let live_tts_anim = self.tts_state.playing || self.tts_state.loading;
         let live_webcam_anim = self.webcam.is_active();
-        let live_preview_anim = self.lightbox_target.is_some() && self.media_preview.playing;
-        let active_toast = self.status_toast.as_ref().is_some_and(|(_, u)| now < *u)
-            || !self.toast_pill_t.is_settled();
-        let active_hud = self.is_hud_active(now);
-        let active_prayer_banner = self.has_prayer_reminder(now);
-        let active_notif = self.has_active_notification(now);
+        let live_preview_anim = self.lightbox_target.is_some()
+            && (self.media_preview.playing || self.lightbox_has_animated_media);
+        let live_notif_inbox_anim = self.notif_inbox_open && self.notif_inbox_has_animated_media;
+        let active_toast = !self.toast_pill_t.is_settled();
 
         self.dirty
             || springs_moving
@@ -1511,10 +1532,8 @@ impl AppState {
             || live_tts_anim
             || live_webcam_anim
             || live_preview_anim
+            || live_notif_inbox_anim
             || active_toast
-            || active_hud
-            || active_prayer_banner
-            || active_notif
     }
 
     /// True when any high-frequency spring physics, edge pull, drag, or active UI stream needs 125Hz frames.

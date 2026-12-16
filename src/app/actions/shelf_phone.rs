@@ -253,7 +253,11 @@ impl AppState {
         }
         let lookup_key = match &target {
             LightboxTarget::Clipboard(id) => Some(0x8000_0000_0000_0000u64 | *id),
-            LightboxTarget::Shelf(idx) => Some(*idx as u64 + 1),
+            LightboxTarget::Shelf(idx) => Some(if self.shelf_mode == ShelfMode::Phone {
+                0x4000_0000_0000_0000u64 | (*idx as u64 + 1)
+            } else {
+                *idx as u64 + 1
+            }),
             LightboxTarget::PhonePhoto(_) => None,
         };
         let raw_dip = lookup_key
@@ -291,6 +295,7 @@ impl AppState {
         self.text_preview_title.clear();
         self.lightbox_scroll = 0.0;
         self.lightbox_max_scroll = 0.0;
+        self.lightbox_has_animated_media = false;
         self.dragging_preview_seek = false;
         self.dragging_preview_vol = false;
         self.lightbox_target = None;
@@ -1284,20 +1289,41 @@ impl AppState {
                     .find(|n| n.id == id)
                     .and_then(|n| n.image_path.clone())
                 {
-                    self.notif_inbox_open = false;
-                    self.lightbox_source_rect = None;
-                    self.lightbox_target = Some(LightboxTarget::PhonePhoto(path));
+                    let thumb_key = 0x2000_0000_0000_0000u64 | id;
+                    let raw_dip = self
+                        .shelf_card_bounds_dip
+                        .iter()
+                        .find(|b| b.0 == thumb_key)
+                        .map(|(_, l, t, r, b)| (*l, *t, *r, *b));
+                    self.lightbox_source_rect = raw_dip.map(|(l, t, r, b)| {
+                        let sc = self.effective_scale().max(0.25);
+                        let cx = CANVAS_LOGICAL_W * 0.5;
+                        let top = self.notch_top_y_dip;
+                        (
+                            cx + (l - cx) / sc,
+                            (t - top) / sc,
+                            cx + (r - cx) / sc,
+                            (b - top) / sc,
+                        )
+                    });
+                    let target = LightboxTarget::PhonePhoto(path);
+                    self.last_lightbox_target = Some(target.clone());
+                    self.lightbox_target = Some(target);
                     self.lightbox_t.snap(0.0);
                     self.lightbox_t.set_target(1.0);
+                    self.recompute_targets();
                     self.dirty = true;
                 }
             }
             UiAction::NotifInboxToggleVoice(id) => {
                 if let Some(item) = self.notif_inbox.iter().find(|n| n.id == id).cloned() {
                     if let Some(path) = item.audio_path {
-                        if self.media_preview.path.as_ref() == Some(&path) {
+                        if self.active_voice_notif_id == Some(id)
+                            && self.media_preview.path.as_ref() == Some(&path)
+                        {
                             self.media_preview.toggle_play_pause();
                         } else {
+                            self.active_voice_notif_id = Some(id);
                             self.media_preview.open(hwnd, &path, false);
                         }
                         self.dirty = true;
@@ -1309,7 +1335,10 @@ impl AppState {
             UiAction::NotifInboxScrubVoice(id, ratio) => {
                 if let Some(item) = self.notif_inbox.iter().find(|n| n.id == id).cloned() {
                     if let Some(path) = item.audio_path {
-                        if self.media_preview.path.as_ref() != Some(&path) {
+                        if self.active_voice_notif_id != Some(id)
+                            || self.media_preview.path.as_ref() != Some(&path)
+                        {
+                            self.active_voice_notif_id = Some(id);
                             self.media_preview.open(hwnd, &path, false);
                         }
                         self.media_preview.seek_ratio(ratio.clamp(0.0, 1.0));

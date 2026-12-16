@@ -60,7 +60,7 @@ use crate::widgets::gemini::{
 use crate::widgets::gemini_live::WM_APP_LIVE_EVENT;
 use crate::widgets::hud_monitors::{
     query_system_idle_ms, take_weather_update, DeviceEventInfo, DeviceKind, SmartHudMonitors,
-    WM_APP_WEATHER_UPDATED,
+    TelemetryDemand, TelemetryWorker, WM_APP_WEATHER_UPDATED,
 };
 use crate::widgets::lyrics::WM_APP_LYRICS_DONE;
 use crate::widgets::media::WM_APP_MEDIA_CHANGED;
@@ -118,6 +118,7 @@ pub const WM_APP_REFRESH_MODELS: u32 = 0x8000 + 38;
 pub const WM_APP_WAKE_EXISTING: u32 = 0x8000 + 75;
 pub const WM_APP_WALLPAPER_PALETTE: u32 = 0x8000 + 76;
 pub const WM_APP_CHECK_UPDATES_NOW: u32 = 0x8000 + 77;
+pub const WM_APP_TELEMETRY_UPDATED: u32 = 0x8000 + 84;
 
 pub(super) static UPDATE_CHECK_MAILBOX: std::sync::OnceLock<UpdateMailbox> = std::sync::OnceLock::new();
 pub(super) static UPDATE_PROGRESS_SLOT: std::sync::OnceLock<UpdateProgressSlot> = std::sync::OnceLock::new();
@@ -174,6 +175,8 @@ pub struct WindowContext {
     pub app: AppState,
     pub gpu: GpuRenderer,
     pub hud_monitors: SmartHudMonitors,
+    pub telemetry_worker: TelemetryWorker,
+    pub interact_poll_ms: u32,
     pub drop_target: Option<IDropTarget>,
     pub prev_foreground: Option<HWND>,
     pub typing_active: bool,
@@ -377,6 +380,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
 
         let mut hud_monitors = SmartHudMonitors::new();
         hud_monitors.register_device_notifications(hwnd);
+        let telemetry_worker = TelemetryWorker::spawn(hwnd, WM_APP_TELEMETRY_UPDATED);
 
         let downloads_mailbox: DownloadsShelfMailbox =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -392,6 +396,8 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             app,
             gpu,
             hud_monitors,
+            telemetry_worker,
+            interact_poll_ms: 25,
             drop_target,
             prev_foreground: None,
             typing_active: false,
@@ -424,6 +430,8 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
 
         ctx.borrow_mut().sync_window_geometry();
         ctx.borrow_mut().sync_fullscreen_visibility();
+        ctx.borrow_mut().push_telemetry_demand();
+        ctx.borrow_mut().sync_interact_timer();
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = InvalidateRect(Some(hwnd), None, false);
         logger::info(&format!(

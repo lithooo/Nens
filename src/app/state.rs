@@ -503,13 +503,13 @@ pub fn normalized_notif_conversation_key(
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    let norm_group = group_key.trim().to_ascii_lowercase();
-    if !norm_group.is_empty() {
-        return format!("{source:?}|{norm_app}|grp:{norm_group}");
-    }
     let norm_title = clean_title_suffixes(title);
     if !norm_title.is_empty() {
         return format!("{source:?}|{norm_app}|t:{norm_title}");
+    }
+    let norm_group = group_key.trim().to_ascii_lowercase();
+    if !norm_group.is_empty() {
+        return format!("{source:?}|{norm_app}|grp:{norm_group}");
     }
     let norm_sbn = sbn_key.trim().to_ascii_lowercase();
     format!("{source:?}|{norm_app}|sbn:{norm_sbn}")
@@ -1821,6 +1821,8 @@ pub struct AppState {
     pub audio_output_devices: Vec<AudioOutputDevice>,
     pub last_audio_outputs_poll_ms: u64,
     pub notif_inbox_open: bool,
+    pub notif_inbox_has_animated_media: bool,
+    pub lightbox_has_animated_media: bool,
     pub notif_inbox_t: Spring,
     pub notif_inbox: VecDeque<StoredNotification>,
     pub notif_dismiss_anims: HashMap<u64, DismissAnim>,
@@ -1832,6 +1834,7 @@ pub struct AppState {
     pub notif_inbox_bounds_dip: Option<(f32, f32, f32, f32)>,
     pub inbox_reply_id: Option<u64>,
     pub inbox_reply_text: String,
+    pub active_voice_notif_id: Option<u64>,
     pub onboarding_step_t: Spring,
     pub onboarding_step_dir: f32,
     pub focus_mixer_strip_t: Spring,
@@ -2356,6 +2359,8 @@ impl AppState {
             audio_output_devices: Vec::new(),
             last_audio_outputs_poll_ms: 0,
             notif_inbox_open: false,
+            notif_inbox_has_animated_media: false,
+            lightbox_has_animated_media: false,
             notif_inbox_t: Spring::from_freq_damping(0.0, 24.0, 0.82),
             notif_inbox: VecDeque::with_capacity(28),
             notif_dismiss_anims: HashMap::new(),
@@ -2367,6 +2372,7 @@ impl AppState {
             notif_inbox_bounds_dip: None,
             inbox_reply_id: None,
             inbox_reply_text: String::new(),
+            active_voice_notif_id: None,
             onboarding_step_t: Spring::from_freq_damping(1.0, 24.0, 0.82),
             onboarding_step_dir: 1.0,
             focus_mixer_strip_t: Spring::from_freq_damping(initial_focus_strip, 24.0, 0.82),

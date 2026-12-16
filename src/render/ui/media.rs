@@ -543,7 +543,8 @@ pub(super) unsafe fn draw_page_music(
                     continue;
                 }
                 let row_r = rect(dr.left + 12.0, ry, dr.right - 12.0, ry + row_h);
-                fill_rounded(dc, row_r, 11.0, rgba(18, 18, 20, 0.96 * m_a));
+                fill_rounded(dc, row_r, 12.0, rgba(20, 20, 24, 0.96 * m_a));
+                stroke_rounded(dc, row_r, 12.0, rgba(255, 255, 255, 0.08 * m_a), 0.5);
                 draw_text_aligned(
                     dc,
                     &gpu.styles.small,
@@ -587,13 +588,25 @@ pub(super) unsafe fn draw_page_music(
                 let bar_x = row_r.left + 172.0;
                 let bar_w = (row_r.right - bar_x - 46.0).max(60.0);
                 let frac = if ses.muted { 0.0 } else { (ses.volume_pct as f32 / 100.0).clamp(0.0, 1.0) };
-                fill_rounded(dc, rect(bar_x, mute_cy - 3.0, bar_x + bar_w, mute_cy + 3.0), 3.0, rgba(255, 255, 255, 0.14 * m_a));
-                let fw = (bar_w * frac).max(5.0);
+                fill_rounded(dc, rect(bar_x, mute_cy - 1.5, bar_x + bar_w, mute_cy + 1.5), 1.5, rgba(255, 255, 255, 0.14 * m_a));
+                let fw = (bar_w * frac).clamp(0.0, bar_w);
+                if fw > 1.5 {
+                    fill_rounded(
+                        dc,
+                        rect(bar_x, mute_cy - 1.5, bar_x + fw, mute_cy + 1.5),
+                        1.5,
+                        if ses.muted { rgba(248, 113, 113, m_a) } else { rgba_f(acc_r, acc_g, acc_b, 0.95 * m_a) },
+                    );
+                }
+                let thumb_x = (bar_x + fw).clamp(bar_x + 3.5, bar_x + bar_w - 3.5);
+                if !ses.muted {
+                    paint_radial_glow(dc, thumb_x, mute_cy, 7.0, 7.0, rgba_f(acc_r, acc_g, acc_b, 0.34 * m_a));
+                }
                 fill_rounded(
                     dc,
-                    rect(bar_x, mute_cy - 3.0, bar_x + fw, mute_cy + 3.0),
-                    3.0,
-                    if ses.muted { rgba(248, 113, 113, m_a) } else { rgba_f(acc_r, acc_g, acc_b, 0.95 * m_a) },
+                    rect(thumb_x - 3.5, mute_cy - 3.5, thumb_x + 3.5, mute_cy + 3.5),
+                    3.5,
+                    if ses.muted { rgba(248, 113, 113, 0.92 * m_a) } else { rgba(248, 250, 252, 0.98 * m_a) },
                 );
                 draw_text_tabular(
                     gpu,
@@ -753,10 +766,8 @@ pub(super) unsafe fn draw_music_volume_trigger_and_popover(
     // Speaker icon at rest smoothly shrinks/morphs into the inline Volume bar
     let spk_rest_a = (1.0 - vp_c * 1.6).clamp(0.0, 1.0) * fade;
     if spk_rest_a > 0.02 {
-        if s_hov > 0.02 {
-            paint_radial_glow(dc, spk_cx, row_cy, 15.0, 15.0, rgba(255, 255, 255, 0.14 * s_hov * spk_rest_a));
-        }
-        dc.SetTransform(&(scale_around_point(spk_cx, row_cy, button_tactile_scale_bounce(app, spk_id, s_hov, s_prs)) * notch_base_tx(app, cx, sc)));
+        let prs_sc = lerp(1.0, 0.94, s_prs);
+        dc.SetTransform(&(scale_around_point(spk_cx, row_cy, prs_sc) * notch_base_tx(app, cx, sc)));
         draw_vector_speaker(
             dc,
             spk_cx,
@@ -796,11 +807,12 @@ pub(super) unsafe fn draw_music_volume_trigger_and_popover(
             row_cy + 18.0,
         ));
 
-        // Soft borderless floating shadow beneath plump Apple volume capsule
+        // Sleek pure-OLED #141418 morphing volume capsule with crisp 0.5px hairline rim
         let sh_r = rect(cap_rect.left - 1.5, cap_rect.top + 2.0, cap_rect.right + 1.5, cap_rect.bottom + 5.0);
         fill_rounded(dc, sh_r, 16.0, rgba(0, 0, 0, 0.34 * vp_c * fade));
-        let cap_col = rgba(30, 30, 35, 0.96 * vp_c * fade);
+        let cap_col = rgba(20, 20, 24, 0.96 * vp_c * fade);
         fill_rounded(dc, cap_rect, 14.0, cap_col);
+        stroke_rounded(dc, cap_rect, 14.0, rgba(255, 255, 255, 0.14 * vp_c * fade), 0.5);
 
         let pmute_x = cap_l_x + 16.0;
         draw_vector_speaker(
@@ -817,23 +829,45 @@ pub(super) unsafe fn draw_music_volume_trigger_and_popover(
         let vx = cap_l_x + 32.0;
         let vw = (actual_w - 68.0).max(20.0);
         if vw > 24.0 {
-            let track_h = if app.dragging_volume { 6.5 } else { 5.0 };
+            let track_h = 3.0;
             let vol = if app.volume.muted { 0.0 } else { app.volume_bar_t.value.clamp(0.0, 1.0) };
             fill_rounded(
                 dc,
                 rect(vx, row_cy - track_h * 0.5, vx + vw, row_cy + track_h * 0.5),
                 track_h * 0.5,
-                rgba(255, 255, 255, 0.16 * vp_c * fade),
+                rgba(255, 255, 255, 0.14 * vp_c * fade),
             );
-            let stretch_w = (vw * vol + rb * 10.0).clamp(track_h, vw + 4.0);
+            let stretch_w = (vw * vol + rb * 10.0).clamp(0.0, vw + 3.0);
+            if stretch_w > 1.0 {
+                fill_rounded(
+                    dc,
+                    rect(vx, row_cy - track_h * 0.5, vx + stretch_w, row_cy + track_h * 0.5),
+                    track_h * 0.5,
+                    if app.volume.muted {
+                        rgba(248, 113, 113, vp_c * fade)
+                    } else {
+                        rgba(255, 255, 255, 0.94 * vp_c * fade)
+                    },
+                );
+            }
+            let thumb_r = if app.dragging_volume { 4.2 } else { 3.5 };
+            let thumb_x = (vx + stretch_w).clamp(vx + thumb_r, vx + vw - thumb_r);
+            paint_radial_glow(
+                dc,
+                thumb_x,
+                row_cy,
+                8.0,
+                8.0,
+                rgba(255, 255, 255, (if app.dragging_volume { 0.36 } else { 0.22 }) * vp_c * fade),
+            );
             fill_rounded(
                 dc,
-                rect(vx, row_cy - track_h * 0.5, vx + stretch_w, row_cy + track_h * 0.5),
-                track_h * 0.5,
+                rect(thumb_x - thumb_r, row_cy - thumb_r, thumb_x + thumb_r, row_cy + thumb_r),
+                thumb_r,
                 if app.volume.muted {
                     rgba(248, 113, 113, vp_c * fade)
                 } else {
-                    rgba(255, 255, 255, 0.95 * vp_c * fade)
+                    rgba(255, 255, 255, 0.98 * vp_c * fade)
                 },
             );
             let pct_txt: String = if app.volume.muted {
@@ -1293,21 +1327,22 @@ pub(super) unsafe fn draw_transport_buttons(
 
         let id = action_control_id(&act);
         let (hov, prs) = app.control_anim(id);
-        let (mx, my) = button_magnetic_offset(app, cx_scale, sc, bx, by, bw, bh, hov);
-        let t_scale = button_tactile_scale_bounce(app, id, hov, prs) * if primary { 1.18 } else { 1.0 };
+        // Lock transport button coordinates so hover never shifts/jumps any button;
+        // omit Play/Pause glow halo and keep crisp click-only recoil + directional skip chevrons.
+        let t_scale = lerp(1.0, 0.93, prs) * if primary { 1.16 } else { 1.0 };
 
-        if hov > 0.02 {
-            paint_radial_glow(dc, ic_x + mx, ic_y + my, 16.0, 16.0, rgba(255, 255, 255, 0.16 * hov * fade));
-        }
+        dc.SetTransform(&(scale_around_point(ic_x, ic_y, t_scale) * base_tx));
 
-        dc.SetTransform(&(scale_around_point(ic_x, ic_y, t_scale) * Matrix3x2::translation(mx, my) * base_tx));
-
-        let fg = rgba(255, 255, 255, lerp(if primary { 0.94 } else { 0.84 }, 1.0, hov) * fade);
+        let fg = rgba(255, 255, 255, lerp(if primary { 0.94 } else { 0.82 }, 1.0, hov) * fade);
 
         match kind {
             0 => {
                 let kx = app.media_prev_kick.value.clamp(-6.0, 6.0);
                 draw_vector_prev(dc, ic_x + kx, ic_y, fg);
+                let skip_a = (kx.abs() / 3.2).clamp(0.0, 0.78) * fade;
+                if skip_a > 0.04 {
+                    draw_vector_chevron(dc, ic_x - 10.5 + kx * 1.4, ic_y, true, rgba(255, 255, 255, skip_a));
+                }
             }
             1 => {
                 let morph_t = if app.play_pause_t.is_settled() {
@@ -1320,6 +1355,10 @@ pub(super) unsafe fn draw_transport_buttons(
             _ => {
                 let kx = app.media_next_kick.value.clamp(-6.0, 6.0);
                 draw_vector_next(dc, ic_x + kx, ic_y, fg);
+                let skip_a = (kx.abs() / 3.2).clamp(0.0, 0.78) * fade;
+                if skip_a > 0.04 {
+                    draw_vector_chevron(dc, ic_x + 10.5 + kx * 1.4, ic_y, false, rgba(255, 255, 255, skip_a));
+                }
             }
         }
         if interactive {

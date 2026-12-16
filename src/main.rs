@@ -16,6 +16,8 @@ mod wave2_tests;
 mod wave8_tests;
 #[cfg(test)]
 mod wave8b_tests;
+#[cfg(test)]
+mod wave9_tests;
 
 use std::time::{Duration, Instant};
 

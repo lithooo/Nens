@@ -1074,19 +1074,26 @@ impl WindowContext {
             }
         }
 
-        // 2. Lightweight Smart HUD Checks (Caps Lock, Keyboard Layout, Privacy, System Vitals)
-        if let Some(priv_st) = self.hud_monitors.poll_privacy_if_enabled(
-            self.app.config.privacy_indicators_enabled || self.app.config.meeting_auto_dnd_enabled,
-            now,
-        ) {
-            self.app.privacy = priv_st;
-            if !self.app.privacy.mic_active && !self.app.privacy.camera_active {
-                self.app.privacy_tooltip_open = false;
-            }
+        // 2. Lightweight UI-thread checks (Caps Lock, Keyboard Layout) + background worker demand
+        let mascot_eyes_visible = !self.app.fullscreen_hidden
+            && self.app.config.mascot_eyes_enabled
+            && (self.app.lifecycle == NotchLifecycle::EyesPeek
+                || (self.app.lifecycle == NotchLifecycle::Collapsed
+                    && !self.app.media.has_session
+                    && !self.app.rec_state.active
+                    && !self.app.drag_hover
+                    && !self.app.is_hud_active(now)
+                    && !self.app.has_prayer_reminder(now)
+                    && !self.app.has_active_notification(now)));
+        if mascot_eyes_visible
+            && (now >= self.app.mascot_eyes.next_blink_ms
+                || (self.app.mascot_eyes.active_expr != crate::config::MascotExpression::SoftBlink
+                    && now >= self.app.mascot_eyes.expression_timer_ms))
+        {
             self.app.dirty = true;
         }
-        let fg_title_for_meeting = if self.app.config.meeting_auto_dnd_enabled && self.app.privacy.mic_active {
-            unsafe {
+        if self.app.config.meeting_auto_dnd_enabled && self.app.privacy.mic_active && self.poll_tick_count % 12 == 0 {
+            let fg_title_for_meeting = unsafe {
                 let fg = GetForegroundWindow();
                 if !fg.0.is_null() {
                     let mut buf = [0u16; 128];
@@ -1099,23 +1106,14 @@ impl WindowContext {
                 } else {
                     String::new()
                 }
+            };
+            let next_meeting = crate::widgets::hud_monitors::detect_active_meeting(
+                &self.app.privacy,
+                &fg_title_for_meeting,
+            );
+            if next_meeting != self.app.meeting_active {
+                self.app.meeting_active = next_meeting;
             }
-        } else {
-            String::new()
-        };
-        let next_meeting = crate::widgets::hud_monitors::detect_active_meeting(
-            &self.app.privacy,
-            &fg_title_for_meeting,
-        );
-        if next_meeting != self.app.meeting_active {
-            self.app.meeting_active = next_meeting;
-        }
-        let vitals_active = !self.app.fullscreen_hidden
-            && self.app.lifecycle == NotchLifecycle::Expanded
-            && self.app.active_page == CarouselPage::Widgets;
-        if let Some(v) = self.hud_monitors.poll_system_vitals(vitals_active, now) {
-            self.app.system_vitals = v;
-            self.app.dirty = true;
         }
         if let Some(caps) = self.hud_monitors.poll_caps_changed() {
             self.app.caps_lock_on = caps;
@@ -1144,14 +1142,6 @@ impl WindowContext {
             self.app.show_hud(HudKind::KeyboardLayout, 2000);
             self.sync_window_geometry();
         }
-        if self.poll_tick_count % 5 == 0 {
-            if let Some(br) = self.hud_monitors.poll_brightness_changed() {
-                self.app.brightness_level = br;
-                logger::event(&format!("Display brightness changed: {br}%"));
-                self.app.show_hud(HudKind::Brightness, 2000);
-                self.sync_window_geometry();
-            }
-        }
         if self.poll_tick_count % 6 == 0 {
             let fg = unsafe { GetForegroundWindow() };
             if !fg.0.is_null() && fg != self.hwnd {
@@ -1173,6 +1163,51 @@ impl WindowContext {
                 self.sync_window_geometry();
             }
         }
+
+        // 5. Sync background telemetry demand + adaptive interaction polling interval
+        self.push_telemetry_demand();
+        self.sync_interact_timer();
+    }
+
+    pub fn sync_interact_timer(&mut self) {
+        let settled_hidden = self.app.lifecycle == NotchLifecycle::Hidden
+            && self.app.visibility_t.is_settled()
+            && !self.app.hovered
+            && !self.app.drag_hover
+            && !self.app.dictation_active
+            && !self.app.edge_approach_active
+            && !self.app.edge_pull_engaged;
+        let target_ms = if settled_hidden { 60 } else { 25 };
+        if target_ms != self.interact_poll_ms {
+            self.interact_poll_ms = target_ms;
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_INTERACT_POLL, target_ms, None);
+            }
+        }
+    }
+
+    pub fn push_telemetry_demand(&self) {
+        let widgets_open = self.app.lifecycle == NotchLifecycle::Expanded
+            && self.app.active_page == CarouselPage::Widgets;
+        let header_stats_active = self.app.config.show_header_system_stats
+            && (self.app.config.show_system_monitor || self.app.config.show_telemetry_pill);
+        let stats_active = (header_stats_active || widgets_open)
+            && self.app.lifecycle != NotchLifecycle::Hidden
+            && self.app.lifecycle != NotchLifecycle::EyesPeek
+            && !self.app.fullscreen_hidden;
+        let vitals_active = !self.app.fullscreen_hidden
+            && self.app.lifecycle == NotchLifecycle::Expanded
+            && self.app.active_page == CarouselPage::Widgets;
+        self.telemetry_worker.update_demand(TelemetryDemand {
+            privacy_enabled: self.app.config.privacy_indicators_enabled
+                || self.app.config.meeting_auto_dnd_enabled,
+            vitals_active,
+            stats_active,
+            stats_net_enabled: self.app.config.show_network_in_monitor
+                || self.app.config.show_telemetry_pill,
+            proc_mon_enabled: self.app.config.process_monitor_enabled,
+            brightness_enabled: self.app.config.hud.brightness,
+        });
     }
 }
 

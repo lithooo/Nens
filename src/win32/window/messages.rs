@@ -200,6 +200,12 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.recompute_targets();
                         c.app.dirty = true;
                     }
+                    if c.app.active_notification.is_some() && now >= c.app.notif_expires_ms {
+                        c.app.active_notification = None;
+                        c.app.recompute_targets();
+                        c.sync_window_geometry();
+                        c.app.dirty = true;
+                    }
                     if let Some((_, until)) = c.app.status_toast {
                         if now >= until {
                             c.app.status_toast = None;
@@ -218,19 +224,12 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         && c.app.lifecycle != NotchLifecycle::Hidden
                         && c.app.lifecycle != NotchLifecycle::EyesPeek
                         && !c.app.fullscreen_hidden;
-                    if let Some(stats) = c.hud_monitors.poll_system_stats(
-                        sys_visible,
-                        c.app.config.show_network_in_monitor || c.app.config.show_telemetry_pill,
-                        now,
-                    ) {
-                        c.app.system_stats = Some(stats);
-                        c.app.recompute_targets();
-                        c.app.dirty = true;
-                    } else if !sys_visible && c.app.system_stats.is_some() {
+                    if !sys_visible && c.app.system_stats.is_some() {
                         c.app.system_stats = None;
                         c.app.recompute_targets();
                         c.app.dirty = true;
                     }
+                    c.push_telemetry_demand();
 
                     if c.app.config.shelf_auto_clean_mins > 0 && (now / 1000) % 60 == 0 {
                         let removed = c.app.shelf.prune_expired(
@@ -249,26 +248,6 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         if removed > 0 {
                             c.app.dirty = true;
                         }
-                    }
-
-                    // 1s Passive `agy` & `cargo` build process monitor
-                    let (proc_changed, just_finished) =
-                        c.app.process_monitor.poll(c.app.config.process_monitor_enabled, now);
-                    if let Some(kind) = just_finished {
-                        if c.app.config.process_monitor_chime {
-                            play_prayer_chime();
-                        }
-                        if c.app.lifecycle == NotchLifecycle::Hidden || c.app.lifecycle == NotchLifecycle::EyesPeek {
-                            if !c.app.fullscreen_hidden {
-                                c.app.wake_collapsed();
-                            }
-                        }
-                        logger::event(&format!("[proc] showing completion pill for {}", kind.label()));
-                    }
-                    if proc_changed {
-                        c.app.recompute_targets();
-                        c.sync_window_geometry();
-                        c.app.dirty = true;
                     }
 
                     // Trigger Daily Glance once per calendar day when desktop session is unlocked & active
@@ -1936,6 +1915,87 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
             let code = wparam.0 as u32;
             with_ctx(|c| {
                 c.run_test_lab_action(code);
+            });
+            LRESULT(0)
+        }
+        WM_APP_TELEMETRY_UPDATED => {
+            with_ctx(|c| {
+                let mut snap = c.telemetry_worker.take_snapshot();
+                if let Some(bt_set) = snap.initial_bt.take() {
+                    c.hud_monitors.seed_connected_bt(bt_set);
+                }
+                if let Some(priv_st) = snap.privacy.take() {
+                    c.app.privacy = priv_st;
+                    if !c.app.privacy.mic_active && !c.app.privacy.camera_active {
+                        c.app.privacy_tooltip_open = false;
+                    }
+                    let fg_title_for_meeting = if c.app.config.meeting_auto_dnd_enabled && c.app.privacy.mic_active {
+                        unsafe {
+                            let fg = GetForegroundWindow();
+                            if !fg.0.is_null() {
+                                let mut buf = [0u16; 128];
+                                let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(fg, &mut buf);
+                                if len > 0 {
+                                    String::from_utf16_lossy(&buf[..len as usize])
+                                } else {
+                                    String::new()
+                                }
+                            } else {
+                                String::new()
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
+                    c.app.meeting_active = crate::widgets::hud_monitors::detect_active_meeting(
+                        &c.app.privacy,
+                        &fg_title_for_meeting,
+                    );
+                    c.app.dirty = true;
+                }
+                if let Some(v) = snap.vitals.take() {
+                    c.app.system_vitals = v;
+                    c.app.dirty = true;
+                }
+                if let Some(stats) = snap.stats.take() {
+                    let widgets_open = c.app.lifecycle == NotchLifecycle::Expanded
+                        && c.app.active_page == CarouselPage::Widgets;
+                    let header_stats_active = c.app.config.show_header_system_stats
+                        && (c.app.config.show_system_monitor || c.app.config.show_telemetry_pill);
+                    let sys_visible = (header_stats_active || widgets_open)
+                        && c.app.lifecycle != NotchLifecycle::Hidden
+                        && c.app.lifecycle != NotchLifecycle::EyesPeek
+                        && !c.app.fullscreen_hidden;
+                    if sys_visible {
+                        c.app.system_stats = Some(stats);
+                        c.app.recompute_targets();
+                        c.app.dirty = true;
+                    }
+                }
+                if let Some(br) = snap.brightness_changed.take() {
+                    c.app.brightness_level = br;
+                    logger::event(&format!("Display brightness changed: {br}%"));
+                    c.app.show_hud(HudKind::Brightness, 2000);
+                    c.sync_window_geometry();
+                }
+                if let Some(pu) = snap.process_update.take() {
+                    c.app.process_monitor.active = pu.active;
+                    c.app.process_monitor.finished_banner = pu.finished_banner;
+                    if let Some(kind) = pu.just_finished {
+                        if c.app.config.process_monitor_chime {
+                            play_prayer_chime();
+                        }
+                        if c.app.lifecycle == NotchLifecycle::Hidden || c.app.lifecycle == NotchLifecycle::EyesPeek {
+                            if !c.app.fullscreen_hidden {
+                                c.app.wake_collapsed();
+                            }
+                        }
+                        logger::event(&format!("[proc] showing completion pill for {}", kind.label()));
+                    }
+                    c.app.recompute_targets();
+                    c.sync_window_geometry();
+                    c.app.dirty = true;
+                }
             });
             LRESULT(0)
         }

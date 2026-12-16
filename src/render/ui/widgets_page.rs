@@ -284,10 +284,10 @@ pub(super) unsafe fn draw_page_widgets(
         ),
     ];
     let cell_w = (tile_w - 20.0) / 4.0;
-    let ring_r = ((tile_h - 56.0) * 0.30).clamp(10.0, 13.5);
-    let ring_cy = r_vitals.top + 25.0 + ring_r;
+    let ring_r = ((tile_h - 60.0) * 0.29).clamp(9.5, 13.0);
+    let ring_cy = r_vitals.top + 23.0 + ring_r;
     let label_top = ring_cy + ring_r + 2.0;
-    let footer_top = r_vitals.bottom - 18.0;
+    let footer_top = r_vitals.bottom - 14.5;
     for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
         let vcx = r_vitals.left + 10.0 + cell_w * (vi as f32 + 0.5);
         let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);

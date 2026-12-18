@@ -30,11 +30,12 @@ pub enum CarouselPage {
     Record = 5,
     Mirror = 6,
     Widgets = 7,
+    Calendar = 8,
 }
 
 impl CarouselPage {
     #[allow(dead_code)]
-    pub const ALL: [CarouselPage; 8] = [
+    pub const ALL: [CarouselPage; 9] = [
         CarouselPage::Music,
         CarouselPage::Shelf,
         CarouselPage::Ai,
@@ -43,6 +44,7 @@ impl CarouselPage {
         CarouselPage::Record,
         CarouselPage::Mirror,
         CarouselPage::Widgets,
+        CarouselPage::Calendar,
     ];
 
     pub fn from_page_id(id: PageId) -> Self {
@@ -55,6 +57,7 @@ impl CarouselPage {
             PageId::Record => CarouselPage::Record,
             PageId::Mirror => CarouselPage::Mirror,
             PageId::Widgets => CarouselPage::Widgets,
+            PageId::Calendar => CarouselPage::Calendar,
         }
     }
 
@@ -68,6 +71,7 @@ impl CarouselPage {
             CarouselPage::Record => PageId::Record,
             CarouselPage::Mirror => PageId::Mirror,
             CarouselPage::Widgets => PageId::Widgets,
+            CarouselPage::Calendar => PageId::Calendar,
         }
     }
 
@@ -383,6 +387,7 @@ pub enum PillContentKey {
     GeminiLive,
     MediaTrack(u64),
     ProcessMonitor,
+    CalendarUpcoming,
     Idle,
 }
 
@@ -705,6 +710,25 @@ pub enum FocusedField {
     ClipSearch,
     OnboardingApiKey,
     FocusCustomDuration,
+    CalendarTitle,
+    CalendarDate,
+    CalendarStart,
+    CalendarEnd,
+    CalendarNotes,
+}
+
+impl FocusedField {
+    #[inline]
+    pub fn is_calendar_form(self) -> bool {
+        matches!(
+            self,
+            Self::CalendarTitle
+                | Self::CalendarDate
+                | Self::CalendarStart
+                | Self::CalendarEnd
+                | Self::CalendarNotes
+        )
+    }
 }
 
 pub const CUSTOM_TIMER_MIN_SECS: u32 = 1;
@@ -790,6 +814,42 @@ pub enum HudKind {
     PhoneTransfer,
     PhoneContinuity,
     ResourceSpike,
+    OtpDetected,
+    BatteryHealth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfCtxTarget {
+    File(usize),
+    PhoneFile(usize),
+    Clip(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfCtxAction {
+    ImageOcr,
+    ImageCompress,
+    ImageOpenTransform,
+    FileQuickLook,
+    FileOpenTransform,
+    FileCopyPath,
+    FileReveal,
+    LinkOpenUrl,
+    LinkCopyCleanUrl,
+    ClipRestore,
+    ClipQuickLook,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShelfCtxMenu {
+    pub target: ShelfCtxTarget,
+    pub x: f32,
+    pub y: f32,
+    pub is_image: bool,
+    pub is_transformable: bool,
+    pub is_link: bool,
+    pub is_clip: bool,
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -853,6 +913,8 @@ pub enum OledScrollId {
     ShelfList,
     AppMixer,
     LightboxText,
+    Widgets,
+    CalendarAgenda,
 }
 
 impl OledScrollId {
@@ -865,8 +927,22 @@ impl OledScrollId {
             Self::ShelfList => 3,
             Self::AppMixer => 4,
             Self::LightboxText => 5,
+            Self::Widgets => 6,
+            Self::CalendarAgenda => 7,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WidgetDragState {
+    pub id: crate::config::WidgetId,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub dragging: bool,
+    pub hover_slot_idx: Option<usize>,
+    pub outside_notch: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1308,7 +1384,7 @@ pub struct AppState {
     pub dock_capsule_x: Spring,
     pub dock_pill_w: Spring,
     pub dock_capsule_initialized: bool,
-    pub dock_icon_kicks: [Spring; 8],
+    pub dock_icon_kicks: [Spring; 9],
     pub gear_nudge_spring: Spring,
     pub bell_swing_spring: Spring,
     pub mirror_use_phone_cam: bool,
@@ -1417,5 +1493,54 @@ pub struct AppState {
     pub hovered_scrollbar: Option<OledScrollId>,
     pub dragging_scrollbar: Option<(OledScrollId, f32)>,
     pub scrollbar_tracks: Vec<ScrollbarTrack>,
-    pub scrollbar_anims: [f32; 6],
+    pub scrollbar_anims: [f32; 8],
+
+    // Wave 11.1 State
+    pub display_off: bool,
+    pub on_dc_battery: bool,
+    pub battery_80_alerted: bool,
+    pub battery_20_alerted: bool,
+    pub battery_health_msg: String,
+    pub last_media_skip_ms: u64,
+    pub media_unavailable: bool,
+    pub otp_pending_code: Option<String>,
+    pub otp_detected_at_ms: u64,
+    pub otp_copied_flash_until_ms: u64,
+    pub shelf_ctx_menu: Option<ShelfCtxMenu>,
+
+    // Wave 11.2 Snap-Grid & Floating Widgets State
+    pub bt_battery_devices: Vec<crate::widgets::hud_monitors::BtDeviceBattery>,
+    pub windows_power_plan: crate::widgets::audio_power::WindowsPowerPlan,
+    pub dev_agent_status: crate::widgets::process_monitor::DevAgentStatusSnapshot,
+    pub app_session_start_ms: u64,
+    pub widget_slot_bounds_dip: Vec<(crate::config::WidgetId, f32, f32, f32, f32)>,
+    pub widgets_grid_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub widget_drag: Option<WidgetDragState>,
+    pub hovered_widget_id: Option<crate::config::WidgetId>,
+    pub widgets_scroll: f32,
+    pub widgets_max_scroll: f32,
+    pub widgets_scroll_bounds_dip: Option<(f32, f32, f32, f32)>,
+
+    // Wave 11.3 Calendar Tab, Inline Event Form & Live Pill State
+    pub calendar_store: crate::widgets::calendar::CalendarStore,
+    pub calendar_synced_events: Vec<crate::widgets::calendar::CalendarEvent>,
+    pub calendar_last_sync_epoch_secs: u64,
+    pub calendar_last_sync_ms: u64,
+    pub calendar_last_sync_err: Option<String>,
+    pub calendar_sync_busy: bool,
+    pub calendar_view_ym: (i32, u8),
+    pub calendar_selected_ymd: (i32, u8, u8),
+    pub calendar_agenda_scroll: f32,
+    pub calendar_agenda_max_scroll: f32,
+    pub calendar_agenda_scroll_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub calendar_form_open: bool,
+    pub calendar_editing_id: Option<String>,
+    pub calendar_form_title: String,
+    pub calendar_form_date: String,
+    pub calendar_form_start: String,
+    pub calendar_form_end: String,
+    pub calendar_form_notes: String,
+    pub calendar_form_color: crate::widgets::calendar::CalendarColorTag,
+    pub calendar_form_reminder_mins: Option<u32>,
+    pub calendar_form_error: Option<String>,
 }

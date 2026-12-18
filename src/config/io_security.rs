@@ -47,6 +47,14 @@ pub fn notes_file_path() -> PathBuf {
     app_data_dir().join("notes.json")
 }
 
+pub fn calendar_file_path() -> PathBuf {
+    app_data_dir().join("calendar.json")
+}
+
+pub fn calendar_cache_file_path() -> PathBuf {
+    app_data_dir().join("calendar_sync_cache.json")
+}
+
 pub fn cf_tunnel_key_file_path() -> PathBuf {
     app_data_dir().join("cf_tunnel.key")
 }
@@ -191,8 +199,11 @@ pub fn load_config_and_key() -> (AppConfig, String) {
     cfg.ui_micro_sounds_volume = cfg.ui_micro_sounds_volume.clamp(0.0, 1.0);
     cfg.ui_sound_volume = cfg.ui_sound_volume.clamp(0.0, 1.0);
     cfg.downloads_auto_shelf_ttl_mins = cfg.downloads_auto_shelf_ttl_mins.min(1440);
+    cfg.drag_detect_margin_px = cfg.drag_detect_margin_px.clamp(16, 96);
+    cfg.excluded_monitors.retain(|s| !s.trim().is_empty());
     normalize_hidden_apps_list(&mut cfg.hidden_apps);
     cfg.normalize_pages();
+    cfg.normalize_widgets();
 
     if cfg.cached_ai_models.is_empty() {
         cfg.cached_ai_models = default_ai_models();
@@ -372,8 +383,11 @@ pub fn sanitize_loaded_config(cfg: &mut AppConfig) {
     cfg.ui_micro_sounds_volume = cfg.ui_micro_sounds_volume.clamp(0.0, 1.0);
     cfg.ui_sound_volume = cfg.ui_sound_volume.clamp(0.0, 1.0);
     cfg.downloads_auto_shelf_ttl_mins = cfg.downloads_auto_shelf_ttl_mins.min(1440);
+    cfg.drag_detect_margin_px = cfg.drag_detect_margin_px.clamp(16, 96);
+    cfg.excluded_monitors.retain(|s| !s.trim().is_empty());
     normalize_hidden_apps_list(&mut cfg.hidden_apps);
     cfg.normalize_pages();
+    cfg.normalize_widgets();
     if cfg.cached_ai_models.is_empty() {
         cfg.cached_ai_models = default_ai_models();
     } else {

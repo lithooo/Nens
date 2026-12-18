@@ -585,7 +585,9 @@ impl WindowContext {
 
     pub fn sync_window_geometry(&mut self) {
         self.app.sync_webcam_activation(self.hwnd);
-        self.gpu.set_font_scale(self.app.config.font_scale);
+        self.gpu.set_font_scale(
+            self.app.config.font_scale * self.app.config.ui_density.font_scale_mul(),
+        );
         self.gpu.set_lyrics_font_scale(self.app.config.lyrics_font_scale);
 
         let mon = self.app.active_monitor();
@@ -787,6 +789,8 @@ impl WindowContext {
             self.focus_for_typing(false);
         }
         self.sync_window_geometry();
+        self.push_telemetry_demand();
+        crate::win32::floating_widget::sync_floating_widgets(self.hwnd, &self.app);
     }
 
     pub fn sync_click_through_logical(&mut self, lx: f32, ly: f32) {
@@ -796,6 +800,8 @@ impl WindowContext {
             || self.app.dragging_preview_seek
             || self.app.dragging_preview_vol
             || self.app.dragging_focus_vol
+            || self.app.dragging_scrollbar.is_some()
+            || self.app.widget_drag.as_ref().is_some_and(|d| d.dragging)
             || self.dragging_focus_mix_sound.is_some()
             || self.dragging_app_vol_pid.is_some()
             || self.app.ai_selecting
@@ -895,7 +901,12 @@ impl WindowContext {
                         && pt.y < m.rect.bottom
                 });
                 if let Some(cm) = cursor_mon {
-                    if cm != self.app.config.monitor_index {
+                    let excluded = crate::win32::fullscreen::is_monitor_excluded(
+                        &self.app.monitors[cm],
+                        cm,
+                        &self.app.config.excluded_monitors,
+                    );
+                    if !excluded && cm != self.app.config.monitor_index {
                         match self.app.monitor_candidate {
                             Some((prev_m, since)) if prev_m == cm => {
                                 if now.saturating_sub(since) >= 220 {
@@ -988,8 +999,19 @@ impl WindowContext {
                     self.jiggle_samples.clear();
                 }
 
-                let half_trig_w = (self.app.config.hidden_trigger_width_px.clamp(36.0, 180.0) * 0.5 * dpi).round() as i32;
-                let trig_h = (self.app.config.hidden_trigger_height_px.clamp(3.0, 10.0) * dpi).ceil() as i32;
+                let file_drag_margin = if genuine_file_drag || self.app.drag_hover {
+                    self.app.config.drag_detect_margin_px.clamp(16, 96) as f32
+                } else {
+                    0.0
+                };
+                let half_trig_w = ((self.app.config.hidden_trigger_width_px.clamp(36.0, 180.0) * 0.5
+                    + file_drag_margin)
+                    * dpi)
+                    .round() as i32;
+                let trig_h = ((self.app.config.hidden_trigger_height_px.clamp(3.0, 10.0)
+                    .max(if file_drag_margin > 0.0 { file_drag_margin * 0.6 } else { 0.0 }))
+                    * dpi)
+                    .ceil() as i32;
                 let trig_cx = compute_hidden_trigger_center_x(self.last_window_pos.0, dpi);
                 let top_y = self.last_window_pos.1;
                 let in_top_trigger = pt.x >= trig_cx - half_trig_w
@@ -1015,8 +1037,9 @@ impl WindowContext {
                 self.app.update_side_islands_cursor(side_lx, side_ly);
 
                 if self.app.lifecycle == NotchLifecycle::Hidden {
-                    if any_btn_down && !self.app.drag_hover {
-                        // Never open while dragging tabs/windows or holding mouse buttons
+                    let bypass_held = is_hover_bypass_held(self.app.config.hover_bypass_modifier);
+                    if (any_btn_down && !self.app.drag_hover) || bypass_held {
+                        // Never open while dragging tabs/windows, holding mouse buttons, or holding hover-bypass modifier
                         self.hover_trigger_since = None;
                     } else if in_top_trigger && !fast_sweep {
                         let delay_ms = self.app.config.hover_open_delay_ms.min(800) as u64;
@@ -1124,15 +1147,18 @@ impl WindowContext {
                 self.app.meeting_active = next_meeting;
             }
         }
-        if let Some(caps) = self.hud_monitors.poll_caps_changed() {
-            self.app.caps_lock_on = caps;
-            logger::event(&format!("Caps Lock state changed: on={caps}"));
-            if self.app.config.caps_lock_notice_enabled && self.app.config.hud.caps_lock {
+        if self.app.config.caps_lock_notice_enabled && self.app.config.hud.caps_lock {
+            if let Some(caps) = self.hud_monitors.poll_caps_changed() {
+                self.app.caps_lock_on = caps;
+                logger::event(&format!("Caps Lock state changed: on={caps}"));
                 self.app.show_hud(HudKind::CapsLock, 1800);
                 self.sync_window_geometry();
             }
         }
-        if self.poll_tick_count % 80 == 0 && self.app.config.oled_pixel_shift_enabled {
+        if self.poll_tick_count % 80 == 0
+            && self.app.config.oled_pixel_shift_enabled
+            && !self.app.display_off
+        {
             let idle_for_shift = self.app.lifecycle == NotchLifecycle::Collapsed
                 && self.app.visibility_t.is_settled()
                 && self.app.expand_t.is_settled()
@@ -1145,26 +1171,30 @@ impl WindowContext {
                 self.app.dirty = true;
             }
         }
-        if let Some(kbd) = self.hud_monitors.poll_keyboard_layout_changed() {
-            let changed_from = self.app.kbd_short.clone();
-            self.app.kbd_prev_short = changed_from.clone();
-            self.app.kbd_short = kbd.short.clone();
-            self.app.kbd_full = kbd.full.clone();
-            if self.app.config.motion_preset != crate::config::MotionPreset::ReducedMotion {
-                self.app.kbd_flip_t.snap(0.0);
-                self.app.kbd_flip_t.set_target(1.0);
-            } else {
-                self.app.kbd_flip_t.snap(1.0);
+        if self.app.config.hud.keyboard_layout {
+            if let Some(kbd) = self.hud_monitors.poll_keyboard_layout_changed() {
+                let changed_from = self.app.kbd_short.clone();
+                self.app.kbd_prev_short = changed_from.clone();
+                self.app.kbd_short = kbd.short.clone();
+                self.app.kbd_full = kbd.full.clone();
+                if !self.app.is_ultra_battery_saver()
+                    && self.app.config.motion_preset != crate::config::MotionPreset::ReducedMotion
+                {
+                    self.app.kbd_flip_t.snap(0.0);
+                    self.app.kbd_flip_t.set_target(1.0);
+                } else {
+                    self.app.kbd_flip_t.snap(1.0);
+                }
+                // Enforce strict mutual exclusion with Recording/Pill motion-blur trails
+                self.app.pill_trans_active = false;
+                self.app.pill_trans_t.snap(1.0);
+                logger::event(&format!(
+                    "Keyboard layout changed (manual hotkey): {} -> {} ({})",
+                    changed_from, kbd.short, kbd.full
+                ));
+                self.app.show_hud(HudKind::KeyboardLayout, 2000);
+                self.sync_window_geometry();
             }
-            // Enforce strict mutual exclusion with Recording/Pill motion-blur trails
-            self.app.pill_trans_active = false;
-            self.app.pill_trans_t.snap(1.0);
-            logger::event(&format!(
-                "Keyboard layout changed (manual hotkey): {} -> {} ({})",
-                changed_from, kbd.short, kbd.full
-            ));
-            self.app.show_hud(HudKind::KeyboardLayout, 2000);
-            self.sync_window_geometry();
         }
         if self.poll_tick_count % 6 == 0 {
             let fg = unsafe { GetForegroundWindow() };
@@ -1193,6 +1223,29 @@ impl WindowContext {
         self.sync_interact_timer();
     }
 
+    #[must_use]
+    pub fn should_listen_clipboard(cfg: &crate::config::AppConfig) -> bool {
+        cfg.clipboard_history_enabled
+            || cfg.otp_detector_enabled
+            || cfg.phone_drop.auto_sync_clipboard_to_phone
+    }
+
+    pub fn sync_clipboard_listener(&mut self) {
+        let want = Self::should_listen_clipboard(&self.app.config);
+        if want == self.clipboard_listener_active {
+            return;
+        }
+        if want {
+            let ok = unsafe { AddClipboardFormatListener(self.hwnd).is_ok() };
+            self.clipboard_listener_active = ok;
+        } else {
+            unsafe {
+                let _ = RemoveClipboardFormatListener(self.hwnd);
+            }
+            self.clipboard_listener_active = false;
+        }
+    }
+
     pub fn sync_interact_timer(&mut self) {
         let settled_hidden = self.app.lifecycle == NotchLifecycle::Hidden
             && self.app.visibility_t.is_settled()
@@ -1201,7 +1254,20 @@ impl WindowContext {
             && !self.app.dictation_active
             && !self.app.edge_approach_active
             && !self.app.edge_pull_engaged;
-        let target_ms = if settled_hidden { 60 } else { 25 };
+        let power_mode = self.app.effective_power_mode();
+        let target_ms = if self.app.display_off {
+            250
+        } else if settled_hidden {
+            match power_mode {
+                crate::config::NotchPowerMode::UltraBatterySaver => 140,
+                crate::config::NotchPowerMode::Light => 100,
+                crate::config::NotchPowerMode::Normal => 60,
+            }
+        } else if power_mode == crate::config::NotchPowerMode::UltraBatterySaver {
+            45
+        } else {
+            25
+        };
         if target_ms != self.interact_poll_ms {
             self.interact_poll_ms = target_ms;
             unsafe {
@@ -1211,17 +1277,61 @@ impl WindowContext {
     }
 
     pub fn push_telemetry_demand(&self) {
+        let power_tier = match self.app.effective_power_mode() {
+            crate::config::NotchPowerMode::Normal => 0,
+            crate::config::NotchPowerMode::Light => 1,
+            crate::config::NotchPowerMode::UltraBatterySaver => 2,
+        };
+        if self.app.display_off {
+            self.telemetry_worker.update_demand(TelemetryDemand {
+                power_tier,
+                display_off: true,
+                ..Default::default()
+            });
+            return;
+        }
         let widgets_open = self.app.lifecycle == NotchLifecycle::Expanded
             && self.app.active_page == CarouselPage::Widgets;
+        let has_detached = |id: crate::config::WidgetId| {
+            self.app
+                .config
+                .widgets
+                .iter()
+                .any(|w| w.id == id && w.enabled && w.detached)
+        };
+        let float_vitals = has_detached(crate::config::WidgetId::SystemVitals);
+        let float_bt = has_detached(crate::config::WidgetId::ConnectedDevicesBattery);
+        let float_power = has_detached(crate::config::WidgetId::PowerPerformance);
+        let float_dev = has_detached(crate::config::WidgetId::CodingAgentsDevStatus);
         let header_stats_active = self.app.config.show_header_system_stats
             && (self.app.config.show_system_monitor || self.app.config.show_telemetry_pill);
-        let stats_active = (header_stats_active || widgets_open)
-            && self.app.lifecycle != NotchLifecycle::Hidden
-            && self.app.lifecycle != NotchLifecycle::EyesPeek
-            && !self.app.fullscreen_hidden;
-        let vitals_active = !self.app.fullscreen_hidden
-            && self.app.lifecycle == NotchLifecycle::Expanded
-            && self.app.active_page == CarouselPage::Widgets;
+        let stats_active = float_vitals
+            || ((header_stats_active || widgets_open)
+                && self.app.lifecycle != NotchLifecycle::Hidden
+                && self.app.lifecycle != NotchLifecycle::EyesPeek
+                && !self.app.fullscreen_hidden);
+        let vitals_active = float_vitals || (!self.app.fullscreen_hidden && widgets_open);
+        let widgets_bt_active = float_bt
+            || (widgets_open
+                && self
+                    .app
+                    .config
+                    .widget_slot(crate::config::WidgetId::ConnectedDevicesBattery)
+                    .enabled);
+        let widgets_power_active = float_power
+            || (widgets_open
+                && self
+                    .app
+                    .config
+                    .widget_slot(crate::config::WidgetId::PowerPerformance)
+                    .enabled);
+        let widgets_dev_active = float_dev
+            || (widgets_open
+                && self
+                    .app
+                    .config
+                    .widget_slot(crate::config::WidgetId::CodingAgentsDevStatus)
+                    .enabled);
         self.telemetry_worker.update_demand(TelemetryDemand {
             privacy_enabled: self.app.config.privacy_indicators_enabled
                 || self.app.config.meeting_auto_dnd_enabled,
@@ -1230,8 +1340,13 @@ impl WindowContext {
             stats_net_enabled: self.app.config.show_network_in_monitor
                 || self.app.config.show_telemetry_pill,
             proc_mon_enabled: self.app.config.process_monitor_enabled,
+            widgets_bt_active,
+            widgets_power_active,
+            widgets_dev_active,
             brightness_enabled: self.app.config.hud.brightness,
             spike_alert_enabled: self.app.config.resource_spike_alert_enabled,
+            power_tier,
+            display_off: false,
         });
     }
 }
@@ -1261,7 +1376,7 @@ fn is_visible_drag_class(class_utf16: &[u16]) -> bool {
     }
 }
 
-fn is_genuine_file_drag_active(drag_hover: bool) -> bool {
+pub(super) fn is_genuine_file_drag_active(drag_hover: bool) -> bool {
     let mut gti = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -1282,6 +1397,32 @@ fn is_genuine_file_drag_active(drag_hover: bool) -> bool {
     const DRAG_CLASS: &[u16] = &[b'D' as u16, b'r' as u16, b'a' as u16, b'g' as u16, 0];
     let has_shell_drag = is_visible_drag_class(SYS_DRAG_IMAGE) || is_visible_drag_class(DRAG_CLASS);
     should_allow_basket_jiggle(in_movesize, drag_hover, has_shell_drag)
+}
+
+pub fn should_bypass_hover_open(
+    mode: crate::config::HoverBypassModifier,
+    alt_down: bool,
+    shift_down: bool,
+    ctrl_down: bool,
+) -> bool {
+    match mode {
+        crate::config::HoverBypassModifier::Off => false,
+        crate::config::HoverBypassModifier::Alt => alt_down,
+        crate::config::HoverBypassModifier::Shift => shift_down,
+        crate::config::HoverBypassModifier::Ctrl => ctrl_down,
+    }
+}
+
+pub(super) fn is_hover_bypass_held(mode: crate::config::HoverBypassModifier) -> bool {
+    if mode == crate::config::HoverBypassModifier::Off {
+        return false;
+    }
+    unsafe {
+        let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+        let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+        let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+        should_bypass_hover_open(mode, alt_down, shift_down, ctrl_down)
+    }
 }
 
 #[cfg(test)]

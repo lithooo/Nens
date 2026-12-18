@@ -131,12 +131,6 @@ pub(in crate::render::ui) unsafe fn draw_side_island_chrome(
             dc.DrawGeometry(&out, &rbr, lerp(0.95, 1.25, exp), None);
         }
     }
-    let sheen_w = w * 0.44;
-    let travel = (w - sheen_w - rad * 1.4).max(0.0);
-    let sx = (icx - w * 0.5) + rad * 0.7 + travel * (0.5 + 0.5 * sheen_phase.sin());
-    let sy = top + 1.0;
-    let sheen_a = (0.08 + 0.22 * exp) * vis;
-    fill_rounded(dc, rect(sx, sy, sx + sheen_w, sy + 1.2), 0.6, rgba(255, 255, 255, sheen_a));
 }
 
 #[allow(clippy::too_many_arguments)]

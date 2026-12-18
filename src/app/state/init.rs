@@ -6,6 +6,9 @@ impl AppState {
         let initial_focus_preset = config.focus_sound_preset;
         let initial_focus_vol = config.focus_sound_volume;
         let onboarding_done = config.onboarding_completed;
+        let (cal_today, _cal_now_min, _cal_tz) = crate::widgets::calendar::local_today_and_tz();
+        let cal_store = crate::widgets::calendar::CalendarStore::load();
+        let (cal_synced, cal_synced_at) = crate::widgets::calendar::load_synced_cache();
         let battery = query_battery_state();
         let mut prayer = PrayerManager::new();
         let now_tick = get_tick_ms();
@@ -550,7 +553,50 @@ impl AppState {
             hovered_scrollbar: None,
             dragging_scrollbar: None,
             scrollbar_tracks: Vec::with_capacity(6),
-            scrollbar_anims: [0.0; 6],
+            scrollbar_anims: [0.0; 8],
+            display_off: false,
+            on_dc_battery: !battery.on_ac && battery.has_battery,
+            battery_80_alerted: battery.charging && battery.percent >= 80,
+            battery_20_alerted: !battery.charging && !battery.on_ac && battery.has_battery && battery.percent <= 20,
+            battery_health_msg: String::new(),
+            last_media_skip_ms: 0,
+            media_unavailable: false,
+            otp_pending_code: None,
+            otp_detected_at_ms: 0,
+            otp_copied_flash_until_ms: 0,
+            shelf_ctx_menu: None,
+            bt_battery_devices: Vec::new(),
+            windows_power_plan: crate::widgets::audio_power::WindowsPowerPlan::Balanced,
+            dev_agent_status: crate::widgets::process_monitor::DevAgentStatusSnapshot::default(),
+            app_session_start_ms: now_tick,
+            widget_slot_bounds_dip: Vec::with_capacity(8),
+            widgets_grid_bounds_dip: None,
+            widget_drag: None,
+            hovered_widget_id: None,
+            widgets_scroll: 0.0,
+            widgets_max_scroll: 0.0,
+            widgets_scroll_bounds_dip: None,
+            calendar_store: cal_store,
+            calendar_synced_events: cal_synced,
+            calendar_last_sync_epoch_secs: cal_synced_at,
+            calendar_last_sync_ms: 0,
+            calendar_last_sync_err: None,
+            calendar_sync_busy: false,
+            calendar_view_ym: (cal_today.0, cal_today.1),
+            calendar_selected_ymd: cal_today,
+            calendar_agenda_scroll: 0.0,
+            calendar_agenda_max_scroll: 0.0,
+            calendar_agenda_scroll_bounds_dip: None,
+            calendar_form_open: false,
+            calendar_editing_id: None,
+            calendar_form_title: String::new(),
+            calendar_form_date: crate::widgets::calendar::format_ymd(cal_today),
+            calendar_form_start: "09:00".to_string(),
+            calendar_form_end: "10:00".to_string(),
+            calendar_form_notes: String::new(),
+            calendar_form_color: crate::widgets::calendar::CalendarColorTag::Blue,
+            calendar_form_reminder_mins: Some(15),
+            calendar_form_error: None,
         };
         app.api_key = app.onboarding_api_input.clone();
         if app.onboarding_active {

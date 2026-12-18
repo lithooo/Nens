@@ -84,11 +84,30 @@ pub(super) unsafe fn draw_page_music(
 
         let info_x = art_x + art_sz + 18.0;
         let info_w = (x + w - 10.0 - info_x).max(120.0);
-        draw_text_aligned(dc, &gpu.styles.title, "Nothing Playing", rect(info_x, art_y + 12.0, info_x + info_w, art_y + 36.0), rgba(255, 255, 255, 0.90 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        let (headline, subline) = if app.media_unavailable {
+            (
+                "Media Unavailable",
+                "Windows Media Transport disconnected — start or restart your player to reconnect.",
+            )
+        } else {
+            (
+                "Nothing Playing",
+                "Start audio in any app to see album artwork, ambient glow & synced lyrics.",
+            )
+        };
+        draw_text_aligned(
+            dc,
+            &gpu.styles.title,
+            headline,
+            rect(info_x, art_y + 12.0, info_x + info_w, art_y + 36.0),
+            rgba(255, 255, 255, if app.media_unavailable { 0.86 } else { 0.90 } * fade),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
         draw_text_aligned(
             dc,
             &gpu.styles.small,
-            "Start audio in any app to see album artwork, ambient glow & synced lyrics.",
+            subline,
             rect(info_x, art_y + 40.0, info_x + info_w, art_y + 78.0),
             rgba(255, 255, 255, 0.52 * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -198,14 +217,16 @@ pub(super) unsafe fn draw_page_music(
     } else {
         "No Active Track"
     };
-    draw_text_aligned(
+    let marquee_on = !app.is_ultra_battery_saver();
+    draw_text_marquee(
+        gpu,
         dc,
         if lm > 0.5 { &gpu.styles.bold } else { &gpu.styles.title },
         title,
         rect(title_x, title_y, title_right.max(title_x + 40.0), title_y + 24.0),
         rgba(255, 255, 255, 0.96 * fade),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
+        get_tick_ms(),
+        marquee_on,
     );
 
     let sub = if app.media.artist.is_empty() {

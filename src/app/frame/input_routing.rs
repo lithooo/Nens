@@ -55,6 +55,8 @@ pub enum WheelZone {
     ScrollModelMenu,
     ScrollAiChat,
     ScrollShelfList,
+    ScrollWidgets,
+    ScrollCalendarAgenda,
     ScrollFocusMixer,
     ScrollLyrics,
     SwitchTab,
@@ -109,6 +111,20 @@ impl AppState {
             && point_in_opt_rect(self.shelf_scroll_bounds_dip, lx, ly)
         {
             return WheelZone::ScrollShelfList;
+        }
+        if self.active_page == CarouselPage::Widgets
+            && !shift_down
+            && self.widgets_max_scroll > 1.0
+            && point_in_opt_rect(self.widgets_scroll_bounds_dip, lx, ly)
+        {
+            return WheelZone::ScrollWidgets;
+        }
+        if self.active_page == CarouselPage::Calendar
+            && !shift_down
+            && self.calendar_agenda_max_scroll > 1.0
+            && point_in_opt_rect(self.calendar_agenda_scroll_bounds_dip, lx, ly)
+        {
+            return WheelZone::ScrollCalendarAgenda;
         }
         let (pl, _pt, pw, ph) = self.last_pill_bounds;
         if self.active_page == CarouselPage::Music

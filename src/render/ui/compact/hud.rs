@@ -687,22 +687,49 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                     } else {
                         b.body.clone()
                     };
-                    draw_text_content_bidi(
-                        dc,
-                        &gpu.styles.bold,
-                        &top_hdr,
-                        rect(msg_l, 5.0, right_edge, row1_h * 0.50),
-                        rgba(248, 250, 252, 0.98 * fade),
-                        true,
-                    );
-                    draw_text_content_bidi(
-                        dc,
-                        &gpu.styles.small,
-                        &sub_line,
-                        rect(msg_l, row1_h * 0.48, right_edge, row1_h - 5.0),
-                        rgba(226, 232, 240, 0.88 * fade),
-                        true,
-                    );
+                    let marquee_on = !app.is_ultra_battery_saver();
+                    if marquee_on && !crate::render::markdown::contains_arabic_rtl(&top_hdr) {
+                        draw_text_marquee(
+                            gpu,
+                            dc,
+                            &gpu.styles.bold,
+                            &top_hdr,
+                            rect(msg_l, 5.0, right_edge, row1_h * 0.50),
+                            rgba(248, 250, 252, 0.98 * fade),
+                            now,
+                            true,
+                        );
+                    } else {
+                        draw_text_content_bidi(
+                            dc,
+                            &gpu.styles.bold,
+                            &top_hdr,
+                            rect(msg_l, 5.0, right_edge, row1_h * 0.50),
+                            rgba(248, 250, 252, 0.98 * fade),
+                            true,
+                        );
+                    }
+                    if marquee_on && !crate::render::markdown::contains_arabic_rtl(&sub_line) {
+                        draw_text_marquee(
+                            gpu,
+                            dc,
+                            &gpu.styles.small,
+                            &sub_line,
+                            rect(msg_l, row1_h * 0.48, right_edge, row1_h - 5.0),
+                            rgba(226, 232, 240, 0.88 * fade),
+                            now,
+                            true,
+                        );
+                    } else {
+                        draw_text_content_bidi(
+                            dc,
+                            &gpu.styles.small,
+                            &sub_line,
+                            rect(msg_l, row1_h * 0.48, right_edge, row1_h - 5.0),
+                            rgba(226, 232, 240, 0.88 * fade),
+                            true,
+                        );
+                    }
 
                     if app.phone_notif_reply_open && ph > 64.0 {
                         let bar_top = row1_h + 4.0;
@@ -888,6 +915,101 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                 true,
             );
             push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::ExpandTo(CarouselPage::Widgets));
+        }
+        HudKind::OtpDetected => {
+            let now = crate::app::get_tick_ms();
+            let flashed = now < app.otp_copied_flash_until_ms;
+            let code_str = app.otp_pending_code.clone().unwrap_or_else(|| "------".to_string());
+            let accent = rgba(52, 211, 153, fade);
+            let badge = rect(left + 12.0, ph * 0.5 - 11.0, left + 54.0, ph * 0.5 + 11.0);
+            fill_rounded(dc, badge, 7.0, rgba(52, 211, 153, 0.18 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "2FA",
+                badge,
+                accent,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+
+            let close_r = rect(left + pw - 32.0, ph * 0.5 - 11.0, left + pw - 10.0, ph * 0.5 + 11.0);
+            let act_r = rect(close_r.left - 82.0, ph * 0.5 - 12.0, close_r.left - 6.0, ph * 0.5 + 12.0);
+            fill_rounded(
+                dc,
+                act_r,
+                12.0,
+                if flashed {
+                    rgba(52, 211, 153, 0.92 * fade)
+                } else {
+                    rgba(26, 26, 29, 0.96 * fade)
+                },
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                if flashed { "Copied ✓" } else { "Copy Code" },
+                act_r,
+                if flashed { rgba(0, 0, 0, fade) } else { accent },
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            push_hit(app, cx, sc, act_r.left, act_r.top, act_r.right - act_r.left, 24.0, UiAction::OtpCopyAndPaste);
+
+            fill_rounded(dc, close_r, 11.0, rgba(26, 26, 29, 0.90 * fade));
+            draw_vector_close_x(dc, close_r.left + 11.0, close_r.top + 11.0, rgba(203, 213, 225, 0.85 * fade));
+            push_hit(app, cx, sc, close_r.left, close_r.top, 22.0, 22.0, UiAction::OtpDismiss);
+
+            let mid_r_right = act_r.left - 8.0;
+            draw_text_aligned(
+                dc,
+                &gpu.styles.bold,
+                &code_str,
+                rect(left + 62.0, 3.0, mid_r_right, ph * 0.55),
+                rgba(248, 250, 252, 0.98 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "Verification code detected",
+                rect(left + 62.0, ph * 0.49, mid_r_right, ph - 3.0),
+                rgba(167, 243, 208, 0.82 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+        }
+        HudKind::BatteryHealth => {
+            let charging = app.battery.charging;
+            let accent = if charging {
+                rgba(52, 211, 153, fade)
+            } else {
+                rgba(251, 191, 36, fade)
+            };
+            let ic_cx = left + 22.0;
+            let ic_cy = ph * 0.5;
+            fill_rounded(dc, rect(ic_cx - 10.0, ic_cy - 10.0, ic_cx + 10.0, ic_cy + 10.0), 10.0, rgba_f(accent.r, accent.g, accent.b, 0.18 * fade));
+            let br = rect(ic_cx - 6.5, ic_cy - 3.5, ic_cx + 5.5, ic_cy + 3.5);
+            stroke_rounded(dc, br, 2.0, accent, 1.2);
+            let fill_w = ((br.right - br.left - 3.0) * (app.battery.percent.min(100) as f32 / 100.0)).max(2.0);
+            fill_rounded(dc, rect(br.left + 1.5, br.top + 1.5, br.left + 1.5 + fill_w, br.bottom - 1.5), 1.0, accent);
+            fill_rounded(dc, rect(br.right + 0.8, ic_cy - 1.5, br.right + 2.3, ic_cy + 1.5), 0.7, accent);
+            let msg = if app.battery_health_msg.is_empty() {
+                "Battery Health Notice"
+            } else {
+                app.battery_health_msg.as_str()
+            };
+            draw_text_marquee(
+                gpu,
+                dc,
+                &gpu.styles.bold,
+                msg,
+                rect(left + 38.0, 0.0, left + pw - 14.0, ph),
+                rgba(248, 250, 252, 0.96 * fade),
+                crate::app::get_tick_ms(),
+                !app.is_ultra_battery_saver(),
+            );
         }
     }
 }

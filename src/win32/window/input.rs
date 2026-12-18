@@ -24,8 +24,16 @@ pub(super) unsafe fn try_handle_input_msg(
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             with_ctx(|c| {
                 c.app.monitors = enumerate_monitors();
+                c.app.config.monitor_index = crate::win32::fullscreen::pick_non_excluded_monitor(
+                    &c.app.monitors,
+                    c.app.config.monitor_index,
+                    &c.app.config.excluded_monitors,
+                );
+                c.app.monitor_candidate = None;
                 c.app.display_refresh_hz = crate::win32::fullscreen::query_display_refresh_hz();
                 c.app.recompute_targets();
+                c.sync_window_geometry();
+                // Moving onto a different-DPI monitor updates GetDpiForWindow; sync once more to guarantee crisp scale.
                 c.sync_window_geometry();
                 c.sync_fullscreen_visibility();
                 c.app.dirty = true;
@@ -36,9 +44,13 @@ pub(super) unsafe fn try_handle_input_msg(
             with_ctx(|c| {
                 let now = get_tick_ms();
                 let skip_phone_sync = std::mem::take(&mut c.app.suppress_next_auto_sync_to_phone);
-                if c.app.config.clipboard_history_enabled
-                    && c.app.clipboard_history.capture_current(hwnd, c.app.config.clipboard_ignore_passwords)
-                {
+                let skip_otp_internal = c.app.clipboard_history.suppress_next_update;
+                let captured = if c.app.config.clipboard_history_enabled {
+                    c.app.clipboard_history.capture_current(hwnd, c.app.config.clipboard_ignore_passwords)
+                } else {
+                    false
+                };
+                if captured {
                     if !skip_phone_sync && c.app.config.phone_drop.auto_sync_clipboard_to_phone {
                         if let Some(dev) = c.app.config.phone_drop.paired_device.clone() {
                             if let Some(newest) = c.app.clipboard_history.items.iter().find(|e| !e.pinned).cloned() {
@@ -84,6 +96,29 @@ pub(super) unsafe fn try_handle_input_msg(
                         && c.app.active_page == CarouselPage::Shelf
                     {
                         c.app.dirty = true;
+                    }
+                }
+                if !skip_otp_internal
+                    && c.app.config.otp_detector_enabled
+                    && !(c.app.config.clipboard_ignore_passwords
+                        && crate::widgets::clipboard_history::should_ignore_sensitive_clipboard(hwnd))
+                {
+                    let latest_txt = if captured {
+                        c.app.clipboard_history.items.front().and_then(|e| match &e.payload {
+                            crate::widgets::clipboard_history::ClipboardPayload::Text(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                    } else {
+                        crate::util::clipboard::read_text(hwnd)
+                    };
+                    if let Some(txt) = latest_txt {
+                        if let Some(code) = crate::widgets::clipboard_history::extract_otp_code(&txt) {
+                            c.app.otp_pending_code = Some(code);
+                            c.app.otp_detected_at_ms = now;
+                            c.app.otp_copied_flash_until_ms = 0;
+                            c.app.show_hud(HudKind::OtpDetected, 15_000);
+                            c.sync_window_geometry();
+                        }
                     }
                 }
             });
@@ -189,6 +224,59 @@ pub(super) unsafe fn try_handle_input_msg(
                 if new_shelf_hov != c.app.hovered_shelf_key {
                     c.app.hovered_shelf_key = new_shelf_hov;
                     c.app.dirty = true;
+                }
+                let new_widget_hov = if c.app.lifecycle == NotchLifecycle::Expanded
+                    && c.app.active_page == CarouselPage::Widgets
+                {
+                    c.app
+                        .widget_slot_bounds_dip
+                        .iter()
+                        .rev()
+                        .find(|&&(_, l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+                        .map(|&(id, ..)| id)
+                } else {
+                    None
+                };
+                if new_widget_hov != c.app.hovered_widget_id {
+                    c.app.hovered_widget_id = new_widget_hov;
+                    c.app.dirty = true;
+                }
+                if let Some(mut wdrag) = c.app.widget_drag {
+                    wdrag.cur_x = x;
+                    wdrag.cur_y = y;
+                    if !wdrag.dragging && (x - wdrag.start_x).hypot(y - wdrag.start_y) >= 7.0 {
+                        wdrag.dragging = true;
+                        c.app.pressed_control_id = None;
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                    }
+                    if wdrag.dragging {
+                        let visible = crate::render::ui::widgets_page::visible_docked_widgets(
+                            &c.app.config.widgets,
+                            c.app.bt_battery_devices.len(),
+                        );
+                        wdrag.hover_slot_idx = c
+                            .app
+                            .widget_slot_bounds_dip
+                            .iter()
+                            .enumerate()
+                            .find(|&(_, &(sid, l, t, r, b))| {
+                                sid != wdrag.id && x >= l && x <= r && y >= t && y <= b
+                            })
+                            .and_then(|(_, &(sid, ..))| visible.iter().position(|&v| v == sid));
+                        let (pl, pt, pw, ph) = c.app.last_pill_bounds;
+                        let notch_top = c.app.notch_top_y_dip / c.app.effective_scale().max(0.5);
+                        wdrag.outside_notch = x < pl - 18.0
+                            || x > pl + pw + 18.0
+                            || y < notch_top - 12.0
+                            || y > notch_top + pt + ph + 16.0;
+                    }
+                    c.app.widget_drag = Some(wdrag);
+                    c.app.dirty = true;
+                    if wdrag.dragging {
+                        return None;
+                    }
                 }
                 let next_sb_hov = c
                     .app
@@ -557,7 +645,10 @@ pub(super) unsafe fn try_handle_input_msg(
                             | UiAction::PhoneNotifStartReply
                             | UiAction::FocusCustomDurationFocus
                             | UiAction::NotesFocusTodoInput
-                            | UiAction::NotesFocusQuickNote => 2,
+                            | UiAction::NotesFocusQuickNote
+                            | UiAction::CalendarFocusField(_)
+                            | UiAction::CalendarOpenNewForm
+                            | UiAction::CalendarEditLocal(_) => 2,
                             _ => 1,
                         };
                     }
@@ -639,6 +730,30 @@ pub(super) unsafe fn try_handle_input_msg(
 
                 if let Some(t) = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).cloned()
                 {
+                    if c.app.lifecycle == NotchLifecycle::Expanded
+                        && c.app.active_page == CarouselPage::Widgets
+                        && !matches!(t.action, UiAction::WidgetDetach(_))
+                    {
+                        if let Some((wid, ..)) = c
+                            .app
+                            .widget_slot_bounds_dip
+                            .iter()
+                            .rev()
+                            .find(|&&(_, l, t2, r, b)| x >= l && x <= r && y >= t2 && y <= b)
+                            .copied()
+                        {
+                            c.app.widget_drag = Some(crate::app::WidgetDragState {
+                                id: wid,
+                                start_x: x,
+                                start_y: y,
+                                cur_x: x,
+                                cur_y: y,
+                                dragging: false,
+                                hover_slot_idx: None,
+                                outside_notch: false,
+                            });
+                        }
+                    }
                     c.app.pressed_control_id = Some(t.control_id);
                     c.app.dirty = true;
                     if matches!(t.action, UiAction::AiFocusPrompt) {
@@ -662,6 +777,9 @@ pub(super) unsafe fn try_handle_input_msg(
                             | UiAction::FocusCustomDurationFocus
                             | UiAction::NotesFocusTodoInput
                             | UiAction::NotesFocusQuickNote
+                            | UiAction::CalendarFocusField(_)
+                            | UiAction::CalendarOpenNewForm
+                            | UiAction::CalendarEditLocal(_)
                     ) {
                         c.app.single_line_select_all = false;
                         c.focus_for_typing(true);
@@ -805,6 +923,30 @@ pub(super) unsafe fn try_handle_input_msg(
                     } else if c.app.ai_selection.take().is_some() {
                         c.app.dirty = true;
                     }
+                    if c.app.lifecycle == NotchLifecycle::Expanded
+                        && c.app.active_page == CarouselPage::Widgets
+                    {
+                        if let Some((wid, ..)) = c
+                            .app
+                            .widget_slot_bounds_dip
+                            .iter()
+                            .rev()
+                            .find(|&&(_, l, t2, r, b)| x >= l && x <= r && y >= t2 && y <= b)
+                            .copied()
+                        {
+                            c.app.widget_drag = Some(crate::app::WidgetDragState {
+                                id: wid,
+                                start_x: x,
+                                start_y: y,
+                                cur_x: x,
+                                cur_y: y,
+                                dragging: false,
+                                hover_slot_idx: None,
+                                outside_notch: false,
+                            });
+                            return;
+                        }
+                    }
                     if c.app.config.shape_mode == NotchShapeMode::DynamicIsland
                         && c.app.lifecycle != NotchLifecycle::Hidden
                     {
@@ -913,6 +1055,36 @@ pub(super) unsafe fn try_handle_input_msg(
                 if c.app.dragging_voice_scrub_id.take().is_some() {
                     return;
                 }
+                if let Some(wdrag) = c.app.widget_drag.take() {
+                    if wdrag.dragging {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                        if wdrag.outside_notch {
+                            let mut pt = POINT::default();
+                            unsafe {
+                                let _ = GetCursorPos(&mut pt);
+                            }
+                            let slot = c.app.config.widget_slot_mut(wdrag.id);
+                            slot.floating_x = Some(pt.x - 110);
+                            slot.floating_y = Some(pt.y - 54);
+                            c.handle_action(UiAction::WidgetDetach(wdrag.id));
+                        } else if let Some(target_idx) = wdrag.hover_slot_idx {
+                            let visible = crate::render::ui::widgets_page::visible_docked_widgets(
+                                &c.app.config.widgets,
+                                c.app.bt_battery_devices.len(),
+                            );
+                            if let Some(&target_id) = visible.get(target_idx) {
+                                if c.app.config.swap_widget_slots(wdrag.id, target_id) {
+                                    let _ = crate::config::save_config(&c.app.config);
+                                    c.app.set_status("Widget grid updated");
+                                }
+                            }
+                        }
+                        c.app.dirty = true;
+                        return;
+                    }
+                }
                 if let Some((cid, sx, _sy, is_shelf)) = c.app.swipe_card_drag.take() {
                     let dx = x - sx;
                     c.app.swipe_card_offsets.remove(&cid);
@@ -986,6 +1158,9 @@ pub(super) unsafe fn try_handle_input_msg(
                                 | UiAction::FocusCustomDurationFocus
                                 | UiAction::NotesFocusTodoInput
                                 | UiAction::NotesFocusQuickNote
+                                | UiAction::CalendarFocusField(_)
+                                | UiAction::CalendarOpenNewForm
+                                | UiAction::CalendarEditLocal(_)
                         );
                         if !keep_focus {
                             c.app.focused_field = FocusedField::None;
@@ -1024,7 +1199,7 @@ pub(super) unsafe fn try_handle_input_msg(
         }
         WM_CAPTURECHANGED => {
             with_ctx(|c| {
-                if c.app.dragging_scrollbar.take().is_some() {
+                if c.app.dragging_scrollbar.take().is_some() || c.app.widget_drag.take().is_some() {
                     c.app.dirty = true;
                 }
                 if c.app.notch_resizing {
@@ -1038,6 +1213,7 @@ pub(super) unsafe fn try_handle_input_msg(
             });
             LRESULT(0)
         }
+        WM_RBUTTONDOWN => LRESULT(0),
         WM_RBUTTONUP => {
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -1053,6 +1229,7 @@ pub(super) unsafe fn try_handle_input_msg(
                 } else {
                     c.app.ai_ctx_menu_pt = None;
                 }
+                c.app.shelf_ctx_menu = c.app.resolve_shelf_context_menu_for_point(x, y);
                 c.app.dirty = true;
             });
             LRESULT(0)
@@ -1151,6 +1328,17 @@ pub(super) unsafe fn try_handle_input_msg(
                         }
                         WheelZone::ScrollShelfList => {
                             c.handle_action(UiAction::ShelfScrollDelta(-delta * 30.0));
+                        }
+                        WheelZone::ScrollWidgets => {
+                            c.app.widgets_scroll = (c.app.widgets_scroll - delta * 30.0)
+                                .clamp(0.0, c.app.widgets_max_scroll.max(0.0));
+                            c.app.dirty = true;
+                        }
+                        WheelZone::ScrollCalendarAgenda => {
+                            c.app.calendar_agenda_scroll =
+                                (c.app.calendar_agenda_scroll - delta * 30.0)
+                                    .clamp(0.0, c.app.calendar_agenda_max_scroll.max(0.0));
+                            c.app.dirty = true;
                         }
                         WheelZone::ScrollLyrics => {
                             c.handle_action(UiAction::LyricsScrollDelta(-delta * 26.0));
@@ -1694,6 +1882,26 @@ pub(super) unsafe fn try_handle_input_msg(
                                 }
                                 c.app.dirty = true;
                             }
+                            FocusedField::CalendarTitle
+                            | FocusedField::CalendarDate
+                            | FocusedField::CalendarStart
+                            | FocusedField::CalendarEnd
+                            | FocusedField::CalendarNotes => {
+                                let max_len: usize = match cur_field {
+                                    FocusedField::CalendarDate => 10,
+                                    FocusedField::CalendarStart | FocusedField::CalendarEnd => 8,
+                                    FocusedField::CalendarNotes => 240,
+                                    _ => 80,
+                                };
+                                if let Some(buf) = c.app.active_single_line_buf_mut() {
+                                    if clear_first {
+                                        buf.clear();
+                                    }
+                                    let space = max_len.saturating_sub(buf.len());
+                                    buf.extend(txt.trim().chars().take(space));
+                                    c.app.dirty = true;
+                                }
+                            }
                             FocusedField::None | FocusedField::AiPrompt => {}
                         }
                     }
@@ -1724,6 +1932,9 @@ pub(super) unsafe fn try_handle_input_msg(
                             c.app.focused_field = FocusedField::None;
                             c.focus_for_typing(false);
                             c.app.dirty = true;
+                        } else if c.app.focused_field.is_calendar_form() {
+                            c.handle_action(UiAction::CalendarCancelForm);
+                            c.focus_for_typing(false);
                         } else if c.app.focused_field == FocusedField::NotificationReply {
                             c.app.notif_reply_open = false;
                             c.app.phone_notif_reply_open = false;
@@ -1870,6 +2081,11 @@ pub(super) unsafe fn try_handle_input_msg(
                             if c.app.focused_field == FocusedField::None {
                                 c.focus_for_typing(false);
                             }
+                        } else if c.app.focused_field.is_calendar_form() {
+                            c.handle_action(UiAction::CalendarSaveForm);
+                            if c.app.focused_field == FocusedField::None {
+                                c.focus_for_typing(false);
+                            }
                         } else if c.app.focused_field == FocusedField::NotificationReply {
                             if let Some(inbox_id) = c.app.inbox_reply_id {
                                 c.handle_action(UiAction::NotifInboxSendReply(inbox_id));
@@ -1881,6 +2097,20 @@ pub(super) unsafe fn try_handle_input_msg(
                             if c.app.focused_field == FocusedField::None {
                                 c.focus_for_typing(false);
                             }
+                        }
+                    }
+                    0x09 => {
+                        if c.app.focused_field.is_calendar_form() {
+                            let next_f = match c.app.focused_field {
+                                FocusedField::CalendarTitle => FocusedField::CalendarDate,
+                                FocusedField::CalendarDate => FocusedField::CalendarStart,
+                                FocusedField::CalendarStart => FocusedField::CalendarEnd,
+                                FocusedField::CalendarEnd => FocusedField::CalendarNotes,
+                                _ => FocusedField::CalendarTitle,
+                            };
+                            c.app.focused_field = next_f;
+                            c.app.single_line_select_all = true;
+                            c.app.dirty = true;
                         }
                     }
                     _ => {}
@@ -1951,6 +2181,31 @@ pub(super) unsafe fn try_handle_input_msg(
                             c.app.focus_custom_input.push(ch);
                             c.app.dirty = true;
                         }
+                    } else if !ch.is_control() && c.app.focused_field.is_calendar_form() {
+                        let cur = c.app.focused_field;
+                        let max_len = match cur {
+                            FocusedField::CalendarDate => 10,
+                            FocusedField::CalendarStart | FocusedField::CalendarEnd => 8,
+                            FocusedField::CalendarNotes => 240,
+                            _ => 80,
+                        };
+                        let allowed = match cur {
+                            FocusedField::CalendarDate => ch.is_ascii_digit() || ch == '-',
+                            FocusedField::CalendarStart | FocusedField::CalendarEnd => {
+                                ch.is_ascii_digit()
+                                    || matches!(ch, ':' | ' ' | 'a' | 'A' | 'p' | 'P' | 'm' | 'M')
+                            }
+                            _ => true,
+                        };
+                        if allowed {
+                            if let Some(buf) = c.app.active_single_line_buf_mut() {
+                                if buf.len() < max_len {
+                                    buf.push(ch);
+                                    c.app.calendar_form_error = None;
+                                    c.app.dirty = true;
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -2016,10 +2271,30 @@ pub(crate) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_
         return false;
     }
     if app.lifecycle == NotchLifecycle::Hidden && app.visibility_t.value < 0.02 {
-        if (app.config.top_edge_hint || lbtn_down || app.drag_hover) && !app.fullscreen_hidden {
+        let side_visible = app.side_rec_active()
+            || app.side_focus_active()
+            || app.side_split_active()
+            || app.side_rec.vis_t.value > 0.015
+            || app.side_focus.vis_t.value > 0.015
+            || app.side_split.vis_t.value > 0.015
+            || app.split_gap_t.value > 0.015;
+        if (app.config.top_edge_hint && !side_visible || lbtn_down || app.drag_hover)
+            && !app.fullscreen_hidden
+        {
+            let file_drag = (lbtn_down && super::context::is_genuine_file_drag_active(app.drag_hover))
+                || app.drag_hover;
+            let drag_pad = if file_drag {
+                app.config.drag_detect_margin_px.clamp(16, 96) as f32
+            } else {
+                0.0
+            };
             let cx = CANVAS_LOGICAL_W * 0.5;
-            let half_trig = app.config.hidden_trigger_width_px.clamp(36.0, 180.0) * 0.5;
-            let trig_h = app.config.hidden_trigger_height_px.clamp(3.0, 10.0);
+            let half_trig = app.config.hidden_trigger_width_px.clamp(36.0, 180.0) * 0.5 + drag_pad;
+            let trig_h = app
+                .config
+                .hidden_trigger_height_px
+                .clamp(3.0, 10.0)
+                .max(if file_drag { drag_pad * 0.6 } else { 0.0 });
             return lx >= cx - half_trig && lx <= cx + half_trig && ly >= 0.0 && ly <= trig_h;
         }
         return false;

@@ -63,8 +63,14 @@ impl Spring {
             return !self.is_settled();
         }
 
-        // Sub-step to prevent overshoot/divergence at high stiffness or dropped frames.
-        let sub_steps = if dt > 0.012 { 3 } else { 2 };
+        // Sub-step to prevent overshoot/divergence at high stiffness or dropped frames (incl. 30Hz Light mode).
+        let sub_steps = if dt > 0.025 {
+            4
+        } else if dt > 0.012 {
+            3
+        } else {
+            2
+        };
         let sub_dt = dt / sub_steps as f32;
         for _ in 0..sub_steps {
             let force = -self.stiffness * (self.value - self.target);

@@ -483,9 +483,62 @@ pub fn enumerate_monitors() -> Vec<MonitorRect> {
             is_primary: true,
         });
     }
-    // Primary monitor first
-    list.sort_by_key(|m| !m.is_primary);
+    // Primary monitor first, deterministic left-to-right tiebreak, cap up to 4 monitors for layout
+    list.sort_by_key(|m| (!m.is_primary, m.rect.left, m.rect.top));
+    if list.len() > 4 {
+        list.truncate(4);
+    }
     list
+}
+
+/// Stable identifier string for persisting per-monitor exclusions in `config.json`.
+#[must_use]
+pub fn monitor_stable_id(mon: &MonitorRect, idx: usize) -> String {
+    let trimmed = mon.name.trim();
+    if trimmed.is_empty() {
+        format!("DISPLAY_{}", idx + 1)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns `true` when `mon` (or its index token `"#idx"`) appears in `excluded`.
+#[must_use]
+pub fn is_monitor_excluded(mon: &MonitorRect, idx: usize, excluded: &[String]) -> bool {
+    let stable = monitor_stable_id(mon, idx);
+    let idx_tok = format!("#{idx}");
+    excluded.iter().any(|e| {
+        let t = e.trim();
+        t.eq_ignore_ascii_case(&stable) || t == idx_tok
+    })
+}
+
+/// Picks the best target monitor index matching `preferred` while avoiding `excluded` monitors.
+#[must_use]
+pub fn pick_non_excluded_monitor(
+    monitors: &[MonitorRect],
+    preferred: usize,
+    excluded: &[String],
+) -> usize {
+    if monitors.is_empty() {
+        return 0;
+    }
+    let clamped = preferred.min(monitors.len() - 1);
+    if !is_monitor_excluded(&monitors[clamped], clamped, excluded) {
+        return clamped;
+    }
+    if let Some(idx) = monitors
+        .iter()
+        .enumerate()
+        .position(|(i, m)| m.is_primary && !is_monitor_excluded(m, i, excluded))
+    {
+        return idx;
+    }
+    monitors
+        .iter()
+        .enumerate()
+        .position(|(i, m)| !is_monitor_excluded(m, i, excluded))
+        .unwrap_or(clamped)
 }
 
 #[cfg(test)]

@@ -351,6 +351,13 @@ impl AppState {
             OledScrollId::LightboxText => {
                 self.lightbox_scroll = val.clamp(0.0, self.lightbox_max_scroll.max(0.0));
             }
+            OledScrollId::Widgets => {
+                self.widgets_scroll = val.clamp(0.0, self.widgets_max_scroll.max(0.0));
+            }
+            OledScrollId::CalendarAgenda => {
+                self.calendar_agenda_scroll =
+                    val.clamp(0.0, self.calendar_agenda_max_scroll.max(0.0));
+            }
         }
         self.dirty = true;
     }
@@ -361,6 +368,11 @@ impl AppState {
             FocusedField::OnboardingApiKey => Some(&mut self.onboarding_api_input),
             FocusedField::ClipSearch => Some(&mut self.clip_search_query),
             FocusedField::FocusCustomDuration => Some(&mut self.focus_custom_input),
+            FocusedField::CalendarTitle => Some(&mut self.calendar_form_title),
+            FocusedField::CalendarDate => Some(&mut self.calendar_form_date),
+            FocusedField::CalendarStart => Some(&mut self.calendar_form_start),
+            FocusedField::CalendarEnd => Some(&mut self.calendar_form_end),
+            FocusedField::CalendarNotes => Some(&mut self.calendar_form_notes),
             FocusedField::NotificationReply => {
                 if self.inbox_reply_id.is_some() {
                     Some(&mut self.inbox_reply_text)
@@ -377,6 +389,11 @@ impl AppState {
             FocusedField::OnboardingApiKey => Some(&self.onboarding_api_input),
             FocusedField::ClipSearch => Some(&self.clip_search_query),
             FocusedField::FocusCustomDuration => Some(&self.focus_custom_input),
+            FocusedField::CalendarTitle => Some(&self.calendar_form_title),
+            FocusedField::CalendarDate => Some(&self.calendar_form_date),
+            FocusedField::CalendarStart => Some(&self.calendar_form_start),
+            FocusedField::CalendarEnd => Some(&self.calendar_form_end),
+            FocusedField::CalendarNotes => Some(&self.calendar_form_notes),
             FocusedField::NotificationReply => {
                 if self.inbox_reply_id.is_some() {
                     Some(&self.inbox_reply_text)
@@ -452,6 +469,8 @@ impl AppState {
             HudKind::PhoneTransfer => true,
             HudKind::PhoneContinuity => true,
             HudKind::ResourceSpike => self.config.resource_spike_alert_enabled,
+            HudKind::OtpDetected => self.config.otp_detector_enabled,
+            HudKind::BatteryHealth => self.config.battery_health_alerts_enabled,
         };
         if !enabled {
             return;
@@ -550,6 +569,9 @@ impl AppState {
                     .is_some_and(|(_, _, exp)| now < exp))
         {
             return PillContentKey::ProcessMonitor;
+        }
+        if self.active_upcoming_calendar_event().is_some() {
+            return PillContentKey::CalendarUpcoming;
         }
         PillContentKey::Idle
     }
@@ -662,8 +684,236 @@ impl AppState {
         if self.config.remember_last_tab {
             self.active_page
         } else {
-            CarouselPage::Music
+            let preferred = CarouselPage::from_page_id(self.config.default_open_tab);
+            let is_enabled = self
+                .config
+                .pages
+                .iter()
+                .find(|p| p.id == self.config.default_open_tab)
+                .is_some_and(|p| p.enabled);
+            if is_enabled {
+                preferred
+            } else {
+                *self.enabled_pages().first().unwrap_or(&CarouselPage::Music)
+            }
         }
+    }
+
+    #[must_use]
+    pub fn effective_power_mode(&self) -> NotchPowerMode {
+        if self.config.auto_battery_saver_on_dc && self.on_dc_battery {
+            NotchPowerMode::UltraBatterySaver
+        } else {
+            self.config.notch_power_mode
+        }
+    }
+
+    #[must_use]
+    pub fn is_ultra_battery_saver(&self) -> bool {
+        self.effective_power_mode() == NotchPowerMode::UltraBatterySaver
+    }
+
+    #[must_use]
+    pub fn is_light_power_mode(&self) -> bool {
+        self.effective_power_mode() == NotchPowerMode::Light
+    }
+
+    /// Synchronously snaps every layout, visibility, morph, carousel, sub-tab, menu, and
+    /// opacity spring to its target so `UltraBatterySaver` transitions finish in a single clean frame
+    /// with zero blank intermediate frames.
+    pub fn snap_all_instant_transitions(&mut self) -> bool {
+        let mut snapped = false;
+        fn snap_one(sp: &mut Spring, snapped: &mut bool) {
+            if !sp.is_settled() || (sp.value - sp.target).abs() > 1e-6 || sp.velocity != 0.0 {
+                sp.snap(sp.target);
+                *snapped = true;
+            }
+        }
+        snap_one(&mut self.pill_w, &mut snapped);
+        snap_one(&mut self.pill_h, &mut snapped);
+        snap_one(&mut self.expand_t, &mut snapped);
+        snap_one(&mut self.visibility_t, &mut snapped);
+        snap_one(&mut self.page_pos, &mut snapped);
+        snap_one(&mut self.ear_r, &mut snapped);
+        snap_one(&mut self.bottom_r, &mut snapped);
+        snap_one(&mut self.hover_t, &mut snapped);
+        snap_one(&mut self.lyrics_morph_t, &mut snapped);
+        snap_one(&mut self.dock_t, &mut snapped);
+        snap_one(&mut self.dock_capsule_x, &mut snapped);
+        snap_one(&mut self.dock_pill_w, &mut snapped);
+        snap_one(&mut self.vol_popover_t, &mut snapped);
+        snap_one(&mut self.split_gap_t, &mut snapped);
+        snap_one(&mut self.toast_pill_t, &mut snapped);
+        snap_one(&mut self.volume_bar_t, &mut snapped);
+        snap_one(&mut self.brightness_bar_t, &mut snapped);
+        snap_one(&mut self.art_scale, &mut snapped);
+        snap_one(&mut self.art_crossfade_t, &mut snapped);
+        snap_one(&mut self.edge_glow_t, &mut snapped);
+        snap_one(&mut self.phone_send_anim_t, &mut snapped);
+        snap_one(&mut self.lightbox_t, &mut snapped);
+        snap_one(&mut self.model_menu_t, &mut snapped);
+        snap_one(&mut self.history_menu_t, &mut snapped);
+        snap_one(&mut self.rec_out_menu_t, &mut snapped);
+        snap_one(&mut self.rec_in_menu_t, &mut snapped);
+        snap_one(&mut self.app_mixer_t, &mut snapped);
+        snap_one(&mut self.audio_output_t, &mut snapped);
+        snap_one(&mut self.notif_inbox_t, &mut snapped);
+        snap_one(&mut self.clipboard_qr_t, &mut snapped);
+        snap_one(&mut self.onboarding_step_t, &mut snapped);
+        snap_one(&mut self.focus_mixer_strip_t, &mut snapped);
+        snap_one(&mut self.update_pill_t, &mut snapped);
+        snap_one(&mut self.phone_progress_smooth, &mut snapped);
+        snap_one(&mut self.completion_pulse_t, &mut snapped);
+        snap_one(&mut self.play_pause_t, &mut snapped);
+        snap_one(&mut self.media_prev_kick, &mut snapped);
+        snap_one(&mut self.media_next_kick, &mut snapped);
+        snap_one(&mut self.kbd_flip_t, &mut snapped);
+        snap_one(&mut self.seg_shelf_t, &mut snapped);
+        snap_one(&mut self.seg_shelf_filter_t, &mut snapped);
+        snap_one(&mut self.seg_phone_filter_t, &mut snapped);
+        snap_one(&mut self.seg_mirror_t, &mut snapped);
+        snap_one(&mut self.seg_rec_target_t, &mut snapped);
+        snap_one(&mut self.seg_rec_format_t, &mut snapped);
+        snap_one(&mut self.seg_ai_mode_t, &mut snapped);
+        snap_one(&mut self.seg_focus_mode_t, &mut snapped);
+        snap_one(&mut self.seg_focus_tab_t, &mut snapped);
+        snap_one(&mut self.gear_nudge_spring, &mut snapped);
+        snap_one(&mut self.bell_swing_spring, &mut snapped);
+        snap_one(&mut self.drag_overlay_t, &mut snapped);
+        snap_one(&mut self.mute_shake_t, &mut snapped);
+        snap_one(&mut self.shelf_drop_bounce_t, &mut snapped);
+        snap_one(&mut self.touch_ripple_t, &mut snapped);
+        snap_one(&mut self.side_rec.vis_t, &mut snapped);
+        snap_one(&mut self.side_rec.expand_t, &mut snapped);
+        snap_one(&mut self.side_rec.slot_y, &mut snapped);
+        snap_one(&mut self.side_rec.edge_bulge_x, &mut snapped);
+        snap_one(&mut self.side_rec.edge_bulge_y, &mut snapped);
+        snap_one(&mut self.side_focus.vis_t, &mut snapped);
+        snap_one(&mut self.side_focus.expand_t, &mut snapped);
+        snap_one(&mut self.side_focus.slot_y, &mut snapped);
+        snap_one(&mut self.side_focus.edge_bulge_x, &mut snapped);
+        snap_one(&mut self.side_focus.edge_bulge_y, &mut snapped);
+        snap_one(&mut self.side_split.vis_t, &mut snapped);
+        snap_one(&mut self.side_split.expand_t, &mut snapped);
+        snap_one(&mut self.side_split.slot_y, &mut snapped);
+        snap_one(&mut self.side_split.edge_bulge_x, &mut snapped);
+        snap_one(&mut self.side_split.edge_bulge_y, &mut snapped);
+        snap_one(&mut self.mascot_eyes.sleep_t, &mut snapped);
+        snap_one(&mut self.mascot_eyes.gaze_x, &mut snapped);
+        snap_one(&mut self.mascot_eyes.gaze_y, &mut snapped);
+        snap_one(&mut self.mascot_eyes.wake_perk_t, &mut snapped);
+        snap_one(&mut self.mascot_eyes.happy_squint_t, &mut snapped);
+        for k in &mut self.dock_icon_kicks {
+            if !k.is_settled() || k.value != 0.0 || k.velocity != 0.0 {
+                k.snap(0.0);
+                snapped = true;
+            }
+        }
+        // Force opacity/visibility/morph reveal springs to crisp 1.0 (or target)
+        self.content_sharpness_t.set_target(1.0);
+        snap_one(&mut self.content_sharpness_t, &mut snapped);
+        self.expanded_sub_trans_t.set_target(1.0);
+        snap_one(&mut self.expanded_sub_trans_t, &mut snapped);
+        self.focus_sub_trans_t.set_target(1.0);
+        snap_one(&mut self.focus_sub_trans_t, &mut snapped);
+        self.shelf_filter_trans_t.set_target(1.0);
+        snap_one(&mut self.shelf_filter_trans_t, &mut snapped);
+        self.pill_trans_t.set_target(1.0);
+        snap_one(&mut self.pill_trans_t, &mut snapped);
+        if self.pill_trans_active {
+            self.pill_trans_active = false;
+            snapped = true;
+        }
+        if (self.droplet_stretch.value).abs() > 1e-4 {
+            self.droplet_stretch.snap(0.0);
+            snapped = true;
+        } else {
+            self.droplet_stretch.snap(0.0);
+        }
+        if (self.droplet_y_scale.value - 1.0).abs() > 1e-4 {
+            self.droplet_y_scale.snap(1.0);
+            snapped = true;
+        } else {
+            self.droplet_y_scale.snap(1.0);
+        }
+        self.expand_origin_x.snap(CANVAS_LOGICAL_W * 0.5);
+        self.expand_origin_y.snap(0.0);
+        self.expand_bias_x.snap(0.0);
+        self.expand_lead_pull.snap(0.0);
+        self.expand_trail_pull.snap(0.0);
+        self.hover_edge_pull_x.snap(0.0);
+        self.hover_edge_pull_y.snap(0.0);
+        self.edge_bulge_x.snap(0.0);
+        self.edge_bulge_y.snap(0.0);
+        self.edge_ripple_amp.snap(0.0);
+        self.ambient_alpha.snap(0.0);
+        self.page_worm_vel = 0.0;
+        self.page_worm_stretch = 0.0;
+        self.pinch_drop_active = false;
+        self.pinch_drop_t = 0.0;
+        self.beat_energy = 0.0;
+        self.bass_pulse = 0.0;
+        self.beat_glow_env = 0.0;
+        if snapped {
+            self.dirty = true;
+        }
+        snapped
+    }
+
+    #[must_use]
+    pub fn target_frame_interval_ms(&self) -> u64 {
+        match self.effective_power_mode() {
+            NotchPowerMode::UltraBatterySaver => 50,
+            NotchPowerMode::Light => 33,
+            NotchPowerMode::Normal => {
+                if self.needs_high_freq_frame() {
+                    let hz = self.display_refresh_hz.clamp(60, 144) as f64;
+                    ((1000.0 / hz).round() as u64).clamp(6, 17)
+                } else {
+                    33
+                }
+            }
+        }
+    }
+
+    /// Evaluates once-per-charge-cycle battery health alerts (charging >= 80% / discharging <= 20%).
+    pub fn evaluate_battery_health_alerts(&mut self, updated: BatteryState) -> bool {
+        if !updated.has_battery {
+            return false;
+        }
+        if !updated.charging && updated.percent < 75 {
+            self.battery_80_alerted = false;
+        }
+        if updated.charging && updated.percent > 25 {
+            self.battery_20_alerted = false;
+        }
+        if !self.config.battery_health_alerts_enabled {
+            return false;
+        }
+        if updated.charging && updated.percent >= 80 && !self.battery_80_alerted {
+            self.battery_80_alerted = true;
+            self.battery_health_msg = format!(
+                "Battery at {}% — unplug to protect longevity",
+                updated.percent
+            );
+            self.show_hud(HudKind::BatteryHealth, 4500);
+            return true;
+        }
+        if !updated.charging
+            && !updated.on_ac
+            && updated.percent > 0
+            && updated.percent <= 20
+            && !self.battery_20_alerted
+        {
+            self.battery_20_alerted = true;
+            self.battery_health_msg = format!(
+                "Battery at {}% — plug in charger soon",
+                updated.percent
+            );
+            self.show_hud(HudKind::BatteryHealth, 4500);
+            return true;
+        }
+        false
     }
 
     pub fn live_activities(&self, now_tick: u64) -> Vec<LiveActivity> {
@@ -1486,15 +1736,28 @@ impl AppState {
 
     pub fn apply_motion_preset(&mut self) {
         let speed = self.config.spring_speed_scale.clamp(0.5, 2.0);
-        let (stiff_mul, damp_mul) = match self.config.motion_preset {
-            MotionPreset::FluidIos => (1.0 * speed, 1.0 * speed.sqrt()),
-            MotionPreset::Snappy => (1.75 * speed, 1.42 * speed.sqrt()),
-            MotionPreset::Silky => (0.68 * speed, 0.80 * speed.sqrt()),
-            MotionPreset::ReducedMotion => (6.0, 3.2),
+        let light = self.is_light_power_mode();
+        let (stiff_mul, damp_mul) = if self.is_ultra_battery_saver() {
+            (12.0, 5.0)
+        } else if light {
+            (1.0, 1.0)
+        } else {
+            match self.config.motion_preset {
+                MotionPreset::FluidIos => (1.0 * speed, 1.0 * speed.sqrt()),
+                MotionPreset::Snappy => (1.75 * speed, 1.42 * speed.sqrt()),
+                MotionPreset::Silky => (0.68 * speed, 0.80 * speed.sqrt()),
+                MotionPreset::ReducedMotion => (6.0, 3.2),
+            }
         };
         let tune = |s: &mut Spring, base_k: f32, base_d: f32| {
-            s.stiffness = base_k * stiff_mul;
-            s.damping = base_d * damp_mul;
+            let k = base_k * stiff_mul;
+            let mut d = base_d * damp_mul;
+            if light {
+                // Enforce critical damping (zeta >= 1.0) in Light power mode: zero overshoot/jitter at 30Hz.
+                d = d.max(2.0 * k.sqrt());
+            }
+            s.stiffness = k;
+            s.damping = d;
         };
         tune(&mut self.pill_w, 300.0, 29.0);
         tune(&mut self.pill_h, 300.0, 29.0);
@@ -1590,5 +1853,58 @@ impl AppState {
         self.ai_saved_chats.insert(0, chat);
         self.ai_saved_chats.truncate(10);
         save_saved_ai_chats(&self.ai_saved_chats);
+    }
+
+    /// Returns the active or imminent upcoming event for the closed-Notch Live Calendar pill,
+    /// respecting `calendar_live_pill_enabled` and `calendar_lead_mins`.
+    pub fn active_upcoming_calendar_event(
+        &self,
+    ) -> Option<crate::widgets::calendar::UpcomingCalendarEvent> {
+        if !self.config.calendar_live_pill_enabled {
+            return None;
+        }
+        let (today_ymd, now_min, _tz) = crate::widgets::calendar::local_today_and_tz();
+        crate::widgets::calendar::find_active_or_upcoming_event(
+            &self.calendar_store.events,
+            &self.calendar_synced_events,
+            today_ymd,
+            now_min,
+            self.config.calendar_lead_mins,
+        )
+    }
+
+    /// Spawns background `.ics` subscription sync if due (or forced) and feature is enabled.
+    /// Respects "Off Switch = Off": when both Calendar tab and Live Calendar pill are disabled,
+    /// zero network or file I/O is performed.
+    pub fn maybe_sync_calendar_background(&mut self, hwnd_raw: isize, force: bool) {
+        if !crate::widgets::calendar::is_calendar_feature_active(&self.config) {
+            return;
+        }
+        if self.calendar_sync_busy {
+            return;
+        }
+        let has_enabled_subs = self.config.calendar_subscriptions.iter().any(|s| s.enabled);
+        if !has_enabled_subs {
+            if force && !self.calendar_synced_events.is_empty() {
+                self.calendar_synced_events.clear();
+                crate::widgets::calendar::save_synced_cache(&[], 0);
+                self.dirty = true;
+            }
+            return;
+        }
+        let now = get_tick_ms();
+        let interval_ms = (self.config.calendar_sync_interval_mins.clamp(5, 1440) as u64) * 60_000;
+        if !force
+            && self.calendar_last_sync_ms > 0
+            && now.saturating_sub(self.calendar_last_sync_ms) < interval_ms
+        {
+            return;
+        }
+        self.calendar_sync_busy = true;
+        self.calendar_last_sync_ms = now;
+        crate::widgets::calendar::spawn_sync_calendar_subscriptions(
+            hwnd_raw,
+            self.config.calendar_subscriptions.clone(),
+        );
     }
 }

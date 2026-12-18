@@ -601,9 +601,13 @@ impl AppState {
             UiAction::AiSetMode(mode) => {
                 if self.ai_mode != mode {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
-                    if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    if self.config.motion_preset != MotionPreset::ReducedMotion
+                        && !self.is_ultra_battery_saver()
+                    {
                         self.expanded_sub_trans_t.snap(0.0);
                         self.expanded_sub_trans_t.set_target(1.0);
+                    } else {
+                        self.expanded_sub_trans_t.snap(1.0);
                     }
                     self.ai_mode = mode;
                     self.seg_ai_mode_t.set_target(match mode {

@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::{
     AiMode, AppConfig, ExpandedSizePreset, FocusCustomMix, FocusSoundKind, MascotExpression,
-    MotionPreset, NotchShapeMode, PageId, RecFormat, RecFps, RecQuality, RecResolution, RecTarget,
+    MotionPreset, NotchPowerMode, NotchShapeMode, PageId, RecFormat, RecFps, RecQuality,
+    RecResolution, RecTarget,
 };
 use crate::logger;
 use crate::render::markdown::{parse_markdown_blocks, MdBlock};

@@ -156,12 +156,20 @@ pub(super) unsafe fn draw_phone_drop(
                 let py0 = qr_y + (qr_box_sz - draw_w) * 0.5;
                 if let Some(dark_br) = solid_brush(dc, rgba(0, 0, 0, 1.0)) {
                     for (ri, row) in mat.iter().enumerate() {
-                        for (ci, &bit) in row.iter().enumerate() {
-                            if bit {
-                                let mx = px0 + ci as f32 * cell;
-                                let my = py0 + ri as f32 * cell;
-                                dc.FillRectangle(&rect(mx, my, mx + cell + 0.25, my + cell + 0.25), &*dark_br);
+                        let my = py0 + ri as f32 * cell;
+                        let mut ci = 0usize;
+                        while ci < row.len() {
+                            if !row[ci] {
+                                ci += 1;
+                                continue;
                             }
+                            let start = ci;
+                            while ci < row.len() && row[ci] {
+                                ci += 1;
+                            }
+                            let mx0 = px0 + start as f32 * cell;
+                            let mx1 = px0 + ci as f32 * cell + 0.25;
+                            dc.FillRectangle(&rect(mx0, my, mx1, my + cell + 0.25), &*dark_br);
                         }
                     }
                 }
@@ -623,7 +631,7 @@ pub(super) unsafe fn draw_hud_popups(
             draw_button_row(dc, r, g, x, y + 96.0, w, "Test Daily Glance Pill (Greeting + Weather + Phone)", "Preview", SettingsAction::PreviewDailyGlance, false);
             y += 160.0;
             y = draw_card_header(dc, r, x, y, "Smart HUD Popups, Live Activities & Process Monitor");
-            draw_card_box(dc, rect(x, y, x + w, y + 912.0));
+            draw_card_box(dc, rect(x, y, x + w, y + 960.0));
             draw_toggle_row(dc, r, g, x, y, w, "Master Volume Changes (WASAPI Real-Time)", g.config.hud.volume, SettingsAction::ToggleHudVolume, true);
             draw_toggle_row(dc, r, g, x, y + 48.0, w, "Battery & AC Charger State", g.config.hud.battery, SettingsAction::ToggleHudBattery, true);
             draw_toggle_row(dc, r, g, x, y + 96.0, w, "Built-in Display Brightness Changes", g.config.hud.brightness, SettingsAction::ToggleHudBrightness, true);
@@ -642,8 +650,265 @@ pub(super) unsafe fn draw_hud_popups(
             draw_button_row(dc, r, g, x, y + 720.0, w, "Muted Notification Apps List", &format!("Clear Muted ({})", g.config.muted_notification_apps.len()), SettingsAction::ClearMutedApps, true);
             draw_toggle_row(dc, r, g, x, y + 768.0, w, "Live agy & Cargo Build Process Activity Monitor", g.config.process_monitor_enabled, SettingsAction::ToggleProcessMonitor, true);
             draw_toggle_row(dc, r, g, x, y + 816.0, w, "Play Soft Chime When agy / Build Finishes", g.config.process_monitor_chime, SettingsAction::ToggleProcessMonitorChime, true);
-            draw_toggle_row(dc, r, g, x, y + 864.0, w, "Sustained Resource Spike Alert (CPU ≥95% or RAM ≥92% for ≥30s)", g.config.resource_spike_alert_enabled, SettingsAction::ToggleResourceSpikeAlert, false);
+            draw_toggle_row(dc, r, g, x, y + 864.0, w, "Sustained Resource Spike Alert (CPU ≥95% or RAM ≥92% for ≥30s)", g.config.resource_spike_alert_enabled, SettingsAction::ToggleResourceSpikeAlert, true);
+            draw_toggle_row(dc, r, g, x, y + 912.0, w, "Battery Health Cycle Alerts (Charge ≥80% / Discharge ≤20%)", g.config.battery_health_alerts_enabled, SettingsAction::ToggleBatteryHealthAlerts, false);
             y += 926.0;
+    y
+}
+
+pub(super) unsafe fn draw_calendar(
+    dc: &ID2D1DeviceContext,
+    r: &SettingsRenderer,
+    g: &mut SettingsBridge,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    // 1. Live Closed-Notch Upcoming Event Pill & Sync Cadence
+    y = draw_card_header(dc, r, x, y, "Live Closed-Notch Calendar Pill & Sync Cadence");
+    let lead_card_h = 152.0_f32;
+    draw_card_box(dc, rect(x, y, x + w, y + lead_card_h));
+    draw_toggle_row(
+        dc,
+        r,
+        g,
+        x,
+        y,
+        w,
+        "Show Upcoming Event Live Pill in Closed Notch (Respects Media Priority)",
+        g.config.calendar_live_pill_enabled,
+        SettingsAction::ToggleCalendarLivePill,
+        true,
+    );
+
+    // Lead window selector (15m / 30m / 60m)
+    let lead_y = y + 48.0;
+    draw_text_aligned(
+        dc,
+        &r.f_body,
+        "Upcoming Pill Lead Window",
+        rect(x + 16.0, lead_y, x + w - 210.0, lead_y + 48.0),
+        rgba(232, 234, 244, 0.94),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    let leads: [(u32, &str); 3] = [(15, "15 min"), (30, "30 min"), (60, "60 min")];
+    for (i, (mins, lbl)) in leads.iter().enumerate() {
+        let bx = x + w - 196.0 + i as f32 * 62.0;
+        let br = rect(bx, lead_y + 10.0, bx + 56.0, lead_y + 38.0);
+        let sel = g.config.calendar_lead_mins == *mins;
+        fill_rounded(
+            dc,
+            br,
+            8.0,
+            if sel { rgba(59, 130, 246, 0.88) } else { rgba(26, 26, 30, 1.0) },
+        );
+        draw_text_aligned(
+            dc,
+            if sel { &r.f_bold } else { &r.f_small },
+            lbl,
+            br,
+            rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        g.hit_boxes.push(HitBox {
+            x: br.left,
+            y: br.top,
+            w: 56.0,
+            h: 28.0,
+            action: SettingsAction::SetCalendarLeadMins(*mins),
+            slider: None,
+        });
+    }
+    draw_row_divider(dc, x + 14.0, lead_y + 48.0, w - 28.0);
+
+    // Sync interval selector (15m / 30m / 60m)
+    let int_y = y + 96.0;
+    draw_text_aligned(
+        dc,
+        &r.f_body,
+        ".ics Feed Background Refresh",
+        rect(x + 16.0, int_y, x + w - 210.0, int_y + 48.0),
+        rgba(232, 234, 244, 0.94),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    for (i, (mins, lbl)) in leads.iter().enumerate() {
+        let bx = x + w - 196.0 + i as f32 * 62.0;
+        let br = rect(bx, int_y + 10.0, bx + 56.0, int_y + 38.0);
+        let sel = g.config.calendar_sync_interval_mins == *mins;
+        fill_rounded(
+            dc,
+            br,
+            8.0,
+            if sel { rgba(59, 130, 246, 0.88) } else { rgba(26, 26, 30, 1.0) },
+        );
+        draw_text_aligned(
+            dc,
+            if sel { &r.f_bold } else { &r.f_small },
+            lbl,
+            br,
+            rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        g.hit_boxes.push(HitBox {
+            x: br.left,
+            y: br.top,
+            w: 56.0,
+            h: 28.0,
+            action: SettingsAction::SetCalendarSyncInterval(*mins),
+            slider: None,
+        });
+    }
+    y += lead_card_h + 16.0;
+
+    // 2. External `.ics` Subscriptions (Google / Samsung / Outlook / iCloud / Proton / Local)
+    y = draw_card_header(dc, r, x, y, "External .ics Feeds (Google, Outlook, iCloud, Local .ics)");
+    let n_subs = g.config.calendar_subscriptions.len();
+    let list_h = if n_subs == 0 { 40.0 } else { n_subs as f32 * 46.0 };
+    let feed_card_h = 62.0 + list_h + 52.0;
+    draw_card_box(dc, rect(x, y, x + w, y + feed_card_h));
+
+    let inp_w = (w - 122.0).max(120.0);
+    let inp_r = rect(x + 14.0, y + 12.0, x + 14.0 + inp_w, y + 46.0);
+    let inp_foc = g.focused == EditField::CalendarIcsInput;
+    fill_rounded(dc, inp_r, 8.0, rgba(10, 10, 13, 1.0));
+    stroke_rounded(
+        dc,
+        inp_r,
+        8.0,
+        if inp_foc { rgba(59, 130, 246, 0.92) } else { rgba(255, 255, 255, 0.10) },
+        if inp_foc { 1.4 } else { 1.0 },
+    );
+    let inp_txt = if g.calendar_ics_buf.is_empty() {
+        "Paste https://... .ics URL or local C:\\path\\cal.ics"
+    } else {
+        g.calendar_ics_buf.as_str()
+    };
+    draw_text_aligned(
+        dc,
+        &r.f_small,
+        inp_txt,
+        rect(inp_r.left + 10.0, inp_r.top, inp_r.right - 10.0, inp_r.bottom),
+        if g.calendar_ics_buf.is_empty() { rgba(130, 136, 154, 0.80) } else { rgba(244, 244, 248, 0.96) },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    g.hit_boxes.push(HitBox {
+        x: inp_r.left,
+        y: inp_r.top,
+        w: inp_r.right - inp_r.left,
+        h: 34.0,
+        action: SettingsAction::FocusField(EditField::CalendarIcsInput),
+        slider: None,
+    });
+    let add_r = rect(inp_r.right + 10.0, y + 12.0, x + w - 14.0, y + 46.0);
+    fill_rounded(dc, add_r, 8.0, rgba(59, 130, 246, 0.90));
+    draw_text_aligned(dc, &r.f_bold, "Add Feed", add_r, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    g.hit_boxes.push(HitBox {
+        x: add_r.left,
+        y: add_r.top,
+        w: add_r.right - add_r.left,
+        h: 34.0,
+        action: SettingsAction::AddCalendarSubscription,
+        slider: None,
+    });
+
+    let mut sy = y + 58.0;
+    if n_subs == 0 {
+        draw_text_aligned(
+            dc,
+            &r.f_small,
+            "No external feeds added. Native local events in the Calendar tab work offline with zero accounts.",
+            rect(x + 16.0, sy, x + w - 16.0, sy + 32.0),
+            rgba(148, 163, 184, 0.84),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        sy += 40.0;
+    } else {
+        for idx in 0..n_subs {
+            let sub = g.config.calendar_subscriptions[idx].clone();
+            let row_r = rect(x + 14.0, sy + 2.0, x + w - 14.0, sy + 42.0);
+            fill_rounded(dc, row_r, 9.0, rgba(22, 23, 28, 1.0));
+            let label = crate::widgets::calendar::normalize_ics_source_label(&sub);
+            let txt = format!("{label}  ·  {}", sub.url_or_path);
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                &txt,
+                rect(row_r.left + 12.0, row_r.top, row_r.right - 118.0, row_r.bottom),
+                if sub.enabled { rgba(240, 243, 252, 0.94) } else { rgba(130, 136, 152, 0.65) },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let tog_r = rect(row_r.right - 108.0, row_r.top + 6.0, row_r.right - 46.0, row_r.bottom - 6.0);
+            fill_rounded(
+                dc,
+                tog_r,
+                7.0,
+                if sub.enabled { rgba(16, 185, 129, 0.24) } else { rgba(38, 40, 48, 0.90) },
+            );
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                if sub.enabled { "Active" } else { "Paused" },
+                tog_r,
+                if sub.enabled { rgba(110, 231, 183, 0.96) } else { rgba(160, 166, 180, 0.85) },
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            g.hit_boxes.push(HitBox {
+                x: tog_r.left,
+                y: tog_r.top,
+                w: 62.0,
+                h: 28.0,
+                action: SettingsAction::ToggleCalendarSubscription(idx),
+                slider: None,
+            });
+            let rem_r = rect(row_r.right - 38.0, row_r.top + 6.0, row_r.right - 8.0, row_r.bottom - 6.0);
+            fill_rounded(dc, rem_r, 7.0, rgba(244, 63, 94, 0.20));
+            draw_text_aligned(dc, &r.f_bold, "×", rem_r, rgba(254, 205, 211, 0.96), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            g.hit_boxes.push(HitBox {
+                x: rem_r.left,
+                y: rem_r.top,
+                w: 30.0,
+                h: 28.0,
+                action: SettingsAction::RemoveCalendarSubscription(idx),
+                slider: None,
+            });
+            sy += 46.0;
+        }
+    }
+
+    draw_row_divider(dc, x + 14.0, sy + 2.0, w - 28.0);
+    let (cached_events, synced_epoch) = crate::widgets::calendar::load_synced_cache();
+    let status_txt = if synced_epoch == 0 {
+        "Status: Not synced yet (local calendar active)".to_string()
+    } else {
+        format!(
+            "Cached {} upcoming event{} · Last sync epoch {}",
+            cached_events.len(),
+            if cached_events.len() == 1 { "" } else { "s" },
+            synced_epoch
+        )
+    };
+    draw_button_row(
+        dc,
+        r,
+        g,
+        x,
+        sy + 4.0,
+        w,
+        &status_txt,
+        "Sync Now",
+        SettingsAction::SyncCalendarsNow,
+        false,
+    );
+
+    y += feed_card_h + 16.0;
     y
 }
 

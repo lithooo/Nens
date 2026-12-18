@@ -21,7 +21,7 @@ use windows::Win32::System::DataExchange::{
     RegisterClipboardFormatW,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, PostMessageW};
 
 use crate::config::pinned_clipboard_file_path;
 use crate::logger;
@@ -1223,14 +1223,149 @@ pub fn is_clipboard_excluded_by_os(hwnd: HWND) -> bool {
     }
 }
 
-/// Checks OS clipboard exclusion markers and whether the foreground window is a password manager.
+/// Returns `true` when foreground is a supported browser whose active tab/popup title belongs
+/// to a known password manager extension (Bitwarden, 1Password, KeePass, LastPass, Dashlane, Proton Pass).
+#[must_use]
+pub fn is_browser_pm_window(exe_name: &str, window_title: &str) -> bool {
+    let base = exe_name
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    let is_browser = matches!(
+        stem,
+        "chrome" | "msedge" | "firefox" | "brave" | "arc" | "opera" | "vivaldi" | "chromium"
+    );
+    if !is_browser {
+        return false;
+    }
+    let low_t = window_title.to_ascii_lowercase();
+    const PM_TOKENS: [&str; 8] = [
+        "bitwarden",
+        "1password",
+        "keepass",
+        "lastpass",
+        "dashlane",
+        "proton pass",
+        "enpass",
+        "roboform",
+    ];
+    PM_TOKENS.iter().any(|tok| low_t.contains(tok))
+}
+
+/// Extracts a 4-8 digit 2FA / OTP verification code from copied clipboard text, avoiding URLs,
+/// plain years, phone numbers, and multi-paragraph blobs.
+#[must_use]
+pub fn extract_otp_code(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.len() < 4 || trimmed.len() > 180 || trimmed.lines().count() > 3 {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("http://") || low.contains("https://") || low.contains("www.") {
+        return None;
+    }
+    if trimmed.starts_with('+')
+        || trimmed.contains('$')
+        || trimmed.contains('€')
+        || trimmed.contains('£')
+    {
+        return None;
+    }
+    let compact_only: String = trimmed
+        .chars()
+        .filter(|&c| !c.is_ascii_whitespace() && c != '-')
+        .collect();
+    let all_digits = !compact_only.is_empty() && compact_only.chars().all(|c| c.is_ascii_digit());
+    if all_digits {
+        let len = compact_only.len();
+        if (6..=8).contains(&len) && !compact_only.chars().all(|c| c == compact_only.chars().next().unwrap()) {
+            return Some(compact_only);
+        }
+        return None;
+    }
+
+    const CONTEXT_KEYS: [&str; 12] = [
+        "otp", "code", "verif", "2fa", "two-factor", "passcode", "pin", "auth", "login",
+        "رمز", "تحقق", "تأكيد",
+    ];
+    if !CONTEXT_KEYS.iter().any(|k| low.contains(k)) && !CONTEXT_KEYS.iter().any(|k| trimmed.contains(k)) {
+        return None;
+    }
+    // Scan whitespace-separated tokens (also allowing `123-456`)
+    for raw_tok in trimmed.split(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | ',' | '.' | ';' | '!' | '(' | ')' | '[' | ']' | '"' | '\'')) {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        let cleaned: String = raw_tok.chars().filter(|&c| c != '-').collect();
+        if (4..=8).contains(&cleaned.len()) && cleaned.chars().all(|c| c.is_ascii_digit()) {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+/// Strips common referral/tracking query parameters (`utm_*`, `fbclid`, `gclid`, `mc_cid`, etc.)
+/// from a URL while preserving functional query parameters.
+#[must_use]
+pub fn clean_tracking_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((base_and_q, frag)) = trimmed.split_once('#').map_or(Some((trimmed, None)), |(a, b)| Some((a, Some(b)))) else {
+        return trimmed.to_string();
+    };
+    let Some((base, query)) = base_and_q.split_once('?') else {
+        return trimmed.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !(key.starts_with("utm_")
+                || matches!(
+                    key.as_str(),
+                    "fbclid" | "gclid" | "dclid" | "gbraid" | "wbraid" | "mc_cid" | "mc_eid"
+                        | "igshid" | "si" | "ref_src" | "ref_url" | "spm" | "yclid"
+                ))
+        })
+        .collect();
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Checks OS clipboard exclusion markers and whether the foreground window is a password manager
+/// (standalone `.exe` OR browser extension tab/popup).
 pub fn should_ignore_sensitive_clipboard(hwnd: HWND) -> bool {
     if is_clipboard_excluded_by_os(hwnd) {
         return true;
     }
     let fg = unsafe { GetForegroundWindow() };
-    crate::win32::fullscreen::read_window_process_exe(fg)
-        .is_some_and(|exe| is_password_manager_exe(&exe))
+    let exe = crate::win32::fullscreen::read_window_process_exe(fg).unwrap_or_default();
+    if is_password_manager_exe(&exe) {
+        return true;
+    }
+    if !fg.is_invalid() {
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetWindowTextW(fg, &mut buf) };
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if is_browser_pm_window(&exe, &title) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -60,6 +60,7 @@ use crate::widgets::prayer::{
 use crate::win32::settings_window::SettingsSection;
 
 mod ai;
+mod calendar_page;
 mod compact;
 mod focus;
 mod media;
@@ -69,24 +70,27 @@ mod primitives;
 mod record;
 mod shelf;
 mod side_islands;
-mod widgets_page;
+pub mod widgets_page;
 
 pub use compact::{draw_floating_lyrics_styled, draw_mascot_eyes_expr};
 pub use overlays::compute_metaball_neck;
 pub(crate) use primitives::{
     button_magnetic_offset, clear_brush_pool_for_dc, draw_media_bg_backdrop_custom,
     draw_page_dock_icon, draw_rounded_bitmap, draw_text_aligned, draw_text_aligned_rtl,
-    draw_text_bi, draw_text_tabular, fill_rounded, mirror_rect_x, rect, resolve_media_bg_palette,
-    solid_brush, stroke_rounded,
+    draw_text_bi, draw_text_tabular, draw_text_tabular_raw, fill_rounded, mirror_rect_x, rect,
+    resolve_media_bg_palette, solid_brush, stroke_rounded,
 };
 
 use ai::*;
+use calendar_page::*;
 use compact::*;
+pub use compact::compute_compact_right_lane;
 use focus::*;
 use media::*;
 use oled_controls::*;
 use overlays::*;
 use primitives::*;
+pub use primitives::compute_marquee_offset;
 use record::*;
 use shelf::*;
 use side_islands::*;
@@ -102,6 +106,24 @@ pub fn compute_top_edge_hint_rect_dip(cfg: &crate::config::AppConfig) -> (f32, f
     let cx = CANVAS_LOGICAL_W * 0.5;
     let w = (cfg.hidden_trigger_width_px.clamp(36.0, 180.0) - 18.0).max(18.0);
     (cx - w * 0.5, 0.0, cx + w * 0.5, 2.0)
+}
+
+/// Top-edge reveal indicator renders ONLY when the main Notch is hidden (`visibility_t <= 0.001`)
+/// AND no detached side islands (Focus, Recording, Split/Tray) are active or animating out.
+#[must_use]
+pub fn should_render_top_edge_hint(app: &AppState) -> bool {
+    let vis = app.visibility_t.value.clamp(0.0, 1.0);
+    app.config.top_edge_hint
+        && !app.fullscreen_hidden
+        && app.lifecycle == NotchLifecycle::Hidden
+        && vis <= 0.001
+        && !app.side_rec_active()
+        && !app.side_focus_active()
+        && !app.side_split_active()
+        && app.side_rec.vis_t.value <= 0.001
+        && app.side_focus.vis_t.value <= 0.001
+        && app.side_split.vis_t.value <= 0.001
+        && app.split_gap_t.value <= 0.001
 }
 
 pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
@@ -150,6 +172,9 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     app.hit_targets.clear();
     app.scrollbar_tracks.clear();
     app.shelf_card_bounds_dip.clear();
+    app.widget_slot_bounds_dip.clear();
+    app.widgets_grid_bounds_dip = None;
+    app.widgets_scroll_bounds_dip = None;
     app.ai_scroll_bounds_dip = None;
     app.shelf_scroll_bounds_dip = None;
     app.shelf_phone_drop_bounds_dip = None;
@@ -161,7 +186,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     app.side_split.base_bounds_dip = None;
 
     let vis = app.visibility_t.value.clamp(0.0, 1.0);
-    if vis <= 0.008 && app.lifecycle == NotchLifecycle::Hidden {
+    if vis <= 0.001 && app.lifecycle == NotchLifecycle::Hidden {
         let dc = gpu.dc.clone();
         unsafe {
             dc.BeginDraw();
@@ -172,7 +197,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
                 b: 0.0,
                 a: 0.0,
             }));
-            if app.config.top_edge_hint && !app.fullscreen_hidden {
+            if should_render_top_edge_hint(app) {
                 let (hl, ht, hr, hb) = compute_top_edge_hint_rect_dip(&app.config);
                 let hint_op = app.config.top_edge_hint_opacity.clamp(0.05, 1.0);
                 let hint_col = rgba(255, 255, 255, hint_op);
@@ -358,12 +383,13 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
         || app.notif_inbox_open
         || app.onboarding_active
         || app.lightbox_target.is_some();
-    let allow_media_glow = is_media_ambient_allowed(
-        app.lifecycle,
-        app.active_page,
-        app.config.media_ambient_glow,
-        overlay_active,
-    );
+    let allow_media_glow = !app.is_ultra_battery_saver()
+        && is_media_ambient_allowed(
+            app.lifecycle,
+            app.active_page,
+            app.config.media_ambient_glow,
+            overlay_active,
+        );
     let eff_amb = if !allow_media_glow {
         0.0
     } else if matches!(app.config.accent_override, AccentColorMode::Custom(_)) {
@@ -373,7 +399,11 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     } else {
         0.0
     };
-    let rim_int = app.config.specular_rim_intensity.clamp(0.0, 2.0);
+    let rim_int = if app.config.theme == crate::config::ThemeKind::PureStealth {
+        0.0
+    } else {
+        app.config.specular_rim_intensity.clamp(0.0, 2.0)
+    };
 
     let dc = gpu.dc.clone();
     unsafe {
@@ -624,15 +654,15 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
         dc.SetTransform(&Matrix3x2::identity());
         dc.PopLayer();
 
-        // 4. Seamless Outer Rim Hairline (OLED Classic Solid Black subtle vertical rim)
-        if rim_int > 0.01 {
+        // 4. Seamless Outer Rim Hairline (OLED Classic Solid Black subtle vertical rim; stripped in PureStealth)
+        if rim_int > 0.01 && ts.rim_solid_a > 0.001 {
             if let Some(outline_geom) = notch_outline.as_ref() {
                 let comp_p = app.completion_pulse_t.value.clamp(0.0, 1.0);
                 let rim_top = rgba(
                     lerp(ts.rim_rgb[0] as f32, 52.0, comp_p * 0.72) as u8,
                     lerp(ts.rim_rgb[1] as f32, 211.0, comp_p * 0.72) as u8,
                     lerp(ts.rim_rgb[2] as f32, 153.0, comp_p * 0.72) as u8,
-                    (ts.rim_solid_a * rim_int + app.hover_t.value * 0.06 + comp_p * 0.34) * vis,
+                    (ts.rim_solid_a * rim_int + app.hover_t.value * 0.06 * (ts.rim_solid_a / 0.16).min(1.0) + comp_p * 0.34) * vis,
                 );
                 let rim_bot = rgba(
                     lerp(ts.rim_rgb[0] as f32, 52.0, comp_p * 0.85) as u8,
@@ -818,13 +848,29 @@ struct ThemeVisualSpec {
     preset_accent: Option<[u8; 3]>,
 }
 
-fn resolve_theme_spec(_app: &AppState) -> ThemeVisualSpec {
-    ThemeVisualSpec {
-        bg_rgb: [0, 0, 0],
-        base_alpha: 1.0,
-        rim_rgb: [255, 255, 255],
-        rim_solid_a: 0.16,
-        preset_accent: None,
+fn resolve_theme_spec(app: &AppState) -> ThemeVisualSpec {
+    match app.config.theme {
+        crate::config::ThemeKind::ClassicSolidBlack => ThemeVisualSpec {
+            bg_rgb: [0, 0, 0],
+            base_alpha: 1.0,
+            rim_rgb: [255, 255, 255],
+            rim_solid_a: 0.16,
+            preset_accent: None,
+        },
+        crate::config::ThemeKind::PureStealth => ThemeVisualSpec {
+            bg_rgb: [0, 0, 0],
+            base_alpha: 1.0,
+            rim_rgb: [0, 0, 0],
+            rim_solid_a: 0.0,
+            preset_accent: None,
+        },
+        crate::config::ThemeKind::MonochromeInk => ThemeVisualSpec {
+            bg_rgb: [0, 0, 0],
+            base_alpha: 1.0,
+            rim_rgb: [244, 244, 248],
+            rim_solid_a: 0.22,
+            preset_accent: Some([238, 238, 244]),
+        },
     }
 }
 
@@ -871,8 +917,20 @@ pub fn effective_media_ambient_glow(
     (base_ambient_alpha.clamp(0.0, 1.5) * strength).clamp(0.0, 1.5)
 }
 
-/// Derives a refined monochrome/pearl-tinted accent harmonized with custom swatch, or Media-tab album art when on the Media tab.
+/// Derives a refined monochrome/pearl-tinted accent harmonized with custom HEX/swatch, or Media-tab album art when on the Media tab.
 fn harmonized_accent(app: &AppState) -> (f32, f32, f32) {
+    if app.config.theme == crate::config::ThemeKind::MonochromeInk {
+        return (0.93_f32, 0.94_f32, 0.96_f32);
+    }
+    if let Some(ref hex) = app.config.custom_accent_hex {
+        if let Some([cr, cg, cb]) = crate::config::parse_hex_rgb(hex) {
+            return (
+                (cr as f32 / 255.0).clamp(0.0, 1.0),
+                (cg as f32 / 255.0).clamp(0.0, 1.0),
+                (cb as f32 / 255.0).clamp(0.0, 1.0),
+            );
+        }
+    }
     if let AccentColorMode::Custom([cr, cg, cb]) = app.config.accent_override {
         return (
             (cr as f32 / 255.0).clamp(0.0, 1.0),
@@ -965,7 +1023,7 @@ unsafe fn draw_expanded_content(
     fade: f32,
     sharp: f32,
 ) {
-    let pad = 20.0;
+    let pad = app.config.ui_density.expanded_pad_dip();
     let inner_x = left + pad;
     let inner_w = pw - pad * 2.0;
     let (acc_r, acc_g, acc_b) = harmonized_accent(app);
@@ -994,7 +1052,8 @@ unsafe fn draw_expanded_content(
     let hdr_y = 12.0;
     let dt_str = format_header_datetime();
     let dt_r = mirror_rect_x(rect(inner_x, hdr_y, inner_x + 150.0, hdr_y + 20.0), hdr_cx, rtl);
-    draw_text_aligned(
+    draw_text_tabular(
+        gpu,
         dc,
         &gpu.styles.small,
         &dt_str,
@@ -1265,6 +1324,7 @@ unsafe fn draw_expanded_content(
                 CarouselPage::Record => draw_page_record(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
                 CarouselPage::Mirror => draw_webcam_mirror_panel(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
                 CarouselPage::Widgets => draw_page_widgets(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
+                CarouselPage::Calendar => draw_page_calendar(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
             }
         }
         dc.SetTransform(&base_tx);

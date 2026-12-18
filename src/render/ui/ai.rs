@@ -71,6 +71,9 @@ pub(super) unsafe fn draw_page_ai(
     interactive: bool,
 ) {
     let (acc_r, acc_g, acc_b) = harmonized_accent(app);
+    if app.config.subtle_dot_grid_enabled {
+        draw_subtle_dot_grid(dc, x, y, w, h, fade);
+    }
     let menus_open = app.ai_show_history_menu || app.ai_show_model_menu;
     let allow_ui_hits = interactive && app.lightbox_target.is_none() && !menus_open;
 
@@ -1110,7 +1113,16 @@ pub(super) unsafe fn draw_ai_history_popover(
 
     dc.PushAxisAlignedClip(&pop_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if chats.is_empty() {
-        draw_text_aligned(dc, &gpu.styles.caption, "No past conversations yet.", pop_r, rgba(255, 255, 255, 0.55 * hf), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        draw_empty_state(
+            gpu,
+            dc,
+            pop_r,
+            EmptyStateKind::AiHistory,
+            "No Saved Chats",
+            "Past Gemini & local AI conversations appear here.",
+            harmonized_accent(app),
+            hf,
+        );
     } else {
         for (ci, chat) in chats.into_iter().enumerate() {
             let ry = pop_r.top + 6.0 + ci as f32 * row_h;

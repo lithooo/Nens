@@ -362,7 +362,10 @@ impl AppState {
     }
 
     pub fn begin_origin_expand(&mut self, page: CarouselPage, click_x: f32, click_y: f32) {
-        if self.config.motion_preset != MotionPreset::ReducedMotion {
+        if self.config.motion_preset != MotionPreset::ReducedMotion
+            && !self.is_ultra_battery_saver()
+            && !self.is_light_power_mode()
+        {
             let (bx, _by, bw, _bh) = self.last_pill_bounds;
             let cx = bx + bw * 0.5;
             let bias = ((click_x - cx) / (bw * 0.5).max(24.0)).clamp(-1.0, 1.0);

@@ -68,6 +68,10 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 EditField::CloudflareTunnelUrl => g.cf_tunnel_url_buf.clone(),
                 EditField::CloudflareTunnelToken => g.cf_tunnel_token_buf.clone(),
                 EditField::HiddenAppInput => g.hidden_app_buf.clone(),
+                EditField::DevStatusNote => g.config.dev_status_custom_note.clone(),
+                EditField::DevStatusFilePath => g.config.dev_status_file_path.clone(),
+                EditField::CalendarIcsInput => g.calendar_ics_buf.clone(),
+                EditField::CustomAccentHex => g.custom_accent_hex_buf.clone(),
                 EditField::SearchSettings => g.search_query.clone(),
                 EditField::None => return None,
             };
@@ -88,6 +92,10 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                         EditField::CloudflareTunnelUrl => g.cf_tunnel_url_buf.clear(),
                         EditField::CloudflareTunnelToken => g.cf_tunnel_token_buf.clear(),
                         EditField::HiddenAppInput => g.hidden_app_buf.clear(),
+                        EditField::DevStatusNote => g.config.dev_status_custom_note.clear(),
+                        EditField::DevStatusFilePath => g.config.dev_status_file_path.clear(),
+                        EditField::CalendarIcsInput => g.calendar_ics_buf.clear(),
+                        EditField::CustomAccentHex => g.custom_accent_hex_buf.clear(),
                         EditField::SearchSettings => g.search_query.clear(),
                         EditField::None => {}
                     }
@@ -138,6 +146,18 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                     EditField::HiddenAppInput => {
                         g.hidden_app_buf = txt.trim().chars().take(96).collect();
                     }
+                    EditField::DevStatusNote => {
+                        g.config.dev_status_custom_note = txt.trim().chars().take(96).collect();
+                    }
+                    EditField::DevStatusFilePath => {
+                        g.config.dev_status_file_path = txt.trim().chars().take(260).collect();
+                    }
+                    EditField::CalendarIcsInput => {
+                        g.calendar_ics_buf = txt.trim().chars().take(512).collect();
+                    }
+                    EditField::CustomAccentHex => {
+                        g.custom_accent_hex_buf = txt.trim().chars().take(12).collect();
+                    }
                     EditField::SearchSettings => {
                         let clean = txt.trim().chars().take(48).collect::<String>();
                         g.search_query.push_str(&clean);
@@ -163,6 +183,10 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 EditField::CloudflareTunnelUrl => { g.cf_tunnel_url_buf.pop(); }
                 EditField::CloudflareTunnelToken => { g.cf_tunnel_token_buf.pop(); }
                 EditField::HiddenAppInput => { g.hidden_app_buf.pop(); }
+                EditField::DevStatusNote => { g.config.dev_status_custom_note.pop(); }
+                EditField::DevStatusFilePath => { g.config.dev_status_file_path.pop(); }
+                EditField::CalendarIcsInput => { g.calendar_ics_buf.pop(); }
+                EditField::CustomAccentHex => { g.custom_accent_hex_buf.pop(); }
                 EditField::None => {}
             }
         }
@@ -177,6 +201,10 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 sec.map(SettingsAction::SelectSection)
             } else if g.focused == EditField::HiddenAppInput {
                 Some(SettingsAction::AddHiddenApp)
+            } else if g.focused == EditField::CalendarIcsInput {
+                Some(SettingsAction::AddCalendarSubscription)
+            } else if g.focused == EditField::CustomAccentHex {
+                Some(SettingsAction::ApplyCustomAccentHex)
             } else {
                 None
             }
@@ -266,6 +294,28 @@ pub(super) fn handle_char_input(code: u32) {
                     g.hidden_app_buf.push(ch);
                 }
             }
+            EditField::DevStatusNote => {
+                if g.config.dev_status_custom_note.chars().count() < 96 && !ch.is_control() {
+                    g.config.dev_status_custom_note.push(ch);
+                }
+            }
+            EditField::DevStatusFilePath => {
+                if g.config.dev_status_file_path.chars().count() < 260 && !ch.is_control() {
+                    g.config.dev_status_file_path.push(ch);
+                }
+            }
+            EditField::CalendarIcsInput => {
+                if g.calendar_ics_buf.chars().count() < 512 && !ch.is_control() {
+                    g.calendar_ics_buf.push(ch);
+                }
+            }
+            EditField::CustomAccentHex => {
+                if g.custom_accent_hex_buf.chars().count() < 12
+                    && (ch == '#' || ch.is_ascii_hexdigit())
+                {
+                    g.custom_accent_hex_buf.push(ch.to_ascii_uppercase());
+                }
+            }
             EditField::SearchSettings => {
                 if g.search_query.chars().count() < 48 {
                     g.search_query.push(ch);
@@ -293,14 +343,12 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             SettingsAction::SelectSection(s) => {
                 if g.section != s {
                     let idx = SettingsSection::ALL.iter().position(|&x| x == s).unwrap_or(0);
-                    let target_y = 72.0 + idx as f32 * 38.0;
+                    let target_y = 72.0 + idx as f32 * 34.0;
                     g.sidebar_pill_y.target = target_y;
+                    // Instant content snap when switching tabs prevents lag across heavy Phone Drop / Appearance panels.
+                    g.section_trans_t.snap(1.0);
                     if g.config.motion_preset == MotionPreset::ReducedMotion {
                         g.sidebar_pill_y.snap(target_y);
-                        g.section_trans_t.snap(1.0);
-                    } else {
-                        g.section_trans_t.snap(0.0);
-                        g.section_trans_t.target = 1.0;
                     }
                 }
                 g.section = s;
@@ -644,6 +692,9 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                             g.last_sound_preview_ms = now_ms;
                             preview_ui_sound(g.config.ui_sound_profile, r);
                         }
+                    }
+                    SliderKind::DragDetectMargin => {
+                        g.config.drag_detect_margin_px = (16.0 + r * (96.0 - 16.0)).round() as u32;
                     }
                 }
                 should_save_immediate = g.active_slider.is_none();
@@ -1595,6 +1646,265 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.focused = EditField::None;
                 return;
             }
+            SettingsAction::SetHoverBypassModifier(m) => {
+                g.config.hover_bypass_modifier = m;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleMonitorExcluded(idx) => {
+                if let Some(m) = g.monitors.get(idx) {
+                    let id = crate::win32::fullscreen::monitor_stable_id(m, idx);
+                    if let Some(pos) = g
+                        .config
+                        .excluded_monitors
+                        .iter()
+                        .position(|e| e.eq_ignore_ascii_case(&id))
+                    {
+                        g.config.excluded_monitors.remove(pos);
+                    } else {
+                        g.config.excluded_monitors.push(id);
+                    }
+                    g.config.monitor_index = crate::win32::fullscreen::pick_non_excluded_monitor(
+                        &g.monitors,
+                        g.config.monitor_index,
+                        &g.config.excluded_monitors,
+                    );
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::SetDefaultOpenTab(pid) => {
+                g.config.default_open_tab = pid;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetNotchPowerMode(pm) => {
+                g.config.notch_power_mode = pm;
+                g.status_msg = format!("Power Mode: {}", pm.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleAutoBatterySaverDc => {
+                g.config.auto_battery_saver_on_dc = !g.config.auto_battery_saver_on_dc;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleOtpDetector => {
+                g.config.otp_detector_enabled = !g.config.otp_detector_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleBatteryHealthAlerts => {
+                g.config.battery_health_alerts_enabled = !g.config.battery_health_alerts_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleWidgetEnabled(id) => {
+                let slot = g.config.widget_slot_mut(id);
+                slot.enabled = !slot.enabled;
+                if !slot.enabled {
+                    slot.detached = false;
+                }
+                g.status_msg = format!(
+                    "{} {}",
+                    id.label(),
+                    if g.config.widget_slot(id).enabled { "enabled" } else { "hidden" }
+                );
+                should_save_immediate = true;
+            }
+            SettingsAction::MoveWidgetUp(id) => {
+                g.config.normalize_widgets();
+                if let Some(idx) = g.config.widgets.iter().position(|w| w.id == id) {
+                    if idx > 0 {
+                        g.config.widgets.swap(idx, idx - 1);
+                        g.status_msg = format!("Moved {} up", id.short_label());
+                        should_save_immediate = true;
+                    }
+                }
+            }
+            SettingsAction::MoveWidgetDown(id) => {
+                g.config.normalize_widgets();
+                if let Some(idx) = g.config.widgets.iter().position(|w| w.id == id) {
+                    if idx + 1 < g.config.widgets.len() {
+                        g.config.widgets.swap(idx, idx + 1);
+                        g.status_msg = format!("Moved {} down", id.short_label());
+                        should_save_immediate = true;
+                    }
+                }
+            }
+            SettingsAction::ToggleWidgetDetached(id) => {
+                let slot = g.config.widget_slot_mut(id);
+                slot.detached = !slot.detached;
+                if slot.detached {
+                    slot.enabled = true;
+                }
+                let detached = slot.detached;
+                g.status_msg = format!(
+                    "{} {}",
+                    id.short_label(),
+                    if detached { "popped out to desktop" } else { "docked in Notch" }
+                );
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleWidgetAlwaysOnTop(id) => {
+                let slot = g.config.widget_slot_mut(id);
+                slot.always_on_top = !slot.always_on_top;
+                let top = slot.always_on_top;
+                g.status_msg = format!(
+                    "{} Always on Top: {}",
+                    id.short_label(),
+                    if top { "On" } else { "Off" }
+                );
+                should_save_immediate = true;
+            }
+            SettingsAction::DockAllWidgets => {
+                g.config.normalize_widgets();
+                for w in &mut g.config.widgets {
+                    w.detached = false;
+                }
+                g.status_msg = "Docked all floating widgets back to Notch".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::ResetWidgetsOrder => {
+                g.config.widgets = config::default_widgets_config();
+                g.status_msg = "Restored default widget grid order".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleCalendarLivePill => {
+                g.config.calendar_live_pill_enabled = !g.config.calendar_live_pill_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetCalendarLeadMins(m) => {
+                g.config.calendar_lead_mins = m.clamp(5, 240);
+                should_save_immediate = true;
+            }
+            SettingsAction::SetCalendarSyncInterval(m) => {
+                g.config.calendar_sync_interval_mins = m.clamp(5, 1440);
+                should_save_immediate = true;
+            }
+            SettingsAction::AddCalendarSubscription => {
+                let raw = g.calendar_ics_buf.trim().to_string();
+                if raw.is_empty() {
+                    g.status_msg = "Enter an .ics URL or local .ics path".into();
+                } else if g
+                    .config
+                    .calendar_subscriptions
+                    .iter()
+                    .any(|s| s.url_or_path.eq_ignore_ascii_case(&raw))
+                {
+                    g.status_msg = "Calendar feed already added".into();
+                    g.calendar_ics_buf.clear();
+                } else {
+                    let temp = config::CalendarSubscription {
+                        id: format!("sub_{}", g.config.calendar_subscriptions.len() + 1),
+                        label: String::new(),
+                        url_or_path: raw.clone(),
+                        enabled: true,
+                    };
+                    let lbl = crate::widgets::calendar::normalize_ics_source_label(&temp);
+                    g.config.calendar_subscriptions.push(config::CalendarSubscription {
+                        id: temp.id,
+                        label: lbl.clone(),
+                        url_or_path: raw,
+                        enabled: true,
+                    });
+                    g.calendar_ics_buf.clear();
+                    g.status_msg = format!("Added calendar feed: {lbl}");
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::ToggleCalendarSubscription(idx) => {
+                if let Some(sub) = g.config.calendar_subscriptions.get_mut(idx) {
+                    sub.enabled = !sub.enabled;
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::RemoveCalendarSubscription(idx) => {
+                if idx < g.config.calendar_subscriptions.len() {
+                    let removed = g.config.calendar_subscriptions.remove(idx);
+                    g.status_msg = format!("Removed calendar feed: {}", removed.label);
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::SyncCalendarsNow => {
+                let notch_raw = g.notch_hwnd;
+                g.status_msg = "Requested calendar .ics sync...".into();
+                let notch = HWND(notch_raw as _);
+                if !notch.is_invalid() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(notch),
+                            crate::win32::window::WM_APP_CALENDAR_SYNC_REQ,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            SettingsAction::SetThemeKind(th) => {
+                g.config.theme = th;
+                g.status_msg = format!("Theme: {}", th.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::SetCustomAccentHex(hex_opt) => {
+                match hex_opt {
+                    Some(h) => {
+                        if let Some(rgb) = config::parse_hex_rgb(&h) {
+                            let formatted = config::format_hex_rgb(rgb);
+                            g.config.custom_accent_hex = Some(formatted.clone());
+                            g.custom_accent_hex_buf = formatted.clone();
+                            g.status_msg = format!("Accent HEX set to {formatted}");
+                            should_save_immediate = true;
+                        }
+                    }
+                    None => {
+                        g.config.custom_accent_hex = None;
+                        g.custom_accent_hex_buf.clear();
+                        g.status_msg = "Accent HEX reset to default".into();
+                        should_save_immediate = true;
+                    }
+                }
+            }
+            SettingsAction::ApplyCustomAccentHex => {
+                let buf = g.custom_accent_hex_buf.clone();
+                if let Some(rgb) = config::parse_hex_rgb(&buf) {
+                    let formatted = config::format_hex_rgb(rgb);
+                    g.config.custom_accent_hex = Some(formatted.clone());
+                    g.custom_accent_hex_buf = formatted.clone();
+                    g.status_msg = format!("Applied Accent {formatted}");
+                    should_save_immediate = true;
+                } else if buf.trim().is_empty() {
+                    g.config.custom_accent_hex = None;
+                    g.status_msg = "Accent HEX cleared".into();
+                    should_save_immediate = true;
+                } else {
+                    g.status_msg = "Invalid HEX color — use #RRGGBB".into();
+                }
+            }
+            SettingsAction::SetNotchSizePreset(sp) => {
+                g.config.notch_size_preset = sp;
+                g.status_msg = format!("Notch Size Preset: {}", sp.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::SetNotchCornerPreset(cp) => {
+                g.config.notch_corner_preset = cp;
+                g.status_msg = format!("Corner Preset: {}", cp.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::SetUiDensity(dn) => {
+                g.config.ui_density = dn;
+                g.status_msg = format!("Display Density: {}", dn.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleSubtleDotGrid => {
+                g.config.subtle_dot_grid_enabled = !g.config.subtle_dot_grid_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleCompactAlbumProgressRing => {
+                g.config.compact_album_progress_ring = !g.config.compact_album_progress_ring;
+                should_save_immediate = true;
+            }
+            SettingsAction::ResetCurrentSection => {
+                if let Some(cfg_sec) = g.section.to_config_section() {
+                    g.config.reset_section(cfg_sec);
+                    g.sync_motion_preview_tuning();
+                    g.status_msg = format!("Reset {} to defaults", g.section.title());
+                    should_save_immediate = true;
+                }
+            }
         }
     }
 
@@ -1743,16 +2053,18 @@ pub(super) fn search_settings_matches(query: &str) -> Vec<(&'static str, &'stati
         ("GitHub Releases Auto-Update Checker", "update version github release check", SettingsSection::General),
         ("Replay 3-Step Onboarding Wizard", "onboarding setup wizard welcome intro", SettingsSection::General),
         ("Backup & Restore Config JSON", "backup export import json ui sound profile volume", SettingsSection::General),
-        ("Notch Shape, Gaming Mode & Scroll Gesture", "notch dynamic island monitor display follow auto hide delay gaming mode scroll gesture wheel", SettingsSection::DisplayAutoHide),
-        ("Accent Colors, Fonts & Media Ambient Glow", "color theme font scale album liquid beat glow media ambient animations", SettingsSection::Appearance),
-        ("Reorder or Hide Notch Pages", "pages tabs order music shelf ai prayer focus record mirror", SettingsSection::Pages),
+        ("Notch Shape, Monitors, Size Presets, Power Mode & Hover Bypass", "notch dynamic island monitor display follow exclude size compact wide power battery saver hover bypass modifier delay gaming mode scroll", SettingsSection::DisplayAutoHide),
+        ("OLED Themes, Accent HEX, Corners, Density & Dot Grid", "color theme pure stealth monochrome ink hex custom accent swatch corner pill squircle architectural density compact comfortable dot grid font scale album liquid beat glow media ambient animations", SettingsSection::Appearance),
+        ("Reorder, Default Tab & Hide Notch Pages", "pages tabs order default open music shelf ai prayer focus record mirror", SettingsSection::Pages),
+        ("Snap-Grid Widgets, Floating Desktop & Power Plan", "widgets bento grid reorder float detach desktop power plan bluetooth battery coding agents dev status notes", SettingsSection::Widgets),
+        ("Calendar Tab, Local Events & .ics Feed Sync", "calendar events agenda monthly ics ical google outlook icloud live pill lead time", SettingsSection::Calendar),
         ("Lyrics Mode, Font Scale & Music", "lyrics floating style media music volume mixer app", SettingsSection::MusicLyrics),
         ("Ask AI Provider (Gemini / Ollama / LM Studio)", "gemini ollama lm studio local offline ai api key model", SettingsSection::Ai),
         ("Prayer Times, Qibla, Hijri & Adhan", "prayer adhan chime 10 minute reminder pause media qibla hijri cairo location coordinates", SettingsSection::Prayer),
-        ("Downloads Auto-Shelf & Clipboard History", "shelf clipboard downloads watcher auto clean prune ttl history", SettingsSection::ShelfClipboard),
+        ("Downloads Auto-Shelf, Drag Zone, OTP & Clipboard", "shelf clipboard otp 2fa verification drag detect margin downloads watcher auto clean prune ttl history", SettingsSection::ShelfClipboard),
         ("Screen & Video Recorder Defaults", "record video mp4 gif fps resolution microphone headphones output audio device wasapi", SettingsSection::Recorder),
         ("Android Phone Drop, Cloudflare Tunnel & LAN Crypto", "phone android companion qr pair tailscale port aes cloudflare named tunnel domain token dpapi", SettingsSection::PhoneDrop),
-        ("HUD Popups, Notifications & Privacy", "hud volume brightness battery notifications privacy mic cam", SettingsSection::HudPopups),
+        ("HUD Popups, Battery 80/20 Health, Notifications & Privacy", "hud volume brightness battery health 80 20 notifications privacy mic cam", SettingsSection::HudPopups),
         ("System Diagnostics & Logs", "diagnostics log health troubleshooting", SettingsSection::Diagnostics),
         ("Live Animations & Test Lab Demos", "test lab demo preview odometer onboarding mixer", SettingsSection::TestLab),
     ];

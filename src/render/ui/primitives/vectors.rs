@@ -732,6 +732,58 @@ pub(crate) unsafe fn draw_page_dock_icon(
             }
             dc.SetTransform(icon_tx);
         }
+        CarouselPage::Calendar => {
+            // Crisp SF-style Calendar vector icon (rounded frame + header bar + date dot)
+            let pop = 1.0 + k.abs() * 0.14;
+            if (pop - 1.0).abs() > 0.005 {
+                dc.SetTransform(&(scale_around_point(cx, cy, pop) * *icon_tx));
+            }
+            let r = rect(cx - 5.8, cy - 5.2, cx + 5.8, cy + 5.8);
+            stroke_rounded(dc, r, 2.3, color, 1.35);
+            if let Some(ref b) = brush.brush {
+                // Top binding pins
+                dc.DrawLine(
+                    Vector2::new(cx - 2.6, cy - 6.6),
+                    Vector2::new(cx - 2.6, cy - 4.4),
+                    b,
+                    1.35,
+                    ss,
+                );
+                dc.DrawLine(
+                    Vector2::new(cx + 2.6, cy - 6.6),
+                    Vector2::new(cx + 2.6, cy - 4.4),
+                    b,
+                    1.35,
+                    ss,
+                );
+                // Top divider bar
+                dc.DrawLine(
+                    Vector2::new(cx - 5.4, cy - 2.0),
+                    Vector2::new(cx + 5.4, cy - 2.0),
+                    b,
+                    1.2,
+                    ss,
+                );
+                // Today accent dot inside lower grid
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(cx - 2.0, cy + 1.8),
+                        radiusX: 1.45,
+                        radiusY: 1.45,
+                    },
+                    b,
+                );
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(cx + 2.2, cy + 1.8),
+                        radiusX: 1.05,
+                        radiusY: 1.05,
+                    },
+                    b,
+                );
+            }
+            dc.SetTransform(icon_tx);
+        }
     }
 }
 
@@ -1146,5 +1198,127 @@ pub(in crate::render::ui) unsafe fn draw_notif_app_avatar(
                 );
             }
         });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::render::ui) enum EmptyStateKind {
+    ShelfFiles,
+    ShelfClipboard,
+    ShelfPhone,
+    ShelfNotes,
+    NotifInbox,
+    AiHistory,
+    Calendar,
+    WidgetsEmpty,
+}
+
+/// Renders a crisp OLED vector illustration + concise title & 1-line hint inside empty views.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::render::ui) unsafe fn draw_empty_state(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    area: D2D_RECT_F,
+    kind: EmptyStateKind,
+    title: &str,
+    hint: &str,
+    acc_rgb: (f32, f32, f32),
+    fade: f32,
+) {
+    if fade <= 0.02 {
+        return;
+    }
+    let w = area.right - area.left;
+    let h = area.bottom - area.top;
+    let compact = h < 110.0 || w < 180.0;
+    let cx = (area.left + area.right) * 0.5;
+    let icon_cy = if compact {
+        area.top + (h * 0.30).max(18.0)
+    } else {
+        area.top + (h * 0.36).max(26.0)
+    };
+    let badge_r = if compact { 14.0 } else { 19.0 };
+    fill_rounded(
+        dc,
+        rect(cx - badge_r, icon_cy - badge_r, cx + badge_r, icon_cy + badge_r),
+        if compact { 10.0 } else { 13.0 },
+        rgba(26, 26, 30, 0.90 * fade),
+    );
+    let icon_col = rgba_f(acc_rgb.0, acc_rgb.1, acc_rgb.2, 0.86 * fade);
+    let ss_opt = sf_round_stroke_style(dc);
+    let ss = ss_opt.as_ref();
+    let br = solid_brush(dc, icon_col);
+
+    match kind {
+        EmptyStateKind::ShelfFiles => {
+            stroke_rounded(dc, rect(cx - 8.0, icon_cy - 5.5, cx + 8.0, icon_cy + 6.5), 2.5, icon_col, 1.4);
+            if let Some(ref b) = br {
+                dc.DrawLine(Vector2::new(cx - 8.0, icon_cy - 2.0), Vector2::new(cx - 1.5, icon_cy - 2.0), &**b, 1.4, ss);
+            }
+        }
+        EmptyStateKind::ShelfClipboard => {
+            stroke_rounded(dc, rect(cx - 6.5, icon_cy - 7.5, cx + 6.5, icon_cy + 8.0), 2.2, icon_col, 1.4);
+            fill_rounded(dc, rect(cx - 3.2, icon_cy - 9.2, cx + 3.2, icon_cy - 6.2), 1.4, icon_col);
+        }
+        EmptyStateKind::ShelfPhone => {
+            stroke_rounded(dc, rect(cx - 5.2, icon_cy - 8.5, cx + 5.2, icon_cy + 8.5), 2.6, icon_col, 1.4);
+            if let Some(ref b) = br {
+                dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, icon_cy + 5.4), radiusX: 1.2, radiusY: 1.2 }, &**b);
+            }
+        }
+        EmptyStateKind::ShelfNotes => {
+            stroke_rounded(dc, rect(cx - 6.8, icon_cy - 7.8, cx + 6.8, icon_cy + 7.8), 2.2, icon_col, 1.35);
+            if let Some(ref b) = br {
+                dc.DrawLine(Vector2::new(cx - 3.8, icon_cy - 2.5), Vector2::new(cx + 3.8, icon_cy - 2.5), &**b, 1.2, ss);
+                dc.DrawLine(Vector2::new(cx - 3.8, icon_cy + 1.5), Vector2::new(cx + 2.5, icon_cy + 1.5), &**b, 1.2, ss);
+            }
+        }
+        EmptyStateKind::NotifInbox => {
+            draw_vector_bell(dc, cx, icon_cy, icon_col);
+        }
+        EmptyStateKind::AiHistory => {
+            stroke_rounded(dc, rect(cx - 8.0, icon_cy - 6.5, cx + 8.0, icon_cy + 4.5), 4.0, icon_col, 1.4);
+            if let Some(ref b) = br {
+                dc.DrawLine(Vector2::new(cx - 3.0, icon_cy + 4.5), Vector2::new(cx - 6.0, icon_cy + 8.0), &**b, 1.3, ss);
+            }
+        }
+        EmptyStateKind::Calendar => {
+            stroke_rounded(dc, rect(cx - 7.5, icon_cy - 6.5, cx + 7.5, icon_cy + 7.5), 2.5, icon_col, 1.4);
+            if let Some(ref b) = br {
+                dc.DrawLine(Vector2::new(cx - 7.0, icon_cy - 2.2), Vector2::new(cx + 7.0, icon_cy - 2.2), &**b, 1.25, ss);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, icon_cy + 2.5), radiusX: 1.5, radiusY: 1.5 }, &**b);
+            }
+        }
+        EmptyStateKind::WidgetsEmpty => {
+            for r_i in 0..2 {
+                for c_i in 0..2 {
+                    let bx = cx - 6.5 + c_i as f32 * 7.2;
+                    let by = icon_cy - 6.5 + r_i as f32 * 7.2;
+                    stroke_rounded(dc, rect(bx, by, bx + 5.8, by + 5.8), 1.6, icon_col, 1.3);
+                }
+            }
+        }
+    }
+
+    let title_top = icon_cy + badge_r + if compact { 6.0 } else { 10.0 };
+    draw_text_aligned(
+        dc,
+        if compact { &gpu.styles.small } else { &gpu.styles.bold },
+        title,
+        rect(area.left + 12.0, title_top, area.right - 12.0, title_top + 18.0),
+        rgba(236, 238, 246, 0.88 * fade),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+    if !hint.trim().is_empty() && area.bottom > title_top + 22.0 {
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            hint,
+            rect(area.left + 16.0, title_top + 18.0, area.right - 16.0, (title_top + 48.0).min(area.bottom)),
+            rgba(155, 162, 176, 0.72 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
     }
 }

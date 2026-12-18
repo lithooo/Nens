@@ -47,6 +47,59 @@ pub(in crate::render::ui) fn format_header_datetime() -> String {
     format!("{dow}, {mon} {}  ·  {h12}:{:02} {ap}", st.wDay, st.wMinute)
 }
 
+/// Computes horizontal marquee scroll offset `(x_shift_px, should_animate)` for overflowing single-line text.
+/// Pauses 1.4s at start, scrolls at 28 px/s to show trailing characters, pauses 1.2s at end, and loops smoothly.
+/// Returns `(0.0, false)` when `enabled` is false (Ultra Battery Saver) or `text_w <= avail_w`.
+#[must_use]
+pub fn compute_marquee_offset(text_w: f32, avail_w: f32, now_ms: u64, enabled: bool) -> (f32, bool) {
+    if !enabled || avail_w <= 8.0 || text_w <= avail_w + 4.0 {
+        return (0.0, false);
+    }
+    let overflow = (text_w - avail_w + 10.0).max(0.0);
+    const PAUSE_START_MS: u64 = 1400;
+    const PAUSE_END_MS: u64 = 1200;
+    let scroll_ms = ((overflow / 28.0) * 1000.0).round().max(600.0) as u64;
+    let cycle = PAUSE_START_MS + scroll_ms + PAUSE_END_MS + 400;
+    let t = now_ms % cycle;
+    if t < PAUSE_START_MS {
+        (0.0, true)
+    } else if t < PAUSE_START_MS + scroll_ms {
+        let p = (t - PAUSE_START_MS) as f32 / scroll_ms as f32;
+        (-overflow * p, true)
+    } else if t < PAUSE_START_MS + scroll_ms + PAUSE_END_MS {
+        (-overflow, true)
+    } else {
+        let ret_p = (t - PAUSE_START_MS - scroll_ms - PAUSE_END_MS) as f32 / 400.0;
+        (-overflow * (1.0 - ret_p.clamp(0.0, 1.0)), true)
+    }
+}
+
+/// Draws single-line text with smooth horizontal marquee scrolling when overflowing and `enabled` is true;
+/// falls back cleanly to static ellipsis clipping when `enabled` is false or text fits.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::render::ui) unsafe fn draw_text_marquee(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    now_ms: u64,
+    enabled: bool,
+) {
+    let avail_w = (dst.right - dst.left).max(0.0);
+    let text_w = measure_single_line_w(&gpu.dwrite, fmt, text, (dst.bottom - dst.top).max(16.0));
+    let (dx, active) = compute_marquee_offset(text_w, avail_w, now_ms, enabled);
+    if !active {
+        draw_text_aligned(dc, fmt, text, dst, color, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        return;
+    }
+    dc.PushAxisAlignedClip(&dst, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let wide_r = rect(dst.left + dx, dst.top, dst.left + dx + text_w + 16.0, dst.bottom);
+    draw_text_aligned(dc, fmt, text, wide_r, color, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    dc.PopAxisAlignedClip();
+}
+
 // =================================================================================================
 // Primitives & Crisp Direct2D Vector Icons
 // =================================================================================================
@@ -78,6 +131,8 @@ pub unsafe fn draw_text_aligned_rtl(
     });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
+
+
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::render::ui) unsafe fn draw_ios_segmented_control_3(
@@ -382,10 +437,13 @@ pub unsafe fn draw_text_aligned(
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
-/// Draws single/multi-line text using OpenType Tabular Figures (`tnum`) when available on `GpuRenderer`
-/// so live clocks, seekbars, percentages, and timers never horizontally jitter when digits tick.
-pub unsafe fn draw_text_tabular(
-    gpu: &GpuRenderer,
+
+
+/// Draws single/multi-line text using OpenType Tabular Figures (`tnum`) via raw DirectWrite factory/typography.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_text_tabular_raw(
+    dwrite: &IDWriteFactory,
+    tnum: Option<&IDWriteTypography>,
     dc: &ID2D1DeviceContext,
     fmt: &IDWriteTextFormat,
     text: &str,
@@ -409,10 +467,10 @@ pub unsafe fn draw_text_tabular(
     let max_w = (dst.right - dst.left).max(1.0);
     let max_h = (dst.bottom - dst.top).max(1.0);
     let drew_layout = with_utf16_buf(text, |w| {
-        if let Ok(layout) = gpu.dwrite.CreateTextLayout(w, fmt, max_w, max_h) {
-            if let Some(tnum) = &gpu.tnum_typography {
+        if let Ok(layout) = dwrite.CreateTextLayout(w, fmt, max_w, max_h) {
+            if let Some(tn) = tnum {
                 let _ = layout.SetTypography(
-                    tnum,
+                    tn,
                     DWRITE_TEXT_RANGE {
                         startPosition: 0,
                         length: w.len() as u32,
@@ -435,6 +493,31 @@ pub unsafe fn draw_text_tabular(
     if !drew_layout {
         draw_text_aligned(dc, fmt, text, dst, color, align, single_line);
     }
+}
+
+/// Draws single/multi-line text using OpenType Tabular Figures (`tnum`) when available on `GpuRenderer`
+/// so live clocks, seekbars, percentages, and timers never horizontally jitter when digits tick.
+pub unsafe fn draw_text_tabular(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    single_line: bool,
+) {
+    draw_text_tabular_raw(
+        &gpu.dwrite,
+        gpu.tnum_typography.as_ref(),
+        dc,
+        fmt,
+        text,
+        dst,
+        color,
+        align,
+        single_line,
+    );
 }
 
 pub(in crate::render::ui) unsafe fn draw_wrapped_text_rtl(
@@ -471,6 +554,8 @@ pub(in crate::render::ui) unsafe fn draw_wrapped_text_rtl(
     });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
+
+
 
 pub(in crate::render::ui) unsafe fn draw_styled_layout_rtl(
     gpu: &GpuRenderer,
@@ -521,6 +606,8 @@ pub(in crate::render::ui) unsafe fn draw_styled_layout_rtl(
     });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
+
+
 
 pub(in crate::render::ui) unsafe fn draw_text_scrolled(
     dc: &ID2D1DeviceContext,
@@ -626,6 +713,8 @@ pub unsafe fn draw_text_bi(
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
 
+
+
 /// Draws user/notification text with automatic per-string Arabic RTL or English LTR direction.
 ///
 /// DirectWrite `DWRITE_TEXT_ALIGNMENT_LEADING` aligns to the right edge when
@@ -670,3 +759,5 @@ pub(in crate::render::ui) unsafe fn draw_text_content_bidi(
     });
     let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }
+
+

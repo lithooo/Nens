@@ -27,14 +27,26 @@ pub use types::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeKind {
+    PureStealth,
+    MonochromeInk,
     #[default]
     #[serde(other)]
     ClassicSolidBlack,
 }
 
 impl ThemeKind {
+    pub const ALL: [Self; 3] = [
+        Self::ClassicSolidBlack,
+        Self::PureStealth,
+        Self::MonochromeInk,
+    ];
+
     pub fn label(self) -> &'static str {
-        "Classic Solid Black"
+        match self {
+            Self::ClassicSolidBlack => "Classic Solid Black",
+            Self::PureStealth => "Pure Stealth",
+            Self::MonochromeInk => "Monochrome Ink",
+        }
     }
 }
 
@@ -386,6 +398,75 @@ pub fn vk_label(vk: u32) -> String {
         0x70..=0x87 => format!("F{}", vk - 0x6F),
         _ => format!("0x{vk:02X}"),
     }
+}
+
+/// Checks `spec` against common browser/Windows shortcuts AND sibling Nens hotkeys.
+/// Returns human-readable conflict labels (empty if no known conflict).
+#[must_use]
+pub fn detect_hotkey_conflicts(
+    spec: HotkeySpec,
+    siblings: &[(&str, HotkeySpec)],
+    self_label: &str,
+) -> Vec<String> {
+    if spec.vk == 0 {
+        return Vec::new();
+    }
+    const ALT: u32 = 0x0001;
+    const CTRL: u32 = 0x0002;
+    const SHIFT: u32 = 0x0004;
+    const WIN: u32 = 0x0008;
+    let m = spec.modifiers & 0x000F;
+    let vk = spec.vk;
+    let mut conflicts = Vec::new();
+
+    if (m & WIN) != 0 {
+        conflicts.push("Windows Shell Shortcut".to_string());
+    } else if m == CTRL {
+        match vk {
+            0x54 => conflicts.push("Browser: New Tab (Ctrl+T)".into()),
+            0x57 => conflicts.push("Browser: Close Tab (Ctrl+W)".into()),
+            0x4E => conflicts.push("Browser: New Window (Ctrl+N)".into()),
+            0x52 => conflicts.push("Browser: Reload (Ctrl+R)".into()),
+            0x4C => conflicts.push("Browser: Address Bar (Ctrl+L)".into()),
+            0x46 => conflicts.push("App: Find (Ctrl+F)".into()),
+            0x43 => conflicts.push("System: Copy (Ctrl+C)".into()),
+            0x56 => conflicts.push("System: Paste (Ctrl+V)".into()),
+            0x58 => conflicts.push("System: Cut (Ctrl+X)".into()),
+            0x5A => conflicts.push("System: Undo (Ctrl+Z)".into()),
+            0x41 => conflicts.push("System: Select All (Ctrl+A)".into()),
+            0x53 => conflicts.push("App: Save (Ctrl+S)".into()),
+            0x09 => conflicts.push("Browser: Next Tab (Ctrl+Tab)".into()),
+            _ => {}
+        }
+    } else if m == (CTRL | SHIFT) {
+        match vk {
+            0x54 => conflicts.push("Browser: Reopen Closed Tab (Ctrl+Shift+T)".into()),
+            0x4E => conflicts.push("Browser: New Incognito Window (Ctrl+Shift+N)".into()),
+            0x52 => conflicts.push("Browser: Hard Reload (Ctrl+Shift+R)".into()),
+            0x49 => conflicts.push("Browser: DevTools (Ctrl+Shift+I)".into()),
+            0x1B => conflicts.push("Windows: Task Manager (Ctrl+Shift+Esc)".into()),
+            _ => {}
+        }
+    } else if m == ALT {
+        match vk {
+            0x44 => conflicts.push("Browser: Address Bar (Alt+D)".into()),
+            0x73 => conflicts.push("Windows: Close App (Alt+F4)".into()),
+            0x09 => conflicts.push("Windows: Switch Window (Alt+Tab)".into()),
+            0x20 => conflicts.push("Windows: Window Menu (Alt+Space)".into()),
+            _ => {}
+        }
+    }
+
+    for (label, other) in siblings {
+        if *label != self_label
+            && other.vk != 0
+            && other.vk == spec.vk
+            && (other.modifiers & 0x000F) == m
+        {
+            conflicts.push(format!("Nens: {label}"));
+        }
+    }
+    conflicts
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

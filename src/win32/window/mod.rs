@@ -21,7 +21,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, FindWindowW, GetCursorPos,
@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CREATE,
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -51,7 +51,8 @@ use crate::render::gpu::GpuRenderer;
 use crate::util::clipboard;
 use crate::widgets::audio_capture::WM_APP_VOICE_TICK;
 use crate::widgets::audio_power::{
-    extract_power_setting_percent, query_battery_state, WM_APP_VOLUME_CHANGED,
+    extract_display_state, extract_power_setting_percent, query_battery_state,
+    WM_APP_VOLUME_CHANGED,
 };
 use crate::widgets::clipboard_history::{drain_url_meta_updates, WM_APP_CLIP_URL_META};
 use crate::widgets::dictation::{inject_text_into_active_app, WM_APP_DICTATION_DONE};
@@ -135,6 +136,7 @@ pub const WM_APP_WAKE_EXISTING: u32 = 0x8000 + 75;
 pub const WM_APP_WALLPAPER_PALETTE: u32 = 0x8000 + 76;
 pub const WM_APP_CHECK_UPDATES_NOW: u32 = 0x8000 + 77;
 pub const WM_APP_TELEMETRY_UPDATED: u32 = 0x8000 + 84;
+pub const WM_APP_CALENDAR_SYNC_REQ: u32 = 0x8000 + 88;
 
 pub(super) static UPDATE_CHECK_MAILBOX: std::sync::OnceLock<UpdateMailbox> = std::sync::OnceLock::new();
 pub(super) static UPDATE_PROGRESS_SLOT: std::sync::OnceLock<UpdateProgressSlot> = std::sync::OnceLock::new();
@@ -217,6 +219,7 @@ pub struct WindowContext {
     pub dragging_app_vol_pid: Option<u32>,
     pub downloads_mailbox: DownloadsShelfMailbox,
     pub downloads_watcher: Option<DownloadsWatcher>,
+    pub clipboard_listener_active: bool,
 }
 
 
@@ -225,7 +228,7 @@ mod input;
 mod messages;
 
 #[cfg(test)]
-pub(crate) use context::compute_hidden_trigger_center_x;
+pub(crate) use context::{compute_hidden_trigger_center_x, should_bypass_hover_open};
 
 use input::*;
 #[cfg(test)]
@@ -315,11 +318,17 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             }
         };
 
-        if let Err(e) = AddClipboardFormatListener(hwnd) {
-            logger::warn(&format!("AddClipboardFormatListener failed: {e}"));
+        let clipboard_listener_active = if WindowContext::should_listen_clipboard(&app.config) {
+            if let Err(e) = AddClipboardFormatListener(hwnd) {
+                logger::warn(&format!("AddClipboardFormatListener failed: {e}"));
+                false
+            } else {
+                logger::info("AddClipboardFormatListener registered for Clipboard History");
+                true
+            }
         } else {
-            logger::info("AddClipboardFormatListener registered for Clipboard History");
-        }
+            false
+        };
 
         let taskbar_msg = crate::win32::hooks::register_taskbar_created_msg();
         add_tray_icon(hwnd);
@@ -423,12 +432,16 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
 
         let downloads_mailbox: DownloadsShelfMailbox =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let downloads_watcher = Some(DownloadsWatcher::start(
-            hwnd,
-            downloads_mailbox.clone(),
-            app.config.downloads_auto_shelf_enabled,
-            app.config.phone_drop.effective_receive_dir(),
-        ));
+        let downloads_watcher = if app.config.downloads_auto_shelf_enabled {
+            Some(DownloadsWatcher::start(
+                hwnd,
+                downloads_mailbox.clone(),
+                true,
+                app.config.phone_drop.effective_receive_dir(),
+            ))
+        } else {
+            None
+        };
 
         let ctx = Rc::new(RefCell::new(WindowContext {
             hwnd,
@@ -461,6 +474,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             dragging_app_vol_pid: None,
             downloads_mailbox,
             downloads_watcher,
+            clipboard_listener_active,
         }));
 
         CTX_TLS.with(|slot| {
@@ -470,6 +484,11 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
         ctx.borrow_mut().sync_window_geometry();
         ctx.borrow_mut().sync_fullscreen_visibility();
         ctx.borrow_mut().push_telemetry_demand();
+        {
+            let mut g = ctx.borrow_mut();
+            crate::win32::floating_widget::sync_floating_widgets(hwnd, &g.app);
+            g.app.maybe_sync_calendar_background(hwnd.0 as isize, true);
+        }
         ctx.borrow_mut().sync_interact_timer();
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -535,6 +554,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CREATE => LRESULT(0),
         WM_DESTROY => {
             set_outside_click_hook_enabled(hwnd, false);
+            crate::win32::floating_widget::destroy_all_floating_widgets();
             with_ctx(|c| {
                 let _ = RemoveClipboardFormatListener(hwnd);
                 let _ = RevokeDragDrop(hwnd);

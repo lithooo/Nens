@@ -783,6 +783,45 @@ fn flush_settled_downloads(
     }
 }
 
+/// Enforces strict file-count and total-byte caps on a cache directory, removing
+/// oldest files first (by modification time) until both caps are satisfied.
+pub fn prune_cache_dir(dir: &Path, max_files: usize, max_bytes: u64) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let mod_t = meta.modified().unwrap_or(UNIX_EPOCH);
+            Some((mod_t, meta.len(), p))
+        })
+        .collect();
+    if entries.is_empty() {
+        return 0;
+    }
+    // Sort oldest first so eviction pops from front.
+    entries.sort_by_key(|(t, _, _)| *t);
+    let mut total_bytes: u64 = entries.iter().map(|(_, sz, _)| *sz).sum();
+    let mut remaining = entries.len();
+    let mut removed = 0usize;
+    for (_, sz, path) in &entries {
+        if remaining <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(*sz);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

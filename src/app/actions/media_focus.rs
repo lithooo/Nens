@@ -259,7 +259,11 @@ impl AppState {
                 self.ai_show_model_menu = false;
                 self.rec_out_menu_open = false;
                 self.rec_in_menu_open = false;
-                if page_changed && self.config.motion_preset != MotionPreset::ReducedMotion {
+                if page_changed
+                    && self.config.motion_preset != MotionPreset::ReducedMotion
+                    && !self.is_ultra_battery_saver()
+                    && !self.is_light_power_mode()
+                {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
@@ -271,7 +275,8 @@ impl AppState {
                 let keep_focus = (page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
                     || (page == CarouselPage::Focus
                         && self.focused_field == FocusedField::FocusCustomDuration)
-                    || (page == CarouselPage::Shelf && self.focused_field == FocusedField::ClipSearch);
+                    || (page == CarouselPage::Shelf && self.focused_field == FocusedField::ClipSearch)
+                    || (page == CarouselPage::Calendar && self.focused_field.is_calendar_form());
                 if !keep_focus {
                     self.focused_field = FocusedField::None;
                 }
@@ -300,14 +305,18 @@ impl AppState {
                 let keep_focus = (page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
                     || (page == CarouselPage::Focus
                         && self.focused_field == FocusedField::FocusCustomDuration)
-                    || (page == CarouselPage::Shelf && self.focused_field == FocusedField::ClipSearch);
+                    || (page == CarouselPage::Shelf && self.focused_field == FocusedField::ClipSearch)
+                    || (page == CarouselPage::Calendar && self.focused_field.is_calendar_form());
                 if !keep_focus {
                     self.focused_field = FocusedField::None;
                 }
                 if page == CarouselPage::Music {
                     self.maybe_fetch_lyrics(hwnd.0 as usize);
                 }
-                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                if self.config.motion_preset != MotionPreset::ReducedMotion
+                    && !self.is_ultra_battery_saver()
+                    && !self.is_light_power_mode()
+                {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
@@ -336,14 +345,18 @@ impl AppState {
                 let keep_focus = (page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
                     || (page == CarouselPage::Focus
                         && self.focused_field == FocusedField::FocusCustomDuration)
-                    || (page == CarouselPage::Shelf && self.focused_field == FocusedField::ClipSearch);
+                    || (page == CarouselPage::Shelf && self.focused_field == FocusedField::ClipSearch)
+                    || (page == CarouselPage::Calendar && self.focused_field.is_calendar_form());
                 if !keep_focus {
                     self.focused_field = FocusedField::None;
                 }
                 if page == CarouselPage::Music {
                     self.maybe_fetch_lyrics(hwnd.0 as usize);
                 }
-                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                if self.config.motion_preset != MotionPreset::ReducedMotion
+                    && !self.is_ultra_battery_saver()
+                    && !self.is_light_power_mode()
+                {
                     self.content_sharpness_t.snap(0.0);
                     self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
@@ -368,7 +381,14 @@ impl AppState {
                 );
             }
             UiAction::MediaPrev => {
-                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                let now_ms = get_tick_ms();
+                if now_ms.saturating_sub(self.last_media_skip_ms) < 220 {
+                    return Ok(());
+                }
+                self.last_media_skip_ms = now_ms;
+                if self.config.motion_preset != MotionPreset::ReducedMotion
+                    && !self.is_ultra_battery_saver()
+                {
                     self.media_prev_kick.impulse(-22.0);
                 }
                 if let Some(m) = &self.media_ctrl {
@@ -381,7 +401,14 @@ impl AppState {
                 }
             }
             UiAction::MediaNext => {
-                if self.config.motion_preset != MotionPreset::ReducedMotion {
+                let now_ms = get_tick_ms();
+                if now_ms.saturating_sub(self.last_media_skip_ms) < 220 {
+                    return Ok(());
+                }
+                self.last_media_skip_ms = now_ms;
+                if self.config.motion_preset != MotionPreset::ReducedMotion
+                    && !self.is_ultra_battery_saver()
+                {
                     self.media_next_kick.impulse(22.0);
                 }
                 if let Some(m) = &self.media_ctrl {
@@ -638,8 +665,11 @@ impl AppState {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
                     self.focus_sub_tab = sub_tab;
                     self.seg_focus_tab_t.set_target(sub_tab.index() as f32);
-                    if self.config.motion_preset == MotionPreset::ReducedMotion {
+                    if self.config.motion_preset == MotionPreset::ReducedMotion
+                        || self.is_ultra_battery_saver()
+                    {
                         self.focus_sub_trans_t.snap(1.0);
+                        self.seg_focus_tab_t.snap(sub_tab.index() as f32);
                     } else {
                         self.focus_sub_trans_t.snap(0.0);
                         self.focus_sub_trans_t.set_target(1.0);
@@ -1484,6 +1514,77 @@ impl AppState {
             UiAction::WidgetOpenBluetooth => {
                 super::open_shell_target("ms-settings:bluetooth");
             }
+            UiAction::WidgetSetPowerPlan(plan) => {
+                match crate::widgets::audio_power::set_active_power_plan(plan) {
+                    Ok(()) => {
+                        self.windows_power_plan = plan;
+                        self.set_status(format!("Power plan: {}", plan.label()));
+                    }
+                    Err(e) => self.set_status(e),
+                }
+                self.dirty = true;
+            }
+            UiAction::WidgetCycleNotchPowerMode => {
+                let next = match self.config.notch_power_mode {
+                    crate::config::NotchPowerMode::Normal => crate::config::NotchPowerMode::Light,
+                    crate::config::NotchPowerMode::Light => {
+                        crate::config::NotchPowerMode::UltraBatterySaver
+                    }
+                    crate::config::NotchPowerMode::UltraBatterySaver => {
+                        crate::config::NotchPowerMode::Normal
+                    }
+                };
+                self.config.notch_power_mode = next;
+                self.apply_motion_preset();
+                self.recompute_targets();
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("Notch Power: {}", next.label()));
+                self.dirty = true;
+            }
+            UiAction::WidgetOpenQuickNotes => {
+                self.shelf_mode = ShelfMode::Files;
+                self.seg_shelf_t.snap(0.0);
+                self.shelf_notes_open = true;
+                self.refresh_notes_from_disk();
+                self.expand_page(CarouselPage::Shelf);
+                self.dirty = true;
+            }
+            UiAction::WidgetDetach(id) => {
+                let slot = self.config.widget_slot_mut(id);
+                slot.enabled = true;
+                slot.detached = true;
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("{} popped out to desktop", id.short_label()));
+                self.dirty = true;
+            }
+            UiAction::WidgetDock(id) => {
+                let slot = self.config.widget_slot_mut(id);
+                slot.detached = false;
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(format!("{} docked back to Notch", id.short_label()));
+                self.dirty = true;
+            }
+            UiAction::WidgetDockAll => {
+                self.config.normalize_widgets();
+                for w in &mut self.config.widgets {
+                    w.detached = false;
+                }
+                let _ = crate::config::save_config(&self.config);
+                self.set_status("All floating widgets docked to Notch");
+                self.dirty = true;
+            }
+            UiAction::WidgetToggleAlwaysOnTop(id) => {
+                let slot = self.config.widget_slot_mut(id);
+                slot.always_on_top = !slot.always_on_top;
+                let on = slot.always_on_top;
+                let _ = crate::config::save_config(&self.config);
+                self.set_status(if on {
+                    "Widget Always on Top: On"
+                } else {
+                    "Widget Always on Top: Off"
+                });
+                self.dirty = true;
+            }
             UiAction::TogglePrivacyTooltip => {
                 self.privacy_tooltip_open = !self.privacy_tooltip_open;
                 self.dirty = true;
@@ -1619,6 +1720,215 @@ impl AppState {
             }
             UiAction::LyricsOffsetReset => {
                 self.lyrics_offset_ms = 0;
+                self.dirty = true;
+            }
+            UiAction::CalendarPrevMonth => {
+                self.calendar_view_ym = crate::widgets::calendar::step_month_ym(
+                    self.calendar_view_ym.0,
+                    self.calendar_view_ym.1,
+                    -1,
+                );
+                self.dirty = true;
+            }
+            UiAction::CalendarNextMonth => {
+                self.calendar_view_ym = crate::widgets::calendar::step_month_ym(
+                    self.calendar_view_ym.0,
+                    self.calendar_view_ym.1,
+                    1,
+                );
+                self.dirty = true;
+            }
+            UiAction::CalendarSelectDay(y, m, d) => {
+                self.calendar_selected_ymd = (y, m, d);
+                self.calendar_view_ym = (y, m);
+                self.calendar_agenda_scroll = 0.0;
+                if self.calendar_form_open && self.calendar_editing_id.is_none() {
+                    self.calendar_form_date = crate::widgets::calendar::format_ymd((y, m, d));
+                }
+                self.dirty = true;
+            }
+            UiAction::CalendarJumpToday => {
+                let (today, _, _) = crate::widgets::calendar::local_today_and_tz();
+                self.calendar_selected_ymd = today;
+                self.calendar_view_ym = (today.0, today.1);
+                self.calendar_agenda_scroll = 0.0;
+                self.dirty = true;
+            }
+            UiAction::CalendarJumpToUpcoming => {
+                if let Some(up) = self.active_upcoming_calendar_event() {
+                    self.calendar_selected_ymd = up.event.date_ymd;
+                    self.calendar_view_ym = (up.event.date_ymd.0, up.event.date_ymd.1);
+                } else {
+                    let (today, _, _) = crate::widgets::calendar::local_today_and_tz();
+                    self.calendar_selected_ymd = today;
+                    self.calendar_view_ym = (today.0, today.1);
+                }
+                self.calendar_form_open = false;
+                self.calendar_agenda_scroll = 0.0;
+                self.expand_page(CarouselPage::Calendar);
+            }
+            UiAction::CalendarOpenNewForm => {
+                self.calendar_form_open = true;
+                self.calendar_editing_id = None;
+                self.calendar_form_title.clear();
+                self.calendar_form_date =
+                    crate::widgets::calendar::format_ymd(self.calendar_selected_ymd);
+                self.calendar_form_start = "09:00".to_string();
+                self.calendar_form_end = "10:00".to_string();
+                self.calendar_form_notes.clear();
+                self.calendar_form_color = crate::widgets::calendar::CalendarColorTag::Blue;
+                self.calendar_form_reminder_mins = Some(15);
+                self.calendar_form_error = None;
+                self.focused_field = FocusedField::CalendarTitle;
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::CalendarEditLocal(id) => {
+                if let Some(ev) = self
+                    .calendar_store
+                    .events
+                    .iter()
+                    .find(|e| e.id == id && e.is_local())
+                    .cloned()
+                {
+                    self.calendar_form_open = true;
+                    self.calendar_editing_id = Some(ev.id);
+                    self.calendar_form_title = ev.title;
+                    self.calendar_form_date =
+                        crate::widgets::calendar::format_ymd(ev.date_ymd);
+                    self.calendar_form_start = ev
+                        .start_min
+                        .map(crate::widgets::calendar::format_time_input_24h)
+                        .unwrap_or_default();
+                    self.calendar_form_end = ev
+                        .end_min
+                        .map(crate::widgets::calendar::format_time_input_24h)
+                        .unwrap_or_default();
+                    self.calendar_form_notes = ev.notes;
+                    self.calendar_form_color = ev.color;
+                    self.calendar_form_reminder_mins = ev.reminder_mins;
+                    self.calendar_form_error = None;
+                    self.focused_field = FocusedField::CalendarTitle;
+                    *wants_focus = true;
+                    self.dirty = true;
+                }
+            }
+            UiAction::CalendarDeleteLocal(id) => {
+                if self.calendar_store.delete_local_event(&id) {
+                    self.calendar_store.save();
+                    self.set_status("Event deleted");
+                    self.dirty = true;
+                }
+            }
+            UiAction::CalendarSaveForm => {
+                let title = self.calendar_form_title.trim().to_string();
+                if title.is_empty() {
+                    self.calendar_form_error = Some("Enter event title".into());
+                    self.focused_field = FocusedField::CalendarTitle;
+                    *wants_focus = true;
+                } else if let Some(ymd) = crate::widgets::calendar::parse_ymd(&self.calendar_form_date)
+                {
+                    let start_res: Result<Option<u16>, &'static str> =
+                        if self.calendar_form_start.trim().is_empty() {
+                            Ok(None)
+                        } else {
+                            crate::widgets::calendar::parse_hhmm(&self.calendar_form_start)
+                                .map(Some)
+                                .ok_or("Start time: use HH:MM")
+                        };
+                    let end_res: Result<Option<u16>, &'static str> =
+                        if self.calendar_form_end.trim().is_empty() {
+                            Ok(None)
+                        } else {
+                            crate::widgets::calendar::parse_hhmm(&self.calendar_form_end)
+                                .map(Some)
+                                .ok_or("End time: use HH:MM")
+                        };
+                    match (start_res, end_res) {
+                        (Ok(s_min), Ok(e_min)) => {
+                            let notes = self.calendar_form_notes.clone();
+                            let color = self.calendar_form_color;
+                            let rem = self.calendar_form_reminder_mins;
+                            if let Some(ref edit_id) = self.calendar_editing_id {
+                                self.calendar_store.update_local_event(
+                                    edit_id,
+                                    title,
+                                    ymd,
+                                    s_min,
+                                    e_min,
+                                    notes,
+                                    color,
+                                    rem,
+                                );
+                                self.set_status("Event updated");
+                            } else {
+                                self.calendar_store.add_local_event(
+                                    title,
+                                    ymd,
+                                    s_min,
+                                    e_min,
+                                    notes,
+                                    color,
+                                    rem,
+                                );
+                                self.set_status("Event added");
+                            }
+                            self.calendar_store.save();
+                            self.calendar_selected_ymd = ymd;
+                            self.calendar_view_ym = (ymd.0, ymd.1);
+                            self.calendar_form_open = false;
+                            self.calendar_editing_id = None;
+                            self.calendar_form_error = None;
+                            self.focused_field = FocusedField::None;
+                        }
+                        (Err(msg), _) | (_, Err(msg)) => {
+                            self.calendar_form_error = Some(msg.to_string());
+                        }
+                    }
+                } else {
+                    self.calendar_form_error = Some("Date: use YYYY-MM-DD".into());
+                    self.focused_field = FocusedField::CalendarDate;
+                    *wants_focus = true;
+                }
+                self.dirty = true;
+            }
+            UiAction::CalendarCancelForm => {
+                self.calendar_form_open = false;
+                self.calendar_editing_id = None;
+                self.calendar_form_error = None;
+                if self.focused_field.is_calendar_form() {
+                    self.focused_field = FocusedField::None;
+                }
+                self.dirty = true;
+            }
+            UiAction::CalendarFocusField(f) => {
+                if f.is_calendar_form() {
+                    self.focused_field = f;
+                    *wants_focus = true;
+                    self.dirty = true;
+                }
+            }
+            UiAction::CalendarCycleColor => {
+                self.calendar_form_color = self.calendar_form_color.next();
+                self.dirty = true;
+            }
+            UiAction::CalendarCycleReminder => {
+                self.calendar_form_reminder_mins = match self.calendar_form_reminder_mins {
+                    None => Some(5),
+                    Some(5) => Some(15),
+                    Some(15) => Some(30),
+                    Some(30) => Some(60),
+                    _ => None,
+                };
+                self.dirty = true;
+            }
+            UiAction::CalendarSyncNow => {
+                if self.config.calendar_subscriptions.is_empty() {
+                    self.set_status("Add an .ics feed in Settings -> Calendar");
+                } else {
+                    self.maybe_sync_calendar_background(hwnd.0 as isize, true);
+                    self.set_status("Syncing calendars...");
+                }
                 self.dirty = true;
             }
             other => return Err(other),

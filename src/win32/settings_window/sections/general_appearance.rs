@@ -164,7 +164,7 @@ pub(super) unsafe fn draw_display_auto_hide(
             let stage_r = rect(x + 12.0, y + 12.0, x + w - 12.0, y + diag_h - 6.0);
             fill_rounded(dc, stage_r, 12.0, rgba(10, 10, 13, 1.0));
 
-            let mons = g.monitors.clone();
+            let mons: Vec<_> = g.monitors.iter().take(4).cloned().collect();
             let count = mons.len().max(1);
             let gap = 14.0_f32;
             let avail_w = (stage_r.right - stage_r.left - 32.0 - gap * (count as f32 - 1.0)).max(80.0);
@@ -178,18 +178,35 @@ pub(super) unsafe fn draw_display_auto_hide(
                 let mx = start_mx + i as f32 * (box_w + gap);
                 let mr = rect(mx, top_my, mx + box_w, top_my + box_h);
                 let sel = g.config.monitor_index == i;
+                let excl = crate::win32::fullscreen::is_monitor_excluded(
+                    m,
+                    i,
+                    &g.config.excluded_monitors,
+                );
                 fill_rounded(
                     dc,
                     mr,
                     10.0,
-                    if sel { rgba(14, 165, 233, 0.14) } else { rgba(24, 25, 32, 1.0) },
+                    if excl {
+                        rgba(244, 63, 94, 0.10)
+                    } else if sel {
+                        rgba(14, 165, 233, 0.14)
+                    } else {
+                        rgba(24, 25, 32, 1.0)
+                    },
                 );
                 stroke_rounded(
                     dc,
                     mr,
                     10.0,
-                    if sel { rgba(56, 189, 248, 0.90) } else { rgba(255, 255, 255, 0.12) },
-                    if sel { 1.8 } else { 1.0 },
+                    if excl {
+                        rgba(244, 63, 94, 0.72)
+                    } else if sel {
+                        rgba(56, 189, 248, 0.90)
+                    } else {
+                        rgba(255, 255, 255, 0.12)
+                    },
+                    if sel || excl { 1.8 } else { 1.0 },
                 );
                 // Live animated miniature Notch inside active monitor diagram
                 let mcx = (mr.left + mr.right) * 0.5;
@@ -590,6 +607,208 @@ pub(super) unsafe fn draw_display_auto_hide(
                 });
             }
             y += gm_card_h + 16.0;
+
+            y = draw_card_header(dc, r, x, y, "Hover Bypass, Power Mode & Excluded Monitors");
+            let mon_extra_h = if mons.len() > 1 { 64.0 } else { 0.0 };
+            let pwr_card_h = 228.0 + mon_extra_h;
+            draw_card_box(dc, rect(x, y, x + w, y + pwr_card_h));
+            draw_text_aligned(
+                dc,
+                &r.f_body,
+                "Hover-Bypass Modifier Key (Hold to Skip Top-Edge Open on Tabs)",
+                rect(x + 16.0, y + 6.0, x + w - 16.0, y + 32.0),
+                rgba(244, 244, 248, 1.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let hbm_gap = 8.0_f32;
+            let hbm_w = (w - 32.0 - hbm_gap * 3.0) / 4.0;
+            for (idx, bm) in HoverBypassModifier::ALL.into_iter().enumerate() {
+                let bx = x + 16.0 + idx as f32 * (hbm_w + hbm_gap);
+                let br = rect(bx, y + 36.0, bx + hbm_w, y + 68.0);
+                let sel = g.config.hover_bypass_modifier == bm;
+                fill_rounded(
+                    dc,
+                    br,
+                    9.0,
+                    if sel { rgba(10, 132, 255, 0.90) } else { rgba(26, 26, 29, 1.0) },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    bm.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: hbm_w,
+                    h: 32.0,
+                    action: SettingsAction::SetHoverBypassModifier(bm),
+                    slider: None,
+                });
+            }
+            draw_row_divider(dc, x, y + 78.0, w);
+            draw_text_aligned(
+                dc,
+                &r.f_body,
+                "Notch Power Mode (Animation & Battery Profile)",
+                rect(x + 16.0, y + 84.0, x + w - 16.0, y + 110.0),
+                rgba(244, 244, 248, 1.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let pm_gap = 8.0_f32;
+            let pm_w = (w - 32.0 - pm_gap * 2.0) / 3.0;
+            for (idx, pm) in NotchPowerMode::ALL.into_iter().enumerate() {
+                let bx = x + 16.0 + idx as f32 * (pm_w + pm_gap);
+                let br = rect(bx, y + 114.0, bx + pm_w, y + 150.0);
+                let sel = g.config.notch_power_mode == pm;
+                fill_rounded(
+                    dc,
+                    br,
+                    9.0,
+                    if sel {
+                        if pm == NotchPowerMode::UltraBatterySaver {
+                            rgba(16, 185, 129, 0.86)
+                        } else {
+                            rgba(10, 132, 255, 0.90)
+                        }
+                    } else {
+                        rgba(26, 26, 29, 1.0)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    pm.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: pm_w,
+                    h: 36.0,
+                    action: SettingsAction::SetNotchPowerMode(pm),
+                    slider: None,
+                });
+            }
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                g.config.notch_power_mode.description(),
+                rect(x + 16.0, y + 151.0, x + w - 16.0, y + 166.0),
+                rgba(156, 166, 186, 0.90),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_toggle_row(
+                dc,
+                r,
+                g,
+                x,
+                y + 166.0,
+                w,
+                "Auto Ultra Battery Saver When Laptop Runs on Battery (DC)",
+                g.config.auto_battery_saver_on_dc,
+                SettingsAction::ToggleAutoBatterySaverDc,
+                mons.len() > 1,
+            );
+            if mons.len() > 1 {
+                draw_text_aligned(
+                    dc,
+                    &r.f_small,
+                    "Exclude Monitors from Follow Active Monitor:",
+                    rect(x + 16.0, y + 216.0, x + w - 16.0, y + 236.0),
+                    rgba(182, 190, 210, 0.92),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                let ex_gap = 8.0_f32;
+                let ex_n = mons.len().clamp(1, 4);
+                let ex_w = (w - 32.0 - ex_gap * (ex_n as f32 - 1.0)) / ex_n as f32;
+                for (mi, mon) in mons.iter().enumerate() {
+                    let is_ex = crate::win32::fullscreen::is_monitor_excluded(
+                        mon,
+                        mi,
+                        &g.config.excluded_monitors,
+                    );
+                    let bx = x + 16.0 + mi as f32 * (ex_w + ex_gap);
+                    let br = rect(bx, y + 240.0, bx + ex_w, y + 272.0);
+                    fill_rounded(
+                        dc,
+                        br,
+                        8.0,
+                        if is_ex { rgba(244, 63, 94, 0.24) } else { rgba(26, 26, 29, 1.0) },
+                    );
+                    if is_ex {
+                        stroke_rounded(dc, br, 8.0, rgba(244, 63, 94, 0.78), 1.0);
+                    }
+                    let lbl = if is_ex {
+                        format!("Display {} Excluded", mi + 1)
+                    } else {
+                        format!("Allow Display {}", mi + 1)
+                    };
+                    draw_text_aligned(
+                        dc,
+                        &r.f_small,
+                        &lbl,
+                        br,
+                        if is_ex { rgba(254, 202, 202, 1.0) } else { rgba(212, 216, 228, 0.90) },
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        true,
+                    );
+                    g.hit_boxes.push(HitBox {
+                        x: br.left,
+                        y: br.top,
+                        w: ex_w,
+                        h: 32.0,
+                        action: SettingsAction::ToggleMonitorExcluded(mi),
+                        slider: None,
+                    });
+                }
+            }
+            y += pwr_card_h + 16.0;
+
+            y = draw_card_header(dc, r, x, y, "Notch Width / Size Preset");
+            draw_card_box(dc, rect(x, y, x + w, y + 66.0));
+            let sp_gap = 8.0_f32;
+            let sp_w = (w - 32.0 - sp_gap * 2.0) / 3.0;
+            for (idx, sp) in config::NotchSizePreset::ALL.into_iter().enumerate() {
+                let bx = x + 16.0 + idx as f32 * (sp_w + sp_gap);
+                let br = rect(bx, y + 14.0, bx + sp_w, y + 50.0);
+                let sel = g.config.notch_size_preset == sp;
+                fill_rounded(
+                    dc,
+                    br,
+                    9.0,
+                    if sel { rgba(10, 132, 255, 0.90) } else { rgba(26, 26, 29, 1.0) },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    sp.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: sp_w,
+                    h: 36.0,
+                    action: SettingsAction::SetNotchSizePreset(sp),
+                    slider: None,
+                });
+            }
+            y += 82.0;
 
             y = draw_card_header(dc, r, x, y, "Per-App Auto-Hide (.exe Blocklist)");
             let cols = 3usize;
@@ -1235,6 +1454,243 @@ pub(super) unsafe fn draw_appearance(
             }
             y += 312.0;
 
+            // OLED Themes, Custom Accent HEX Picker, Corner Shape Presets, Density & Dot Grid
+            y = draw_card_header(dc, r, x, y, "OLED Themes, Accent HEX Picker, Corners & Density");
+            let theme_card_h = 316.0_f32;
+            draw_card_box(dc, rect(x, y, x + w, y + theme_card_h));
+
+            // 1. Theme selector
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                "OLED Theme:",
+                rect(x + 16.0, y + 10.0, x + 130.0, y + 40.0),
+                rgba(200, 206, 224, 0.92),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let th_w = ((w - 146.0 - 12.0) / 3.0).max(80.0);
+            for (ti, th) in config::ThemeKind::ALL.into_iter().enumerate() {
+                let bx = x + 134.0 + ti as f32 * (th_w + 6.0);
+                let br = rect(bx, y + 10.0, bx + th_w, y + 40.0);
+                let sel = g.config.theme == th;
+                fill_rounded(
+                    dc,
+                    br,
+                    8.0,
+                    if sel { rgba(139, 92, 246, 0.88) } else { rgba(26, 26, 29, 1.0) },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    th.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: th_w,
+                    h: 30.0,
+                    action: SettingsAction::SetThemeKind(th),
+                    slider: None,
+                });
+            }
+            draw_row_divider(dc, x + 14.0, y + 50.0, w - 28.0);
+
+            // 2. Notch Corner Preset selector
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                "Corner Preset:",
+                rect(x + 16.0, y + 58.0, x + 130.0, y + 88.0),
+                rgba(200, 206, 224, 0.92),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            for (ci, cp) in config::NotchCornerPreset::ALL.into_iter().enumerate() {
+                let bx = x + 134.0 + ci as f32 * (th_w + 6.0);
+                let br = rect(bx, y + 58.0, bx + th_w, y + 88.0);
+                let sel = g.config.notch_corner_preset == cp;
+                fill_rounded(
+                    dc,
+                    br,
+                    8.0,
+                    if sel { rgba(10, 132, 255, 0.88) } else { rgba(26, 26, 29, 1.0) },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    cp.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: th_w,
+                    h: 30.0,
+                    action: SettingsAction::SetNotchCornerPreset(cp),
+                    slider: None,
+                });
+            }
+            draw_row_divider(dc, x + 14.0, y + 98.0, w - 28.0);
+
+            // 3. UI Density selector
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                "Display Density:",
+                rect(x + 16.0, y + 106.0, x + 130.0, y + 136.0),
+                rgba(200, 206, 224, 0.92),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let dn_w = ((w - 146.0 - 8.0) * 0.5).max(90.0);
+            for (di, dn) in config::UiDensity::ALL.into_iter().enumerate() {
+                let bx = x + 134.0 + di as f32 * (dn_w + 8.0);
+                let br = rect(bx, y + 106.0, bx + dn_w, y + 136.0);
+                let sel = g.config.ui_density == dn;
+                fill_rounded(
+                    dc,
+                    br,
+                    8.0,
+                    if sel { rgba(16, 185, 129, 0.86) } else { rgba(26, 26, 29, 1.0) },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    dn.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: dn_w,
+                    h: 30.0,
+                    action: SettingsAction::SetUiDensity(dn),
+                    slider: None,
+                });
+            }
+            draw_row_divider(dc, x + 14.0, y + 144.0, w - 28.0);
+
+            // 4. Optional Subtle Dot Grid toggle
+            draw_toggle_row(
+                dc,
+                r,
+                g,
+                x,
+                y + 148.0,
+                w,
+                "Subtle Architectural Dot Grid (Widgets & Ask AI)",
+                g.config.subtle_dot_grid_enabled,
+                SettingsAction::ToggleSubtleDotGrid,
+                true,
+            );
+
+            // 5. Curated Swatches + #RRGGBB HEX Picker + Reset
+            let hx_y = y + 206.0;
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                "Custom Accent HEX (#RRGGBB):",
+                rect(x + 16.0, hx_y, x + 220.0, hx_y + 24.0),
+                rgba(200, 206, 224, 0.92),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            for (si, (_name, hex_s)) in config::OLED_ACCENT_SWATCHES.iter().enumerate() {
+                if let Some(rgb) = config::parse_hex_rgb(hex_s) {
+                    let cx_s = x + w - 242.0 + si as f32 * 28.0;
+                    let cy_s = hx_y + 12.0;
+                    let sel = g
+                        .config
+                        .custom_accent_hex
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(hex_s));
+                    if let Some(br) = solid_brush(dc, rgba(rgb[0], rgb[1], rgb[2], 1.0)) {
+                        dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx_s, cy_s), radiusX: 9.0, radiusY: 9.0 }, &*br);
+                    }
+                    if sel {
+                        if let Some(ring) = solid_brush(dc, rgba(255, 255, 255, 0.96)) {
+                            dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx_s, cy_s), radiusX: 11.5, radiusY: 11.5 }, &*ring, 1.6, None);
+                        }
+                    }
+                    g.hit_boxes.push(HitBox {
+                        x: cx_s - 12.0,
+                        y: cy_s - 12.0,
+                        w: 24.0,
+                        h: 24.0,
+                        action: SettingsAction::SetCustomAccentHex(Some((*hex_s).to_string())),
+                        slider: None,
+                    });
+                }
+            }
+
+            let hex_in_r = rect(x + 16.0, hx_y + 38.0, x + 216.0, hx_y + 72.0);
+            let hex_foc = g.focused == EditField::CustomAccentHex;
+            fill_rounded(dc, hex_in_r, 8.0, rgba(10, 10, 13, 1.0));
+            stroke_rounded(
+                dc,
+                hex_in_r,
+                8.0,
+                if hex_foc { rgba(139, 92, 246, 0.92) } else { rgba(255, 255, 255, 0.12) },
+                if hex_foc { 1.4 } else { 1.0 },
+            );
+            let hex_disp = if g.custom_accent_hex_buf.is_empty() {
+                "#RRGGBB (e.g. #3B82F6)"
+            } else {
+                g.custom_accent_hex_buf.as_str()
+            };
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                hex_disp,
+                rect(hex_in_r.left + 10.0, hex_in_r.top, hex_in_r.right - 10.0, hex_in_r.bottom),
+                if g.custom_accent_hex_buf.is_empty() { rgba(130, 136, 154, 0.80) } else { rgba(244, 244, 248, 0.96) },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            g.hit_boxes.push(HitBox {
+                x: hex_in_r.left,
+                y: hex_in_r.top,
+                w: 200.0,
+                h: 34.0,
+                action: SettingsAction::FocusField(EditField::CustomAccentHex),
+                slider: None,
+            });
+            let apply_r = rect(x + 226.0, hx_y + 38.0, x + 312.0, hx_y + 72.0);
+            fill_rounded(dc, apply_r, 8.0, rgba(139, 92, 246, 0.88));
+            draw_text_aligned(dc, &r.f_bold, "Apply", apply_r, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            g.hit_boxes.push(HitBox {
+                x: apply_r.left,
+                y: apply_r.top,
+                w: 86.0,
+                h: 34.0,
+                action: SettingsAction::ApplyCustomAccentHex,
+                slider: None,
+            });
+            let rst_hex_r = rect(x + 322.0, hx_y + 38.0, x + 436.0, hx_y + 72.0);
+            fill_rounded(dc, rst_hex_r, 8.0, rgba(28, 29, 34, 0.95));
+            draw_text_aligned(dc, &r.f_small, "Reset Default", rst_hex_r, rgba(220, 224, 236, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            g.hit_boxes.push(HitBox {
+                x: rst_hex_r.left,
+                y: rst_hex_r.top,
+                w: 114.0,
+                h: 34.0,
+                action: SettingsAction::SetCustomAccentHex(None),
+                slider: None,
+            });
+
+            y += theme_card_h + 16.0;
+
             y = draw_card_header(dc, r, x, y, "Media Tab Background Customization · Live Preview");
             let is_custom_bg = matches!(g.config.media_bg_mode, MediaBgMode::CustomColor);
             let bg_card_h = if is_custom_bg { 354.0 } else { 210.0 };
@@ -1492,6 +1948,63 @@ pub(super) unsafe fn draw_pages(
                 y += hid_h + 14.0;
             }
 
+            y = draw_card_header(dc, r, x, y, "Tab Open Behavior");
+            let def_card_h = 136.0_f32;
+            draw_card_box(dc, rect(x, y, x + w, y + def_card_h));
+            draw_toggle_row(
+                dc,
+                r,
+                g,
+                x,
+                y,
+                w,
+                "Remember Last Active Tab on Reopen (Off = Always Open Default Tab)",
+                g.config.remember_last_tab,
+                SettingsAction::ToggleRememberLastTab,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &r.f_small,
+                "Default Open Tab (Used When Remember Last Active Tab Is Off):",
+                rect(x + 16.0, y + 52.0, x + w - 16.0, y + 72.0),
+                rgba(182, 190, 210, 0.92),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let dt_gap = 6.0_f32;
+            let dt_n = PageId::ALL.len();
+            let dt_w = (w - 32.0 - dt_gap * (dt_n as f32 - 1.0)) / dt_n as f32;
+            for (di, pid) in PageId::ALL.into_iter().enumerate() {
+                let bx = x + 16.0 + di as f32 * (dt_w + dt_gap);
+                let br = rect(bx, y + 78.0, bx + dt_w, y + 112.0);
+                let sel = g.config.default_open_tab == pid;
+                fill_rounded(
+                    dc,
+                    br,
+                    8.0,
+                    if sel { rgba(34, 197, 94, 0.84) } else { rgba(26, 26, 29, 1.0) },
+                );
+                draw_text_aligned(
+                    dc,
+                    if sel { &r.f_bold } else { &r.f_small },
+                    pid.label(),
+                    br,
+                    rgba(255, 255, 255, if sel { 1.0 } else { 0.82 }),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: dt_w,
+                    h: 34.0,
+                    action: SettingsAction::SetDefaultOpenTab(pid),
+                    slider: None,
+                });
+            }
+            y += def_card_h + 16.0;
+
             draw_card_box(dc, rect(x, y, x + w, y + 48.0));
             draw_button_row(dc, r, g, x, y, w, "Restore Default Page Order & Enable All", "Reset Pages", SettingsAction::ResetPageOrder, false);
             y += 64.0;
@@ -1540,4 +2053,234 @@ pub(super) unsafe fn draw_pages(
             draw_text_aligned(dc, &r.f_small, "Centered dock · Pomodoro, Timer, Stopwatch & 9-ch mixer", rect(ft_r.right + 12.0, y + 56.0, x + w - 24.0, y + 76.0), rgba(156, 164, 184, 0.88), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             y += 112.0;
     y
+}
+
+pub(super) unsafe fn draw_widgets(
+    dc: &ID2D1DeviceContext,
+    r: &SettingsRenderer,
+    g: &mut SettingsBridge,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    g.config.normalize_widgets();
+    let detached_cnt = g.config.widgets.iter().filter(|ws| ws.enabled && ws.detached).count();
+
+    y = draw_card_header(dc, r, x, y, "FLOATING DESKTOP WIDGETS");
+    let top_h = 54.0_f32;
+    draw_card_box(dc, rect(x, y, x + w, y + top_h));
+    draw_text_aligned(
+        dc,
+        &r.f_bold,
+        &format!("{detached_cnt} detached widget(s) active on desktop"),
+        rect(x + 16.0, y + 6.0, x + w - 250.0, y + 28.0),
+        rgba(244, 244, 248, 0.96),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    draw_text_aligned(
+        dc,
+        &r.f_small,
+        "Drag cards in the Widgets tab or toggle Float below",
+        rect(x + 16.0, y + 28.0, x + w - 250.0, y + 48.0),
+        rgba(155, 162, 182, 0.88),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    let dock_r = rect(x + w - 236.0, y + 12.0, x + w - 122.0, y + 42.0);
+    fill_rounded(
+        dc,
+        dock_r,
+        9.0,
+        if detached_cnt > 0 { rgba(56, 189, 248, 0.24) } else { rgba(26, 26, 30, 1.0) },
+    );
+    draw_text_aligned(
+        dc,
+        &r.f_small,
+        "Dock All Widgets",
+        dock_r,
+        if detached_cnt > 0 { rgba(186, 230, 253, 0.98) } else { rgba(140, 146, 164, 0.72) },
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+    g.hit_boxes.push(HitBox {
+        x: dock_r.left,
+        y: dock_r.top,
+        w: dock_r.right - dock_r.left,
+        h: 30.0,
+        action: SettingsAction::DockAllWidgets,
+        slider: None,
+    });
+    let rst_r = rect(x + w - 114.0, y + 12.0, x + w - 12.0, y + 42.0);
+    fill_rounded(dc, rst_r, 9.0, rgba(26, 26, 30, 1.0));
+    draw_text_aligned(
+        dc,
+        &r.f_small,
+        "Reset Order",
+        rst_r,
+        rgba(220, 224, 234, 0.92),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+    g.hit_boxes.push(HitBox {
+        x: rst_r.left,
+        y: rst_r.top,
+        w: rst_r.right - rst_r.left,
+        h: 30.0,
+        action: SettingsAction::ResetWidgetsOrder,
+        slider: None,
+    });
+    y += top_h + 16.0;
+
+    y = draw_card_header(dc, r, x, y, "SNAP-GRID BENTO POOL (Show / Hide · Reorder · Float)");
+    let row_h = 54.0_f32;
+    let total_h = (g.config.widgets.len() as f32) * row_h + 4.0;
+    draw_card_box(dc, rect(x, y, x + w, y + total_h));
+    let snapshot = g.config.widgets.clone();
+    for (idx, wc) in snapshot.iter().enumerate() {
+        let ry = y + idx as f32 * row_h;
+        let num_r = rect(x + 14.0, ry + 15.0, x + 36.0, ry + 37.0);
+        fill_rounded(
+            dc,
+            num_r,
+            6.0,
+            if wc.enabled { rgba(56, 189, 248, 0.18) } else { rgba(40, 42, 50, 0.60) },
+        );
+        draw_text_aligned(
+            dc,
+            &r.f_small,
+            &format!("{}", idx + 1),
+            num_r,
+            if wc.enabled { rgba(125, 211, 252, 1.0) } else { rgba(140, 145, 162, 0.72) },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        let sub = match wc.id {
+            config::WidgetId::ConnectedDevicesBattery => "Auto-hides unless >= 1 BT peripheral battery is detected",
+            config::WidgetId::PowerPerformance => "Win32 Power Plan + Notch Power Mode switcher",
+            config::WidgetId::CodingAgentsDevStatus => "agy / cargo active monitor, timer & optional note",
+            config::WidgetId::QuickNotesScratchpad => "3-line notes peek synced with Shelf Notes",
+            config::WidgetId::Weather => "Local weather temp, sky status & city",
+            config::WidgetId::Clock => "Live time, date, Day/Night & day progress bar",
+            config::WidgetId::SystemVitals => "CPU / RAM / GPU / BAT rings & Nens process stats",
+            config::WidgetId::QuickActions => "Mute Mic, Lock PC, DND & Bluetooth shortcuts",
+        };
+        draw_text_aligned(
+            dc,
+            &r.f_bold,
+            wc.id.label(),
+            rect(x + 44.0, ry + 6.0, x + w - 260.0, ry + 26.0),
+            rgba(244, 244, 248, if wc.enabled { 1.0 } else { 0.52 }),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        draw_text_aligned(
+            dc,
+            &r.f_small,
+            sub,
+            rect(x + 44.0, ry + 27.0, x + w - 260.0, ry + 48.0),
+            rgba(155, 162, 182, if wc.enabled { 0.90 } else { 0.45 }),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+
+        // Up / Down arrows
+        let up_r = rect(x + w - 252.0, ry + 14.0, x + w - 226.0, ry + 40.0);
+        fill_rounded(dc, up_r, 7.0, rgba(26, 26, 30, 1.0));
+        draw_text_aligned(dc, &r.f_small, "↑", up_r, rgba(226, 232, 240, if idx > 0 { 0.94 } else { 0.30 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        g.hit_boxes.push(HitBox { x: up_r.left, y: up_r.top, w: 26.0, h: 26.0, action: SettingsAction::MoveWidgetUp(wc.id), slider: None });
+
+        let dn_r = rect(x + w - 222.0, ry + 14.0, x + w - 196.0, ry + 40.0);
+        fill_rounded(dc, dn_r, 7.0, rgba(26, 26, 30, 1.0));
+        draw_text_aligned(dc, &r.f_small, "↓", dn_r, rgba(226, 232, 240, if idx + 1 < snapshot.len() { 0.94 } else { 0.30 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        g.hit_boxes.push(HitBox { x: dn_r.left, y: dn_r.top, w: 26.0, h: 26.0, action: SettingsAction::MoveWidgetDown(wc.id), slider: None });
+
+        // Float / Dock toggle pill
+        let fl_r = rect(x + w - 190.0, ry + 14.0, x + w - 126.0, ry + 40.0);
+        fill_rounded(dc, fl_r, 8.0, if wc.detached { rgba(56, 189, 248, 0.28) } else { rgba(26, 26, 30, 1.0) });
+        draw_text_aligned(
+            dc,
+            &r.f_small,
+            if wc.detached { "Floating" } else { "Float" },
+            fl_r,
+            if wc.detached { rgba(186, 230, 253, 1.0) } else { rgba(212, 214, 224, 0.88) },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        g.hit_boxes.push(HitBox { x: fl_r.left, y: fl_r.top, w: 64.0, h: 26.0, action: SettingsAction::ToggleWidgetDetached(wc.id), slider: None });
+
+        // Always on Top toggle pill (for floating state)
+        let top_r = rect(x + w - 120.0, ry + 14.0, x + w - 66.0, ry + 40.0);
+        fill_rounded(dc, top_r, 8.0, if wc.always_on_top { rgba(34, 197, 94, 0.22) } else { rgba(26, 26, 30, 1.0) });
+        draw_text_aligned(
+            dc,
+            &r.f_small,
+            if wc.always_on_top { "Top" } else { "Norm" },
+            top_r,
+            if wc.always_on_top { rgba(134, 239, 172, 0.96) } else { rgba(161, 161, 175, 0.82) },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        g.hit_boxes.push(HitBox { x: top_r.left, y: top_r.top, w: 54.0, h: 26.0, action: SettingsAction::ToggleWidgetAlwaysOnTop(wc.id), slider: None });
+
+        // Enable iOS toggle switch
+        let sw_x = x + w - 56.0;
+        let sw_y = ry + 15.0;
+        fill_rounded(dc, rect(sw_x, sw_y, sw_x + 42.0, sw_y + 24.0), 12.0, if wc.enabled { rgba(52, 199, 89, 1.0) } else { rgba(58, 61, 74, 1.0) });
+        let knob_x = if wc.enabled { sw_x + 20.0 } else { sw_x + 2.0 };
+        fill_rounded(dc, rect(knob_x, sw_y + 2.0, knob_x + 20.0, sw_y + 22.0), 10.0, rgba(255, 255, 255, 1.0));
+        g.hit_boxes.push(HitBox { x: sw_x - 4.0, y: ry + 4.0, w: 54.0, h: row_h - 8.0, action: SettingsAction::ToggleWidgetEnabled(wc.id), slider: None });
+
+        if idx + 1 < snapshot.len() {
+            draw_row_divider(dc, x, ry + row_h, w);
+        }
+    }
+    y += total_h + 16.0;
+
+    y = draw_card_header(dc, r, x, y, "CODING AGENTS & DEV STATUS NOTE / LOCAL FILE");
+    let dev_h = 108.0_f32;
+    draw_card_box(dc, rect(x, y, x + w, y + dev_h));
+    draw_text_aligned(dc, &r.f_small, "Custom Status Note:", rect(x + 16.0, y + 10.0, x + 170.0, y + 40.0), rgba(196, 202, 218, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    let note_r = rect(x + 174.0, y + 10.0, x + w - 16.0, y + 40.0);
+    let note_foc = g.focused == EditField::DevStatusNote;
+    fill_rounded(dc, note_r, 8.0, rgba(24, 24, 28, 1.0));
+    stroke_rounded(dc, note_r, 8.0, if note_foc { rgba(10, 132, 255, 0.92) } else { rgba(255, 255, 255, 0.08) }, if note_foc { 1.3 } else { 1.0 });
+    let note_disp = if g.config.dev_status_custom_note.is_empty() {
+        "Optional note or quota reminder..."
+    } else {
+        g.config.dev_status_custom_note.as_str()
+    };
+    draw_text_aligned(
+        dc,
+        &r.f_small,
+        note_disp,
+        rect(note_r.left + 10.0, note_r.top, note_r.right - 10.0, note_r.bottom),
+        if g.config.dev_status_custom_note.is_empty() { rgba(130, 136, 154, 0.78) } else { rgba(244, 244, 248, 0.96) },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    g.hit_boxes.push(HitBox { x: note_r.left, y: note_r.top, w: note_r.right - note_r.left, h: 30.0, action: SettingsAction::FocusField(EditField::DevStatusNote), slider: None });
+
+    draw_text_aligned(dc, &r.f_small, "Optional Status File Path:", rect(x + 16.0, y + 58.0, x + 170.0, y + 88.0), rgba(196, 202, 218, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    let path_r = rect(x + 174.0, y + 58.0, x + w - 16.0, y + 88.0);
+    let path_foc = g.focused == EditField::DevStatusFilePath;
+    fill_rounded(dc, path_r, 8.0, rgba(24, 24, 28, 1.0));
+    stroke_rounded(dc, path_r, 8.0, if path_foc { rgba(10, 132, 255, 0.92) } else { rgba(255, 255, 255, 0.08) }, if path_foc { 1.3 } else { 1.0 });
+    let path_disp = if g.config.dev_status_file_path.is_empty() {
+        "Optional path to a 1-line status text file..."
+    } else {
+        g.config.dev_status_file_path.as_str()
+    };
+    draw_text_aligned(
+        dc,
+        &r.f_small,
+        path_disp,
+        rect(path_r.left + 10.0, path_r.top, path_r.right - 10.0, path_r.bottom),
+        if g.config.dev_status_file_path.is_empty() { rgba(130, 136, 154, 0.78) } else { rgba(244, 244, 248, 0.96) },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    g.hit_boxes.push(HitBox { x: path_r.left, y: path_r.top, w: path_r.right - path_r.left, h: 30.0, action: SettingsAction::FocusField(EditField::DevStatusFilePath), slider: None });
+
+    y + dev_h + 16.0
 }

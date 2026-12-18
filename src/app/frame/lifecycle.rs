@@ -86,6 +86,8 @@ impl AppState {
             if from_hidden
                 && self.config.bouncy_animations_enabled
                 && self.config.motion_preset != MotionPreset::ReducedMotion
+                && !self.is_ultra_battery_saver()
+                && !self.is_light_power_mode()
             {
                 self.droplet_y_scale.impulse(0.75);
                 self.droplet_stretch.snap(0.22);
@@ -140,7 +142,11 @@ impl AppState {
             self.media_newly_started_for_pill = false;
         }
         if page_changed {
-            if !was_expanded && self.config.motion_preset != MotionPreset::ReducedMotion {
+            if !was_expanded
+                && self.config.motion_preset != MotionPreset::ReducedMotion
+                && !self.is_ultra_battery_saver()
+                && !self.is_light_power_mode()
+            {
                 self.content_sharpness_t.snap(0.45);
                 self.content_sharpness_t.set_target(1.0);
             } else {
@@ -148,6 +154,8 @@ impl AppState {
             }
             if self.config.bouncy_animations_enabled
                 && self.config.motion_preset != MotionPreset::ReducedMotion
+                && !self.is_ultra_battery_saver()
+                && !self.is_light_power_mode()
             {
                 self.dock_icon_kicks[resolved as usize].impulse(11.5);
             }
@@ -185,6 +193,7 @@ impl AppState {
         if resolved != CarouselPage::Ai
             && !(resolved == CarouselPage::Focus
                 && self.focused_field == FocusedField::FocusCustomDuration)
+            && !(resolved == CarouselPage::Calendar && self.focused_field.is_calendar_form())
         {
             self.focused_field = FocusedField::None;
         }
@@ -237,7 +246,8 @@ impl AppState {
             || (target_page == CarouselPage::Focus
                 && self.focused_field == FocusedField::FocusCustomDuration)
             || (target_page == CarouselPage::Shelf
-                && self.focused_field == FocusedField::ClipSearch);
+                && self.focused_field == FocusedField::ClipSearch)
+            || (target_page == CarouselPage::Calendar && self.focused_field.is_calendar_form());
         if !keep_focus {
             self.focused_field = FocusedField::None;
         }
@@ -250,6 +260,8 @@ impl AppState {
             self.content_sharpness_t.snap(1.0);
             if self.config.bouncy_animations_enabled
                 && self.config.motion_preset != MotionPreset::ReducedMotion
+                && !self.is_ultra_battery_saver()
+                && !self.is_light_power_mode()
             {
                 self.dock_icon_kicks[target_page as usize].impulse(11.5);
             }
@@ -379,6 +391,8 @@ impl AppState {
         self.droplet_dir_opening = false;
         if self.config.bouncy_animations_enabled
             && self.config.motion_preset != MotionPreset::ReducedMotion
+            && !self.is_ultra_battery_saver()
+            && !self.is_light_power_mode()
         {
             self.mag_pull_y.impulse(-60.0);
             // Smooth liquid water-droplet upward suction into top bezel (elongated neck, no fade)
@@ -707,8 +721,12 @@ impl AppState {
     pub fn recompute_targets(&mut self) {
         self.update_side_island_targets();
         let s = self.effective_scale();
-        let ws = self.config.notch_width_scale.clamp(0.85, 1.25);
-        let cr = self.config.corner_roundness.clamp(0.65, 1.35);
+        let ws = (self.config.notch_width_scale.clamp(0.85, 1.25)
+            * self.config.notch_size_preset.width_multiplier())
+        .clamp(0.68, 1.50);
+        let cr = (self.config.corner_roundness.clamp(0.65, 1.35)
+            * self.config.notch_corner_preset.roundness_multiplier())
+        .clamp(0.32, 1.55);
         let now = get_tick_ms();
         let has_prayer_banner = self.has_prayer_reminder(now);
         let has_notif = self.has_active_notification(now);
@@ -743,10 +761,16 @@ impl AppState {
                     (1.0, ew * s * ws, (eh + dock_extra_h) * s, 14.0 * s, 26.0 * s * cr, 1.0)
                 }
                 NotchLifecycle::Collapsed => {
+                    let priv_dot_count = if self.config.privacy_indicators_enabled {
+                        u8::from(self.privacy.mic_active) + u8::from(self.privacy.camera_active)
+                    } else {
+                        0
+                    };
+                    let priv_extra_w = (priv_dot_count as f32) * 14.0;
                     if self.drag_hover {
                         (1.0, 340.0 * s * ws, 52.0 * s, 12.0 * s, 20.0 * s * cr, 0.0)
                     } else if has_prayer_banner {
-                        (1.0, 348.0 * s * ws, 44.0 * s, 11.0 * s, 18.0 * s * cr, 0.0)
+                        (1.0, (348.0 + priv_extra_w) * s * ws, 44.0 * s, 11.0 * s, 18.0 * s * cr, 0.0)
                     } else if has_notif {
                         if self.notif_reply_open {
                             (1.0, 420.0 * s * ws, 94.0 * s, 12.0 * s, 22.0 * s * cr, 0.0)
@@ -784,6 +808,8 @@ impl AppState {
                                 }
                             }
                             Some(HudKind::ResourceSpike) => 364.0,
+                            Some(HudKind::OtpDetected) => 364.0,
+                            Some(HudKind::BatteryHealth) => 388.0,
                             _ => 296.0,
                         };
                         let hud_h = match self.hud_kind {
@@ -791,7 +817,8 @@ impl AppState {
                             Some(HudKind::PhoneTransfer) => 50.0,
                             Some(HudKind::DeviceEvent) => 48.0,
                             Some(HudKind::PhoneContinuity) => 54.0,
-                            Some(HudKind::TrackChange) => 46.0,
+                            Some(HudKind::TrackChange) | Some(HudKind::OtpDetected) => 46.0,
+                            Some(HudKind::BatteryHealth) => 44.0,
                             Some(HudKind::DailyGlance) => 36.0,
                             _ => 42.0,
                         };
@@ -799,7 +826,7 @@ impl AppState {
                     } else if floating_lyrics {
                         (
                             1.0,
-                            (self.float_lyric_target_w * s * ws).clamp(240.0 * s, 560.0 * s),
+                            ((self.float_lyric_target_w + priv_extra_w) * s * ws).clamp(240.0 * s, 580.0 * s),
                             36.0 * s,
                             11.0 * s,
                             17.0 * s * cr,
@@ -839,6 +866,8 @@ impl AppState {
                                     }
                                 } else if proc_active {
                                     246.0
+                                } else if self.active_upcoming_calendar_event().is_some() {
+                                    278.0
                                 } else if (self.config.show_telemetry_pill
                                     || self.config.show_system_monitor)
                                     && self.system_stats.is_some()
@@ -856,7 +885,7 @@ impl AppState {
                                     204.0
                                 }
                             }
-                        };
+                        } + priv_extra_w;
                         if self.hovered || self.mouse_inside_notch {
                             (1.0, (base_w + 16.0) * s * ws, 38.0 * s, 11.0 * s, 17.0 * s * cr, 0.0)
                         } else {
@@ -916,21 +945,28 @@ impl AppState {
         let dock_spd = self.config.dock_reveal_speed.clamp(0.5, 2.5);
         let opening_or_expanding = self.lifecycle == NotchLifecycle::Expanded
             || (self.lifecycle != NotchLifecycle::Hidden && vis > 0.5);
-        let (omega, raw_zeta) = match self.config.motion_preset {
-            MotionPreset::ReducedMotion => (28.0, 1.0),
-            MotionPreset::Snappy => if opening_or_expanding { (20.0, 0.70) } else { (22.0, 0.88) },
-            MotionPreset::Silky => if opening_or_expanding { (15.5, 0.68) } else { (17.5, 0.85) },
-            MotionPreset::FluidIos => if opening_or_expanding { (17.5, 0.68) } else { (19.5, 0.86) },
+        let light_mode = self.is_light_power_mode();
+        let (omega, raw_zeta) = if light_mode {
+            (22.0_f32, 1.0_f32)
+        } else {
+            match self.config.motion_preset {
+                MotionPreset::ReducedMotion => (28.0, 1.0),
+                MotionPreset::Snappy => if opening_or_expanding { (20.0, 0.70) } else { (22.0, 0.88) },
+                MotionPreset::Silky => if opening_or_expanding { (15.5, 0.68) } else { (17.5, 0.85) },
+                MotionPreset::FluidIos => if opening_or_expanding { (17.5, 0.68) } else { (19.5, 0.86) },
+            }
         };
-        let zeta = if !self.config.bouncy_animations_enabled
+        let zeta = if light_mode
+            || !self.config.bouncy_animations_enabled
             || self.config.motion_preset == MotionPreset::ReducedMotion
         {
             1.0
         } else {
             (raw_zeta * damp).clamp(0.54, 1.05)
         };
-        let eff_omega = omega * spd.sqrt();
-        let drop_zeta: f32 = if !self.config.bouncy_animations_enabled
+        let eff_omega = if light_mode { omega } else { omega * spd.sqrt() };
+        let drop_zeta: f32 = if light_mode
+            || !self.config.bouncy_animations_enabled
             || self.config.motion_preset == MotionPreset::ReducedMotion
         {
             1.0
@@ -939,16 +975,33 @@ impl AppState {
         } else {
             (0.90 * damp).clamp(0.68, 1.05)
         };
+        let dock_zeta = if light_mode {
+            1.0
+        } else {
+            (0.80 * damp).clamp(0.55, 1.02)
+        };
         self.pill_w.tune_freq_damping(eff_omega, zeta);
         self.pill_h.tune_freq_damping(eff_omega, zeta);
         self.expand_t.tune_freq_damping(eff_omega, zeta);
         self.visibility_t.tune_freq_damping(
-            if opening_or_expanding { eff_omega * 1.10 } else { eff_omega * 1.18 },
-            if opening_or_expanding { drop_zeta } else { 0.88 },
+            if light_mode {
+                eff_omega
+            } else if opening_or_expanding {
+                eff_omega * 1.10
+            } else {
+                eff_omega * 1.18
+            },
+            if light_mode {
+                1.0
+            } else if opening_or_expanding {
+                drop_zeta
+            } else {
+                0.88
+            },
         );
         self.ear_r.tune_freq_damping(eff_omega, zeta);
         self.bottom_r.tune_freq_damping(eff_omega, zeta);
-        self.dock_t.tune_freq_damping(12.0 * dock_spd * spd.sqrt(), (0.80 * damp).clamp(0.55, 1.02));
+        self.dock_t.tune_freq_damping(12.0 * dock_spd * spd.sqrt(), dock_zeta);
         self.edge_bulge_x.tune_freq_damping(22.0 * spd.sqrt(), 0.55);
         self.edge_bulge_y.tune_freq_damping(22.0 * spd.sqrt(), 0.55);
         self.edge_ripple_amp.tune_freq_damping(12.0 * spd.sqrt(), 0.48);
@@ -1016,12 +1069,16 @@ impl AppState {
                 overlay_active,
             ),
         );
+        if self.is_ultra_battery_saver() {
+            self.snap_all_instant_transitions();
+        }
     }
 
     pub fn should_animate(&self) -> bool {
-        if self.fullscreen_hidden {
+        if self.fullscreen_hidden || self.display_off {
             return false;
         }
+        let ultra = self.is_ultra_battery_saver();
         let springs_moving = !self.pill_w.is_settled()
             || !self.pill_h.is_settled()
             || !self.expand_t.is_settled()
@@ -1171,7 +1228,7 @@ impl AppState {
 
         let now = get_tick_ms();
         let visible_now = self.visibility_t.value > 0.02;
-        let reduced = self.config.motion_preset == MotionPreset::ReducedMotion;
+        let reduced = ultra || self.config.motion_preset == MotionPreset::ReducedMotion;
         let media_visible = self.lifecycle == NotchLifecycle::Collapsed
             || self.config.lyrics_mode
             || (self.lifecycle == NotchLifecycle::Expanded
@@ -1226,9 +1283,25 @@ impl AppState {
             && (self.media_preview.playing || self.lightbox_has_animated_media);
         let live_notif_inbox_anim = self.notif_inbox_open && self.notif_inbox_has_animated_media;
         let active_toast = !self.toast_pill_t.is_settled();
+        let long_marquee_active = !reduced
+            && visible_now
+            && ((self.media.has_session
+                && self.media.title.chars().count() >= 22
+                && (self.lifecycle == NotchLifecycle::Collapsed
+                    || (self.lifecycle == NotchLifecycle::Expanded
+                        && self.active_page == CarouselPage::Music)))
+                || self.active_notification.as_ref().is_some_and(|n| {
+                    now < self.notif_expires_ms
+                        && (n.title.chars().count() >= 24 || n.body.chars().count() >= 34)
+                })
+                || self.phone_notif_banner.as_ref().is_some_and(|b| {
+                    now < b.expires_ms
+                        && (b.title.chars().count() >= 24 || b.body.chars().count() >= 34)
+                }));
 
         self.dirty
             || springs_moving
+            || self.dragging_scrollbar.is_some()
             || self.pinch_drop_active
             || live_media_anim
             || live_mascot_anim
@@ -1240,12 +1313,16 @@ impl AppState {
             || live_preview_anim
             || live_notif_inbox_anim
             || active_toast
+            || long_marquee_active
     }
 
     /// True when any high-frequency spring physics, edge pull, drag, or active UI stream needs 125Hz frames.
     /// Steady background animations (Music waveform, Mascot idle gaze) drop gracefully to 30Hz (~33ms)
     /// to keep open-notch CPU near zero.
     pub fn needs_high_freq_frame(&self) -> bool {
+        if self.effective_power_mode() != NotchPowerMode::Normal {
+            return false;
+        }
         let springs_moving = self.dirty
             || self.ai_busy
             || self.notch_resizing

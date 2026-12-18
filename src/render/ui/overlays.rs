@@ -403,7 +403,9 @@ pub(super) unsafe fn draw_clipboard_lightbox(
                             active,
                             btn_y,
                             &[
-                                ("Copy Image", UiAction::LightboxCopy, false),
+                                ("OCR", UiAction::LightboxImageOcr, false),
+                                ("Compress", UiAction::LightboxImageCompress, false),
+                                ("Transform", UiAction::LightboxImageTransform, false),
                                 ("Send to AI", UiAction::LightboxSendToAi, true),
                                 ("Save As...", UiAction::LightboxSaveAs, false),
                             ],
@@ -414,29 +416,52 @@ pub(super) unsafe fn draw_clipboard_lightbox(
                         );
                     }
                     ClipPreviewKind::Text => {
-                        if let Some(txt) = app.clipboard_history.items.iter().find(|e| e.id == target_id).and_then(|e| match &e.payload {
-                            ClipboardPayload::Text(t) => Some(t.clone()),
+                        let txt_opt = app.clipboard_history.items.iter().find(|e| e.id == target_id).and_then(|e| match &e.payload {
+                            ClipboardPayload::Text(t) => Some((t.clone(), matches!(e.smart_kind(), SmartClipKind::Url { .. }))),
                             _ => None,
-                        }) {
+                        });
+                        let is_url = txt_opt.as_ref().is_some_and(|(_, u)| *u);
+                        if let Some((txt, _)) = txt_opt {
                             draw_scrolled_text_preview(gpu, dc, app, cx, sc, &txt, box_r, vis_a);
                         }
-                        draw_lightbox_action_bar(
-                            gpu,
-                            dc,
-                            app,
-                            cx,
-                            sc,
-                            active,
-                            btn_y,
-                            &[
-                                ("Copy Text", UiAction::LightboxCopy, false),
-                                ("Send to AI", UiAction::LightboxSendToAi, true),
-                            ],
-                            acc_r,
-                            acc_g,
-                            acc_b,
-                            vis_a,
-                        );
+                        if is_url {
+                            draw_lightbox_action_bar(
+                                gpu,
+                                dc,
+                                app,
+                                cx,
+                                sc,
+                                active,
+                                btn_y,
+                                &[
+                                    ("Open URL", UiAction::LightboxLinkOpen, true),
+                                    ("Copy Clean URL", UiAction::LightboxLinkCopyClean, false),
+                                    ("Copy Text", UiAction::LightboxCopy, false),
+                                ],
+                                acc_r,
+                                acc_g,
+                                acc_b,
+                                vis_a,
+                            );
+                        } else {
+                            draw_lightbox_action_bar(
+                                gpu,
+                                dc,
+                                app,
+                                cx,
+                                sc,
+                                active,
+                                btn_y,
+                                &[
+                                    ("Copy Text", UiAction::LightboxCopy, false),
+                                    ("Send to AI", UiAction::LightboxSendToAi, true),
+                                ],
+                                acc_r,
+                                acc_g,
+                                acc_b,
+                                vis_a,
+                            );
+                        }
                     }
                 }
             }
@@ -473,7 +498,9 @@ pub(super) unsafe fn draw_clipboard_lightbox(
                             active,
                             btn_y,
                             &[
-                                ("Reveal", UiAction::LightboxSaveAs, false),
+                                ("OCR", UiAction::LightboxImageOcr, false),
+                                ("Compress", UiAction::LightboxImageCompress, false),
+                                ("Transform", UiAction::LightboxImageTransform, false),
                                 ("Send to AI", UiAction::LightboxSendToAi, true),
                                 ("Open App", UiAction::LightboxOpenExternal, false),
                             ],
@@ -699,9 +726,10 @@ pub(super) unsafe fn draw_clipboard_lightbox(
                 active,
                 btn_y,
                 &[
-                    ("Copy Image", UiAction::LightboxCopy, false),
+                    ("OCR", UiAction::LightboxImageOcr, false),
+                    ("Compress", UiAction::LightboxImageCompress, false),
+                    ("Transform", UiAction::LightboxImageTransform, false),
                     ("Send to AI", UiAction::LightboxSendToAi, true),
-                    ("Reveal", UiAction::LightboxSaveAs, false),
                     ("Open App", UiAction::LightboxOpenExternal, false),
                 ],
                 acc_r,
@@ -1162,14 +1190,15 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
     let vp_h = (vp.bottom - vp.top).max(40.0);
     if items.is_empty() {
         app.notif_inbox_max_scroll = 0.0;
-        draw_text_aligned(
+        draw_empty_state(
+            gpu,
             dc,
-            &gpu.styles.body,
-            "All caught up — Phone & Windows alerts appear here",
             vp,
-            rgba(161, 161, 175, 0.78 * a),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
+            EmptyStateKind::NotifInbox,
+            "All Caught Up",
+            "Phone & Windows alerts appear here in real time.",
+            (acc_r, acc_g, acc_b),
+            a,
         );
         dc.SetTransform(&base_tx);
         return;

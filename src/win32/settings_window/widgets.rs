@@ -152,7 +152,8 @@ pub(super) unsafe fn draw_stepper_row(
     if divider { draw_row_divider(dc, x, y + 48.0, w); }
 }
 
-pub(super) unsafe fn draw_hotkey_row(
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_hotkey_row_with_conflict(
     dc: &ID2D1DeviceContext,
     r: &SettingsRenderer,
     g: &mut SettingsBridge,
@@ -162,13 +163,24 @@ pub(super) unsafe fn draw_hotkey_row(
     label: &str,
     cur: String,
     recording: bool,
+    conflict: Option<&str>,
     act: SettingsAction,
     divider: bool,
 ) {
-    draw_text_aligned(dc, &r.f_body, label, rect(x + 16.0, y, x + w - 210.0, y + 46.0), rgba(244, 244, 248, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    if let Some(conf) = conflict {
+        draw_text_aligned(dc, &r.f_body, label, rect(x + 16.0, y + 3.0, x + w - 216.0, y + 25.0), rgba(244, 244, 248, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        let warn_r = rect(x + 16.0, y + 24.0, x + w - 216.0, y + 43.0);
+        draw_text_aligned(dc, &r.f_small, &format!("⚠ Conflicts: {conf}"), warn_r, rgba(251, 191, 36, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    } else {
+        draw_text_aligned(dc, &r.f_body, label, rect(x + 16.0, y, x + w - 210.0, y + 46.0), rgba(244, 244, 248, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    }
     let br = rect(x + w - 200.0, y + 9.0, x + w - 16.0, y + 37.0);
     fill_rounded(dc, br, 8.0, if recording { rgba(234, 179, 8, 0.25) } else { rgba(255, 255, 255, 0.09) });
-    if recording { stroke_rounded(dc, br, 8.0, rgba(250, 204, 21, 0.8), 1.0); }
+    if recording {
+        stroke_rounded(dc, br, 8.0, rgba(250, 204, 21, 0.8), 1.0);
+    } else if conflict.is_some() {
+        stroke_rounded(dc, br, 8.0, rgba(251, 191, 36, 0.72), 1.0);
+    }
     let txt = if recording { "Press combo...".to_string() } else { cur };
     draw_text_aligned(dc, &r.f_mono, &txt, br, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
     g.hit_boxes.push(HitBox { x: br.left, y: br.top, w: 184.0, h: 28.0, action: act, slider: None });
@@ -254,6 +266,28 @@ pub(super) unsafe fn draw_sidebar_glyph(dc: &ID2D1DeviceContext, sec: SettingsSe
         SettingsSection::Pages => {
             dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 5.0, cy - 4.5, cx - 0.8, cy + 4.5), radiusX: 1.2, radiusY: 1.2 }, &*w, 1.3, None);
             dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx + 0.8, cy - 4.5, cx + 5.0, cy + 4.5), radiusX: 1.2, radiusY: 1.2 }, &*w, 1.3, None);
+        }
+        SettingsSection::Widgets => {
+            for r_i in 0..2 {
+                for c_i in 0..2 {
+                    let bx = cx - 4.8 + c_i as f32 * 5.2;
+                    let by = cy - 4.8 + r_i as f32 * 5.2;
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: rect(bx, by, bx + 4.0, by + 4.0), radiusX: 1.2, radiusY: 1.2 },
+                        &*w,
+                    );
+                }
+            }
+        }
+        SettingsSection::Calendar => {
+            dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: rect(cx - 5.0, cy - 4.4, cx + 5.0, cy + 5.0), radiusX: 2.0, radiusY: 2.0 },
+                &*w,
+                1.4,
+                None,
+            );
+            dc.DrawLine(Vector2::new(cx - 4.5, cy - 1.6), Vector2::new(cx + 4.5, cy - 1.6), &*w, 1.2, None);
+            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx - 1.8, cy + 1.8), radiusX: 1.3, radiusY: 1.3 }, &*w);
         }
         SettingsSection::MusicLyrics => {
             dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx - 2.0, cy + 3.0), radiusX: 2.5, radiusY: 2.0 }, &*w);

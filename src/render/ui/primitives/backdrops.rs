@@ -1,5 +1,40 @@
 use super::*;
 
+/// Subtle optional architectural dot-grid backdrop rendered inside Widgets and Ask AI tabs
+/// when `subtle_dot_grid_enabled` is toggled on.
+pub(in crate::render::ui) unsafe fn draw_subtle_dot_grid(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fade: f32,
+) {
+    if fade <= 0.02 || w <= 24.0 || h <= 24.0 {
+        return;
+    }
+    let Some(br) = solid_brush(dc, rgba(255, 255, 255, 0.065 * fade)) else {
+        return;
+    };
+    let step = 16.0_f32;
+    let mut py = y + 8.0;
+    while py <= y + h - 6.0 {
+        let mut px = x + 8.0;
+        while px <= x + w - 6.0 {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(px, py),
+                    radiusX: 0.9,
+                    radiusY: 0.9,
+                },
+                &*br,
+            );
+            px += step;
+        }
+        py += step;
+    }
+}
+
 /// Smooth alpha gradient masks at the top/bottom boundaries of vertical scroll containers.
 pub(in crate::render::ui) unsafe fn draw_vertical_edge_fades(
     dc: &ID2D1DeviceContext,

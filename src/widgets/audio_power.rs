@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{implement, GUID, HRESULT, HSTRING, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HLOCAL, HWND, LPARAM, LocalFree, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK, WPARAM,
+};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
     IAudioMeterInformation,
@@ -29,8 +31,9 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Power::{
-    GetSystemPowerStatus, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
-    HPOWERNOTIFY, POWERBROADCAST_SETTING, SYSTEM_POWER_STATUS,
+    GetSystemPowerStatus, PowerGetActiveScheme, PowerSetActiveScheme,
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+    POWERBROADCAST_SETTING, SYSTEM_POWER_STATUS,
 };
 use windows::Win32::System::SystemServices::GUID_BATTERY_PERCENTAGE_REMAINING;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, REGISTER_NOTIFICATION_FLAGS};
@@ -286,8 +289,12 @@ impl Drop for AudioEndpointMonitor {
     }
 }
 
+const GUID_CONSOLE_DISPLAY_STATE_VAL: windows::core::GUID =
+    windows::core::GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+
 pub struct PowerMonitor {
     notify_handle: Option<HPOWERNOTIFY>,
+    notify_display_handle: Option<HPOWERNOTIFY>,
 }
 
 impl PowerMonitor {
@@ -300,8 +307,17 @@ impl PowerMonitor {
             )
             .ok()
         };
+        let display_handle = unsafe {
+            RegisterPowerSettingNotification(
+                windows::Win32::Foundation::HANDLE(hwnd.0),
+                &GUID_CONSOLE_DISPLAY_STATE_VAL,
+                REGISTER_NOTIFICATION_FLAGS(0),
+            )
+            .ok()
+        };
         Self {
             notify_handle: handle,
+            notify_display_handle: display_handle,
         }
     }
 }
@@ -309,6 +325,11 @@ impl PowerMonitor {
 impl Drop for PowerMonitor {
     fn drop(&mut self) {
         if let Some(h) = self.notify_handle.take() {
+            unsafe {
+                let _ = UnregisterPowerSettingNotification(h);
+            }
+        }
+        if let Some(h) = self.notify_display_handle.take() {
             unsafe {
                 let _ = UnregisterPowerSettingNotification(h);
             }
@@ -349,6 +370,97 @@ pub fn extract_power_setting_percent(lparam: LPARAM) -> Option<u8> {
             Some((*ptr).min(100) as u8)
         } else {
             None
+        }
+    }
+}
+
+/// Extracts console display state from `WM_POWERBROADCAST` (`PBT_POWERSETTINGCHANGE`):
+/// `0 = Display Off`, `1 = Display On`, `2 = Display Dimmed`.
+pub fn extract_display_state(lparam: LPARAM) -> Option<u32> {
+    if lparam.0 == 0 {
+        return None;
+    }
+    unsafe {
+        let pbs = &*(lparam.0 as *const POWERBROADCAST_SETTING);
+        if pbs.PowerSetting == GUID_CONSOLE_DISPLAY_STATE_VAL && pbs.DataLength >= 4 {
+            let ptr = pbs.Data.as_ptr() as *const u32;
+            Some(*ptr)
+        } else {
+            None
+        }
+    }
+}
+
+/// Active Windows Power Plan profile mapped to standard Win32 scheme GUIDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowsPowerPlan {
+    PowerSaver,
+    #[default]
+    Balanced,
+    HighPerformance,
+    Custom,
+}
+
+impl WindowsPowerPlan {
+    pub const SELECTABLE: [Self; 3] = [Self::PowerSaver, Self::Balanced, Self::HighPerformance];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Power Saver",
+            Self::Balanced => "Balanced",
+            Self::HighPerformance => "High Perf",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn guid(self) -> Option<GUID> {
+        match self {
+            Self::PowerSaver => Some(GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a)),
+            Self::Balanced => Some(GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e)),
+            Self::HighPerformance => Some(GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c)),
+            Self::Custom => None,
+        }
+    }
+
+    pub fn from_guid(guid: GUID) -> Self {
+        if guid == GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a) {
+            Self::PowerSaver
+        } else if guid == GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e) {
+            Self::Balanced
+        } else if guid == GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c) {
+            Self::HighPerformance
+        } else {
+            Self::Custom
+        }
+    }
+}
+
+/// Queries the currently active Windows power scheme GUID via `PowerGetActiveScheme`.
+pub fn query_active_power_plan() -> WindowsPowerPlan {
+    unsafe {
+        let mut scheme_ptr: *mut GUID = std::ptr::null_mut();
+        let err = PowerGetActiveScheme(None, &mut scheme_ptr);
+        if err.is_ok() && !scheme_ptr.is_null() {
+            let guid = *scheme_ptr;
+            let _ = LocalFree(Some(HLOCAL(scheme_ptr as *mut _)));
+            WindowsPowerPlan::from_guid(guid)
+        } else {
+            WindowsPowerPlan::Balanced
+        }
+    }
+}
+
+/// Switches the active Windows power scheme via `PowerSetActiveScheme`.
+pub fn set_active_power_plan(plan: WindowsPowerPlan) -> Result<(), String> {
+    let Some(guid) = plan.guid() else {
+        return Err("Custom power plan cannot be set directly".into());
+    };
+    unsafe {
+        let err = PowerSetActiveScheme(None, Some(&guid));
+        if err.is_ok() {
+            Ok(())
+        } else {
+            Err(format!("PowerSetActiveScheme failed: {err:?}"))
         }
     }
 }

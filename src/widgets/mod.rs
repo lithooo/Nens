@@ -1,6 +1,7 @@
 pub mod audio_capture;
 pub mod audio_power;
 pub mod audio_visualizer;
+pub mod calendar;
 pub mod clipboard_history;
 pub mod diagnostics;
 pub mod dictation;

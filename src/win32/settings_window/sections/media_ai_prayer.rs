@@ -44,7 +44,7 @@ pub(super) unsafe fn draw_music_lyrics(
             y += 130.0;
 
             y = draw_card_header(dc, r, x, y, "Media Player & Audio Visualizer");
-            draw_card_box(dc, rect(x, y, x + w, y + 144.0));
+            draw_card_box(dc, rect(x, y, x + w, y + 192.0));
             draw_toggle_row(dc, r, g, x, y, w, "Real-Time Audio Visualizer Bars (WASAPI Loopback)", g.config.visualizer_enabled, SettingsAction::ToggleVisualizerEnabled, true);
             draw_slider_row(
                 dc, r, g, x, y + 48.0, w,
@@ -54,8 +54,9 @@ pub(super) unsafe fn draw_music_lyrics(
                 SliderKind::VisualizerSensitivity,
                 true,
             );
-            draw_toggle_row(dc, r, g, x, y + 96.0, w, "Enable Synced Lyrics Mode (Floating Lyrics Pill + Split View)", g.config.lyrics_mode, SettingsAction::ToggleLyricsDefault, false);
-            y += 160.0;
+            draw_toggle_row(dc, r, g, x, y + 96.0, w, "Enable Synced Lyrics Mode (Floating Lyrics Pill + Split View)", g.config.lyrics_mode, SettingsAction::ToggleLyricsDefault, true);
+            draw_toggle_row(dc, r, g, x, y + 144.0, w, "Compact Album Art Progress Ring Glow (Closed Media Pill)", g.config.compact_album_progress_ring, SettingsAction::ToggleCompactAlbumProgressRing, false);
+            y += 208.0;
 
             let anim_s = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;
             y = draw_card_header(
@@ -542,13 +543,34 @@ pub(super) unsafe fn draw_ai(
             // Hotkeys & Instant Actions Card
             y = draw_card_header(dc, r, x, y, "Global Hotkeys & Instant Actions");
             draw_card_box(dc, rect(x, y, x + w, y + 466.0));
-            draw_hotkey_row(dc, r, g, x, y, w, "Ask Gemini Hotkey", g.config.ai_hotkey.display_string(), g.recording == RecordTarget::AiHotkey, SettingsAction::StartRecordHotkey(RecordTarget::AiHotkey), true);
-            draw_hotkey_row(dc, r, g, x, y + 46.0, w, "Snip Screen to AI Hotkey", g.config.snip_hotkey.display_string(), g.recording == RecordTarget::SnipHotkey, SettingsAction::StartRecordHotkey(RecordTarget::SnipHotkey), true);
-            draw_hotkey_row(dc, r, g, x, y + 92.0, w, "Screen OCR Hotkey (AR + EN)", g.config.ocr_hotkey.display_string(), g.recording == RecordTarget::OcrHotkey, SettingsAction::StartRecordHotkey(RecordTarget::OcrHotkey), true);
-            draw_hotkey_row(dc, r, g, x, y + 138.0, w, "Instant AI Action on Selection Hotkey", g.config.ai_quick_action_hotkey.display_string(), g.recording == RecordTarget::QuickAiHotkey, SettingsAction::StartRecordHotkey(RecordTarget::QuickAiHotkey), true);
-            draw_hotkey_row(dc, r, g, x, y + 184.0, w, "Open Recorder Studio Hotkey", g.config.recorder_hotkey.display_string(), g.recording == RecordTarget::RecorderHotkey, SettingsAction::StartRecordHotkey(RecordTarget::RecorderHotkey), true);
-            draw_hotkey_row(dc, r, g, x, y + 230.0, w, "Global Voice Dictation Hotkey (AR + EN)", g.config.dictation_hotkey.display_string(), g.recording == RecordTarget::DictationHotkey, SettingsAction::StartRecordHotkey(RecordTarget::DictationHotkey), true);
-            draw_hotkey_row(dc, r, g, x, y + 276.0, w, "Instant AR <-> EN Translator Pill Hotkey", g.config.translate_hotkey.display_string(), g.recording == RecordTarget::TranslateHotkey, SettingsAction::StartRecordHotkey(RecordTarget::TranslateHotkey), true);
+            let hk_siblings = [
+                ("Ask Gemini", g.config.ai_hotkey),
+                ("Snip to AI", g.config.snip_hotkey),
+                ("Screen OCR", g.config.ocr_hotkey),
+                ("Quick AI", g.config.ai_quick_action_hotkey),
+                ("Recorder", g.config.recorder_hotkey),
+                ("Dictation", g.config.dictation_hotkey),
+                ("Translator", g.config.translate_hotkey),
+            ];
+            let hk_conf = |label: &str, spec: HotkeySpec| -> Option<String> {
+                crate::config::detect_hotkey_conflicts(spec, &hk_siblings, label)
+                    .into_iter()
+                    .next()
+            };
+            let c0 = hk_conf("Ask Gemini", g.config.ai_hotkey);
+            let c1 = hk_conf("Snip to AI", g.config.snip_hotkey);
+            let c2 = hk_conf("Screen OCR", g.config.ocr_hotkey);
+            let c3 = hk_conf("Quick AI", g.config.ai_quick_action_hotkey);
+            let c4 = hk_conf("Recorder", g.config.recorder_hotkey);
+            let c5 = hk_conf("Dictation", g.config.dictation_hotkey);
+            let c6 = hk_conf("Translator", g.config.translate_hotkey);
+            draw_hotkey_row_with_conflict(dc, r, g, x, y, w, "Ask Gemini Hotkey", g.config.ai_hotkey.display_string(), g.recording == RecordTarget::AiHotkey, c0.as_deref(), SettingsAction::StartRecordHotkey(RecordTarget::AiHotkey), true);
+            draw_hotkey_row_with_conflict(dc, r, g, x, y + 46.0, w, "Snip Screen to AI Hotkey", g.config.snip_hotkey.display_string(), g.recording == RecordTarget::SnipHotkey, c1.as_deref(), SettingsAction::StartRecordHotkey(RecordTarget::SnipHotkey), true);
+            draw_hotkey_row_with_conflict(dc, r, g, x, y + 92.0, w, "Screen OCR Hotkey (AR + EN)", g.config.ocr_hotkey.display_string(), g.recording == RecordTarget::OcrHotkey, c2.as_deref(), SettingsAction::StartRecordHotkey(RecordTarget::OcrHotkey), true);
+            draw_hotkey_row_with_conflict(dc, r, g, x, y + 138.0, w, "Instant AI Action on Selection Hotkey", g.config.ai_quick_action_hotkey.display_string(), g.recording == RecordTarget::QuickAiHotkey, c3.as_deref(), SettingsAction::StartRecordHotkey(RecordTarget::QuickAiHotkey), true);
+            draw_hotkey_row_with_conflict(dc, r, g, x, y + 184.0, w, "Open Recorder Studio Hotkey", g.config.recorder_hotkey.display_string(), g.recording == RecordTarget::RecorderHotkey, c4.as_deref(), SettingsAction::StartRecordHotkey(RecordTarget::RecorderHotkey), true);
+            draw_hotkey_row_with_conflict(dc, r, g, x, y + 230.0, w, "Global Voice Dictation Hotkey (AR + EN)", g.config.dictation_hotkey.display_string(), g.recording == RecordTarget::DictationHotkey, c5.as_deref(), SettingsAction::StartRecordHotkey(RecordTarget::DictationHotkey), true);
+            draw_hotkey_row_with_conflict(dc, r, g, x, y + 276.0, w, "Instant AR <-> EN Translator Pill Hotkey", g.config.translate_hotkey.display_string(), g.recording == RecordTarget::TranslateHotkey, c6.as_deref(), SettingsAction::StartRecordHotkey(RecordTarget::TranslateHotkey), true);
             draw_toggle_row(dc, r, g, x, y + 322.0, w, "Voice Dictation Hold-to-Talk Mode (release finishes)", g.config.dictation_hold_mode, SettingsAction::ToggleDictationHoldMode, true);
             draw_button_row(dc, r, g, x, y + 370.0, w, "Instant AI Default Action Mode", g.config.ai_quick_action_mode.label(), SettingsAction::CycleQuickAiMode, true);
             draw_button_row(dc, r, g, x, y + 416.0, w, "Restore Default Shortcuts", "Reset Hotkeys", SettingsAction::ResetHotkeys, false);
@@ -711,17 +733,31 @@ pub(super) unsafe fn draw_shelf_clipboard(
             draw_text_aligned(dc, &r.f_small, &clean_cap, rect(right_r.left + 12.0, right_r.bottom - 22.0, right_r.right - 12.0, right_r.bottom - 4.0), rgba(148, 163, 184, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             y += prev_h + 16.0;
 
-            y = draw_card_header(dc, r, x, y, "Smart Clipboard Intelligence, Quick Look & File Shelf");
-            draw_card_box(dc, rect(x, y, x + w, y + 176.0));
+            y = draw_card_header(dc, r, x, y, "Smart Clipboard Intelligence, OTP Detector & File Shelf");
+            draw_card_box(dc, rect(x, y, x + w, y + 272.0));
             draw_toggle_row(dc, r, g, x, y, w, "Monitor Windows Clipboard History (Smart Color / Math / URL / JSON / Paths)", g.config.clipboard_history_enabled, SettingsAction::ToggleClipboardHistory, true);
             draw_toggle_row(dc, r, g, x, y + 48.0, w, "Ignore Password Managers & OS Private Clipboard Entries", g.config.clipboard_ignore_passwords, SettingsAction::ToggleClipboardIgnorePasswords, true);
+            draw_toggle_row(dc, r, g, x, y + 96.0, w, "Smart 2FA / OTP Code Detector Pill (1-Click Copy & Auto-Clear)", g.config.otp_detector_enabled, SettingsAction::ToggleOtpDetector, true);
+            draw_slider_row(
+                dc,
+                r,
+                g,
+                x,
+                y + 144.0,
+                w,
+                "Shelf Drag-Detect Top Drop Zone",
+                ((g.config.drag_detect_margin_px.clamp(16, 96) as f32 - 16.0) / 80.0).clamp(0.0, 1.0),
+                &format!("{} px", g.config.drag_detect_margin_px.clamp(16, 96)),
+                SliderKind::DragDetectMargin,
+                true,
+            );
             draw_text_aligned(
                 dc, &r.f_small,
-                "Smart Clipboard detects Colors (#HEX/RGB/HSL with live swatches & converters), Math/Unit conversions, URLs, JSON/Code, and local Paths. Skips Bitwarden/1Password/KeePass/LastPass/Dashlane and Windows excluded formats.",
-                rect(x + 16.0, y + 102.0, x + w - 16.0, y + 168.0),
+                "Smart Clipboard detects Colors (#HEX/RGB/HSL), Math/Unit conversions, URLs, JSON/Code, Paths & OTP verification codes. Skips standalone AND browser password manager windows.",
+                rect(x + 16.0, y + 196.0, x + w - 16.0, y + 264.0),
                 rgba(165, 172, 190, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, false,
             );
-            y += 192.0;
+            y += 288.0;
 
             y = draw_card_header(dc, r, x, y, "Downloads Watcher -> Auto-Shelf");
             let dl_card_h = 128.0_f32;

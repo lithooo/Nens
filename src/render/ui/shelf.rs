@@ -26,7 +26,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::app::{
     action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
     LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
-    ShelfFileFilter, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    ShelfCtxAction, ShelfFileFilter, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
     AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
@@ -555,19 +555,28 @@ pub(super) unsafe fn draw_page_shelf(
 
             if is_empty_all {
                 app.shelf_max_scroll = 0.0;
-                let empty_msg = if is_phone {
-                    "No files received from Phone Drop yet. Send photos, videos, PDFs, or files from your phone or tap Refresh."
+                let (e_kind, e_title, e_hint) = if is_phone {
+                    (
+                        EmptyStateKind::ShelfPhone,
+                        "No Received Phone Files",
+                        "Send photos, videos, PDFs, or files from Nens Companion or tap Refresh.",
+                    )
                 } else {
-                    "Drop files onto Nens for Files Tray or instant Phone beam."
+                    (
+                        EmptyStateKind::ShelfFiles,
+                        "Files Tray Empty",
+                        "Drag & drop files onto Nens to store or beam straight to Phone.",
+                    )
                 };
-                draw_text_aligned(
+                draw_empty_state(
+                    gpu,
                     dc,
-                    &gpu.styles.body,
-                    empty_msg,
-                    rect(gx + 16.0, gy, gx + gw - 16.0, gy + gh),
-                    rgba(255, 255, 255, 0.44 * fade),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
+                    rect(gx + 16.0, gy + 4.0, gx + gw - 16.0, gy + gh - 4.0),
+                    e_kind,
+                    e_title,
+                    e_hint,
+                    (acc_r, acc_g, acc_b),
+                    fade,
                 );
                 dc.SetTransform(&notch_base_tx(app, cx, sc));
                 dc.PopAxisAlignedClip();
@@ -630,7 +639,7 @@ pub(super) unsafe fn draw_page_shelf(
                 } else {
                     idx as u64 + 1
                 };
-                if allow_hits {
+                if allow_hits || (interactive && app.lightbox_target.is_none() && !phone_open) {
                     let (dl, dt, dr, db) = scale_bounds_dip(app.notch_top_y_dip, cx, sc, cx_c, cy_c, cx_c + card_w, cy_c + card_h);
                     app.shelf_card_bounds_dip.push((card_key, dl, dt, dr, db));
                 }
@@ -1056,19 +1065,23 @@ pub(super) unsafe fn draw_page_shelf(
 
             if item_indices.is_empty() {
                 app.clip_max_scroll_x = 0.0;
-                let empty_msg = if app.clipboard_history.items.is_empty() {
-                    "Clipboard history is empty — copied text, links, or screenshots appear here automatically."
+                let (c_title, c_hint) = if app.clipboard_history.items.is_empty() {
+                    (
+                        "Clipboard History Empty",
+                        "Copied text, links, OTP codes, and images appear here automatically.",
+                    )
                 } else {
-                    "No clipboard items match your search."
+                    ("No Matching Clips", "Try a different search keyword in Ctrl+F.")
                 };
-                draw_text_aligned(
+                draw_empty_state(
+                    gpu,
                     dc,
-                    &gpu.styles.body,
-                    empty_msg,
                     rect(gx + 10.0, strip_top, gx + gw - 10.0, strip_bot),
-                    rgba(255, 255, 255, 0.44 * fade),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
+                    EmptyStateKind::ShelfClipboard,
+                    c_title,
+                    c_hint,
+                    (acc_r, acc_g, acc_b),
+                    fade,
                 );
                 dc.SetTransform(&notch_base_tx(app, cx, sc));
                 dc.PopAxisAlignedClip();
@@ -1536,6 +1549,88 @@ pub(super) unsafe fn draw_page_shelf(
         );
     }
     dc.SetTransform(&notch_base_tx(app, cx, sc));
+    if let Some(menu) = app.shelf_ctx_menu.clone() {
+        let mut items: Vec<(&'static str, ShelfCtxAction)> = Vec::new();
+        if menu.is_image {
+            items.push(("Copy Text (OCR)", ShelfCtxAction::ImageOcr));
+            items.push(("Quick Compress", ShelfCtxAction::ImageCompress));
+            items.push(("Open in Transform", ShelfCtxAction::ImageOpenTransform));
+            if menu.is_clip {
+                items.push(("Quick Look", ShelfCtxAction::ClipQuickLook));
+                items.push(("Copy / Restore", ShelfCtxAction::ClipRestore));
+            } else {
+                items.push(("Quick Look", ShelfCtxAction::FileQuickLook));
+                items.push(("Copy Path", ShelfCtxAction::FileCopyPath));
+                items.push(("Reveal in Explorer", ShelfCtxAction::FileReveal));
+            }
+        } else if menu.is_link {
+            items.push(("Open URL", ShelfCtxAction::LinkOpenUrl));
+            items.push(("Copy Clean URL", ShelfCtxAction::LinkCopyCleanUrl));
+            items.push(("Copy / Restore", ShelfCtxAction::ClipRestore));
+        } else if menu.is_clip {
+            items.push(("Copy / Restore", ShelfCtxAction::ClipRestore));
+            items.push(("Quick Look", ShelfCtxAction::ClipQuickLook));
+        } else {
+            items.push(("Quick Look", ShelfCtxAction::FileQuickLook));
+            if menu.is_transformable {
+                items.push(("Open in Transform", ShelfCtxAction::FileOpenTransform));
+            }
+            items.push(("Copy Path", ShelfCtxAction::FileCopyPath));
+            items.push(("Reveal in Explorer", ShelfCtxAction::FileReveal));
+        }
+        if !items.is_empty() {
+            let menu_w = 148.0_f32;
+            let row_h = 26.0_f32;
+            let menu_h = items.len() as f32 * row_h + 10.0;
+            let local_x = cx + (menu.x - cx) / sc.max(0.5);
+            let local_y = (menu.y - app.notch_top_y_dip) / sc.max(0.5);
+            let mx = local_x.clamp(x + 4.0, (x + w - menu_w - 4.0).max(x + 4.0));
+            let my = local_y.clamp(y + 4.0, (y + h - menu_h - 4.0).max(y + 4.0));
+            if interactive {
+                push_hit(app, cx, sc, x, y, w, h, UiAction::ShelfCtxClose);
+            }
+            fill_rounded(
+                dc,
+                rect(mx - 2.0, my + 2.0, mx + menu_w + 2.0, my + menu_h + 6.0),
+                12.0,
+                rgba(0, 0, 0, 0.55 * fade),
+            );
+            fill_rounded(
+                dc,
+                rect(mx, my, mx + menu_w, my + menu_h),
+                11.0,
+                rgba(18, 18, 20, 0.98 * fade),
+            );
+            stroke_rounded(
+                dc,
+                rect(mx, my, mx + menu_w, my + menu_h),
+                11.0,
+                rgba(255, 255, 255, 0.08 * fade),
+                1.0,
+            );
+            for (i, &(label, act)) in items.iter().enumerate() {
+                let ry = my + 5.0 + i as f32 * row_h;
+                let rr = rect(mx + 4.0, ry, mx + menu_w - 4.0, ry + row_h - 2.0);
+                let ui_act = UiAction::ShelfCtxInvoke(menu.target, act);
+                let (ih, _) = app.control_anim(action_control_id(&ui_act));
+                if ih > 0.04 {
+                    fill_rounded(dc, rr, 7.0, rgba(255, 255, 255, 0.08 * ih * fade));
+                }
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.small,
+                    label,
+                    rect(rr.left + 8.0, rr.top, rr.right - 8.0, rr.bottom),
+                    rgba(244, 244, 248, 0.95 * fade),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                if interactive {
+                    push_hit(app, cx, sc, rr.left, rr.top, rr.right - rr.left, row_h - 2.0, ui_act);
+                }
+            }
+        }
+    }
     dc.PopAxisAlignedClip();
 }
 
@@ -1842,14 +1937,15 @@ unsafe fn draw_shelf_notes_view(
     let clip_r = rect(left_r.left + 4.0, list_top, left_r.right - 4.0, list_bot);
     dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if app.notes_doc.items.is_empty() {
-        draw_text_aligned(
+        draw_empty_state(
+            gpu,
             dc,
-            &gpu.styles.caption,
-            "No tasks yet — add here or from Phone.",
-            rect(lx, list_top + 8.0, lx + lw, list_bot),
-            rgba(255, 255, 255, 0.38 * fade),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
+            rect(lx, list_top, lx + lw, list_bot),
+            EmptyStateKind::ShelfNotes,
+            "No Tasks Yet",
+            "Add checklist items here or sync from Phone.",
+            (acc_r, acc_g, acc_b),
+            fade,
         );
     } else {
         let items_clone = app.notes_doc.items.clone();

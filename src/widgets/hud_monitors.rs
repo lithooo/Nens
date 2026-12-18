@@ -1543,6 +1543,30 @@ pub fn query_bluetooth_device_battery_pct(device_name: &str, bt_addr: u64) -> Op
     None
 }
 
+/// Connected Bluetooth peripheral with a readable battery percentage (`DEVPKEY_Bluetooth_Battery`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtDeviceBattery {
+    pub name: String,
+    pub percent: u8,
+}
+
+/// Enumerates ONLY connected Bluetooth devices that expose a real readable battery percentage.
+/// Returns an empty list if none are detected so UI never shows empty placeholders.
+pub fn query_connected_bt_battery_devices() -> Vec<BtDeviceBattery> {
+    let connected = query_connected_bt_devices();
+    let mut out = Vec::new();
+    for (name, addr) in connected {
+        if let Some(pct) = query_bluetooth_device_battery_pct(&name, addr) {
+            out.push(BtDeviceBattery {
+                name,
+                percent: pct.min(100),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
 fn query_connected_bt_devices() -> HashMap<String, u64> {
     let mut out = HashMap::new();
     unsafe {
@@ -2281,8 +2305,13 @@ pub struct TelemetryDemand {
     pub stats_active: bool,
     pub stats_net_enabled: bool,
     pub proc_mon_enabled: bool,
+    pub widgets_bt_active: bool,
+    pub widgets_power_active: bool,
+    pub widgets_dev_active: bool,
     pub brightness_enabled: bool,
     pub spike_alert_enabled: bool,
+    pub power_tier: u8,
+    pub display_off: bool,
 }
 
 /// Snapshot of updated background process monitor state pushed from `TelemetryWorker`.
@@ -2300,6 +2329,9 @@ pub struct TelemetrySnapshot {
     pub privacy: Option<PrivacyState>,
     pub vitals: Option<SystemVitals>,
     pub stats: Option<SystemStats>,
+    pub bt_batteries: Option<Vec<BtDeviceBattery>>,
+    pub power_plan: Option<crate::widgets::audio_power::WindowsPowerPlan>,
+    pub dev_flags: Option<(bool, bool)>,
     pub brightness_changed: Option<u8>,
     pub process_update: Option<TelemetryProcessUpdate>,
     pub resource_spike: Option<ResourceSpikeAlert>,
@@ -2355,34 +2387,69 @@ impl TelemetryWorker {
 
                 let mut prev_demand = TelemetryDemand::default();
                 let mut last_proc_poll_ms = 0u64;
+                let mut last_bt_bat_poll_ms = 0u64;
+                let mut last_plan_poll_ms = 0u64;
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     let cur_demand = {
                         let (lock, cvar) = &*d_bg;
-                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let wait_ms = if guard.vitals_active
-                            || guard.stats_active
-                            || guard.privacy_enabled
-                            || guard.brightness_enabled
-                        {
-                            150
-                        } else {
-                            450
-                        };
-                        let (guard, _) = cvar
-                            .wait_timeout(guard, std::time::Duration::from_millis(wait_ms))
-                            .unwrap_or_else(|e| e.into_inner());
-                        *guard
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let any_enabled = !guard.display_off
+                                && (guard.privacy_enabled
+                                    || guard.vitals_active
+                                    || guard.stats_active
+                                    || guard.proc_mon_enabled
+                                    || guard.widgets_bt_active
+                                    || guard.widgets_power_active
+                                    || guard.widgets_dev_active
+                                    || guard.brightness_enabled
+                                    || guard.spike_alert_enabled);
+                            if !any_enabled && !stop_bg.load(Ordering::Relaxed) {
+                                // True Off Switch / Display Off: park worker on Condvar at 0% CPU until woken.
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            let base_wait_ms = if guard.vitals_active
+                                || guard.stats_active
+                                || guard.privacy_enabled
+                                || guard.brightness_enabled
+                            {
+                                150
+                            } else {
+                                450
+                            };
+                            let wait_ms = match guard.power_tier {
+                                2 => base_wait_ms * 4,
+                                1 => base_wait_ms * 2,
+                                _ => base_wait_ms,
+                            };
+                            let (g2, _) = cvar
+                                .wait_timeout(guard, std::time::Duration::from_millis(wait_ms))
+                                .unwrap_or_else(|e| e.into_inner());
+                            break *g2;
+                        }
                     };
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
+                    let slow_iv_ms: u64 = match cur_demand.power_tier {
+                        2 => 4000,
+                        1 => 2000,
+                        _ => 950,
+                    };
 
                     if cur_demand.vitals_active && !prev_demand.vitals_active {
                         monitors.last_vitals_ms = 0;
                     }
                     if cur_demand.stats_active && !prev_demand.stats_active {
                         monitors.last_sys_ms = 0;
+                    }
+                    if cur_demand.widgets_bt_active && !prev_demand.widgets_bt_active {
+                        last_bt_bat_poll_ms = 0;
+                    }
+                    if cur_demand.widgets_power_active && !prev_demand.widgets_power_active {
+                        last_plan_poll_ms = 0;
                     }
                     prev_demand = cur_demand;
 
@@ -2394,13 +2461,33 @@ impl TelemetryWorker {
                         cur_demand.stats_net_enabled,
                         now,
                     );
+                    let bt_bat_upd = if cur_demand.widgets_bt_active
+                        && now.saturating_sub(last_bt_bat_poll_ms) >= (slow_iv_ms * 4).max(3500)
+                    {
+                        last_bt_bat_poll_ms = now;
+                        Some(query_connected_bt_battery_devices())
+                    } else {
+                        None
+                    };
+                    let power_plan_upd = if cur_demand.widgets_power_active
+                        && now.saturating_sub(last_plan_poll_ms) >= (slow_iv_ms * 2).max(1800)
+                    {
+                        last_plan_poll_ms = now;
+                        Some(crate::widgets::audio_power::query_active_power_plan())
+                    } else {
+                        None
+                    };
+                    let mut dev_flags_upd = None;
                     let br_upd = if cur_demand.brightness_enabled {
                         monitors.poll_brightness_changed()
                     } else {
                         None
                     };
-                    let proc_upd = if now.saturating_sub(last_proc_poll_ms) >= 950 {
+                    let proc_upd = if now.saturating_sub(last_proc_poll_ms) >= slow_iv_ms {
                         last_proc_poll_ms = now;
+                        if cur_demand.widgets_dev_active {
+                            dev_flags_upd = Some(crate::widgets::process_monitor::scan_dev_tool_flags());
+                        }
                         let (changed, just_finished) =
                             proc_mon.poll(cur_demand.proc_mon_enabled, now);
                         if changed || just_finished.is_some() {
@@ -2419,7 +2506,7 @@ impl TelemetryWorker {
                         spike_mon.update(false, now, 0.0, 0.0);
                         prev_spike_cpu = None;
                         None
-                    } else if now.saturating_sub(last_spike_poll_ms) >= 1000 {
+                    } else if now.saturating_sub(last_spike_poll_ms) >= slow_iv_ms.max(1000) {
                         last_spike_poll_ms = now;
                         let cur_cpu = read_system_cpu_times();
                         let cpu_pct = match (prev_spike_cpu, cur_cpu) {
@@ -2449,6 +2536,9 @@ impl TelemetryWorker {
                     if priv_upd.is_some()
                         || vitals_upd.is_some()
                         || stats_upd.is_some()
+                        || bt_bat_upd.is_some()
+                        || power_plan_upd.is_some()
+                        || dev_flags_upd.is_some()
                         || br_upd.is_some()
                         || proc_upd.is_some()
                         || spike_upd.is_some()
@@ -2462,6 +2552,15 @@ impl TelemetryWorker {
                             }
                             if let Some(s) = stats_upd {
                                 snap.stats = Some(s);
+                            }
+                            if let Some(bt) = bt_bat_upd {
+                                snap.bt_batteries = Some(bt);
+                            }
+                            if let Some(pp) = power_plan_upd {
+                                snap.power_plan = Some(pp);
+                            }
+                            if let Some(df) = dev_flags_upd {
+                                snap.dev_flags = Some(df);
                             }
                             if let Some(b) = br_upd {
                                 snap.brightness_changed = Some(b);

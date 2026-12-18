@@ -61,6 +61,7 @@ pub struct MediaSnapshot {
     pub last_updated_filetime: i64,
     pub is_video: bool,
     pub can_change_rate: bool,
+    pub smtc_unavailable: bool,
     pub sessions: Vec<MediaSessionItem>,
 }
 
@@ -166,6 +167,13 @@ fn run_smtc_loop(
         Ok(v) => v,
         Err(e) => {
             crate::logger::error(&format!("[media] SMTC RequestAsync failed: {e}"));
+            if let Ok(mut g) = shared.lock() {
+                *g = MediaSnapshot {
+                    smtc_unavailable: true,
+                    ..Default::default()
+                };
+            }
+            notify_hwnd(hwnd_raw);
             return;
         }
     };
@@ -173,6 +181,13 @@ fn run_smtc_loop(
         Ok(v) => v,
         Err(e) => {
             crate::logger::error(&format!("[media] SMTC RequestAsync join failed: {e}"));
+            if let Ok(mut g) = shared.lock() {
+                *g = MediaSnapshot {
+                    smtc_unavailable: true,
+                    ..Default::default()
+                };
+            }
+            notify_hwnd(hwnd_raw);
             return;
         }
     };
@@ -585,41 +600,62 @@ fn read_session_into_shared(
     let mut all_sessions: Vec<MediaSessionItem> = Vec::new();
     let mut seen_sessions: Vec<(String, GlobalSystemMediaTransportControlsSession)> = Vec::new();
 
-    if let Ok(list) = manager.GetSessions() {
-        if let Ok(count) = list.Size() {
-            for i in 0..count {
-                if let Ok(s) = list.GetAt(i) {
-                    let sid = s
-                        .SourceAppUserModelId()
-                        .map(|x| x.to_string_lossy())
-                        .unwrap_or_default();
-                    if !sid.is_empty() {
-                        seen_sessions.push((sid.clone(), s.clone()));
+    let Ok(list) = manager.GetSessions() else {
+        let changed = shared
+            .lock()
+            .map(|mut g| {
+                let was = g.has_session || !g.smtc_unavailable || !g.sessions.is_empty();
+                *g = MediaSnapshot {
+                    smtc_unavailable: true,
+                    ..Default::default()
+                };
+                was
+            })
+            .unwrap_or(false);
+        attached_sessions.clear();
+        *preferred_id = None;
+        last_art_key.clear();
+        *art_has_bytes = false;
+        *art_retries_left = 0;
+        if changed {
+            notify_hwnd(hwnd_raw);
+        }
+        return;
+    };
+
+    if let Ok(count) = list.Size() {
+        for i in 0..count {
+            if let Ok(s) = list.GetAt(i) {
+                let sid = s
+                    .SourceAppUserModelId()
+                    .map(|x| x.to_string_lossy())
+                    .unwrap_or_default();
+                if !sid.is_empty() {
+                    seen_sessions.push((sid.clone(), s.clone()));
+                }
+                let playing = s
+                    .GetPlaybackInfo()
+                    .ok()
+                    .and_then(|p| p.PlaybackStatus().ok())
+                    .is_some_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                let (mut stitle, mut sartist, mut salbum) = (String::new(), String::new(), String::new());
+                if let Ok(op) = s.TryGetMediaPropertiesAsync() {
+                    if let Ok(p) = op.join() {
+                        stitle = p.Title().map(|x| x.to_string_lossy()).unwrap_or_default();
+                        sartist = p.Artist().map(|x| x.to_string_lossy()).unwrap_or_default();
+                        salbum = p.AlbumTitle().map(|x| x.to_string_lossy()).unwrap_or_default();
                     }
-                    let playing = s
-                        .GetPlaybackInfo()
-                        .ok()
-                        .and_then(|p| p.PlaybackStatus().ok())
-                        .is_some_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-                    let (mut stitle, mut sartist, mut salbum) = (String::new(), String::new(), String::new());
-                    if let Ok(op) = s.TryGetMediaPropertiesAsync() {
-                        if let Ok(p) = op.join() {
-                            stitle = p.Title().map(|x| x.to_string_lossy()).unwrap_or_default();
-                            sartist = p.Artist().map(|x| x.to_string_lossy()).unwrap_or_default();
-                            salbum = p.AlbumTitle().map(|x| x.to_string_lossy()).unwrap_or_default();
-                        }
-                    }
-                    if !sid.is_empty() || !stitle.trim().is_empty() {
-                        all_sessions.push(MediaSessionItem {
-                            is_active: false,
-                            app_label: format_session_app_label(&sid),
-                            session_id: sid,
-                            title: stitle,
-                            artist: sartist,
-                            album: salbum,
-                            is_playing: playing,
-                        });
-                    }
+                }
+                if !sid.is_empty() || !stitle.trim().is_empty() {
+                    all_sessions.push(MediaSessionItem {
+                        is_active: false,
+                        app_label: format_session_app_label(&sid),
+                        session_id: sid,
+                        title: stitle,
+                        artist: sartist,
+                        album: salbum,
+                        is_playing: playing,
+                    });
                 }
             }
         }
@@ -665,7 +701,7 @@ fn read_session_into_shared(
         let changed = shared
             .lock()
             .map(|mut g| {
-                let was = g.has_session || !g.sessions.is_empty();
+                let was = g.has_session || g.smtc_unavailable || !g.sessions.is_empty();
                 if was {
                     *g = MediaSnapshot::default();
                 }
@@ -783,6 +819,7 @@ fn read_session_into_shared(
             || thumb_bytes_opt.is_some()
         {
             g.has_session = true;
+            g.smtc_unavailable = false;
             g.is_playing = is_playing;
             g.title = title;
             g.artist = artist;

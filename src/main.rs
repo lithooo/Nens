@@ -24,6 +24,12 @@ mod wave9_tests;
 #[cfg(test)]
 mod wave10_tests;
 #[cfg(test)]
+mod wave11_tests;
+#[cfg(test)]
+mod wave11_2_tests;
+#[cfg(test)]
+mod wave11_3_tests;
+#[cfg(test)]
 mod visual_verify;
 
 use std::time::{Duration, Instant};
@@ -165,12 +171,7 @@ fn run_app() -> Result<(), String> {
 
         if animate {
             let frame_start = Instant::now();
-            let target_frame_dt = if ctx.borrow().app.needs_high_freq_frame() {
-                let hz = ctx.borrow().app.display_refresh_hz.clamp(60, 144) as f64;
-                Duration::from_secs_f64(1.0 / hz) // VRR-friendly 60/120/144Hz active pacing
-            } else {
-                Duration::from_millis(33) // 30Hz steady playback/clock/eyes -> low CPU
-            };
+            let target_frame_dt = Duration::from_millis(ctx.borrow().app.target_frame_interval_ms());
             let mut quit = false;
             unsafe {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {

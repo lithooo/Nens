@@ -1,5 +1,6 @@
 pub mod basket_window;
 pub mod drag_drop;
+pub mod floating_widget;
 pub mod fullscreen;
 pub mod hooks;
 pub mod ocr;

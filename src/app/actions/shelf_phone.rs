@@ -136,6 +136,80 @@ impl AppState {
         }
     }
 
+    pub fn resolve_shelf_context_menu_for_point(&self, x: f32, y: f32) -> Option<ShelfCtxMenu> {
+        if self.lifecycle != NotchLifecycle::Expanded
+            || self.active_page != CarouselPage::Shelf
+            || self.lightbox_target.is_some()
+            || self.shelf_notes_open
+        {
+            return None;
+        }
+        let (card_key, _, _, _, _) = self
+            .shelf_card_bounds_dip
+            .iter()
+            .rev()
+            .find(|&&(_, l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+            .copied()?;
+
+        if (card_key & 0x8000_0000_0000_0000) != 0 {
+            let clip_id = card_key & 0x3FFF_FFFF_FFFF_FFFF;
+            let entry = self.clipboard_history.items.iter().find(|e| e.id == clip_id)?;
+            let is_img = matches!(&entry.payload, ClipboardPayload::Image(_));
+            let url = match entry.smart_kind() {
+                SmartClipKind::Url { url, .. } => Some(url),
+                _ => None,
+            };
+            let is_link = url.is_some();
+            return Some(ShelfCtxMenu {
+                target: ShelfCtxTarget::Clip(clip_id),
+                x,
+                y,
+                is_image: is_img,
+                is_transformable: is_img,
+                is_link,
+                is_clip: true,
+                url,
+            });
+        }
+
+        let is_phone_card = (card_key & 0x4000_0000_0000_0000) != 0;
+        let raw_id = card_key & 0x3FFF_FFFF_FFFF_FFFF;
+        if raw_id == 0 {
+            return None;
+        }
+        let idx = (raw_id - 1) as usize;
+        let item = if is_phone_card {
+            self.phone_received_items.get(idx)
+        } else {
+            self.shelf.items.get(idx)
+        }?;
+        let preview_kind = crate::widgets::media_preview::classify_preview_path(&item.path);
+        let ext_low = item.ext.to_ascii_lowercase();
+        let is_img = preview_kind == crate::widgets::media_preview::PreviewKind::Image
+            || matches!(ext_low.as_str(), "heic" | "avif" | "tif" | "tiff");
+        let is_transformable = is_img
+            || matches!(
+                preview_kind,
+                crate::widgets::media_preview::PreviewKind::Video
+                    | crate::widgets::media_preview::PreviewKind::Pdf
+            );
+        let target = if is_phone_card {
+            ShelfCtxTarget::PhoneFile(idx)
+        } else {
+            ShelfCtxTarget::File(idx)
+        };
+        Some(ShelfCtxMenu {
+            target,
+            x,
+            y,
+            is_image: is_img,
+            is_transformable,
+            is_link: false,
+            is_clip: false,
+            url: None,
+        })
+    }
+
     pub fn active_shelf_items(&self) -> &[crate::widgets::shelf::ShelfEntry] {
         if self.shelf_mode == ShelfMode::Phone {
             &self.phone_received_items
@@ -402,9 +476,13 @@ impl AppState {
             UiAction::SetShelfMode(mode) => {
                 if self.shelf_mode != mode || self.shelf_notes_open {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
-                    if self.config.motion_preset != MotionPreset::ReducedMotion {
+                    if self.config.motion_preset != MotionPreset::ReducedMotion
+                        && !self.is_ultra_battery_saver()
+                    {
                         self.expanded_sub_trans_t.snap(0.0);
                         self.expanded_sub_trans_t.set_target(1.0);
+                    } else {
+                        self.expanded_sub_trans_t.snap(1.0);
                     }
                 }
                 self.shelf_notes_open = false;
@@ -1448,8 +1526,11 @@ impl AppState {
                             .position(|f| *f == filter)
                             .unwrap_or(0) as f32;
                         self.seg_phone_filter_t.set_target(idx);
-                        if self.config.motion_preset == MotionPreset::ReducedMotion {
+                        if self.config.motion_preset == MotionPreset::ReducedMotion
+                            || self.is_ultra_battery_saver()
+                        {
                             self.shelf_filter_trans_t.snap(1.0);
+                            self.seg_phone_filter_t.snap(idx);
                         } else {
                             self.shelf_filter_trans_t.snap(0.0);
                             self.shelf_filter_trans_t.set_target(1.0);
@@ -1466,8 +1547,11 @@ impl AppState {
                         .position(|f| *f == filter)
                         .unwrap_or(0) as f32;
                     self.seg_shelf_filter_t.set_target(idx);
-                    if self.config.motion_preset == MotionPreset::ReducedMotion {
+                    if self.config.motion_preset == MotionPreset::ReducedMotion
+                        || self.is_ultra_battery_saver()
+                    {
                         self.shelf_filter_trans_t.snap(1.0);
+                        self.seg_shelf_filter_t.snap(idx);
                     } else {
                         self.shelf_filter_trans_t.snap(0.0);
                         self.shelf_filter_trans_t.set_target(1.0);
@@ -1706,8 +1790,266 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            UiAction::OtpCopyAndPaste => {
+                if let Some(code) = self.otp_pending_code.clone() {
+                    self.clipboard_history.suppress_next_update = true;
+                    let _ = clipboard::write_text(hwnd, &code);
+                    self.otp_copied_flash_until_ms = get_tick_ms() + 650;
+                    self.hud_until_tick = get_tick_ms() + 700;
+                    self.set_status(format!("2FA code {code} copied ✓"));
+                    self.dirty = true;
+                }
+            }
+            UiAction::OtpDismiss => {
+                self.otp_pending_code = None;
+                self.otp_copied_flash_until_ms = 0;
+                if self.hud_kind == Some(HudKind::OtpDetected) {
+                    self.hud_kind = None;
+                    self.recompute_targets();
+                }
+                self.dirty = true;
+            }
+            UiAction::ShelfCtxClose => {
+                self.shelf_ctx_menu = None;
+                self.dirty = true;
+            }
+            UiAction::ShelfCtxInvoke(target, ctx_act) => {
+                self.shelf_ctx_menu = None;
+                self.run_shelf_quick_action(hwnd, target, ctx_act);
+                self.dirty = true;
+            }
+            UiAction::LightboxImageOcr => {
+                if let Some(target) = self.lightbox_target.clone() {
+                    self.run_lightbox_ctx_action(hwnd, &target, ShelfCtxAction::ImageOcr);
+                }
+            }
+            UiAction::LightboxImageCompress => {
+                if let Some(target) = self.lightbox_target.clone() {
+                    self.run_lightbox_ctx_action(hwnd, &target, ShelfCtxAction::ImageCompress);
+                }
+            }
+            UiAction::LightboxImageTransform => {
+                if let Some(target) = self.lightbox_target.clone() {
+                    self.run_lightbox_ctx_action(hwnd, &target, ShelfCtxAction::ImageOpenTransform);
+                }
+            }
+            UiAction::LightboxLinkOpen => {
+                if let Some(target) = self.lightbox_target.clone() {
+                    self.run_lightbox_ctx_action(hwnd, &target, ShelfCtxAction::LinkOpenUrl);
+                }
+            }
+            UiAction::LightboxLinkCopyClean => {
+                if let Some(target) = self.lightbox_target.clone() {
+                    self.run_lightbox_ctx_action(hwnd, &target, ShelfCtxAction::LinkCopyCleanUrl);
+                }
+            }
             other => return Err(other),
         }
         Ok(())
+    }
+
+    fn resolve_clip_image_temp_path(&self, clip_id: u64) -> Option<PathBuf> {
+        let entry = self.clipboard_history.items.iter().find(|e| e.id == clip_id)?;
+        let ClipboardPayload::Image(img) = &entry.payload else {
+            return None;
+        };
+        let dir = std::env::temp_dir().join("MyNotch_ShelfClip");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("clip_{clip_id}.png"));
+        if std::fs::write(&path, &img.bytes).is_ok() {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_clip_image_bytes(&self, clip_id: u64) -> Option<Vec<u8>> {
+        let entry = self.clipboard_history.items.iter().find(|e| e.id == clip_id)?;
+        match &entry.payload {
+            ClipboardPayload::Image(img) => Some(img.bytes.clone()),
+            _ => None,
+        }
+    }
+
+    fn run_lightbox_ctx_action(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        target: &LightboxTarget,
+        act: ShelfCtxAction,
+    ) {
+        match target {
+            LightboxTarget::Shelf(idx) => {
+                let t = if self.shelf_mode == ShelfMode::Phone {
+                    ShelfCtxTarget::PhoneFile(*idx)
+                } else {
+                    ShelfCtxTarget::File(*idx)
+                };
+                self.run_shelf_quick_action(hwnd, t, act);
+            }
+            LightboxTarget::Clipboard(id) => self.run_shelf_quick_action(hwnd, ShelfCtxTarget::Clip(*id), act),
+            LightboxTarget::PhonePhoto(path) => {
+                self.run_image_path_quick_action(hwnd, path.clone(), act);
+            }
+        }
+    }
+
+    fn run_image_path_quick_action(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        path: PathBuf,
+        act: ShelfCtxAction,
+    ) {
+        match act {
+            ShelfCtxAction::ImageOcr => {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    crate::win32::ocr::set_ocr_runtime_config(
+                        self.config.ocr_language,
+                        self.config.ocr_use_gemini_vision,
+                        self.config.ocr_vision_fallback,
+                        self.api_key.clone(),
+                    );
+                    crate::win32::ocr::spawn_offline_ocr_image_bytes(hwnd.0 as usize, bytes);
+                    self.set_status("Extracting text (OCR)...");
+                }
+            }
+            ShelfCtxAction::ImageCompress => {
+                use crate::widgets::transform_studio::{execute_transform_job, SaveTarget, TransformOptions, TransformTool};
+                let mut opts = TransformOptions::default();
+                opts.tool = TransformTool::Compress;
+                opts.save_target = SaveTarget::NextToOriginal;
+                opts.quality = 80;
+                match execute_transform_job(&[path.clone()], &opts, |_, _| {}) {
+                    Ok(out) => {
+                        if let Some(first) = out.outputs.first() {
+                            let _ = self.shelf.add_paths(vec![first.clone()]);
+                            self.set_status("Quick compressed copy saved ✓");
+                        } else {
+                            self.set_status("Quick compress produced no output");
+                        }
+                    }
+                    Err(e) => self.set_status(format!("Compress error: {e}")),
+                }
+            }
+            ShelfCtxAction::ImageOpenTransform | ShelfCtxAction::FileOpenTransform => {
+                crate::win32::transform_window::open_with_files(
+                    hwnd,
+                    vec![path],
+                    self.config.transform_presets.clone(),
+                );
+            }
+            ShelfCtxAction::FileCopyPath => {
+                let s = path.to_string_lossy().into_owned();
+                let _ = clipboard::write_text(hwnd, &s);
+                self.set_status("Copied file path ✓");
+            }
+            ShelfCtxAction::FileReveal => {
+                crate::widgets::shelf::reveal_path_in_explorer(&path);
+            }
+            ShelfCtxAction::FileQuickLook
+            | ShelfCtxAction::LinkOpenUrl
+            | ShelfCtxAction::LinkCopyCleanUrl
+            | ShelfCtxAction::ClipRestore
+            | ShelfCtxAction::ClipQuickLook => {}
+        }
+    }
+
+    fn resolve_target_file_path(&self, target: ShelfCtxTarget) -> Option<PathBuf> {
+        match target {
+            ShelfCtxTarget::File(idx) => self.shelf.items.get(idx).map(|i| i.path.clone()),
+            ShelfCtxTarget::PhoneFile(idx) => self.phone_received_items.get(idx).map(|i| i.path.clone()),
+            ShelfCtxTarget::Clip(id) => self.resolve_clip_image_temp_path(id),
+        }
+    }
+
+    fn run_shelf_quick_action(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        target: ShelfCtxTarget,
+        act: ShelfCtxAction,
+    ) {
+        match act {
+            ShelfCtxAction::LinkOpenUrl => {
+                if let ShelfCtxTarget::Clip(id) = target {
+                    if let Some(url) = self.clipboard_history.items.iter().find(|e| e.id == id).and_then(|e| match e.smart_kind() {
+                        SmartClipKind::Url { url, .. } => Some(url),
+                        _ => None,
+                    }) {
+                        crate::widgets::shelf::shell_open(std::path::Path::new(&url));
+                        self.set_status("Opened URL");
+                    }
+                }
+            }
+            ShelfCtxAction::LinkCopyCleanUrl => {
+                if let ShelfCtxTarget::Clip(id) = target {
+                    if let Some(url) = self.clipboard_history.items.iter().find(|e| e.id == id).and_then(|e| match e.smart_kind() {
+                        SmartClipKind::Url { url, .. } => Some(url),
+                        _ => None,
+                    }) {
+                        let clean = crate::widgets::clipboard_history::clean_tracking_url(&url);
+                        let _ = clipboard::write_text(hwnd, &clean);
+                        self.set_status("Clean URL copied ✓");
+                    }
+                }
+            }
+            ShelfCtxAction::ClipRestore => {
+                if let ShelfCtxTarget::Clip(id) = target {
+                    if self.clipboard_history.restore_item(hwnd, id).is_some() {
+                        self.set_status("Restored to clipboard ✓");
+                    }
+                }
+            }
+            ShelfCtxAction::ClipQuickLook => {
+                if let ShelfCtxTarget::Clip(id) = target {
+                    self.open_lightbox(hwnd, LightboxTarget::Clipboard(id));
+                }
+            }
+            ShelfCtxAction::FileQuickLook => match target {
+                ShelfCtxTarget::File(idx) => {
+                    self.open_lightbox(hwnd, LightboxTarget::Shelf(idx));
+                }
+                ShelfCtxTarget::PhoneFile(idx) => {
+                    if let Some(p) = self.phone_received_items.get(idx).map(|i| i.path.clone()) {
+                        let is_img = crate::widgets::media_preview::classify_preview_path(&p)
+                            == crate::widgets::media_preview::PreviewKind::Image;
+                        if is_img {
+                            self.open_lightbox(hwnd, LightboxTarget::PhonePhoto(p));
+                        } else {
+                            self.open_lightbox(hwnd, LightboxTarget::Shelf(idx));
+                        }
+                    }
+                }
+                ShelfCtxTarget::Clip(id) => {
+                    self.open_lightbox(hwnd, LightboxTarget::Clipboard(id));
+                }
+            },
+            ShelfCtxAction::ImageOcr => match target {
+                ShelfCtxTarget::File(_) | ShelfCtxTarget::PhoneFile(_) => {
+                    if let Some(path) = self.resolve_target_file_path(target) {
+                        self.run_image_path_quick_action(hwnd, path, ShelfCtxAction::ImageOcr);
+                    }
+                }
+                ShelfCtxTarget::Clip(id) => {
+                    if let Some(bytes) = self.resolve_clip_image_bytes(id) {
+                        crate::win32::ocr::set_ocr_runtime_config(
+                            self.config.ocr_language,
+                            self.config.ocr_use_gemini_vision,
+                            self.config.ocr_vision_fallback,
+                            self.api_key.clone(),
+                        );
+                        crate::win32::ocr::spawn_offline_ocr_image_bytes(hwnd.0 as usize, bytes);
+                        self.set_status("Extracting text (OCR)...");
+                    }
+                }
+            },
+            ShelfCtxAction::ImageCompress
+            | ShelfCtxAction::ImageOpenTransform
+            | ShelfCtxAction::FileOpenTransform
+            | ShelfCtxAction::FileCopyPath
+            | ShelfCtxAction::FileReveal => {
+                if let Some(path) = self.resolve_target_file_path(target) {
+                    self.run_image_path_quick_action(hwnd, path, act);
+                }
+            }
+        }
     }
 }

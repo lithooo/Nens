@@ -51,16 +51,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, LWA_ALPHA, SIZE_MINIMIZED,
     SW_RESTORE, SW_SHOWNORMAL, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON,
-    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU,
+    WM_CAPTURECHANGED, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::config::{
     self, AccentColorMode, AiProvider, AiQuickActionMode, AppConfig, AppLanguage,
-    ClosedNotchScrollAction, ExpandedSizePreset, FloatingLyricsStyle, FocusSoundKind, HotkeySpec,
-    MascotExpression, MediaBgMode, MediaBgPreset, MotionPreset, NotchShapeMode, PageId, RecFormat,
-    RecFps, RecQuality, RecResolution, RecTarget as CfgRecTarget, TtsVoicePref, UiSoundProfile,
+    ClosedNotchScrollAction, ConfigSectionId, ExpandedSizePreset, FloatingLyricsStyle,
+    FocusSoundKind, HotkeySpec, HoverBypassModifier, MascotExpression, MediaBgMode,
+    MediaBgPreset, MotionPreset, NotchPowerMode, NotchShapeMode, PageId, RecFormat, RecFps,
+    RecQuality, RecResolution, RecTarget as CfgRecTarget, TtsVoicePref, UiSoundProfile,
     ACCENT_PRESETS, EGYPT_CITY_PRESETS, EYE_TINT_PRESETS,
 };
 use crate::logger::{self, redact_secret};
@@ -128,6 +129,8 @@ pub enum SettingsSection {
     DisplayAutoHide,
     Appearance,
     Pages,
+    Widgets,
+    Calendar,
     MusicLyrics,
     Ai,
     Prayer,
@@ -140,11 +143,13 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 13] = [
+    pub const ALL: [SettingsSection; 15] = [
         SettingsSection::General,
         SettingsSection::DisplayAutoHide,
         SettingsSection::Appearance,
         SettingsSection::Pages,
+        SettingsSection::Widgets,
+        SettingsSection::Calendar,
         SettingsSection::MusicLyrics,
         SettingsSection::Ai,
         SettingsSection::Prayer,
@@ -162,6 +167,8 @@ impl SettingsSection {
             SettingsSection::DisplayAutoHide => "Display & Auto-Hide",
             SettingsSection::Appearance => "Appearance",
             SettingsSection::Pages => "Pages",
+            SettingsSection::Widgets => "Widgets",
+            SettingsSection::Calendar => "Calendar",
             SettingsSection::MusicLyrics => "Music & Lyrics",
             SettingsSection::Ai => "Ask AI",
             SettingsSection::Prayer => "Prayer Times",
@@ -180,6 +187,8 @@ impl SettingsSection {
             SettingsSection::DisplayAutoHide => rgba(14, 165, 233, 1.0),
             SettingsSection::Appearance => rgba(139, 92, 246, 1.0),
             SettingsSection::Pages => rgba(34, 197, 94, 1.0),
+            SettingsSection::Widgets => rgba(56, 189, 248, 1.0),
+            SettingsSection::Calendar => rgba(59, 130, 246, 1.0),
             SettingsSection::MusicLyrics => rgba(244, 63, 94, 1.0),
             SettingsSection::Ai => rgba(99, 102, 241, 1.0),
             SettingsSection::Prayer => rgba(16, 185, 129, 1.0),
@@ -187,8 +196,27 @@ impl SettingsSection {
             SettingsSection::Recorder => rgba(239, 68, 68, 1.0),
             SettingsSection::PhoneDrop => rgba(20, 184, 166, 1.0),
             SettingsSection::HudPopups => rgba(225, 29, 72, 1.0),
-            SettingsSection::Diagnostics => rgba(113, 113, 122, 1.0),
+    SettingsSection::Diagnostics => rgba(113, 113, 122, 1.0),
             SettingsSection::TestLab => rgba(6, 182, 212, 1.0),
+        }
+    }
+
+    pub(super) fn to_config_section(self) -> Option<ConfigSectionId> {
+        match self {
+            SettingsSection::General => Some(ConfigSectionId::General),
+            SettingsSection::DisplayAutoHide => Some(ConfigSectionId::DisplayAutoHide),
+            SettingsSection::Appearance => Some(ConfigSectionId::Appearance),
+            SettingsSection::Pages => Some(ConfigSectionId::Pages),
+            SettingsSection::Widgets => Some(ConfigSectionId::Widgets),
+            SettingsSection::Calendar => Some(ConfigSectionId::Calendar),
+            SettingsSection::MusicLyrics => Some(ConfigSectionId::MusicLyrics),
+            SettingsSection::Ai => Some(ConfigSectionId::Ai),
+            SettingsSection::Prayer => Some(ConfigSectionId::Prayer),
+            SettingsSection::ShelfClipboard => Some(ConfigSectionId::ShelfClipboard),
+            SettingsSection::Recorder => Some(ConfigSectionId::Recorder),
+            SettingsSection::PhoneDrop => Some(ConfigSectionId::PhoneDrop),
+            SettingsSection::HudPopups => Some(ConfigSectionId::HudPopups),
+            SettingsSection::Diagnostics | SettingsSection::TestLab => None,
         }
     }
 }
@@ -207,6 +235,10 @@ pub(super) enum EditField {
     CloudflareTunnelUrl,
     CloudflareTunnelToken,
     HiddenAppInput,
+    DevStatusNote,
+    DevStatusFilePath,
+    CalendarIcsInput,
+    CustomAccentHex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +279,7 @@ pub(super) enum SliderKind {
     MediaBgCustomG,
     MediaBgCustomB,
     UiSoundVolume,
+    DragDetectMargin,
 }
 
 #[derive(Debug, Clone)]
@@ -418,6 +451,36 @@ pub(super) enum SettingsAction {
     PasteCfTunnelToken,
     SaveCfNamedTunnel,
     ClearCfNamedTunnel,
+    SetHoverBypassModifier(HoverBypassModifier),
+    ToggleMonitorExcluded(usize),
+    SetDefaultOpenTab(PageId),
+    SetNotchPowerMode(NotchPowerMode),
+    ToggleAutoBatterySaverDc,
+    ToggleOtpDetector,
+    ToggleBatteryHealthAlerts,
+    ToggleWidgetEnabled(config::WidgetId),
+    MoveWidgetUp(config::WidgetId),
+    MoveWidgetDown(config::WidgetId),
+    ToggleWidgetDetached(config::WidgetId),
+    ToggleWidgetAlwaysOnTop(config::WidgetId),
+    DockAllWidgets,
+    ResetWidgetsOrder,
+    ToggleCalendarLivePill,
+    SetCalendarLeadMins(u32),
+    SetCalendarSyncInterval(u32),
+    AddCalendarSubscription,
+    ToggleCalendarSubscription(usize),
+    RemoveCalendarSubscription(usize),
+    SyncCalendarsNow,
+    SetThemeKind(config::ThemeKind),
+    SetCustomAccentHex(Option<String>),
+    ApplyCustomAccentHex,
+    SetNotchSizePreset(config::NotchSizePreset),
+    SetNotchCornerPreset(config::NotchCornerPreset),
+    SetUiDensity(config::UiDensity),
+    ToggleSubtleDotGrid,
+    ToggleCompactAlbumProgressRing,
+    ResetCurrentSection,
 }
 
 #[derive(Debug, Clone)]
@@ -522,6 +585,8 @@ pub(super) struct SettingsBridge {
     pub(super) cf_tunnel_url_buf: String,
     pub(super) cf_tunnel_token_buf: String,
     pub(super) hidden_app_buf: String,
+    pub(super) calendar_ics_buf: String,
+    pub(super) custom_accent_hex_buf: String,
     pub(super) cf_token_saved: bool,
     pub(super) show_cf_token: bool,
     pub(super) search_query: String,
@@ -616,6 +681,8 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             cf_tunnel_url_buf: String::new(),
             cf_tunnel_token_buf: String::new(),
             hidden_app_buf: String::new(),
+            calendar_ics_buf: String::new(),
+            custom_accent_hex_buf: String::new(),
             cf_token_saved: false,
             show_cf_token: false,
             search_query: String::new(),
@@ -710,7 +777,7 @@ pub(super) fn spawn_refresh_audio_devices_if_stale(hwnd: HWND, force: bool) {
     let should_spawn = {
         let Ok(mut g) = get_bridge().lock() else { return };
         let now = crate::app::get_tick_ms();
-        let stale = g.audio_devices_cached_ms == 0 || now.saturating_sub(g.audio_devices_cached_ms) >= 5_000;
+        let stale = g.audio_devices_cached_ms == 0 || now.saturating_sub(g.audio_devices_cached_ms) >= 30_000;
         if (force || stale) && !g.audio_refresh_in_flight {
             g.audio_refresh_in_flight = true;
             true
@@ -755,7 +822,7 @@ pub(super) fn spawn_refresh_phone_net_if_stale(hwnd: HWND, force: bool) {
             g.config.phone_drop.cloudflare_named_tunnel_url.clone(),
         );
         let key_changed = g.cached_phone_qr_key != key;
-        let stale = g.phone_net_cached_ms == 0 || now.saturating_sub(g.phone_net_cached_ms) >= 5_000;
+        let stale = g.phone_net_cached_ms == 0 || now.saturating_sub(g.phone_net_cached_ms) >= 30_000;
         if (force || key_changed || stale) && !g.phone_net_refresh_in_flight {
             g.phone_net_refresh_in_flight = true;
             g.cached_phone_qr_key = key;
@@ -917,7 +984,8 @@ pub fn open_or_focus(
             g.cf_tunnel_token_buf.clear();
             g.cf_token_saved = config::has_dpapi_cf_tunnel_token();
             g.show_cf_token = false;
-            g.monitors = monitors.to_vec();
+            g.hidden_app_buf.clear();
+            g.custom_accent_hex_buf = cfg.custom_accent_hex.clone().unwrap_or_default();
             g.section = section;
             g.focused = EditField::None;
             g.recording = RecordTarget::None;
@@ -1355,6 +1423,14 @@ unsafe extern "system" fn settings_wnd_proc(
             } else if let Some(act) = act_opt {
                 handle_action(hwnd, act);
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Ok(mut g) = get_bridge().lock() {
+                g.dragging_settings_scroll = None;
+                g.active_slider = None;
+                g.dragging_page = None;
             }
             LRESULT(0)
         }

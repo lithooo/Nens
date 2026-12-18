@@ -97,6 +97,69 @@ impl ProcessMonitorState {
     }
 }
 
+/// Live summary of active dev tools & optional local status note for Coding Agents & Dev Status widget.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DevAgentStatusSnapshot {
+    pub agy_running: bool,
+    pub cargo_running: bool,
+    pub active_tool: Option<TrackedProcKind>,
+    pub active_elapsed_secs: u64,
+    pub session_elapsed_secs: u64,
+    pub custom_note: String,
+}
+
+/// Scans running processes once to report `(agy_running, cargo_or_rustc_running)`.
+pub fn scan_dev_tool_flags() -> (bool, bool) {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return (false, false);
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut agy = false;
+        let mut cargo = false;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                match classify_process_exe(&name) {
+                    Some(TrackedProcKind::Agy) => agy = true,
+                    Some(TrackedProcKind::CargoBuild) => cargo = true,
+                    None => {}
+                }
+                if agy && cargo {
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        (agy, cargo)
+    }
+}
+
+/// Resolves display note from config note or an optional local status text file.
+pub fn resolve_dev_status_note(custom_note: &str, status_file_path: &str) -> String {
+    let trimmed_file = status_file_path.trim();
+    if !trimmed_file.is_empty() {
+        if let Ok(raw) = std::fs::read_to_string(trimmed_file) {
+            if let Some(first_line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
+                let clipped: String = first_line.chars().take(72).collect();
+                return clipped;
+            }
+        }
+    }
+    custom_note.trim().chars().take(72).collect()
+}
+
 pub fn classify_process_exe(exe_lower: &str) -> Option<TrackedProcKind> {
     match exe_lower {
         "agy.exe" | "antigravity.exe" => Some(TrackedProcKind::Agy),

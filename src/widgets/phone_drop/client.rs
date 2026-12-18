@@ -692,6 +692,8 @@ pub fn download_phone_photo_cached(
         return Err("Phone returned empty photo".into());
     }
     fs::write(&path, bytes).map_err(|e| format!("Cache write failed: {e}"))?;
+    let dir = phone_gallery_cache_dir();
+    let _ = crate::widgets::shelf::prune_cache_dir(&dir, 36, 40 * 1024 * 1024);
     Ok(path)
 }
 

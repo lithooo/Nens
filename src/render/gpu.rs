@@ -792,6 +792,31 @@ impl GpuRenderer {
         }
     }
 
+    /// Periodic strict memory cap enforcement on in-memory thumbnail & icon caches.
+    pub fn enforce_thumb_cache_caps(&mut self) {
+        if self.shelf_icons.len() > 64 {
+            self.shelf_icons.clear();
+        }
+        if self.shelf_thumbs.len() > 48 {
+            self.shelf_thumbs.clear();
+        }
+        if self.clipboard_thumbs.len() > 24 {
+            self.clipboard_thumbs.clear();
+        }
+        if self.phone_gallery_thumbs.len() > 24 {
+            self.phone_gallery_thumbs.clear();
+        }
+        if self.phone_clip_thumbs.len() > 24 {
+            self.phone_clip_thumbs.clear();
+        }
+        if self.attachment_thumbs.len() > 32 {
+            self.attachment_thumbs.clear();
+        }
+        if self.animated_images.len() > 12 {
+            self.animated_images.clear();
+        }
+    }
+
     pub fn sync_webcam_bitmap(&mut self, active: bool, rev: u64, w: u32, h: u32, bgra: &[u8]) {
         sync_dynamic_bgra_bitmap(
             &self.dc,

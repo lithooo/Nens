@@ -16,6 +16,18 @@ pub(super) fn default_true() -> bool {
     true
 }
 
+pub(super) fn default_drag_detect_margin_px() -> u32 {
+    48
+}
+
+pub(super) fn default_calendar_lead_mins() -> u32 {
+    30
+}
+
+pub(super) fn default_calendar_sync_interval_mins() -> u32 {
+    30
+}
+
 pub fn default_media_ambient_glow() -> bool {
     true
 }
@@ -100,8 +112,9 @@ pub const EYE_TINT_PRESETS: [(&str, [u8; 3]); 5] = [
     ("Rose", [253, 164, 175]),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PageId {
+    #[default]
     Music,
     Shelf,
     Ai,
@@ -111,10 +124,11 @@ pub enum PageId {
     Record,
     Mirror,
     Widgets,
+    Calendar,
 }
 
 impl PageId {
-    pub const ALL: [PageId; 8] = [
+    pub const ALL: [PageId; 9] = [
         PageId::Music,
         PageId::Shelf,
         PageId::Ai,
@@ -123,6 +137,7 @@ impl PageId {
         PageId::Record,
         PageId::Mirror,
         PageId::Widgets,
+        PageId::Calendar,
     ];
 
     pub fn label(self) -> &'static str {
@@ -135,6 +150,7 @@ impl PageId {
             PageId::Record => "Record",
             PageId::Mirror => "Cam Mirror",
             PageId::Widgets => "Widgets",
+            PageId::Calendar => "Calendar",
         }
     }
 
@@ -148,6 +164,7 @@ impl PageId {
             PageId::Record => "Region Screen & GIF Recorder with Cursor Effects",
             PageId::Mirror => "Instant Rounded Webcam Mirror Preview",
             PageId::Widgets => "Live Weather, Clock, System Vitals & Quick Actions",
+            PageId::Calendar => "Local Events, Monthly Grid & .ics Calendar Sync",
         }
     }
 }
@@ -168,6 +185,7 @@ pub fn default_pages() -> Vec<PageConfig> {
         PageConfig { id: PageId::Record, enabled: true },
         PageConfig { id: PageId::Mirror, enabled: true },
         PageConfig { id: PageId::Widgets, enabled: true },
+        PageConfig { id: PageId::Calendar, enabled: true },
     ]
 }
 
@@ -905,5 +923,302 @@ pub fn is_live_model_id(id: &str) -> bool {
         && !low.contains("translate")
         && !low.contains("robotics")
         && !low.contains("embedding")
+}
+
+/// Modifier key held while approaching the top screen edge to temporarily prevent hover auto-open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HoverBypassModifier {
+    Off,
+    #[default]
+    Alt,
+    Shift,
+    Ctrl,
+}
+
+impl HoverBypassModifier {
+    pub const ALL: [HoverBypassModifier; 4] = [
+        HoverBypassModifier::Off,
+        HoverBypassModifier::Alt,
+        HoverBypassModifier::Shift,
+        HoverBypassModifier::Ctrl,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HoverBypassModifier::Off => "Off",
+            HoverBypassModifier::Alt => "Alt",
+            HoverBypassModifier::Shift => "Shift",
+            HoverBypassModifier::Ctrl => "Ctrl",
+        }
+    }
+}
+
+/// Power & animation budget profile for Nens on laptop battery or low-power mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NotchPowerMode {
+    #[default]
+    Normal,
+    Light,
+    UltraBatterySaver,
+}
+
+impl NotchPowerMode {
+    pub const ALL: [NotchPowerMode; 3] = [
+        NotchPowerMode::Normal,
+        NotchPowerMode::Light,
+        NotchPowerMode::UltraBatterySaver,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NotchPowerMode::Normal => "Normal",
+            NotchPowerMode::Light => "Light",
+            NotchPowerMode::UltraBatterySaver => "Ultra Saver",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            NotchPowerMode::Normal => "Full 60-144Hz springs & animations",
+            NotchPowerMode::Light => "30Hz animation cap & slower background polling",
+            NotchPowerMode::UltraBatterySaver => "No springs, glow, visualizer, or marquee animations",
+        }
+    }
+}
+
+fn default_true_widget() -> bool {
+    true
+}
+
+/// Identifiers for every widget card available in `CarouselPage::Widgets` and floating desktop windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WidgetId {
+    Weather,
+    Clock,
+    SystemVitals,
+    QuickActions,
+    PowerPerformance,
+    ConnectedDevicesBattery,
+    CodingAgentsDevStatus,
+    QuickNotesScratchpad,
+}
+
+impl WidgetId {
+    pub const ALL: [WidgetId; 8] = [
+        WidgetId::Weather,
+        WidgetId::Clock,
+        WidgetId::SystemVitals,
+        WidgetId::QuickActions,
+        WidgetId::PowerPerformance,
+        WidgetId::ConnectedDevicesBattery,
+        WidgetId::CodingAgentsDevStatus,
+        WidgetId::QuickNotesScratchpad,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WidgetId::Weather => "Weather",
+            WidgetId::Clock => "Clock & Date",
+            WidgetId::SystemVitals => "System Vitals",
+            WidgetId::QuickActions => "Quick Actions",
+            WidgetId::PowerPerformance => "Power & Performance",
+            WidgetId::ConnectedDevicesBattery => "Connected Devices Battery",
+            WidgetId::CodingAgentsDevStatus => "Coding Agents & Dev Status",
+            WidgetId::QuickNotesScratchpad => "Quick Notes",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            WidgetId::Weather => "Weather",
+            WidgetId::Clock => "Clock",
+            WidgetId::SystemVitals => "Vitals",
+            WidgetId::QuickActions => "Quick Actions",
+            WidgetId::PowerPerformance => "Power Plan",
+            WidgetId::ConnectedDevicesBattery => "BT Battery",
+            WidgetId::CodingAgentsDevStatus => "Dev Status",
+            WidgetId::QuickNotesScratchpad => "Notes",
+        }
+    }
+}
+
+/// Persistent Snap-Grid & Floating Desktop state for an individual widget card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WidgetSlotConfig {
+    pub id: WidgetId,
+    #[serde(default = "default_true_widget")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub detached: bool,
+    #[serde(default)]
+    pub floating_x: Option<i32>,
+    #[serde(default)]
+    pub floating_y: Option<i32>,
+    #[serde(default = "default_true_widget")]
+    pub always_on_top: bool,
+}
+
+impl WidgetSlotConfig {
+    pub fn new(id: WidgetId) -> Self {
+        Self {
+            id,
+            enabled: true,
+            detached: false,
+            floating_x: None,
+            floating_y: None,
+            always_on_top: true,
+        }
+    }
+}
+
+/// Pure section identifier matching Settings Studio sections for scoped per-section reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSectionId {
+    General,
+    DisplayAutoHide,
+    Appearance,
+    Pages,
+    Widgets,
+    MusicLyrics,
+    Ai,
+    Prayer,
+    ShelfClipboard,
+    Recorder,
+    PhoneDrop,
+    HudPopups,
+    Calendar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSubscription {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub url_or_path: String,
+    #[serde(default = "default_true_widget")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NotchSizePreset {
+    CompactHardware,
+    #[default]
+    Standard,
+    WideStudio,
+}
+
+impl NotchSizePreset {
+    pub const ALL: [Self; 3] = [Self::CompactHardware, Self::Standard, Self::WideStudio];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CompactHardware => "Compact (-20%)",
+            Self::Standard => "Standard",
+            Self::WideStudio => "Wide Studio",
+        }
+    }
+
+    pub fn width_multiplier(self) -> f32 {
+        match self {
+            Self::CompactHardware => 0.80,
+            Self::Standard => 1.00,
+            Self::WideStudio => 1.22,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NotchCornerPreset {
+    Pill,
+    #[default]
+    Squircle,
+    Architectural,
+}
+
+impl NotchCornerPreset {
+    pub const ALL: [Self; 3] = [Self::Pill, Self::Squircle, Self::Architectural];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pill => "Pill",
+            Self::Squircle => "Squircle (G2)",
+            Self::Architectural => "Architectural",
+        }
+    }
+
+    pub fn roundness_multiplier(self) -> f32 {
+        match self {
+            Self::Pill => 1.32,
+            Self::Squircle => 1.00,
+            Self::Architectural => 0.45,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Comfortable,
+}
+
+impl UiDensity {
+    pub const ALL: [Self; 2] = [Self::Compact, Self::Comfortable];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+        }
+    }
+
+    pub fn pad_scale(self) -> f32 {
+        match self {
+            Self::Compact => 0.78,
+            Self::Comfortable => 1.00,
+        }
+    }
+
+    pub fn font_scale_mul(self) -> f32 {
+        match self {
+            Self::Compact => 0.94,
+            Self::Comfortable => 1.00,
+        }
+    }
+
+    pub fn expanded_pad_dip(self) -> f32 {
+        match self {
+            Self::Compact => 14.0,
+            Self::Comfortable => 20.0,
+        }
+    }
+}
+
+pub const OLED_ACCENT_SWATCHES: [(&str, &str); 8] = [
+    ("Blue", "#3B82F6"),
+    ("Indigo", "#818CF8"),
+    ("Cyan", "#38BDF8"),
+    ("Emerald", "#34D399"),
+    ("Amber", "#FBBF24"),
+    ("Rose", "#FB7185"),
+    ("Violet", "#A78BFA"),
+    ("Pearl", "#E4E4E7"),
+];
+
+pub fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() != 6 || !clean.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+pub fn format_hex_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
 }
 

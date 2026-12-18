@@ -3,13 +3,34 @@ use super::*;
 impl AppState {
     pub fn step_frame(&mut self) -> bool {
         let now = get_tick_ms();
+        let was_animating = self.should_animate();
         let dt_ms = now.saturating_sub(self.last_tick_ms).min(50);
         let dt = (dt_ms as f32) / 1000.0;
         self.last_tick_ms = now;
 
         if self.hud_kind.is_some() && now >= self.hud_until_tick {
+            if self.hud_kind == Some(HudKind::OtpDetected) {
+                self.otp_pending_code = None;
+                self.otp_copied_flash_until_ms = 0;
+            }
             self.hud_kind = None;
             self.recompute_targets();
+        }
+        if self.otp_copied_flash_until_ms > 0 && now >= self.otp_copied_flash_until_ms {
+            self.otp_copied_flash_until_ms = 0;
+            self.otp_pending_code = None;
+            if self.hud_kind == Some(HudKind::OtpDetected) {
+                self.hud_kind = None;
+                self.recompute_targets();
+            }
+            self.dirty = true;
+        }
+        if self.shelf_ctx_menu.is_some()
+            && (self.lifecycle != NotchLifecycle::Expanded
+                || self.active_page != CarouselPage::Shelf
+                || self.lightbox_target.is_some())
+        {
+            self.shelf_ctx_menu = None;
         }
         if let Some((_, until)) = self.status_toast {
             if now >= until {
@@ -50,11 +71,15 @@ impl AppState {
             self.dirty = true;
         }
 
-        // Gate WASAPI Loopback capture strictly to active playback while visible
+        // Gate WASAPI Loopback capture strictly to active playback while visible & display on
+        let power_mode = self.effective_power_mode();
         let want_loopback = (self.config.visualizer_enabled
             || self.config.album_liquid_bg_enabled
             || self.config.beat_reactive_glow_enabled)
             && !self.fullscreen_hidden
+            && !self.display_off
+            && power_mode != NotchPowerMode::UltraBatterySaver
+            && (power_mode != NotchPowerMode::Light || self.lifecycle == NotchLifecycle::Expanded)
             && self.lifecycle != NotchLifecycle::Hidden
             && self.lifecycle != NotchLifecycle::EyesPeek
             && self.media.has_session
@@ -960,9 +985,13 @@ impl AppState {
             settling || now.saturating_sub(v.last_used_ms) < 15_000
         });
 
-        if (self.config.visualizer_enabled
-            || self.config.album_liquid_bg_enabled
-            || self.config.beat_reactive_glow_enabled)
+        let power_mode = self.effective_power_mode();
+        if !self.display_off
+            && power_mode != NotchPowerMode::UltraBatterySaver
+            && (power_mode != NotchPowerMode::Light || self.lifecycle == NotchLifecycle::Expanded)
+            && (self.config.visualizer_enabled
+                || self.config.album_liquid_bg_enabled
+                || self.config.beat_reactive_glow_enabled)
             && self.visibility_t.value > 0.02
             && self.media.has_session
             && self.media.is_playing
@@ -1064,6 +1093,13 @@ impl AppState {
                     moved = true;
                 }
             }
+        }
+
+        if self.is_ultra_battery_saver() {
+            moved |= self.snap_all_instant_transitions();
+        } else if was_animating && !self.should_animate() {
+            // Guarantee the final settled frame always paints once springs converge.
+            moved = true;
         }
 
         let need_draw = self.dirty || moved;

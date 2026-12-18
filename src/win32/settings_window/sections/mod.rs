@@ -49,42 +49,42 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
             None,
         );
         draw_text_aligned(&dc, &r.f_h2, "Nens", rect(66.0, 17.0, sidebar_w - 14.0, 40.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.2.0", rect(66.0, 38.0, sidebar_w - 14.0, 56.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.3.0", rect(66.0, 38.0, sidebar_w - 14.0, 56.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     } else {
         draw_text_aligned(&dc, &r.f_h2, "Nens", rect(20.0, 18.0, sidebar_w - 16.0, 42.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.2.0", rect(20.0, 40.0, sidebar_w - 16.0, 58.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.3.0", rect(20.0, 40.0, sidebar_w - 16.0, 58.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     }
 
     let (cur_x, cur_y) = g.cursor_dip;
     let active_idx = SettingsSection::ALL.iter().position(|&s| s == g.section).unwrap_or(0);
-    let target_pill_y = 72.0 + active_idx as f32 * 38.0;
+    let target_pill_y = 72.0 + active_idx as f32 * 34.0;
     if (g.sidebar_pill_y.target - target_pill_y).abs() > 0.5 {
         g.sidebar_pill_y.target = target_pill_y;
         if g.config.motion_preset == MotionPreset::ReducedMotion {
             g.sidebar_pill_y.snap(target_pill_y);
         }
     }
-    let pill_y = g.sidebar_pill_y.value.clamp(70.0, 72.0 + (SettingsSection::ALL.len() as f32 - 1.0) * 38.0);
-    fill_rounded(&dc, rect(12.0, pill_y, sidebar_w - 12.0, pill_y + 35.0), 10.0, rgba(28, 30, 38, 1.0));
+    let pill_y = g.sidebar_pill_y.value.clamp(70.0, 72.0 + (SettingsSection::ALL.len() as f32 - 1.0) * 34.0);
+    fill_rounded(&dc, rect(12.0, pill_y, sidebar_w - 12.0, pill_y + 31.5), 10.0, rgba(28, 30, 38, 1.0));
 
     let mut sy = 72.0;
     for sec in SettingsSection::ALL {
-        let row_r = rect(12.0, sy, sidebar_w - 12.0, sy + 35.0);
+        let row_r = rect(12.0, sy, sidebar_w - 12.0, sy + 31.5);
         let active = g.section == sec;
         let hovered = cur_x >= row_r.left && cur_x <= row_r.right && cur_y >= row_r.top && cur_y <= row_r.bottom;
         if !active && hovered {
             fill_rounded(&dc, row_r, 10.0, rgba(255, 255, 255, 0.045));
         }
-        // Colored rounded squircle icon badge (24x24)
-        let icon_r = rect(20.0, sy + 5.5, 44.0, sy + 29.5);
+        // Colored rounded squircle icon badge (22x22)
+        let icon_r = rect(20.0, sy + 4.5, 43.0, sy + 27.5);
         fill_rounded(&dc, icon_r, 7.0, sec.badge_color());
-        draw_sidebar_glyph(&dc, sec, 32.0, sy + 17.5);
+        draw_sidebar_glyph(&dc, sec, 31.5, sy + 16.0);
 
         draw_text_aligned(
             &dc,
             if active { &r.f_bold } else { &r.f_body },
             sec.title(),
-            rect(54.0, sy, sidebar_w - 18.0, sy + 35.0),
+            rect(53.0, sy, sidebar_w - 18.0, sy + 31.5),
             if active { rgba(255, 255, 255, 1.0) } else { rgba(212, 214, 224, 0.88) },
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
@@ -93,20 +93,37 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
             x: 12.0,
             y: sy,
             w: sidebar_w - 24.0,
-            h: 35.0,
+            h: 31.5,
             action: SettingsAction::SelectSection(sec),
             slider: None,
         });
-        sy += 38.0;
+        sy += 34.0;
     }
 
-    // Right Content Pane + Live Top Search Settings Bar across all 13 tabs
+    // Right Content Pane + Live Top Search Settings Bar + Per-Section Reset across tabs
     let px = sidebar_w + 24.0;
     let pw = (w - px - 24.0).max(260.0);
-    draw_text_aligned(&dc, &r.f_h1, g.section.title(), rect(px, 20.0, px + 260.0, 50.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-
-    let sr_w = 264.0f32.min((pw - 200.0).max(160.0));
-    let sr_x = px + pw - sr_w;
+    let has_reset = g.section.to_config_section().is_some();
+    let rst_w = if has_reset { 108.0 } else { 0.0 };
+    let sr_w = 240.0f32.min((pw - 220.0 - rst_w).max(150.0));
+    let sr_x = px + pw - sr_w - (if has_reset { rst_w + 8.0 } else { 0.0 });
+    draw_text_aligned(&dc, &r.f_h1, g.section.title(), rect(px, 20.0, sr_x - 10.0, 50.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    if has_reset {
+        let rst_x = px + pw - rst_w;
+        let rst_r = rect(rst_x, 19.0, rst_x + rst_w, 47.0);
+        let hov = cur_x >= rst_r.left && cur_x <= rst_r.right && cur_y >= rst_r.top && cur_y <= rst_r.bottom;
+        fill_rounded(&dc, rst_r, 11.0, if hov { rgba(244, 63, 94, 0.22) } else { rgba(22, 22, 26, 1.0) });
+        stroke_rounded(&dc, rst_r, 11.0, rgba(255, 255, 255, 0.08), 1.0);
+        draw_text_aligned(&dc, &r.f_small, "Reset Section", rst_r, if hov { rgba(254, 205, 211, 1.0) } else { rgba(203, 213, 225, 0.92) }, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        g.hit_boxes.push(HitBox {
+            x: rst_r.left,
+            y: rst_r.top,
+            w: rst_w,
+            h: 28.0,
+            action: SettingsAction::ResetCurrentSection,
+            slider: None,
+        });
+    }
     let sr_r = rect(sr_x, 19.0, sr_x + sr_w, 47.0);
     let sr_focused = g.focused == EditField::SearchSettings;
     fill_rounded(&dc, sr_r, 12.0, rgba(22, 22, 26, 1.0));
@@ -311,6 +328,8 @@ pub(super) unsafe fn draw_active_section(
         SettingsSection::DisplayAutoHide => general_appearance::draw_display_auto_hide(dc, r, g, x, y, w),
         SettingsSection::Appearance => general_appearance::draw_appearance(dc, r, g, x, y, w),
         SettingsSection::Pages => general_appearance::draw_pages(dc, r, g, x, y, w),
+        SettingsSection::Widgets => general_appearance::draw_widgets(dc, r, g, x, y, w),
+        SettingsSection::Calendar => phone_hud_lab::draw_calendar(dc, r, g, x, y, w),
         SettingsSection::MusicLyrics => media_ai_prayer::draw_music_lyrics(dc, r, g, x, y, w),
         SettingsSection::Ai => media_ai_prayer::draw_ai(dc, r, g, x, y, w),
         SettingsSection::Prayer => media_ai_prayer::draw_prayer(dc, r, g, x, y, w),

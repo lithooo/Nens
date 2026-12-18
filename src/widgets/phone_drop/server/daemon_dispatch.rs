@@ -1030,22 +1030,7 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
             }
             let dir = crate::logger::log_dir().join("notif_media_cache");
             let _ = fs::create_dir_all(&dir);
-            if let Ok(rd) = fs::read_dir(&dir) {
-                let mut existing: Vec<(std::time::SystemTime, PathBuf)> = rd
-                    .flatten()
-                    .filter_map(|e| {
-                        let p = e.path();
-                        let mod_t = e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
-                        Some((mod_t, p))
-                    })
-                    .collect();
-                if existing.len() >= 28 {
-                    existing.sort_by_key(|(t, _)| *t);
-                    for (_, old_p) in existing.iter().take(existing.len() - 24) {
-                        let _ = fs::remove_file(old_p);
-                    }
-                }
-            }
+            crate::widgets::shelf::prune_cache_dir(&dir, 23, 12 * 1024 * 1024);
             let detected_ext = if prefix == "img" {
                 if raw.starts_with(b"GIF8") {
                     "gif"

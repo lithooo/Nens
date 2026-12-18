@@ -9,6 +9,49 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
     let res = match msg {
         WM_POWERBROADCAST => {
             with_ctx(|c| {
+                if wparam.0 == PBT_POWERSETTINGCHANGE {
+                    if let Some(disp_state) = extract_display_state(lparam) {
+                        let now_off = disp_state == 0;
+                        if now_off != c.app.display_off {
+                            c.app.display_off = now_off;
+                            if now_off {
+                                c.app.audio_visualizer.set_active(false);
+                            } else {
+                                c.app.monitors = enumerate_monitors();
+                                c.app.config.monitor_index = crate::win32::fullscreen::pick_non_excluded_monitor(
+                                    &c.app.monitors,
+                                    c.app.config.monitor_index,
+                                    &c.app.config.excluded_monitors,
+                                );
+                                c.app.display_refresh_hz =
+                                    crate::win32::fullscreen::query_display_refresh_hz();
+                                c.sync_window_geometry();
+                                c.app.dirty = true;
+                            }
+                            c.push_telemetry_demand();
+                            c.sync_interact_timer();
+                        }
+                        return;
+                    }
+                }
+                let is_resume = wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND;
+                if is_resume {
+                    c.app.display_off = false;
+                    c.app.monitors = enumerate_monitors();
+                    c.app.config.monitor_index = crate::win32::fullscreen::pick_non_excluded_monitor(
+                        &c.app.monitors,
+                        c.app.config.monitor_index,
+                        &c.app.config.excluded_monitors,
+                    );
+                    c.app.monitor_candidate = None;
+                    c.app.display_refresh_hz = crate::win32::fullscreen::query_display_refresh_hz();
+                    c.app.recompute_targets();
+                    c.sync_window_geometry();
+                    c.sync_window_geometry();
+                    c.sync_fullscreen_visibility();
+                    c.push_telemetry_demand();
+                    c.sync_interact_timer();
+                }
                 let prev = c.app.battery;
                 let mut updated = query_battery_state();
                 if wparam.0 == PBT_POWERSETTINGCHANGE {
@@ -20,7 +63,17 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     || updated.charging != prev.charging
                     || updated.percent != prev.percent;
                 c.app.battery = updated;
-                if updated.on_ac != prev.on_ac && c.app.config.hud.device_connections {
+                let next_dc = !updated.on_ac && updated.has_battery;
+                if next_dc != c.app.on_dc_battery {
+                    c.app.on_dc_battery = next_dc;
+                    c.app.apply_motion_preset();
+                    c.push_telemetry_demand();
+                    c.sync_interact_timer();
+                }
+                let health_triggered = c.app.evaluate_battery_health_alerts(updated);
+                if health_triggered {
+                    c.sync_window_geometry();
+                } else if updated.on_ac != prev.on_ac && c.app.config.hud.device_connections {
                     let ev = DeviceEventInfo {
                         kind: DeviceKind::Charger,
                         name: if updated.on_ac {
@@ -40,7 +93,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.app.device_event = Some(ev);
                     c.app.show_hud(HudKind::DeviceEvent, dur_ms);
                     c.sync_window_geometry();
-                } else if (wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND)
+                } else if is_resume
                     && c.app.config.daily_glance_enabled
                     && c.app.config.smart_greeting_on_wake
                 {
@@ -140,12 +193,20 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                 with_ctx(|c| {
                     let now = get_tick_ms();
                     let st = windows::Win32::System::SystemInformation::GetLocalTime();
-                    if st.wMinute != c.last_header_minute
-                        && c.app.lifecycle == NotchLifecycle::Expanded
-                    {
-                        c.last_header_minute = st.wMinute;
-                        c.app.dirty = true;
+                    if st.wMinute != c.last_header_minute {
+                        if c.app.lifecycle == NotchLifecycle::Expanded {
+                            c.last_header_minute = st.wMinute;
+                            c.app.dirty = true;
+                        } else if c.app.config.calendar_live_pill_enabled
+                            && c.app.lifecycle != NotchLifecycle::Hidden
+                        {
+                            // Keep closed-Notch Live Calendar pill countdown text fresh minute-by-minute.
+                            c.app.recompute_targets();
+                            c.sync_window_geometry();
+                            c.app.dirty = true;
+                        }
                     }
+                    c.app.maybe_sync_calendar_background(c.hwnd.0 as isize, false);
                     let prev_pre = c.app.prayer.snapshot.as_ref().is_some_and(|s| s.reminder_is_pre_10m && s.active_reminder.is_some());
                     let arrived = c.app.prayer.update(&c.app.config.prayer, now);
                     let now_pre = c.app.prayer.snapshot.as_ref().is_some_and(|s| s.reminder_is_pre_10m && s.active_reminder.is_some());
@@ -275,8 +336,25 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.idle_trimmed_for_close = true;
                     }
 
-                    // 30s self-health RAM monitor: automatically trim non-visible decode/cache buffers
+                    // 30s self-health RAM + cache cap monitor
                     if (now / 1000) % 30 == 0 {
+                        c.gpu.enforce_thumb_cache_caps();
+                        if (now / 1000) % 60 == 0 {
+                            let notif_dir = crate::logger::log_dir().join("notif_media_cache");
+                            let _ = crate::widgets::shelf::prune_cache_dir(&notif_dir, 24, 12 * 1024 * 1024);
+                            let gal_dir = crate::widgets::phone_drop::phone_gallery_cache_dir();
+                            let _ = crate::widgets::shelf::prune_cache_dir(&gal_dir, 36, 40 * 1024 * 1024);
+                            let bat = query_battery_state();
+                            c.app.battery = bat;
+                            let next_dc = !bat.on_ac && bat.has_battery;
+                            if next_dc != c.app.on_dc_battery {
+                                c.app.on_dc_battery = next_dc;
+                                c.app.apply_motion_preset();
+                            }
+                            if c.app.evaluate_battery_health_alerts(bat) {
+                                c.sync_window_geometry();
+                            }
+                        }
                         let ram_mb = crate::widgets::hud_monitors::read_process_ram_mb();
                         let keep_webcam =
                             c.app.webcam_overlay_open || c.app.lifecycle == NotchLifecycle::Expanded;
@@ -317,6 +395,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
             with_ctx(|c| {
                 if let Some(ctrl) = &c.app.media_ctrl {
                     c.app.media = ctrl.snapshot();
+                    c.app.media_unavailable = c.app.media.smtc_unavailable;
                     let next_sum = (
                         c.app.media.has_session,
                         c.app.media.is_playing,
@@ -795,6 +874,21 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.peek_next_ms = now_tick + peek_iv_ms;
                     }
                     c.app.apply_motion_preset();
+                    c.sync_clipboard_listener();
+                    if c.app.config.downloads_auto_shelf_enabled {
+                        if let Some(ref w) = c.downloads_watcher {
+                            w.set_enabled(true);
+                        } else {
+                            c.downloads_watcher = Some(DownloadsWatcher::start(
+                                c.hwnd,
+                                c.downloads_mailbox.clone(),
+                                true,
+                                c.app.config.phone_drop.effective_receive_dir(),
+                            ));
+                        }
+                    } else if let Some(mut w) = c.downloads_watcher.take() {
+                        w.stop();
+                    }
                     let need_rebind = c
                         .app
                         .phone_drop_daemon
@@ -851,12 +945,39 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         w.set_enabled(c.app.config.downloads_auto_shelf_enabled);
                     }
                     c.app.set_status("Settings updated");
+                    c.app.maybe_sync_calendar_background(c.hwnd.0 as isize, true);
                     c.app.recompute_targets();
                     c.sync_window_geometry();
                     c.sync_fullscreen_visibility();
+                    crate::win32::floating_widget::sync_floating_widgets(c.hwnd, &c.app);
+                    c.push_telemetry_demand();
+                    c.sync_interact_timer();
                     c.app.dirty = true;
                 });
             }
+            LRESULT(0)
+        }
+        x if x == crate::win32::floating_widget::WM_APP_FLOATING_WIDGET_EVENT => {
+            let events = crate::win32::floating_widget::take_floating_widget_events();
+            with_ctx(|c| {
+                for ev in events {
+                    match ev {
+                        crate::win32::floating_widget::FloatingWidgetEvent::Moved(id, nx, ny) => {
+                            let slot = c.app.config.widget_slot_mut(id);
+                            slot.floating_x = Some(nx);
+                            slot.floating_y = Some(ny);
+                            let _ = crate::config::save_config(&c.app.config);
+                        }
+                        crate::win32::floating_widget::FloatingWidgetEvent::Action(act) => {
+                            c.handle_action(act);
+                        }
+                    }
+                }
+                crate::win32::floating_widget::sync_floating_widgets(c.hwnd, &c.app);
+                c.push_telemetry_demand();
+                c.sync_interact_timer();
+                c.app.dirty = true;
+            });
             LRESULT(0)
         }
         WM_APP_OCR_DONE => {
@@ -2011,15 +2132,59 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.app.system_vitals = v;
                     c.app.dirty = true;
                 }
+                if let Some(bt_bats) = snap.bt_batteries.take() {
+                    if c.app.bt_battery_devices != bt_bats {
+                        c.app.bt_battery_devices = bt_bats;
+                        c.app.dirty = true;
+                    }
+                }
+                if let Some(plan) = snap.power_plan.take() {
+                    if c.app.windows_power_plan != plan {
+                        c.app.windows_power_plan = plan;
+                        c.app.dirty = true;
+                    }
+                }
+                if let Some((agy_on, cargo_on)) = snap.dev_flags.take() {
+                    let now_tick = crate::app::get_tick_ms();
+                    let note = crate::widgets::process_monitor::resolve_dev_status_note(
+                        &c.app.config.dev_status_custom_note,
+                        &c.app.config.dev_status_file_path,
+                    );
+                    let active_tool = c.app.process_monitor.active.map(|(k, _)| k);
+                    let active_elapsed_secs = c
+                        .app
+                        .process_monitor
+                        .active
+                        .map(|(_, s)| now_tick.saturating_sub(s) / 1000)
+                        .unwrap_or(0);
+                    let session_elapsed_secs =
+                        now_tick.saturating_sub(c.app.app_session_start_ms) / 1000;
+                    c.app.dev_agent_status = crate::widgets::process_monitor::DevAgentStatusSnapshot {
+                        agy_running: agy_on,
+                        cargo_running: cargo_on,
+                        active_tool,
+                        active_elapsed_secs,
+                        session_elapsed_secs,
+                        custom_note: note,
+                    };
+                    c.app.dirty = true;
+                }
                 if let Some(stats) = snap.stats.take() {
                     let widgets_open = c.app.lifecycle == NotchLifecycle::Expanded
                         && c.app.active_page == CarouselPage::Widgets;
+                    let float_vitals = c
+                        .app
+                        .config
+                        .widgets
+                        .iter()
+                        .any(|w| w.id == crate::config::WidgetId::SystemVitals && w.enabled && w.detached);
                     let header_stats_active = c.app.config.show_header_system_stats
                         && (c.app.config.show_system_monitor || c.app.config.show_telemetry_pill);
-                    let sys_visible = (header_stats_active || widgets_open)
-                        && c.app.lifecycle != NotchLifecycle::Hidden
-                        && c.app.lifecycle != NotchLifecycle::EyesPeek
-                        && !c.app.fullscreen_hidden;
+                    let sys_visible = float_vitals
+                        || ((header_stats_active || widgets_open)
+                            && c.app.lifecycle != NotchLifecycle::Hidden
+                            && c.app.lifecycle != NotchLifecycle::EyesPeek
+                            && !c.app.fullscreen_hidden);
                     if sys_visible {
                         c.app.system_stats = Some(stats);
                         c.app.recompute_targets();
@@ -2058,6 +2223,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.app.resource_spike_alert = Some(sp);
                     c.app.show_hud(HudKind::ResourceSpike, 5500);
                     c.sync_window_geometry();
+                }
+                if c.app.dirty {
+                    crate::win32::floating_widget::sync_floating_widgets(c.hwnd, &c.app);
                 }
             });
             LRESULT(0)
@@ -2107,6 +2275,36 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     if c.app.rec_input_devices.is_empty() {
                         c.app.rec_input_devices = ins;
                     }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_CALENDAR_SYNC_REQ => {
+            with_ctx(|c| {
+                c.app.maybe_sync_calendar_background(c.hwnd.0 as isize, true);
+            });
+            LRESULT(0)
+        }
+        x if x == crate::widgets::calendar::WM_APP_CALENDAR_SYNC_DONE => {
+            let res = crate::widgets::calendar::take_pending_sync_result();
+            with_ctx(|c| {
+                c.app.calendar_sync_busy = false;
+                if let Some(r) = res {
+                    c.app.calendar_synced_events = r.events;
+                    c.app.calendar_last_sync_epoch_secs = r.synced_at_epoch_secs;
+                    c.app.calendar_last_sync_err = r.error.clone();
+                    if let Some(err) = r.error {
+                        c.app.set_status(format!("Calendar sync error: {err}"));
+                    } else if r.source_count > 0 {
+                        c.app.set_status(format!(
+                            "Synced {} calendar feed{}",
+                            r.source_count,
+                            if r.source_count == 1 { "" } else { "s" }
+                        ));
+                    }
+                    c.app.recompute_targets();
+                    c.sync_window_geometry();
+                    c.app.dirty = true;
                 }
             });
             LRESULT(0)

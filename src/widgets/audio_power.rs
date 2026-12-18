@@ -1077,6 +1077,11 @@ pub struct WasapiFormatSpec {
 }
 
 #[inline]
+pub fn is_wasapi_unsupported_format_hresult(code: i32) -> bool {
+    const AUDCLNT_E_UNSUPPORTED_FORMAT: i32 = 0x8889_0008_u32 as i32;
+    code == AUDCLNT_E_UNSUPPORTED_FORMAT
+}
+#[inline]
 pub fn is_wasapi_device_lost_hresult(code: i32) -> bool {
     const AUDCLNT_E_NOT_INITIALIZED: i32 = 0x8889_0001_u32 as i32;
     const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004_u32 as i32;
@@ -1215,9 +1220,96 @@ pub unsafe fn is_waveformatex_float(pwfx: *const WAVEFORMATEX) -> bool {
     false
 }
 
+unsafe fn format_spec_from_pwfx(pwfx: *const WAVEFORMATEX) -> WasapiFormatSpec {
+    let wfx = *pwfx;
+    WasapiFormatSpec {
+        channels: wfx.nChannels.max(1) as usize,
+        sample_rate: wfx.nSamplesPerSec.max(8_000),
+        bits_per_sample: wfx.wBitsPerSample,
+        is_float: is_waveformatex_float(pwfx),
+    }
+}
+
+unsafe fn try_initialize_with_format(
+    client: &IAudioClient,
+    flags: u32,
+    buffer_hns: i64,
+    pwfx: *const WAVEFORMATEX,
+) -> Result<WasapiFormatSpec, windows::core::Error> {
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_hns, 0, pwfx, None)?;
+    Ok(format_spec_from_pwfx(pwfx))
+}
+
+unsafe fn initialize_shared_capture_with_fallback(
+    client: &IAudioClient,
+    flags: u32,
+    buffer_hns: i64,
+    mix_pwfx: *const WAVEFORMATEX,
+) -> Result<WasapiFormatSpec, String> {
+    match try_initialize_with_format(client, flags, buffer_hns, mix_pwfx) {
+        Ok(spec) => return Ok(spec),
+        Err(e) if !is_wasapi_unsupported_format_hresult(e.code().0) => {
+            return Err(format!("IAudioClient::Initialize: {e}"));
+        }
+        Err(_) => {}
+    }
+
+    // 1. Ask WASAPI for closest supported shared-mode format
+    let mut closest: *mut WAVEFORMATEX = std::ptr::null_mut();
+    let hr_sup = client.IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, mix_pwfx, Some(&mut closest));
+    if !closest.is_null() {
+        let res = try_initialize_with_format(client, flags, buffer_hns, closest);
+        CoTaskMemFree(Some(closest as *const _));
+        if let Ok(spec) = res {
+            return Ok(spec);
+        }
+    } else if hr_sup == S_OK {
+        if let Ok(spec) = try_initialize_with_format(client, flags, buffer_hns, mix_pwfx) {
+            return Ok(spec);
+        }
+    }
+
+    // 2. Fallback standard PCM / IEEE Float formats (helps virtual spatial / Sonar / BT endpoints)
+    let candidates = [
+        (3u16, 2u16, 48_000u32, 32u16),
+        (1u16, 2u16, 48_000u32, 16u16),
+        (3u16, 2u16, 44_100u32, 32u16),
+        (1u16, 2u16, 44_100u32, 16u16),
+        (1u16, 1u16, 48_000u32, 16u16),
+    ];
+    for (tag, ch, sr, bits) in candidates {
+        let block_align = ch * (bits / 8);
+        let wfx = WAVEFORMATEX {
+            wFormatTag: tag,
+            nChannels: ch,
+            nSamplesPerSec: sr,
+            nAvgBytesPerSec: sr * block_align as u32,
+            nBlockAlign: block_align,
+            wBitsPerSample: bits,
+            cbSize: 0,
+        };
+        let mut cand_closest: *mut WAVEFORMATEX = std::ptr::null_mut();
+        let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, &wfx, Some(&mut cand_closest));
+        if hr == S_OK {
+            if let Ok(spec) = try_initialize_with_format(client, flags, buffer_hns, &wfx) {
+                return Ok(spec);
+            }
+        }
+        if !cand_closest.is_null() {
+            let res = try_initialize_with_format(client, flags, buffer_hns, cand_closest);
+            CoTaskMemFree(Some(cand_closest as *const _));
+            if let Ok(spec) = res {
+                return Ok(spec);
+            }
+        }
+    }
+
+    Err("IAudioClient::Initialize: AUDCLNT_E_UNSUPPORTED_FORMAT (0x88890008)".to_string())
+}
+
 /// Opens and starts a shared-mode WASAPI `IAudioCaptureClient` for either system loopback (`eRender`)
 /// or microphone capture (`eCapture`), honoring an explicit device ID or falling back cleanly across
-/// `eMultimedia` and `eConsole` default endpoints.
+/// `eMultimedia` and `eConsole` default endpoints, with `0x88890008` format fallback.
 pub unsafe fn open_wasapi_capture_client(
     enumerator: &IMMDeviceEnumerator,
     is_loopback: bool,
@@ -1247,21 +1339,14 @@ pub unsafe fn open_wasapi_capture_client(
     if pwfx.is_null() {
         return Err("null mix format".into());
     }
-    let wfx = *pwfx;
-    let spec = WasapiFormatSpec {
-        channels: wfx.nChannels.max(1) as usize,
-        sample_rate: wfx.nSamplesPerSec.max(8_000),
-        bits_per_sample: wfx.wBitsPerSample,
-        is_float: is_waveformatex_float(pwfx),
-    };
     let flags = if is_loopback {
         AUDCLNT_STREAMFLAGS_LOOPBACK
     } else {
         0
     };
-    let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_hns, 0, pwfx, None);
+    let init_res = initialize_shared_capture_with_fallback(&client, flags, buffer_hns, pwfx);
     CoTaskMemFree(Some(pwfx as *const _));
-    init_res.map_err(|e| format!("IAudioClient::Initialize: {e}"))?;
+    let spec = init_res?;
 
     let cap: IAudioCaptureClient = client
         .GetService()

@@ -195,10 +195,10 @@ pub(super) unsafe fn draw_page_ai(
         }
     }
 
-    // Sub-tab upward motion-blur entrance (Chat | Live)
-    let sub_t = app.expanded_sub_trans_t.value.clamp(0.0, 1.0);
-    let sub_dy = (1.0 - sub_t) * 14.0;
-    let body_fade = if sub_t < 0.99 { fade * sub_t.powf(0.75) } else { fade };
+    // Sub-tab upward entrance (Chat | Live) with zero-dead-frame crossfade
+    let sub_t = smooth_step(0.0, 1.0, app.expanded_sub_trans_t.value.clamp(0.0, 1.0));
+    let sub_dy = (1.0 - sub_t) * 12.0;
+    let body_fade = if sub_t < 0.99 { fade * lerp(0.18, 1.0, sub_t) } else { fade };
 
     // Dispatch Live Screen Share + Voice mode
     if active_mode == AiMode::Live {
@@ -317,7 +317,7 @@ pub(super) unsafe fn draw_page_ai(
             fill_rounded(dc, cta, 14.0, rgba(255, 255, 255, 0.14 * fade));
             draw_text_aligned(dc, &gpu.styles.small, "Configure API Key", cta, rgba(255, 255, 255, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
             if allow_ui_hits {
-                push_hit(app, cx, sc, cta.left, cta.top, 168.0, 28.0, UiAction::OpenSettingsSection(SettingsSection::Ai));
+                push_hit(app, cx, sc, cta.left, cta.top, 168.0, 28.0, UiAction::OpenSettingsSection(SettingsSection::AiPhoneMascot));
             }
         } else {
             draw_text_aligned(

@@ -100,7 +100,7 @@ impl AppState {
             &self.config,
             &self.api_key,
             &self.monitors,
-            SettingsSection::PhoneDrop,
+            SettingsSection::AiPhoneMascot,
         );
         if !hint.is_empty() {
             self.set_status(hint.to_string());
@@ -1811,10 +1811,12 @@ impl AppState {
             }
             UiAction::ShelfCtxClose => {
                 self.shelf_ctx_menu = None;
+                self.shelf_ctx_menu_t.set_target(0.0);
                 self.dirty = true;
             }
             UiAction::ShelfCtxInvoke(target, ctx_act) => {
                 self.shelf_ctx_menu = None;
+                self.shelf_ctx_menu_t.snap(0.0);
                 self.run_shelf_quick_action(hwnd, target, ctx_act);
                 self.dirty = true;
             }

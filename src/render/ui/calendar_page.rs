@@ -23,6 +23,51 @@ use crate::widgets::calendar::{
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CalendarGridLayout {
+    pub hdr_top: f32,
+    pub hdr_bot: f32,
+    pub wd_y: f32,
+    pub grid_top: f32,
+    pub rows_needed: usize,
+    pub row_pitch: f32,
+    pub cell_h: f32,
+    pub bottom_pad: f32,
+}
+
+/// Computes balanced 5-week or 6-week Calendar month grid geometry strictly inside `card_h`
+/// with guaranteed bottom padding (`12px`) so bottom week rows never hug or clip the card border.
+#[must_use]
+pub fn compute_calendar_grid_layout(
+    card_top: f32,
+    card_h: f32,
+    year: i32,
+    month: u8,
+) -> CalendarGridLayout {
+    let hdr_top = card_top + 8.0;
+    let hdr_h = 22.0_f32;
+    let hdr_bot = hdr_top + hdr_h;
+    let wd_y = hdr_bot + 5.0;
+    let grid_top = wd_y + 16.0;
+    let first_wd = weekday_of_ymd(year, month, 1) as usize;
+    let dim = days_in_month(year, month) as usize;
+    let rows_needed = (first_wd + dim).div_ceil(7).clamp(4, 6);
+    let bottom_pad = 12.0_f32;
+    let avail_grid_h = (card_top + card_h - bottom_pad - grid_top).max(76.0);
+    let row_pitch = avail_grid_h / rows_needed as f32;
+    let cell_h = (row_pitch - 2.0).clamp(16.0, 28.0);
+    CalendarGridLayout {
+        hdr_top,
+        hdr_bot,
+        wd_y,
+        grid_top,
+        rows_needed,
+        row_pitch,
+        cell_h,
+        bottom_pad,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::render::ui) unsafe fn draw_page_calendar(
     gpu: &GpuRenderer,
@@ -43,6 +88,9 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
 
     let (acc_r, acc_g, acc_b) = harmonized_accent(app);
     let (today_ymd, _, _) = local_today_and_tz();
+    if interactive {
+        push_hit(app, cx, sc, x, y, w, h, UiAction::NoOp);
+    }
 
     let cal_w = (w * 0.43).clamp(206.0, 244.0);
     let d_mul = app.config.ui_density.pad_scale();
@@ -57,8 +105,18 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
     fill_rounded(dc, cal_r, 14.0, rgba(18, 18, 20, 0.94 * fade));
 
     let (vy, vm) = app.calendar_view_ym;
-    let header_h = 28.0_f32;
-    let title_r = rect(x + 12.0, y + 6.0, x + cal_w - 88.0, y + 6.0 + header_h);
+    let gl = compute_calendar_grid_layout(y, h, vy, vm);
+    let hdr_top = gl.hdr_top;
+    let hdr_bot = gl.hdr_bot;
+
+    let prev_r = rect(x + cal_w - 50.0, hdr_top, x + cal_w - 30.0, hdr_bot);
+    let next_r = rect(x + cal_w - 28.0, hdr_top, x + cal_w - 8.0, hdr_bot);
+    let is_viewing_today =
+        (vy, vm) == (today_ymd.0, today_ymd.1) && app.calendar_selected_ymd == today_ymd;
+    let tod_r = rect(x + cal_w - 96.0, hdr_top, x + cal_w - 54.0, hdr_bot);
+    let title_right = if is_viewing_today { prev_r.left - 6.0 } else { tod_r.left - 6.0 };
+
+    let title_r = rect(x + 12.0, hdr_top, title_right, hdr_bot);
     draw_text_aligned(
         dc,
         &gpu.styles.bold,
@@ -70,10 +128,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
     );
 
     // "Today" pill (when browsing a different month or day)
-    let is_viewing_today =
-        (vy, vm) == (today_ymd.0, today_ymd.1) && app.calendar_selected_ymd == today_ymd;
     if !is_viewing_today {
-        let tod_r = rect(x + cal_w - 92.0, y + 10.0, x + cal_w - 52.0, y + 28.0);
         let (th, _) = app.control_anim(action_control_id(&UiAction::CalendarJumpToday));
         fill_rounded(
             dc,
@@ -104,9 +159,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
         }
     }
 
-    // < Prev and > Next Month Arrows
-    let prev_r = rect(x + cal_w - 48.0, y + 10.0, x + cal_w - 29.0, y + 28.0);
-    let next_r = rect(x + cal_w - 27.0, y + 10.0, x + cal_w - 8.0, y + 28.0);
+    // < Prev and > Next Month Arrows (strictly on unified header baseline)
     let (ph, _) = app.control_anim(action_control_id(&UiAction::CalendarPrevMonth));
     let (nh, _) = app.control_anim(action_control_id(&UiAction::CalendarNextMonth));
     fill_rounded(dc, prev_r, 6.0, rgba(32, 33, 38, (0.55 + 0.35 * ph) * fade));
@@ -156,7 +209,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
     let grid_x = x + 10.0;
     let grid_w = cal_w - 20.0;
     let cell_w = grid_w / 7.0;
-    let wd_y = y + 36.0;
+    let wd_y = gl.wd_y;
     const WDS: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
     for (col, lbl) in WDS.iter().enumerate() {
         let wr = rect(
@@ -176,10 +229,10 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
         );
     }
 
-    // 6x7 Day cells
-    let grid_top = wd_y + 16.0;
-    let avail_grid_h = (h - (grid_top - y) - 8.0).max(96.0);
-    let cell_h = (avail_grid_h / 6.0).clamp(16.0, 28.0);
+    // Balanced 5-week or 6-week Day cells with guaranteed bottom padding
+    let grid_top = gl.grid_top;
+    let row_pitch = gl.row_pitch;
+    let cell_h = gl.cell_h;
     let first_wd = weekday_of_ymd(vy, vm, 1) as usize;
     let dim = days_in_month(vy, vm);
 
@@ -187,16 +240,16 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
         let slot = first_wd + (day as usize - 1);
         let row = slot / 7;
         let col = slot % 7;
-        if row >= 6 {
+        if row >= gl.rows_needed {
             break;
         }
         let cx_cell = grid_x + (col as f32 + 0.5) * cell_w;
-        let cy_cell = grid_top + (row as f32 + 0.5) * cell_h;
+        let cy_cell = grid_top + (row as f32 + 0.5) * row_pitch;
         let cell_r = rect(
             cx_cell - (cell_w * 0.44),
-            cy_cell - (cell_h * 0.46),
+            cy_cell - (cell_h * 0.5),
             cx_cell + (cell_w * 0.44),
-            cy_cell + (cell_h * 0.46),
+            cy_cell + (cell_h * 0.5),
         );
 
         let ymd = (vy, vm, day);
@@ -225,7 +278,12 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             fill_rounded(dc, cell_r, 7.0, rgba(28, 30, 36, 0.80 * dh * fade));
         }
 
-        let num_r = rect(cell_r.left, cell_r.top + 1.0, cell_r.right, cell_r.bottom - 3.0);
+        let dots = day_event_colors(&app.calendar_store.events, &app.calendar_synced_events, ymd);
+        let num_r = if dots.is_empty() {
+            rect(cell_r.left, cell_r.top, cell_r.right, cell_r.bottom)
+        } else {
+            rect(cell_r.left, cell_r.top + 0.5, cell_r.right, (cell_r.bottom - 5.0).max(cell_r.top + 10.0))
+        };
         let num_col = if is_selected {
             rgba(255, 255, 255, 0.98 * fade)
         } else if is_today {
@@ -244,11 +302,10 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             true,
         );
 
-        let dots = day_event_colors(&app.calendar_store.events, &app.calendar_synced_events, ymd);
         if !dots.is_empty() {
             let dot_gap = 4.2_f32;
             let start_dx = cx_cell - ((dots.len() as f32 - 1.0) * dot_gap) * 0.5;
-            let dot_y = cell_r.bottom - 3.2;
+            let dot_y = cell_r.bottom - 3.0;
             for (di, ctag) in dots.iter().enumerate() {
                 let (dr, dg, db) = ctag.rgb();
                 if let Some(br) = solid_brush(dc, rgba(dr, dg, db, 0.95 * fade)) {
@@ -300,15 +357,44 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             dc,
             &gpu.styles.bold,
             heading,
-            rect(ag_x + 12.0, y + 6.0, ag_x + ag_w - 12.0, y + 30.0),
+            rect(ag_x + 12.0, hdr_top, ag_x + ag_w - 84.0, hdr_bot),
             rgba(244, 246, 252, 0.96 * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            "Tab to cycle",
+            rect(ag_x + ag_w - 82.0, hdr_top, ag_x + ag_w - 12.0, hdr_bot),
+            rgba(148, 163, 184, 0.65 * fade),
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            true,
+        );
 
         let blink_on = (get_tick_ms() / 520) % 2 == 0;
-        let fy0 = y + 34.0;
+        let btn_h = 26.0_f32;
+        let by = y + h - btn_h - 12.0;
+        let form_top = hdr_bot + 6.0;
+        let avail_form_h = (by - 8.0 - form_top).max(76.0);
+        let show_labels = avail_form_h >= 106.0;
+        let lbl_h = if show_labels { 12.0_f32 } else { 0.0_f32 };
+        let input_h = if show_labels { 22.0_f32 } else { 24.0_f32 };
+        let row_step = lbl_h + input_h + if show_labels { 3.5 } else { 5.0 };
+
         // Row 1: Title
+        let y0 = form_top;
+        if show_labels {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "Title",
+                rect(ag_x + 12.0, y0, ag_x + ag_w - 12.0, y0 + lbl_h),
+                rgba(161, 161, 175, 0.78 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+        }
         draw_cal_input_box(
             gpu,
             dc,
@@ -316,9 +402,9 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             cx,
             sc,
             ag_x + 12.0,
-            fy0,
+            y0 + lbl_h,
             ag_w - 24.0,
-            26.0,
+            input_h,
             "Event title...",
             FocusedField::CalendarTitle,
             fade,
@@ -328,9 +414,38 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
         );
 
         // Row 2: Date | Start | End
-        let fy1 = fy0 + 32.0;
-        let date_w = ((ag_w - 32.0) * 0.42).clamp(84.0, 114.0);
+        let y1 = y0 + row_step;
+        let date_w = ((ag_w - 32.0) * 0.42).clamp(86.0, 118.0);
         let time_w = ((ag_w - 32.0 - date_w) * 0.5).max(52.0);
+        if show_labels {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "Date",
+                rect(ag_x + 12.0, y1, ag_x + 12.0 + date_w, y1 + lbl_h),
+                rgba(161, 161, 175, 0.78 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "Start",
+                rect(ag_x + 16.0 + date_w, y1, ag_x + 16.0 + date_w + time_w, y1 + lbl_h),
+                rgba(161, 161, 175, 0.78 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "End",
+                rect(ag_x + 20.0 + date_w + time_w, y1, ag_x + ag_w - 12.0, y1 + lbl_h),
+                rgba(161, 161, 175, 0.78 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+        }
         draw_cal_input_box(
             gpu,
             dc,
@@ -338,9 +453,9 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             cx,
             sc,
             ag_x + 12.0,
-            fy1,
+            y1 + lbl_h,
             date_w,
-            24.0,
+            input_h,
             "YYYY-MM-DD",
             FocusedField::CalendarDate,
             fade,
@@ -355,10 +470,10 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             cx,
             sc,
             ag_x + 16.0 + date_w,
-            fy1,
+            y1 + lbl_h,
             time_w,
-            24.0,
-            "Start",
+            input_h,
+            "09:00",
             FocusedField::CalendarStart,
             fade,
             interactive,
@@ -372,10 +487,10 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             cx,
             sc,
             ag_x + 20.0 + date_w + time_w,
-            fy1,
-            time_w,
-            24.0,
-            "End",
+            y1 + lbl_h,
+            (ag_x + ag_w - 12.0 - (ag_x + 20.0 + date_w + time_w)).max(time_w),
+            input_h,
+            "10:00",
             FocusedField::CalendarEnd,
             fade,
             interactive,
@@ -384,7 +499,18 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
         );
 
         // Row 3: Notes
-        let fy2 = fy1 + 30.0;
+        let y2 = y1 + row_step;
+        if show_labels {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "Notes",
+                rect(ag_x + 12.0, y2, ag_x + ag_w - 12.0, y2 + lbl_h),
+                rgba(161, 161, 175, 0.78 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+        }
         draw_cal_input_box(
             gpu,
             dc,
@@ -392,10 +518,10 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             cx,
             sc,
             ag_x + 12.0,
-            fy2,
+            y2 + lbl_h,
             ag_w - 24.0,
-            24.0,
-            "Notes (optional)...",
+            input_h,
+            "Optional location or details...",
             FocusedField::CalendarNotes,
             fade,
             interactive,
@@ -403,28 +529,28 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             (acc_r, acc_g, acc_b),
         );
 
-        // Error line if any
+        // Validation error line cleanly above footer buttons
         if let Some(ref err) = app.calendar_form_error {
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,
                 err,
-                rect(ag_x + 12.0, fy2 + 26.0, ag_x + ag_w - 12.0, fy2 + 40.0),
+                rect(ag_x + 12.0, (by - 15.0).max(y2 + lbl_h + input_h + 1.0), ag_x + ag_w - 12.0, by - 2.0),
                 rgba(255, 130, 110, 0.95 * fade),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             );
         }
 
-        // Bottom controls: Color pill, Reminder pill, Cancel, Save
-        let by = y + h - 32.0;
-        let col_r = rect(ag_x + 12.0, by, ag_x + 76.0, by + 22.0);
+        // Bottom controls with comfortable 12px bottom margin: Color pill, Reminder pill, Cancel, Save
+        let col_r = rect(ag_x + 12.0, by, ag_x + 74.0, by + btn_h);
         let (cr, cg, cb) = app.calendar_form_color.rgb();
-        fill_rounded(dc, col_r, 8.0, rgba(26, 26, 30, 0.95 * fade));
+        fill_rounded(dc, col_r, 8.5, rgba(26, 26, 30, 0.95 * fade));
+        stroke_rounded(dc, col_r, 8.5, rgba(255, 255, 255, 0.08 * fade), 0.85);
         if let Some(br) = solid_brush(dc, rgba(cr, cg, cb, 0.95 * fade)) {
             dc.FillEllipse(
                 &D2D1_ELLIPSE {
-                    point: Vector2::new(col_r.left + 11.0, by + 11.0),
+                    point: Vector2::new(col_r.left + 11.0, by + btn_h * 0.5),
                     radiusX: 3.5,
                     radiusY: 3.5,
                 },
@@ -435,7 +561,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             dc,
             &gpu.styles.caption,
             app.calendar_form_color.label(),
-            rect(col_r.left + 18.0, by, col_r.right - 4.0, by + 22.0),
+            rect(col_r.left + 18.0, by, col_r.right - 4.0, by + btn_h),
             rgba(220, 224, 234, 0.92 * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
@@ -448,7 +574,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
                 col_r.left,
                 col_r.top,
                 col_r.right - col_r.left,
-                22.0,
+                btn_h,
                 UiAction::CalendarCycleColor,
             );
         }
@@ -463,8 +589,9 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             },
             None => "Alert Off",
         };
-        let rem_r = rect(ag_x + 82.0, by, ag_x + 150.0, by + 22.0);
-        fill_rounded(dc, rem_r, 8.0, rgba(26, 26, 30, 0.95 * fade));
+        let rem_r = rect(ag_x + 80.0, by, ag_x + 146.0, by + btn_h);
+        fill_rounded(dc, rem_r, 8.5, rgba(26, 26, 30, 0.95 * fade));
+        stroke_rounded(dc, rem_r, 8.5, rgba(255, 255, 255, 0.08 * fade), 0.85);
         draw_text_aligned(
             dc,
             &gpu.styles.caption,
@@ -482,24 +609,25 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
                 rem_r.left,
                 rem_r.top,
                 rem_r.right - rem_r.left,
-                22.0,
+                btn_h,
                 UiAction::CalendarCycleReminder,
             );
         }
 
-        let save_r = rect(ag_x + ag_w - 64.0, by, ag_x + ag_w - 12.0, by + 22.0);
-        let can_r = rect(ag_x + ag_w - 124.0, by, ag_x + ag_w - 69.0, by + 22.0);
-        fill_rounded(dc, can_r, 8.0, rgba(32, 33, 38, 0.92 * fade));
+        let save_r = rect(ag_x + ag_w - 70.0, by, ag_x + ag_w - 12.0, by + btn_h);
+        let can_r = rect(ag_x + ag_w - 134.0, by, ag_x + ag_w - 76.0, by + btn_h);
+        fill_rounded(dc, can_r, 8.5, rgba(32, 33, 38, 0.94 * fade));
+        stroke_rounded(dc, can_r, 8.5, rgba(255, 255, 255, 0.09 * fade), 0.85);
         draw_text_aligned(
             dc,
             &gpu.styles.caption,
             "Cancel",
             can_r,
-            rgba(205, 210, 222, 0.90 * fade),
+            rgba(215, 220, 232, 0.92 * fade),
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
-        fill_rounded(dc, save_r, 8.0, rgba_f(acc_r, acc_g, acc_b, 0.88 * fade));
+        fill_rounded(dc, save_r, 8.5, rgba_f(acc_r, acc_g, acc_b, 0.92 * fade));
         draw_text_aligned(
             dc,
             &gpu.styles.caption,
@@ -510,28 +638,29 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             true,
         );
         if interactive {
-            push_hit(app, cx, sc, can_r.left, can_r.top, can_r.right - can_r.left, 22.0, UiAction::CalendarCancelForm);
-            push_hit(app, cx, sc, save_r.left, save_r.top, save_r.right - save_r.left, 22.0, UiAction::CalendarSaveForm);
+            push_hit(app, cx, sc, can_r.left, can_r.top, can_r.right - can_r.left, btn_h, UiAction::CalendarCancelForm);
+            push_hit(app, cx, sc, save_r.left, save_r.top, save_r.right - save_r.left, btn_h, UiAction::CalendarSaveForm);
         }
         app.calendar_agenda_max_scroll = 0.0;
         app.calendar_agenda_scroll_bounds_dip = None;
         return;
     }
 
-    // Agenda header
+    // Agenda header aligned strictly on unified header baseline (hdr_top..hdr_bot)
+    let sync_r = rect(ag_x + ag_w - 122.0, hdr_top, ag_x + ag_w - 70.0, hdr_bot);
+    let add_r = rect(ag_x + ag_w - 64.0, hdr_top, ag_x + ag_w - 10.0, hdr_bot);
     let date_hdr = format_ymd_pretty(app.calendar_selected_ymd);
     draw_text_aligned(
         dc,
         &gpu.styles.bold,
         &date_hdr,
-        rect(ag_x + 12.0, y + 6.0, ag_x + ag_w - 126.0, y + 30.0),
+        rect(ag_x + 12.0, hdr_top, sync_r.left - 8.0, hdr_bot),
         rgba(244, 246, 252, 0.96 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
 
     // Sync & + Add pills
-    let sync_r = rect(ag_x + ag_w - 118.0, y + 8.0, ag_x + ag_w - 68.0, y + 28.0);
     let (sh, _) = app.control_anim(action_control_id(&UiAction::CalendarSyncNow));
     fill_rounded(dc, sync_r, 8.0, rgba(28, 29, 34, (0.72 + 0.22 * sh) * fade));
     draw_text_aligned(
@@ -555,12 +684,11 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             sync_r.left,
             sync_r.top,
             sync_r.right - sync_r.left,
-            20.0,
+            hdr_bot - hdr_top,
             UiAction::CalendarSyncNow,
         );
     }
 
-    let add_r = rect(ag_x + ag_w - 63.0, y + 8.0, ag_x + ag_w - 10.0, y + 28.0);
     let (ah, _) = app.control_anim(action_control_id(&UiAction::CalendarOpenNewForm));
     fill_rounded(
         dc,
@@ -585,7 +713,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             add_r.left,
             add_r.top,
             add_r.right - add_r.left,
-            20.0,
+            hdr_bot - hdr_top,
             UiAction::CalendarOpenNewForm,
         );
     }
@@ -830,7 +958,9 @@ unsafe fn draw_cal_input_box(
         },
     );
     if focused {
-        stroke_rounded(dc, r, 8.0, rgba_f(acc.0, acc.1, acc.2, 0.78 * fade), 1.1);
+        stroke_rounded(dc, r, 8.0, rgba_f(acc.0, acc.1, acc.2, 0.86 * fade), 1.3);
+    } else {
+        stroke_rounded(dc, r, 8.0, rgba(255, 255, 255, 0.08 * fade), 0.85);
     }
 
     let tr = rect(x + 8.0, y + 1.0, x + w - 8.0, y + h - 1.0);

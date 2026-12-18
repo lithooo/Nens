@@ -355,71 +355,59 @@ pub(super) unsafe fn draw_compact_content(
                 format!("{} · {}", notif.title, notif.app_name)
             };
             let marquee_on = !app.is_ultra_battery_saver();
+            let container_moving = !app.pill_w.is_settled()
+                || app.pill_trans_active
+                || !app.pill_trans_t.is_settled()
+                || !app.expand_t.is_settled();
+            let ctx_key = 0x1000_u64.wrapping_add(u64::from(notif.id));
             if notif.body.is_empty() {
-                if marquee_on && !crate::render::markdown::contains_arabic_rtl(&hdr_str) {
-                    draw_text_marquee(
-                        gpu,
-                        dc,
-                        &gpu.styles.bold,
-                        &hdr_str,
-                        rect(text_left, 4.0, text_right, row_h - 4.0),
-                        rgba(248, 250, 252, 0.98 * fade),
-                        now,
-                        true,
-                    );
-                } else {
-                    draw_text_content_bidi(
-                        dc,
-                        &gpu.styles.bold,
-                        &hdr_str,
-                        rect(text_left, 4.0, text_right, row_h - 4.0),
-                        rgba(248, 250, 252, 0.98 * fade),
-                        true,
-                    );
-                }
+                let mut trk = std::mem::take(&mut app.compact_marquee);
+                draw_text_marquee_tracked(
+                    gpu,
+                    dc,
+                    &gpu.styles.bold,
+                    &mut trk,
+                    &hdr_str,
+                    ctx_key,
+                    rect(text_left, 4.0, text_right, row_h - 4.0),
+                    rgba(248, 250, 252, 0.98 * fade),
+                    now,
+                    container_moving,
+                    marquee_on,
+                );
+                app.compact_marquee = trk;
             } else {
-                if marquee_on && !crate::render::markdown::contains_arabic_rtl(&hdr_str) {
-                    draw_text_marquee(
-                        gpu,
-                        dc,
-                        &gpu.styles.bold,
-                        &hdr_str,
-                        rect(text_left, 5.0, text_right, row_h * 0.50),
-                        rgba(248, 250, 252, 0.98 * fade),
-                        now,
-                        true,
-                    );
-                } else {
-                    draw_text_content_bidi(
-                        dc,
-                        &gpu.styles.bold,
-                        &hdr_str,
-                        rect(text_left, 5.0, text_right, row_h * 0.50),
-                        rgba(248, 250, 252, 0.98 * fade),
-                        true,
-                    );
-                }
-                if marquee_on && !crate::render::markdown::contains_arabic_rtl(&notif.body) {
-                    draw_text_marquee(
-                        gpu,
-                        dc,
-                        &gpu.styles.small,
-                        &notif.body,
-                        rect(text_left, row_h * 0.48, text_right, row_h - 5.0),
-                        rgba(226, 232, 240, 0.88 * fade),
-                        now,
-                        true,
-                    );
-                } else {
-                    draw_text_content_bidi(
-                        dc,
-                        &gpu.styles.small,
-                        &notif.body,
-                        rect(text_left, row_h * 0.48, text_right, row_h - 5.0),
-                        rgba(226, 232, 240, 0.88 * fade),
-                        true,
-                    );
-                }
+                let body_str = notif.body.clone();
+                let mut trk_h = std::mem::take(&mut app.compact_marquee);
+                draw_text_marquee_tracked(
+                    gpu,
+                    dc,
+                    &gpu.styles.bold,
+                    &mut trk_h,
+                    &hdr_str,
+                    ctx_key,
+                    rect(text_left, 5.0, text_right, row_h * 0.50),
+                    rgba(248, 250, 252, 0.98 * fade),
+                    now,
+                    container_moving,
+                    marquee_on,
+                );
+                app.compact_marquee = trk_h;
+                let mut trk_b = std::mem::take(&mut app.compact_sub_marquee);
+                draw_text_marquee_tracked(
+                    gpu,
+                    dc,
+                    &gpu.styles.small,
+                    &mut trk_b,
+                    &body_str,
+                    ctx_key,
+                    rect(text_left, row_h * 0.48, text_right, row_h - 5.0),
+                    rgba(226, 232, 240, 0.88 * fade),
+                    now,
+                    container_moving,
+                    marquee_on,
+                );
+                app.compact_sub_marquee = trk_b;
             }
 
             // Row 2: Polished Inline Quick Reply Bar
@@ -1029,18 +1017,35 @@ pub(super) unsafe fn draw_compact_content(
             );
         }
 
-        let title = if app.media.title.is_empty() { "Media" } else { &app.media.title };
+        let title = if app.media.title.is_empty() {
+            "Media".to_string()
+        } else {
+            app.media.title.clone()
+        };
         let marquee_on = !app.is_ultra_battery_saver();
-        draw_text_marquee(
+        let container_moving = !app.pill_w.is_settled()
+            || app.pill_trans_active
+            || !app.pill_trans_t.is_settled()
+            || !app.expand_t.is_settled();
+        let ctx_key = 0x2000_u64
+            .wrapping_add(app.media.artwork_revision)
+            .wrapping_mul(31)
+            .wrapping_add(u64::from(app.media.is_playing));
+        let mut trk = std::mem::take(&mut app.compact_marquee);
+        draw_text_marquee_tracked(
             gpu,
             dc,
             &gpu.styles.small,
-            title,
+            &mut trk,
+            &title,
+            ctx_key,
             rect(art_x + art_size + 8.0, 0.0, lane.text_max_right.max(art_x + art_size + 24.0), ph),
             rgba(244, 244, 245, 0.94 * fade),
             now,
+            container_moving,
             marquee_on,
         );
+        app.compact_marquee = trk;
     } else if app.config.process_monitor_enabled
         && (app.process_monitor.active.is_some()
             || app
@@ -1109,23 +1114,35 @@ pub(super) unsafe fn draw_compact_content(
         let title_left = art_x + 19.0;
         let title_right = (right_lim - badge_w - 6.0).max(title_left + 32.0);
         let marquee_on = !app.is_ultra_battery_saver();
-        draw_text_marquee(
+        let container_moving = !app.pill_w.is_settled()
+            || app.pill_trans_active
+            || !app.pill_trans_t.is_settled()
+            || !app.expand_t.is_settled();
+        let ev_title = upcoming.event.title.clone();
+        let badge_txt = upcoming.badge_text();
+        let is_in_prog = upcoming.is_in_progress;
+        let mut trk = std::mem::take(&mut app.compact_marquee);
+        draw_text_marquee_tracked(
             gpu,
             dc,
             &gpu.styles.small,
-            &upcoming.event.title,
+            &mut trk,
+            &ev_title,
+            0x3000_u64,
             rect(title_left, 0.0, title_right, ph),
             rgba(244, 246, 252, 0.95 * fade),
             now,
+            container_moving,
             marquee_on,
         );
+        app.compact_marquee = trk;
 
         let badge_r = rect(right_lim - badge_w, ph * 0.5 - 9.0, right_lim, ph * 0.5 + 9.0);
         fill_rounded(
             dc,
             badge_r,
             7.0,
-            rgba(cr, cg, cb, if upcoming.is_in_progress { 0.24 * fade } else { 0.16 * fade }),
+            rgba(cr, cg, cb, if is_in_prog { 0.24 * fade } else { 0.16 * fade }),
         );
         draw_text_tabular(
             gpu,

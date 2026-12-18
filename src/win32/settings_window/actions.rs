@@ -109,6 +109,13 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
             }
             return;
         }
+        if vk == b'F' as u32 {
+            if let Ok(mut g) = get_bridge().lock() {
+                g.focused = EditField::SearchSettings;
+                g.recording = RecordTarget::None;
+            }
+            return;
+        }
         if vk == b'A' as u32 {
             if let Ok(mut g) = get_bridge().lock() {
                 if g.focused != EditField::None {
@@ -191,14 +198,14 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
             }
         }
     } else if vk == 0x0D {
-        let enter_action = get_bridge().lock().ok().and_then(|mut g| {
+        let enter_action = get_bridge().lock().ok().and_then(|g| {
             if g.focused == EditField::SearchSettings && !g.search_query.trim().is_empty() {
-                let sec = search_settings_matches(&g.search_query).first().map(|m| m.2);
-                if sec.is_some() {
-                    g.search_query.clear();
-                    g.focused = EditField::None;
-                }
-                sec.map(SettingsAction::SelectSection)
+                let first = search_settings_entries(&g.search_query).first().copied();
+                first.map(|e| SettingsAction::JumpSearchResult {
+                    category: e.category,
+                    id: e.id,
+                    drawer: e.in_advanced_drawer,
+                })
             } else if g.focused == EditField::HiddenAppInput {
                 Some(SettingsAction::AddHiddenApp)
             } else if g.focused == EditField::CalendarIcsInput {
@@ -343,7 +350,7 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             SettingsAction::SelectSection(s) => {
                 if g.section != s {
                     let idx = SettingsSection::ALL.iter().position(|&x| x == s).unwrap_or(0);
-                    let target_y = 72.0 + idx as f32 * 34.0;
+                    let target_y = SIDEBAR_LIST_TOP + idx as f32 * SIDEBAR_ROW_PITCH;
                     g.sidebar_pill_y.target = target_y;
                     // Instant content snap when switching tabs prevents lag across heavy Phone Drop / Appearance panels.
                     g.section_trans_t.snap(1.0);
@@ -353,15 +360,17 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 }
                 g.section = s;
                 g.scroll_y = 0.0;
+                g.target_scroll_y = None;
+                g.pending_scroll_id = None;
                 g.dragging_page = None;
-                if s == SettingsSection::Diagnostics {
+                if s == SettingsSection::ShortcutsDiagnostics {
                     g.log_tail_lines = read_log_tail(10);
                 }
                 drop(g);
                 sync_preview_timer(hwnd, s);
-                if s == SettingsSection::Recorder {
+                if s == SettingsSection::Productivity {
                     spawn_refresh_audio_devices_if_stale(hwnd, false);
-                } else if s == SettingsSection::PhoneDrop {
+                } else if s == SettingsSection::AiPhoneMascot {
                     spawn_refresh_phone_net_if_stale(hwnd, false);
                 }
                 return;
@@ -1291,7 +1300,11 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::ExportFullDiagnosticLogTxt => {
                 let cfg_snap = g.config.clone();
-                let mons_snap = g.monitors.clone();
+                let mons_snap = if g.monitors.is_empty() {
+                    crate::win32::fullscreen::enumerate_monitors()
+                } else {
+                    g.monitors.clone()
+                };
                 drop(g);
                 let msg = match crate::widgets::diagnostics::export_full_diagnostic_log_txt(&cfg_snap, &mons_snap) {
                     Ok(p) => {
@@ -1309,7 +1322,11 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::ExportDiagnosticsZip => {
                 let cfg_snap = g.config.clone();
-                let mons_snap = g.monitors.clone();
+                let mons_snap = if g.monitors.is_empty() {
+                    crate::win32::fullscreen::enumerate_monitors()
+                } else {
+                    g.monitors.clone()
+                };
                 drop(g);
                 let msg = match crate::widgets::diagnostics::export_diagnostics_zip(&cfg_snap, &mons_snap) {
                     Ok(p) => {
@@ -1327,7 +1344,11 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::ReportGithubIssue => {
                 let cfg_snap = g.config.clone();
-                let mons_snap = g.monitors.clone();
+                let mons_snap = if g.monitors.is_empty() {
+                    crate::win32::fullscreen::enumerate_monitors()
+                } else {
+                    g.monitors.clone()
+                };
                 drop(g);
                 if let Ok(p) = crate::widgets::diagnostics::export_diagnostics_zip(&cfg_snap, &mons_snap) {
                     crate::widgets::diagnostics::reveal_in_explorer(&p);
@@ -1624,19 +1645,31 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.status_msg = "Launching 3-step onboarding wizard inside Nens...".into();
                 should_save_immediate = true;
             }
-            SettingsAction::JumpSearchResult(s) => {
+            SettingsAction::JumpSearchResult { category, id, drawer } => {
                 g.search_query.clear();
                 g.focused = EditField::None;
-                g.section = s;
-                g.scroll_y = 0.0;
-                if s == SettingsSection::Diagnostics {
+                let idx = SettingsSection::ALL.iter().position(|&x| x == category).unwrap_or(0);
+                let target_y = SIDEBAR_LIST_TOP + idx as f32 * SIDEBAR_ROW_PITCH;
+                g.sidebar_pill_y.target = target_y;
+                g.section_trans_t.snap(1.0);
+                if g.config.motion_preset == MotionPreset::ReducedMotion {
+                    g.sidebar_pill_y.snap(target_y);
+                }
+                g.section = category;
+                if let Some(d) = drawer {
+                    g.set_drawer_open(d, true);
+                }
+                g.pending_scroll_id = Some(id);
+                g.target_scroll_y = None;
+                g.highlight_target = Some((id, crate::app::get_tick_ms()));
+                if category == SettingsSection::ShortcutsDiagnostics {
                     g.log_tail_lines = read_log_tail(10);
                 }
                 drop(g);
-                sync_preview_timer(hwnd, s);
-                if s == SettingsSection::Recorder {
+                sync_preview_timer(hwnd, category);
+                if category == SettingsSection::Productivity {
                     spawn_refresh_audio_devices_if_stale(hwnd, false);
-                } else if s == SettingsSection::PhoneDrop {
+                } else if category == SettingsSection::AiPhoneMascot {
                     spawn_refresh_phone_net_if_stale(hwnd, false);
                 }
                 return;
@@ -1644,6 +1677,48 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             SettingsAction::ClearSearch => {
                 g.search_query.clear();
                 g.focused = EditField::None;
+                return;
+            }
+            SettingsAction::ToggleAdvancedDrawer(d) => {
+                let next = !g.is_drawer_open(d);
+                g.set_drawer_open(d, next);
+                return;
+            }
+            SettingsAction::ResetAppearanceTuningToPreset => {
+                let def = AppConfig::default();
+                g.config.scale_auto = def.scale_auto;
+                g.config.notch_scale = def.notch_scale;
+                g.config.notch_width_scale = def.notch_width_scale;
+                g.config.expanded_size_preset = def.expanded_size_preset;
+                g.config.expanded_width_override = def.expanded_width_override;
+                g.config.expanded_height_override = def.expanded_height_override;
+                g.config.corner_roundness = def.corner_roundness;
+                g.config.top_offset_px = def.top_offset_px;
+                g.config.specular_rim_intensity = def.specular_rim_intensity;
+                g.config.ambient_glow_strength = def.ambient_glow_strength;
+                g.status_msg = "Reset Dimensions & Corners to preset defaults".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::ResetMotionTuningToPreset => {
+                let def = AppConfig::default();
+                g.config.spring_speed_scale = def.spring_speed_scale;
+                g.config.spring_damping_scale = def.spring_damping_scale;
+                g.config.dock_reveal_speed = def.dock_reveal_speed;
+                g.config.magnetic_edge_pull_strength = def.magnetic_edge_pull_strength;
+                g.config.snap_break_distance_px = def.snap_break_distance_px;
+                g.config.droplet_ripple_intensity = def.droplet_ripple_intensity;
+                g.sync_motion_preview_tuning();
+                g.status_msg = "Reset Physics Tuning to preset defaults".into();
+                should_save_immediate = true;
+            }
+            SettingsAction::OpenLogsFolder => {
+                crate::widgets::shelf::shell_open(&logger::log_dir());
+                g.status_msg = "Opened Logs folder".into();
+                return;
+            }
+            SettingsAction::OpenConfigFolder => {
+                crate::widgets::shelf::shell_open(&config::app_data_dir());
+                g.status_msg = "Opened Config folder".into();
                 return;
             }
             SettingsAction::SetHoverBypassModifier(m) => {
@@ -1898,12 +1973,11 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 should_save_immediate = true;
             }
             SettingsAction::ResetCurrentSection => {
-                if let Some(cfg_sec) = g.section.to_config_section() {
-                    g.config.reset_section(cfg_sec);
-                    g.sync_motion_preview_tuning();
-                    g.status_msg = format!("Reset {} to defaults", g.section.title());
-                    should_save_immediate = true;
-                }
+                g.section.reset_category(&mut g.config);
+                g.sync_motion_preview_tuning();
+                g.custom_accent_hex_buf = g.config.custom_accent_hex.clone().unwrap_or_default();
+                g.status_msg = format!("Reset {} to defaults", g.section.title());
+                should_save_immediate = true;
             }
         }
     }
@@ -1947,7 +2021,7 @@ pub(super) fn save_and_apply(hwnd: HWND) {
 
     let prev_named_url = cfg.phone_drop.cloudflare_named_tunnel_url.clone();
     let norm_cf_url = config::normalize_named_tunnel_url(&cf_url_s).unwrap_or_default();
-    if !cf_url_s.trim().is_empty() && norm_cf_url.is_empty() && active_sec == SettingsSection::PhoneDrop {
+    if !cf_url_s.trim().is_empty() && norm_cf_url.is_empty() && active_sec == SettingsSection::AiPhoneMascot {
         if let Ok(mut g) = get_bridge().lock() {
             g.status_msg = "Invalid Tunnel URL — enter an https:// domain (e.g. https://notch.example.com)".into();
         }
@@ -1991,7 +2065,7 @@ pub(super) fn save_and_apply(hwnd: HWND) {
         } else {
             cfg.prayer.city = format!("Custom ({:.2}, {:.2})", cfg.prayer.latitude, cfg.prayer.longitude);
         }
-    } else if active_sec == SettingsSection::Prayer {
+    } else if active_sec == SettingsSection::Productivity {
         if let Ok(mut g) = get_bridge().lock() {
             g.status_msg = "Invalid latitude or longitude format".into();
         }
@@ -2004,12 +2078,16 @@ pub(super) fn save_and_apply(hwnd: HWND) {
         }
         return;
     }
-    if let Err(e) = config::save_config(&cfg) {
-        if let Ok(mut g) = get_bridge().lock() {
-            g.status_msg = format!("Config save error: {e}");
+    config::flush_debounced_config_save();
+    let wrote_cfg = match config::save_config_if_dirty(&cfg) {
+        Ok(w) => w,
+        Err(e) => {
+            if let Ok(mut g) = get_bridge().lock() {
+                g.status_msg = format!("Config save error: {e}");
+            }
+            return;
         }
-        return;
-    }
+    };
 
     if let Ok(mut g) = get_bridge().lock() {
         g.config = cfg.clone();
@@ -2023,66 +2101,33 @@ pub(super) fn save_and_apply(hwnd: HWND) {
             config: cfg.clone(),
             api_key: api_key.clone(),
         });
-        g.status_msg = "Saved and applied to Nens!".into();
+        g.status_msg = if wrote_cfg || tunnel_changed {
+            "Saved and applied to Nens!".into()
+        } else {
+            "Applied (no config changes on disk)".into()
+        };
     }
     if tunnel_changed {
         crate::widgets::phone_drop::request_cloudflare_tunnel_restart();
     }
 
-    logger::event(&format!(
-        "Dark Settings Studio Save & Apply: theme={}, scale={:.2}(auto={}), collapse={:.1}s, hide={:.1}s, city={}, key={}",
-        cfg.theme.label(),
-        cfg.notch_scale,
-        cfg.scale_auto,
-        cfg.collapse_delay_secs,
-        cfg.hide_delay_secs,
-        cfg.prayer.city,
-        redact_secret(&api_key)
-    ));
+    if wrote_cfg || tunnel_changed {
+        logger::event(&format!(
+            "Dark Settings Studio Save & Apply: theme={}, scale={:.2}(auto={}), collapse={:.1}s, hide={:.1}s, city={}, key={}",
+            cfg.theme.label(),
+            cfg.notch_scale,
+            cfg.scale_auto,
+            cfg.collapse_delay_secs,
+            cfg.hide_delay_secs,
+            cfg.prayer.city,
+            redact_secret(&api_key)
+        ));
+    }
 
     let notch = HWND(notch_raw as _);
     if !notch.is_invalid() {
         unsafe { let _ = PostMessageW(Some(notch), WM_APP_SETTINGS_UPDATED, WPARAM(0), LPARAM(0)); }
     }
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
-}
-
-pub(super) fn search_settings_matches(query: &str) -> Vec<(&'static str, &'static str, SettingsSection)> {
-    const INDEX: &[(&str, &str, SettingsSection)] = &[
-        ("Launch at Startup & Daily Glance", "startup boot login daily glance remember tab", SettingsSection::General),
-        ("GitHub Releases Auto-Update Checker", "update version github release check", SettingsSection::General),
-        ("Replay 3-Step Onboarding Wizard", "onboarding setup wizard welcome intro", SettingsSection::General),
-        ("Backup & Restore Config JSON", "backup export import json ui sound profile volume", SettingsSection::General),
-        ("Notch Shape, Monitors, Size Presets, Power Mode & Hover Bypass", "notch dynamic island monitor display follow exclude size compact wide power battery saver hover bypass modifier delay gaming mode scroll", SettingsSection::DisplayAutoHide),
-        ("OLED Themes, Accent HEX, Corners, Density & Dot Grid", "color theme pure stealth monochrome ink hex custom accent swatch corner pill squircle architectural density compact comfortable dot grid font scale album liquid beat glow media ambient animations", SettingsSection::Appearance),
-        ("Reorder, Default Tab & Hide Notch Pages", "pages tabs order default open music shelf ai prayer focus record mirror", SettingsSection::Pages),
-        ("Snap-Grid Widgets, Floating Desktop & Power Plan", "widgets bento grid reorder float detach desktop power plan bluetooth battery coding agents dev status notes", SettingsSection::Widgets),
-        ("Calendar Tab, Local Events & .ics Feed Sync", "calendar events agenda monthly ics ical google outlook icloud live pill lead time", SettingsSection::Calendar),
-        ("Lyrics Mode, Font Scale & Music", "lyrics floating style media music volume mixer app", SettingsSection::MusicLyrics),
-        ("Ask AI Provider (Gemini / Ollama / LM Studio)", "gemini ollama lm studio local offline ai api key model", SettingsSection::Ai),
-        ("Prayer Times, Qibla, Hijri & Adhan", "prayer adhan chime 10 minute reminder pause media qibla hijri cairo location coordinates", SettingsSection::Prayer),
-        ("Downloads Auto-Shelf, Drag Zone, OTP & Clipboard", "shelf clipboard otp 2fa verification drag detect margin downloads watcher auto clean prune ttl history", SettingsSection::ShelfClipboard),
-        ("Screen & Video Recorder Defaults", "record video mp4 gif fps resolution microphone headphones output audio device wasapi", SettingsSection::Recorder),
-        ("Android Phone Drop, Cloudflare Tunnel & LAN Crypto", "phone android companion qr pair tailscale port aes cloudflare named tunnel domain token dpapi", SettingsSection::PhoneDrop),
-        ("HUD Popups, Battery 80/20 Health, Notifications & Privacy", "hud volume brightness battery health 80 20 notifications privacy mic cam", SettingsSection::HudPopups),
-        ("System Diagnostics & Logs", "diagnostics log health troubleshooting", SettingsSection::Diagnostics),
-        ("Live Animations & Test Lab Demos", "test lab demo preview odometer onboarding mixer", SettingsSection::TestLab),
-    ];
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    INDEX
-        .iter()
-        .copied()
-        .filter(|(title, kw, sec)| {
-            let hay = format!("{} {} {}", title, kw, sec.title()).to_ascii_lowercase();
-            tokens.iter().all(|tok| hay.contains(tok))
-        })
-        .collect()
 }
 

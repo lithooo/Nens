@@ -1,5 +1,6 @@
-# Local AI Handoff Map & Scratch/Verify Files (never commit)
+# Local AI Handoff Map, Local Skills & Scratch/Verify Files (never commit)
 AI_HANDOFF_MAP.md
+.agent/
 NensConcept.png
 /dist/
 verify*

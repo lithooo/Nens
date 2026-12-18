@@ -123,100 +123,189 @@ pub(super) static LOCAL_MODELS_MAILBOX: OnceLock<Mutex<Option<Result<Vec<String>
 pub(super) const LOGICAL_W: f32 = 880.0;
 pub(super) const LOGICAL_H: f32 = 610.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub mod search;
+#[allow(unused_imports)]
+pub use search::{search_settings_entries, AdvancedDrawerId, SettingSearchEntry, SETTING_SEARCH_INDEX};
+
+pub(super) const SIDEBAR_SEARCH_TOP: f32 = 64.0;
+pub(super) const SIDEBAR_LIST_TOP: f32 = 110.0;
+pub(super) const SIDEBAR_ROW_PITCH: f32 = 42.0;
+pub(super) const SIDEBAR_ROW_H: f32 = 36.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     General,
-    DisplayAutoHide,
     Appearance,
-    Pages,
-    Widgets,
-    Calendar,
-    MusicLyrics,
-    Ai,
-    Prayer,
-    ShelfClipboard,
-    Recorder,
-    PhoneDrop,
-    HudPopups,
-    Diagnostics,
-    TestLab,
+    MotionAndFeel,
+    MediaAndHud,
+    WidgetsAndCalendar,
+    Productivity,
+    AiPhoneMascot,
+    ShortcutsDiagnostics,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 15] = [
+    pub const ALL: [SettingsSection; 8] = [
         SettingsSection::General,
-        SettingsSection::DisplayAutoHide,
         SettingsSection::Appearance,
-        SettingsSection::Pages,
-        SettingsSection::Widgets,
-        SettingsSection::Calendar,
-        SettingsSection::MusicLyrics,
-        SettingsSection::Ai,
-        SettingsSection::Prayer,
-        SettingsSection::ShelfClipboard,
-        SettingsSection::Recorder,
-        SettingsSection::PhoneDrop,
-        SettingsSection::HudPopups,
-        SettingsSection::Diagnostics,
-        SettingsSection::TestLab,
+        SettingsSection::MotionAndFeel,
+        SettingsSection::MediaAndHud,
+        SettingsSection::WidgetsAndCalendar,
+        SettingsSection::Productivity,
+        SettingsSection::AiPhoneMascot,
+        SettingsSection::ShortcutsDiagnostics,
     ];
 
-    pub(super) fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             SettingsSection::General => "General",
-            SettingsSection::DisplayAutoHide => "Display & Auto-Hide",
             SettingsSection::Appearance => "Appearance",
-            SettingsSection::Pages => "Pages",
-            SettingsSection::Widgets => "Widgets",
-            SettingsSection::Calendar => "Calendar",
-            SettingsSection::MusicLyrics => "Music & Lyrics",
-            SettingsSection::Ai => "Ask AI",
-            SettingsSection::Prayer => "Prayer Times",
-            SettingsSection::ShelfClipboard => "Shelf & Clipboard",
-            SettingsSection::Recorder => "Recorder",
-            SettingsSection::PhoneDrop => "Phone Drop",
-            SettingsSection::HudPopups => "HUD & Popups",
-            SettingsSection::Diagnostics => "Diagnostics",
-            SettingsSection::TestLab => "Test Lab",
+            SettingsSection::MotionAndFeel => "Motion & Feel",
+            SettingsSection::MediaAndHud => "Media & HUD",
+            SettingsSection::WidgetsAndCalendar => "Widgets & Calendar",
+            SettingsSection::Productivity => "Productivity",
+            SettingsSection::AiPhoneMascot => "AI, Phone & Mascot",
+            SettingsSection::ShortcutsDiagnostics => "Shortcuts & Diagnostics",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            SettingsSection::General => "Startup, display monitor, power saving, auto-hide, language, and backup.",
+            SettingsSection::Appearance => "OLED themes, accent colors, notch shape, size presets, and layout density.",
+            SettingsSection::MotionAndFeel => "Spring physics presets, animation speed, and tactile hover interactions.",
+            SettingsSection::MediaAndHud => "Music backdrop, synced lyrics, visualizer, system HUDs, privacy dots, and alerts.",
+            SettingsSection::WidgetsAndCalendar => "Dock tabs visibility & order, desktop widgets, and .ics calendar feeds.",
+            SettingsSection::Productivity => "Files Shelf, clipboard history, Focus sounds, Screen Recorder, and Prayer Times.",
+            SettingsSection::AiPhoneMascot => "AI providers & keys, Android Phone Drop pairing, and Mascot eyes.",
+            SettingsSection::ShortcutsDiagnostics => "Global hotkeys, live multi-monitor diagnostics, logs, and developer Test Lab.",
         }
     }
 
     pub(super) fn badge_color(self) -> D2D1_COLOR_F {
         match self {
             SettingsSection::General => rgba(100, 116, 139, 1.0),
-            SettingsSection::DisplayAutoHide => rgba(14, 165, 233, 1.0),
             SettingsSection::Appearance => rgba(139, 92, 246, 1.0),
-            SettingsSection::Pages => rgba(34, 197, 94, 1.0),
-            SettingsSection::Widgets => rgba(56, 189, 248, 1.0),
-            SettingsSection::Calendar => rgba(59, 130, 246, 1.0),
-            SettingsSection::MusicLyrics => rgba(244, 63, 94, 1.0),
-            SettingsSection::Ai => rgba(99, 102, 241, 1.0),
-            SettingsSection::Prayer => rgba(16, 185, 129, 1.0),
-            SettingsSection::ShelfClipboard => rgba(245, 158, 11, 1.0),
-            SettingsSection::Recorder => rgba(239, 68, 68, 1.0),
-            SettingsSection::PhoneDrop => rgba(20, 184, 166, 1.0),
-            SettingsSection::HudPopups => rgba(225, 29, 72, 1.0),
-    SettingsSection::Diagnostics => rgba(113, 113, 122, 1.0),
-            SettingsSection::TestLab => rgba(6, 182, 212, 1.0),
+            SettingsSection::MotionAndFeel => rgba(236, 72, 153, 1.0),
+            SettingsSection::MediaAndHud => rgba(244, 63, 94, 1.0),
+            SettingsSection::WidgetsAndCalendar => rgba(56, 189, 248, 1.0),
+            SettingsSection::Productivity => rgba(16, 185, 129, 1.0),
+            SettingsSection::AiPhoneMascot => rgba(99, 102, 241, 1.0),
+            SettingsSection::ShortcutsDiagnostics => rgba(113, 113, 122, 1.0),
         }
     }
 
-    pub(super) fn to_config_section(self) -> Option<ConfigSectionId> {
+    pub fn reset_category(self, cfg: &mut AppConfig) {
+        let d = AppConfig::default();
         match self {
-            SettingsSection::General => Some(ConfigSectionId::General),
-            SettingsSection::DisplayAutoHide => Some(ConfigSectionId::DisplayAutoHide),
-            SettingsSection::Appearance => Some(ConfigSectionId::Appearance),
-            SettingsSection::Pages => Some(ConfigSectionId::Pages),
-            SettingsSection::Widgets => Some(ConfigSectionId::Widgets),
-            SettingsSection::Calendar => Some(ConfigSectionId::Calendar),
-            SettingsSection::MusicLyrics => Some(ConfigSectionId::MusicLyrics),
-            SettingsSection::Ai => Some(ConfigSectionId::Ai),
-            SettingsSection::Prayer => Some(ConfigSectionId::Prayer),
-            SettingsSection::ShelfClipboard => Some(ConfigSectionId::ShelfClipboard),
-            SettingsSection::Recorder => Some(ConfigSectionId::Recorder),
-            SettingsSection::PhoneDrop => Some(ConfigSectionId::PhoneDrop),
-            SettingsSection::HudPopups => Some(ConfigSectionId::HudPopups),
-            SettingsSection::Diagnostics | SettingsSection::TestLab => None,
+            SettingsSection::General => {
+                cfg.language = d.language;
+                cfg.launch_at_startup = d.launch_at_startup;
+                cfg.daily_glance_enabled = d.daily_glance_enabled;
+                cfg.smart_greeting_on_wake = d.smart_greeting_on_wake;
+                cfg.monitor_index = d.monitor_index;
+                cfg.follow_active_monitor = d.follow_active_monitor;
+                cfg.excluded_monitors = d.excluded_monitors;
+                cfg.monitor_droplet_transition = d.monitor_droplet_transition;
+                cfg.notch_power_mode = d.notch_power_mode;
+                cfg.auto_battery_saver_on_dc = d.auto_battery_saver_on_dc;
+                cfg.top_edge_hint = d.top_edge_hint;
+                cfg.top_edge_hint_opacity = d.top_edge_hint_opacity;
+                cfg.hide_in_fullscreen = d.hide_in_fullscreen;
+                cfg.gaming_mode_enabled = d.gaming_mode_enabled;
+                cfg.exclude_from_capture = d.exclude_from_capture;
+                cfg.hover_bypass_modifier = d.hover_bypass_modifier;
+                cfg.closed_notch_scroll_action = d.closed_notch_scroll_action;
+                cfg.hidden_apps = d.hidden_apps;
+                cfg.hover_open_delay_ms = d.hover_open_delay_ms;
+                cfg.hidden_trigger_width_px = d.hidden_trigger_width_px;
+                cfg.hidden_trigger_height_px = d.hidden_trigger_height_px;
+                cfg.collapse_delay_secs = d.collapse_delay_secs;
+                cfg.hide_delay_secs = d.hide_delay_secs;
+                cfg.outside_click_hide_delay_secs = d.outside_click_hide_delay_secs;
+                cfg.ui_sound_profile = d.ui_sound_profile;
+                cfg.ui_sound_volume = d.ui_sound_volume;
+                cfg.ui_micro_sounds_enabled = d.ui_micro_sounds_enabled;
+                cfg.ui_micro_sounds_volume = d.ui_micro_sounds_volume;
+                cfg.check_updates_on_startup = d.check_updates_on_startup;
+            }
+            SettingsSection::Appearance => {
+                cfg.shape_mode = d.shape_mode;
+                cfg.theme = d.theme;
+                cfg.custom_accent_hex = d.custom_accent_hex;
+                cfg.accent_override = d.accent_override;
+                cfg.oled_pixel_shift_enabled = d.oled_pixel_shift_enabled;
+                cfg.notch_size_preset = d.notch_size_preset;
+                cfg.notch_corner_preset = d.notch_corner_preset;
+                cfg.ui_density = d.ui_density;
+                cfg.subtle_dot_grid_enabled = d.subtle_dot_grid_enabled;
+                cfg.font_scale = d.font_scale;
+                cfg.scale_auto = d.scale_auto;
+                cfg.notch_scale = d.notch_scale;
+                cfg.notch_width_scale = d.notch_width_scale;
+                cfg.expanded_size_preset = d.expanded_size_preset;
+                cfg.expanded_width_override = d.expanded_width_override;
+                cfg.expanded_height_override = d.expanded_height_override;
+                cfg.corner_roundness = d.corner_roundness;
+                cfg.top_offset_px = d.top_offset_px;
+                cfg.specular_rim_intensity = d.specular_rim_intensity;
+                cfg.ambient_glow_strength = d.ambient_glow_strength;
+            }
+            SettingsSection::MotionAndFeel => {
+                cfg.motion_preset = d.motion_preset;
+                cfg.spring_speed_scale = d.spring_speed_scale;
+                cfg.bouncy_animations_enabled = d.bouncy_animations_enabled;
+                cfg.animated_tab_icons_enabled = d.animated_tab_icons_enabled;
+                cfg.magnetic_hover_buttons_enabled = d.magnetic_hover_buttons_enabled;
+                cfg.gooey_liquid_merge_enabled = d.gooey_liquid_merge_enabled;
+                cfg.spring_damping_scale = d.spring_damping_scale;
+                cfg.dock_reveal_speed = d.dock_reveal_speed;
+                cfg.magnetic_edge_pull_strength = d.magnetic_edge_pull_strength;
+                cfg.snap_break_distance_px = d.snap_break_distance_px;
+                cfg.droplet_ripple_intensity = d.droplet_ripple_intensity;
+            }
+            SettingsSection::MediaAndHud => {
+                cfg.reset_section(ConfigSectionId::MusicLyrics);
+                cfg.reset_section(ConfigSectionId::HudPopups);
+                cfg.otp_detector_enabled = d.otp_detector_enabled;
+            }
+            SettingsSection::WidgetsAndCalendar => {
+                cfg.reset_section(ConfigSectionId::Pages);
+                cfg.reset_section(ConfigSectionId::Widgets);
+                cfg.reset_section(ConfigSectionId::Calendar);
+                cfg.clock_12h_format = d.clock_12h_format;
+            }
+            SettingsSection::Productivity => {
+                cfg.reset_section(ConfigSectionId::ShelfClipboard);
+                cfg.reset_section(ConfigSectionId::Recorder);
+                cfg.reset_section(ConfigSectionId::Prayer);
+                cfg.ocr_language = d.ocr_language;
+                cfg.ocr_use_gemini_vision = d.ocr_use_gemini_vision;
+                cfg.ocr_vision_fallback = d.ocr_vision_fallback;
+            }
+            SettingsSection::AiPhoneMascot => {
+                cfg.reset_section(ConfigSectionId::Ai);
+                cfg.reset_section(ConfigSectionId::PhoneDrop);
+                cfg.mascot_eyes_enabled = d.mascot_eyes_enabled;
+                cfg.mascot_peek_enabled = d.mascot_peek_enabled;
+                cfg.mascot_peek_interval_secs = d.mascot_peek_interval_secs;
+                cfg.mascot_peek_duration_secs = d.mascot_peek_duration_secs;
+                cfg.mascot_expr_enabled = d.mascot_expr_enabled;
+                cfg.mascot_cursor_tracking = d.mascot_cursor_tracking;
+                cfg.mascot_eye_size = d.mascot_eye_size;
+                cfg.mascot_single_expr_per_peek = d.mascot_single_expr_per_peek;
+                cfg.mascot_eye_tint = d.mascot_eye_tint;
+                cfg.mascot_context_aware_enabled = d.mascot_context_aware_enabled;
+            }
+            SettingsSection::ShortcutsDiagnostics => {
+                cfg.ai_hotkey = d.ai_hotkey;
+                cfg.snip_hotkey = d.snip_hotkey;
+                cfg.ocr_hotkey = d.ocr_hotkey;
+                cfg.ai_quick_action_hotkey = d.ai_quick_action_hotkey;
+                cfg.recorder_hotkey = d.recorder_hotkey;
+                cfg.dictation_hotkey = d.dictation_hotkey;
+                cfg.translate_hotkey = d.translate_hotkey;
+            }
         }
     }
 }
@@ -444,8 +533,17 @@ pub(super) enum SettingsAction {
     ToggleCheckUpdatesOnStartup,
     CheckUpdatesNow,
     ReplayOnboarding,
-    JumpSearchResult(SettingsSection),
+    JumpSearchResult {
+        category: SettingsSection,
+        id: &'static str,
+        drawer: Option<AdvancedDrawerId>,
+    },
     ClearSearch,
+    ToggleAdvancedDrawer(AdvancedDrawerId),
+    ResetAppearanceTuningToPreset,
+    ResetMotionTuningToPreset,
+    OpenLogsFolder,
+    OpenConfigFolder,
     TriggerTestLab(u32),
     ToggleShowCfToken,
     PasteCfTunnelToken,
@@ -631,6 +729,11 @@ pub(super) struct SettingsBridge {
     pub(super) main_scroll_track: Option<SettingsScrollTrack>,
     pub(super) dd_scroll_track: Option<SettingsScrollTrack>,
     pub(super) dragging_settings_scroll: Option<(bool, f32)>,
+    pub(super) expanded_drawers: [bool; AdvancedDrawerId::COUNT],
+    pub(super) search_anchors: Vec<(&'static str, f32, f32)>,
+    pub(super) pending_scroll_id: Option<&'static str>,
+    pub(super) target_scroll_y: Option<f32>,
+    pub(super) highlight_target: Option<(&'static str, u64)>,
 }
 
 static BRIDGE: OnceLock<Arc<Mutex<SettingsBridge>>> = OnceLock::new();
@@ -711,7 +814,7 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             motion_preview_spring: Spring::from_freq_damping(0.0, 20.0, 0.68),
             motion_preview_cycle_ms: crate::app::get_tick_ms(),
             motion_preview_target_high: true,
-            sidebar_pill_y: Spring::from_freq_damping(72.0, 28.0, 0.84),
+            sidebar_pill_y: Spring::from_freq_damping(SIDEBAR_LIST_TOP, 28.0, 0.84),
             section_trans_t: Spring::from_freq_damping(1.0, 26.0, 0.88),
             cached_audio_outputs: Vec::new(),
             cached_audio_inputs: Vec::new(),
@@ -727,6 +830,11 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             main_scroll_track: None,
             dd_scroll_track: None,
             dragging_settings_scroll: None,
+            expanded_drawers: [false; AdvancedDrawerId::COUNT],
+            search_anchors: Vec::with_capacity(96),
+            pending_scroll_id: None,
+            target_scroll_y: None,
+            highlight_target: None,
         }))
     })
 }
@@ -757,19 +865,46 @@ impl SettingsBridge {
             self.motion_preview_spring.target = 1.0;
         }
     }
+
+    pub(super) fn is_drawer_open(&self, id: AdvancedDrawerId) -> bool {
+        self.expanded_drawers[id.index()]
+    }
+
+    pub(super) fn set_drawer_open(&mut self, id: AdvancedDrawerId, open: bool) {
+        self.expanded_drawers[id.index()] = open;
+    }
+
+    pub(super) fn record_anchor(&mut self, id: &'static str, content_y: f32, h: f32) {
+        self.search_anchors.push((id, content_y, h));
+    }
+
+    pub(super) fn highlight_alpha(&self, id: &str) -> f32 {
+        let Some((tgt_id, start_ms)) = self.highlight_target else {
+            return 0.0;
+        };
+        if tgt_id != id {
+            return 0.0;
+        }
+        let elapsed = crate::app::get_tick_ms().saturating_sub(start_ms) as f32;
+        if elapsed >= 1250.0 {
+            return 0.0;
+        }
+        let u = (elapsed / 1250.0).clamp(0.0, 1.0);
+        let fade = (1.0 - u) * (1.0 - u);
+        let pulse = 0.72 + 0.28 * (u * std::f32::consts::PI * 3.0).sin().abs();
+        (fade * pulse).clamp(0.0, 1.0)
+    }
 }
 
 pub(super) fn section_needs_continuous_preview(sec: SettingsSection) -> bool {
     matches!(
         sec,
         SettingsSection::Appearance
-            | SettingsSection::MusicLyrics
-            | SettingsSection::DisplayAutoHide
-            | SettingsSection::HudPopups
-            | SettingsSection::Recorder
-            | SettingsSection::ShelfClipboard
-            | SettingsSection::Pages
-            | SettingsSection::Prayer
+            | SettingsSection::MotionAndFeel
+            | SettingsSection::MediaAndHud
+            | SettingsSection::WidgetsAndCalendar
+            | SettingsSection::Productivity
+            | SettingsSection::AiPhoneMascot
     )
 }
 
@@ -866,11 +1001,16 @@ pub(super) fn sync_preview_timer(hwnd: HWND, sec: SettingsSection) {
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
             return;
         }
-        let spring_active = get_bridge()
+        let anim_active = get_bridge()
             .lock()
-            .map(|g| !g.sidebar_pill_y.is_settled() || !g.section_trans_t.is_settled())
+            .map(|g| {
+                !g.sidebar_pill_y.is_settled()
+                    || !g.section_trans_t.is_settled()
+                    || g.target_scroll_y.is_some()
+                    || g.highlight_target.is_some()
+            })
             .unwrap_or(false);
-        if spring_active {
+        if anim_active {
             let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 16, None);
         } else if section_needs_continuous_preview(sec) {
             let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 33, None);
@@ -958,6 +1098,22 @@ unsafe fn bring_settings_to_foreground(hwnd: HWND) {
     let _ = SetForegroundWindow(hwnd);
 }
 
+pub fn sync_monitors(monitors: &[MonitorRect]) {
+    let resolved = if monitors.is_empty() {
+        crate::win32::fullscreen::enumerate_monitors()
+    } else {
+        monitors.to_vec()
+    };
+    if let Ok(mut g) = get_bridge().lock() {
+        g.monitors = resolved;
+    }
+    if let Some(hwnd) = active_settings_hwnd() {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
 pub fn open_or_focus(
     notch_hwnd: HWND,
     cfg: &AppConfig,
@@ -965,10 +1121,16 @@ pub fn open_or_focus(
     monitors: &[MonitorRect],
     section: SettingsSection,
 ) {
+    let resolved_monitors = if monitors.is_empty() {
+        crate::win32::fullscreen::enumerate_monitors()
+    } else {
+        monitors.to_vec()
+    };
     {
         if let Ok(mut g) = get_bridge().lock() {
             g.notch_hwnd = notch_hwnd.0 as usize;
             g.config = cfg.clone();
+            g.monitors = resolved_monitors.clone();
             g.api_key = api_key.to_string();
             g.lat_buf = format!("{:.4}", cfg.prayer.latitude);
             g.lng_buf = format!("{:.4}", cfg.prayer.longitude);
@@ -993,17 +1155,19 @@ pub fn open_or_focus(
             g.sync_motion_preview_tuning();
             g.window_anim.begin_open();
             g.status_msg = format!("Config: {}", config::config_file_path().display());
-            if section == SettingsSection::Diagnostics {
+            if section == SettingsSection::ShortcutsDiagnostics {
                 g.log_tail_lines = read_log_tail(10);
             }
+            let idx = SettingsSection::ALL.iter().position(|&s| s == section).unwrap_or(0);
+            g.sidebar_pill_y.snap(SIDEBAR_LIST_TOP + idx as f32 * SIDEBAR_ROW_PITCH);
         }
     }
 
     if let Some(existing) = active_settings_hwnd() {
         logger::event("Bringing Dark Mode Settings window to foreground");
-        if section == SettingsSection::Recorder {
+        if section == SettingsSection::Productivity {
             spawn_refresh_audio_devices_if_stale(existing, false);
-        } else if section == SettingsSection::PhoneDrop {
+        } else if section == SettingsSection::AiPhoneMascot {
             spawn_refresh_phone_net_if_stale(existing, false);
         }
         unsafe {
@@ -1038,7 +1202,7 @@ pub fn open_or_focus(
             RegisterClassW(&wc);
         }
 
-        let mon = monitors.get(cfg.monitor_index).or_else(|| monitors.first()).cloned();
+        let mon = resolved_monitors.get(cfg.monitor_index).or_else(|| resolved_monitors.first()).cloned();
         let dpi = GetDpiForWindow(notch_hwnd);
         let scale = if dpi > 0 { (dpi as f32 / 96.0).clamp(1.0, 2.5) } else { 1.0 };
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -1089,9 +1253,9 @@ pub fn open_or_focus(
                 let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM, 16, None);
                 bring_settings_to_foreground(hwnd);
                 sync_preview_timer(hwnd, section);
-                if section == SettingsSection::Recorder {
+                if section == SettingsSection::Productivity {
                     spawn_refresh_audio_devices_if_stale(hwnd, false);
-                } else if section == SettingsSection::PhoneDrop {
+                } else if section == SettingsSection::AiPhoneMascot {
                     spawn_refresh_phone_net_if_stale(hwnd, false);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1187,7 +1351,26 @@ unsafe extern "system" fn settings_wnd_proc(
                     g.sidebar_pill_y.step(0.016);
                     g.section_trans_t.step(0.016);
                     active_sec = g.section;
-                    if g.section == SettingsSection::Appearance {
+                    if let Some(tgt_y) = g.target_scroll_y {
+                        let clamped = tgt_y.clamp(0.0, g.max_scroll_y.max(0.0));
+                        let diff = clamped - g.scroll_y;
+                        if diff.abs() <= 0.8 {
+                            g.scroll_y = clamped;
+                            g.target_scroll_y = None;
+                        } else {
+                            let (next_sy, settled) = crate::util::spring::exp_lerp(g.scroll_y, clamped, 18.0, 0.016);
+                            g.scroll_y = next_sy;
+                            if settled {
+                                g.target_scroll_y = None;
+                            }
+                        }
+                    }
+                    if let Some((_, start_ms)) = g.highlight_target {
+                        if crate::app::get_tick_ms().saturating_sub(start_ms) >= 1250 {
+                            g.highlight_target = None;
+                        }
+                    }
+                    if g.section == SettingsSection::MotionAndFeel {
                         let now = crate::app::get_tick_ms();
                         if now.saturating_sub(g.motion_preview_cycle_ms) >= 1450 {
                             g.motion_preview_cycle_ms = now;
@@ -1202,15 +1385,18 @@ unsafe extern "system" fn settings_wnd_proc(
                             g.motion_preview_spring.step(0.033);
                         }
                     }
-                    let spring_active = !g.sidebar_pill_y.is_settled() || !g.section_trans_t.is_settled();
+                    let spring_active = !g.sidebar_pill_y.is_settled()
+                        || !g.section_trans_t.is_settled()
+                        || g.target_scroll_y.is_some()
+                        || g.highlight_target.is_some();
                     need_fast_timer = spring_active;
                     if !section_needs_continuous_preview(g.section) && !spring_active {
                         kill_preview = true;
                     }
                 }
-                if active_sec == SettingsSection::Recorder {
+                if active_sec == SettingsSection::Productivity {
                     spawn_refresh_audio_devices_if_stale(hwnd, false);
-                } else if active_sec == SettingsSection::PhoneDrop {
+                } else if active_sec == SettingsSection::AiPhoneMascot {
                     spawn_refresh_phone_net_if_stale(hwnd, false);
                 }
                 if kill_preview {
@@ -1268,6 +1454,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             g.ai_model_dropdown_scroll = next_scroll;
                         } else {
                             g.scroll_y = next_scroll;
+                            g.target_scroll_y = None;
                         }
                         needs_redraw = true;
                     }
@@ -1318,6 +1505,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                 g.ai_model_dropdown_scroll = next_scroll;
                             } else {
                                 g.scroll_y = next_scroll;
+                            g.target_scroll_y = None;
+                                g.target_scroll_y = None;
                             }
                             g.dragging_settings_scroll = Some((is_dd, grab_y));
                             capture_drag = true;
@@ -1483,6 +1672,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 } else {
                     let max_s = g.max_scroll_y.max(0.0);
                     g.scroll_y = (g.scroll_y - delta * 32.0).clamp(0.0, max_s);
+                    g.target_scroll_y = None;
                 }
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1510,6 +1700,7 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            crate::config::flush_debounced_config_save();
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM);
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
             SETTINGS_HWND_ATOMIC.store(0, std::sync::atomic::Ordering::Relaxed);

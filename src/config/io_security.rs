@@ -272,6 +272,14 @@ pub fn load_config_and_key() -> (AppConfig, String) {
     }
     if needs_save {
         let _ = save_config(&cfg);
+    } else if cfg_path.exists() {
+        let mut sanitized = cfg.clone();
+        sanitized.gemini_api_key.clear();
+        if let Ok(json) = serde_json::to_string_pretty(&sanitized) {
+            if let Ok(mut guard) = LAST_SAVED_CONFIG.lock() {
+                *guard = Some((cfg_path.clone(), json));
+            }
+        }
     }
 
     logger::info(&format!(
@@ -301,16 +309,61 @@ pub fn load_config_and_key() -> (AppConfig, String) {
     (cfg, api_key)
 }
 
-pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+struct PendingDebouncedConfigSave {
+    path: PathBuf,
+    config: AppConfig,
+    due: std::time::Instant,
+}
+
+static LAST_SAVED_CONFIG: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+static PENDING_CONFIG_SAVE: std::sync::Mutex<Option<PendingDebouncedConfigSave>> =
+    std::sync::Mutex::new(None);
+
+fn canonical_config_json(cfg: &AppConfig) -> Result<String, String> {
     let mut sanitized = cfg.clone();
     sanitized.gemini_api_key.clear();
-    let json = serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())?;
-    let path = config_file_path();
-    fs::write(&path, json).map_err(|e| {
+    serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())
+}
+
+/// Writes `path` ONLY when the canonical sanitized JSON actually differs from the last
+/// saved (or currently on-disk) snapshot for `path`. Returns `Ok(true)` if written,
+/// `Ok(false)` if skipped as identical.
+pub fn save_config_if_dirty_to(cfg: &AppConfig, path: &Path) -> Result<bool, String> {
+    let json = canonical_config_json(cfg)?;
+    if path.exists() {
+        let cached_match = LAST_SAVED_CONFIG
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(p, j)| p == path && j == &json))
+            .unwrap_or(false);
+        if cached_match {
+            return Ok(false);
+        }
+        if let Ok(on_disk) = fs::read_to_string(path) {
+            if on_disk == json {
+                if let Ok(mut guard) = LAST_SAVED_CONFIG.lock() {
+                    *guard = Some((path.to_path_buf(), json));
+                }
+                return Ok(false);
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(path, &json).map_err(|e| {
         let msg = format!("Failed saving {}: {e}", path.display());
         logger::error(&msg);
         msg
     })?;
+    if let Ok(mut guard) = LAST_SAVED_CONFIG.lock() {
+        *guard = Some((path.to_path_buf(), json));
+    }
+    if let Ok(mut pending) = PENDING_CONFIG_SAVE.lock() {
+        if pending.as_ref().is_some_and(|p| p.path == path) {
+            *pending = None;
+        }
+    }
     logger::info(&format!(
         "Saved config to {} (theme={}, hotkey={}, city={}, monitor={}, scale={:.2}, startup={})",
         path.display(),
@@ -321,7 +374,53 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
         cfg.notch_scale,
         cfg.launch_at_startup
     ));
-    Ok(())
+    Ok(true)
+}
+
+/// Writes `config.json` ONLY when the canonical sanitized JSON actually differs from the last
+/// saved (or currently on-disk) snapshot for `config_file_path()`.
+pub fn save_config_if_dirty(cfg: &AppConfig) -> Result<bool, String> {
+    save_config_if_dirty_to(cfg, &config_file_path())
+}
+
+pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+    save_config_if_dirty(cfg).map(|_| ())
+}
+
+/// Schedules a dirty-checked config save after `delay_ms` (coalescing rapid slider/scroll updates).
+pub fn request_debounced_config_save(cfg: &AppConfig, delay_ms: u64) {
+    let path = config_file_path();
+    let due = std::time::Instant::now() + std::time::Duration::from_millis(delay_ms.clamp(50, 5000));
+    if let Ok(mut pending) = PENDING_CONFIG_SAVE.lock() {
+        *pending = Some(PendingDebouncedConfigSave {
+            path,
+            config: cfg.clone(),
+            due,
+        });
+    }
+}
+
+/// Flushes a pending debounced save once its debounce window has elapsed.
+pub fn poll_debounced_config_save() {
+    let ready = {
+        let Ok(mut pending) = PENDING_CONFIG_SAVE.lock() else { return };
+        if pending.as_ref().is_some_and(|p| std::time::Instant::now() >= p.due) {
+            pending.take()
+        } else {
+            None
+        }
+    };
+    if let Some(p) = ready {
+        let _ = save_config_if_dirty(&p.config);
+    }
+}
+
+/// Immediately flushes any pending debounced config save (e.g. on Save & Apply or clean exit).
+pub fn flush_debounced_config_save() {
+    let pending_opt = PENDING_CONFIG_SAVE.lock().ok().and_then(|mut g| g.take());
+    if let Some(p) = pending_opt {
+        let _ = save_config_if_dirty(&p.config);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -31,6 +31,7 @@ impl AppState {
                 || self.lightbox_target.is_some())
         {
             self.shelf_ctx_menu = None;
+            self.shelf_ctx_menu_t.set_target(0.0);
         }
         if let Some((_, until)) = self.status_toast {
             if now >= until {
@@ -150,6 +151,12 @@ impl AppState {
         moved |= self.expand_t.step(dt);
         moved |= self.visibility_t.step(dt);
         moved |= self.page_pos.step(dt);
+        moved |= self.page_transition_t.step(dt);
+        if self.page_transition_t.is_settled() && self.page_transition_t.value >= 0.995 {
+            self.prev_page = None;
+            self.page_transition_distance = 0;
+        }
+        moved |= self.shelf_ctx_menu_t.step(dt);
         moved |= self.lyrics_morph_t.step(dt);
         moved |= self.ear_r.step(dt);
         moved |= self.bottom_r.step(dt);

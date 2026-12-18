@@ -250,27 +250,27 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::SelectPage(page) => {
-                let page_changed = self.active_page != page;
+                let prev_active = self.active_page;
+                let page_changed = prev_active != page;
                 self.webcam_overlay_open = false;
                 self.vol_popover_open = false;
                 self.vol_popover_hover = false;
+                self.shelf_ctx_menu = None;
                 self.active_page = page;
                 self.ai_show_history_menu = false;
                 self.ai_show_model_menu = false;
                 self.rec_out_menu_open = false;
                 self.rec_in_menu_open = false;
-                if page_changed
-                    && self.config.motion_preset != MotionPreset::ReducedMotion
-                    && !self.is_ultra_battery_saver()
-                    && !self.is_light_power_mode()
-                {
-                    self.content_sharpness_t.snap(0.0);
-                    self.content_sharpness_t.set_target(1.0);
-                    self.dock_icon_kicks[page as usize].impulse(8.5);
-                    self.pill_w.impulse(24.0);
-                }
                 if page_changed {
                     self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+                    self.content_sharpness_t.snap(1.0);
+                    if self.config.bouncy_animations_enabled
+                        && self.config.motion_preset != MotionPreset::ReducedMotion
+                        && !self.is_ultra_battery_saver()
+                        && !self.is_light_power_mode()
+                    {
+                        self.dock_icon_kicks[page as usize].impulse(8.5);
+                    }
                 }
                 let keep_focus = (page == CarouselPage::Ai && self.focused_field == FocusedField::AiPrompt)
                     || (page == CarouselPage::Focus
@@ -283,6 +283,7 @@ impl AppState {
                 if page == CarouselPage::Music {
                     self.maybe_fetch_lyrics(hwnd.0 as usize);
                 }
+                self.begin_page_transition(prev_active, page, None);
                 self.set_carousel_target_shortest(page);
                 self.sync_webcam_activation(hwnd);
                 self.recompute_targets();
@@ -293,10 +294,12 @@ impl AppState {
                 self.webcam_overlay_open = false;
                 self.vol_popover_open = false;
                 self.vol_popover_hover = false;
+                self.shelf_ctx_menu = None;
                 let pages = self.enabled_pages();
                 let cur_idx = pages.iter().position(|&p| p == self.active_page).unwrap_or(0);
                 let prev = if cur_idx == 0 { pages.len() - 1 } else { cur_idx - 1 };
                 let page = pages[prev];
+                let prev_active = self.active_page;
                 self.active_page = page;
                 self.ai_show_history_menu = false;
                 self.ai_show_model_menu = false;
@@ -313,15 +316,15 @@ impl AppState {
                 if page == CarouselPage::Music {
                     self.maybe_fetch_lyrics(hwnd.0 as usize);
                 }
-                if self.config.motion_preset != MotionPreset::ReducedMotion
+                self.content_sharpness_t.snap(1.0);
+                if self.config.bouncy_animations_enabled
+                    && self.config.motion_preset != MotionPreset::ReducedMotion
                     && !self.is_ultra_battery_saver()
                     && !self.is_light_power_mode()
                 {
-                    self.content_sharpness_t.snap(0.0);
-                    self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
-                    self.pill_w.impulse(26.0);
                 }
+                self.begin_page_transition(prev_active, page, Some(-1.0));
                 let next_target = self.page_pos.target.round() - 1.0;
                 self.page_pos.set_target(next_target);
                 self.sync_webcam_activation(hwnd);
@@ -333,10 +336,12 @@ impl AppState {
                 self.webcam_overlay_open = false;
                 self.vol_popover_open = false;
                 self.vol_popover_hover = false;
+                self.shelf_ctx_menu = None;
                 let pages = self.enabled_pages();
                 let cur_idx = pages.iter().position(|&p| p == self.active_page).unwrap_or(0);
                 let next = (cur_idx + 1) % pages.len().max(1);
                 let page = pages[next];
+                let prev_active = self.active_page;
                 self.active_page = page;
                 self.ai_show_history_menu = false;
                 self.ai_show_model_menu = false;
@@ -353,15 +358,15 @@ impl AppState {
                 if page == CarouselPage::Music {
                     self.maybe_fetch_lyrics(hwnd.0 as usize);
                 }
-                if self.config.motion_preset != MotionPreset::ReducedMotion
+                self.content_sharpness_t.snap(1.0);
+                if self.config.bouncy_animations_enabled
+                    && self.config.motion_preset != MotionPreset::ReducedMotion
                     && !self.is_ultra_battery_saver()
                     && !self.is_light_power_mode()
                 {
-                    self.content_sharpness_t.snap(0.0);
-                    self.content_sharpness_t.set_target(1.0);
                     self.dock_icon_kicks[page as usize].impulse(8.5);
-                    self.pill_w.impulse(26.0);
                 }
+                self.begin_page_transition(prev_active, page, Some(1.0));
                 let next_target = self.page_pos.target.round() + 1.0;
                 self.page_pos.set_target(next_target);
                 self.sync_webcam_activation(hwnd);
@@ -953,6 +958,7 @@ impl AppState {
                         .find(|&p| p != CarouselPage::Mirror)
                         .unwrap_or(CarouselPage::Music);
                     self.active_page = fallback;
+                    self.begin_page_transition(CarouselPage::Mirror, fallback, None);
                     self.set_carousel_target_shortest(fallback);
                 }
                 self.sync_webcam_activation(hwnd);
@@ -1573,6 +1579,7 @@ impl AppState {
                 self.set_status("All floating widgets docked to Notch");
                 self.dirty = true;
             }
+            UiAction::NoOp => {}
             UiAction::WidgetToggleAlwaysOnTop(id) => {
                 let slot = self.config.widget_slot_mut(id);
                 slot.always_on_top = !slot.always_on_top;
@@ -1584,6 +1591,36 @@ impl AppState {
                     "Widget Always on Top: Off"
                 });
                 self.dirty = true;
+            }
+            UiAction::WidgetsToggleCustomize => {
+                self.widgets_customize_mode = !self.widgets_customize_mode;
+                self.widgets_scroll = 0.0;
+                self.widget_drag = None;
+                self.dirty = true;
+            }
+            UiAction::WidgetToggleEnabled(id) => {
+                let slot = self.config.widget_slot_mut(id);
+                slot.enabled = !slot.enabled;
+                if !slot.enabled {
+                    slot.detached = false;
+                }
+                crate::config::request_debounced_config_save(&self.config, 350);
+                self.dirty = true;
+            }
+            UiAction::WidgetMoveOrder(id, dir) => {
+                self.config.normalize_widgets();
+                if let Some(pos) = self.config.widgets.iter().position(|w| w.id == id) {
+                    let next_pos = if dir < 0 {
+                        pos.saturating_sub(1)
+                    } else {
+                        (pos + 1).min(self.config.widgets.len().saturating_sub(1))
+                    };
+                    if next_pos != pos {
+                        self.config.widgets.swap(pos, next_pos);
+                        crate::config::request_debounced_config_save(&self.config, 350);
+                        self.dirty = true;
+                    }
+                }
             }
             UiAction::TogglePrivacyTooltip => {
                 self.privacy_tooltip_open = !self.privacy_tooltip_open;

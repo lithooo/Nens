@@ -59,17 +59,86 @@ use windows_numerics::Matrix3x2;
 use crate::app::{AppState, UiAction};
 use crate::config::{WidgetId, WidgetSlotConfig};
 use crate::render::geometry::rgba;
-use crate::render::ui::widgets_page::{draw_widget_card_core, FloatingWidgetHit, WidgetCardSnapshot};
+use crate::render::ui::widgets_page::{
+    draw_dock_in_glyph, draw_pin_tiny_glyph, draw_widget_card_core, FloatingWidgetHit,
+    WidgetCardSnapshot,
+};
 use crate::render::ui::{fill_rounded, stroke_rounded};
 
 pub const WM_APP_FLOATING_WIDGET_EVENT: u32 = 0x8000 + 73;
 
-const FLOAT_W: f32 = 252.0;
-const FLOAT_H: f32 = 126.0;
+const FLOAT_HEADER_H: f32 = 22.0;
 const TIMER_FLOAT_REFRESH: usize = 9201;
 const WM_MOUSELEAVE_VAL: u32 = 0x02A3;
 const WDA_NONE_VAL: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0);
 const WDA_EXCLUDE_VAL: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0011);
+
+/// Sensible per-widget logical dimensions `(w, h)` including the dedicated `22px` top chrome strip.
+#[must_use]
+pub const fn floating_widget_dimensions(id: WidgetId) -> (f32, f32) {
+    match id {
+        WidgetId::Clock => (224.0, 122.0),
+        WidgetId::Weather => (248.0, 128.0),
+        WidgetId::SystemVitals => (268.0, 136.0),
+        WidgetId::QuickActions => (264.0, 138.0),
+        WidgetId::PowerPerformance => (266.0, 132.0),
+        WidgetId::ConnectedDevicesBattery => (252.0, 134.0),
+        WidgetId::CodingAgentsDevStatus => (264.0, 136.0),
+        WidgetId::QuickNotesScratchpad => (256.0, 138.0),
+    }
+}
+
+fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), pad: i32) -> bool {
+    a.0 < b.2 + pad && a.2 + pad > b.0 && a.1 < b.3 + pad && a.3 + pad > b.1
+}
+
+/// Computes a non-overlapping `(x, y)` origin inside `work_rect = (wl, wt, wr, wb)` given
+/// existing floating widget rectangles `existing_rects`. Scans structured work-area columns
+/// from the top-right downward before falling back to a clamped diagonal stagger.
+#[must_use]
+pub fn compute_non_overlapping_float_origin(
+    work_rect: (i32, i32, i32, i32),
+    existing_rects: &[(i32, i32, i32, i32)],
+    win_w: i32,
+    win_h: i32,
+) -> (i32, i32) {
+    let (wl, wt, wr, wb) = work_rect;
+    let margin = 18;
+    let gap = 14;
+    let min_x = wl + 12;
+    let max_x = (wr - win_w - 12).max(min_x);
+    let min_y = wt + 56;
+    let max_y = (wb - win_h - 12).max(min_y);
+
+    let step_x = (win_w + gap).max(160);
+    let step_y = (win_h + gap).max(96);
+
+    let mut col_idx = 0;
+    loop {
+        let cand_x = wr - win_w - margin - col_idx * step_x;
+        if cand_x < wl + 12 && col_idx > 0 {
+            break;
+        }
+        let x = cand_x.clamp(min_x, max_x);
+        let mut y = min_y;
+        while y <= max_y {
+            let cand_rect = (x, y, x + win_w, y + win_h);
+            if !existing_rects.iter().any(|&r| rects_overlap(cand_rect, r, 8)) {
+                return (x, y);
+            }
+            y += step_y;
+        }
+        col_idx += 1;
+        if col_idx >= 8 {
+            break;
+        }
+    }
+
+    let n = existing_rects.len() as i32;
+    let sx = (wr - win_w - margin - (n % 4) * 32).clamp(min_x, max_x);
+    let sy = (min_y + (n % 5) * 32).clamp(min_y, max_y);
+    (sx, sy)
+}
 
 #[derive(Debug, Clone)]
 pub enum FloatingWidgetEvent {
@@ -291,7 +360,7 @@ unsafe fn bind_swap_chain_target(
     Some(())
 }
 
-unsafe fn default_float_origin(slot_idx: usize, win_w: i32, win_h: i32) -> (i32, i32) {
+unsafe fn active_work_area() -> (i32, i32, i32, i32) {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -299,17 +368,12 @@ unsafe fn default_float_origin(slot_idx: usize, win_w: i32, win_h: i32) -> (i32,
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let (wl, wt, wr, wb) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
         let r = mi.rcWork;
         (r.left, r.top, r.right, r.bottom)
     } else {
         (0, 0, 1920, 1080)
-    };
-    let col = (slot_idx % 2) as i32;
-    let row = (slot_idx / 2) as i32;
-    let x = (wr - win_w - 28 - col * (win_w + 14)).clamp(wl + 12, (wr - win_w - 12).max(wl + 12));
-    let y = (wt + 64 + row * (win_h + 14)).clamp(wt + 12, (wb - win_h - 12).max(wt + 12));
-    (x, y)
+    }
 }
 
 unsafe fn ensure_class_registered(g: &mut FloatingManager) {
@@ -332,7 +396,7 @@ unsafe fn ensure_class_registered(g: &mut FloatingManager) {
 unsafe fn spawn_floating_host(
     owner_hwnd: HWND,
     slot: WidgetSlotConfig,
-    slot_idx: usize,
+    occupied_rects: &mut Vec<(i32, i32, i32, i32)>,
     exclude_from_capture: bool,
     ultra_mode: bool,
 ) -> Option<FloatingHost> {
@@ -344,11 +408,20 @@ unsafe fn spawn_floating_host(
     } else {
         1.0
     };
-    let px_w = (FLOAT_W * owner_dpi).round() as i32;
-    let px_h = (FLOAT_H * owner_dpi).round() as i32;
+    let (fw, fh) = floating_widget_dimensions(slot.id);
+    let px_w = (fw * owner_dpi).round() as i32;
+    let px_h = (fh * owner_dpi).round() as i32;
+    let work_area = active_work_area();
     let (fx, fy) = match (slot.floating_x, slot.floating_y) {
-        (Some(x), Some(y)) => (x, y),
-        _ => default_float_origin(slot_idx, px_w, px_h),
+        (Some(x), Some(y)) => {
+            let cand = (x, y, x + px_w, y + px_h);
+            if occupied_rects.iter().any(|&r| rects_overlap(cand, r, 4)) {
+                compute_non_overlapping_float_origin(work_area, occupied_rects, px_w, px_h)
+            } else {
+                (x, y)
+            }
+        }
+        _ => compute_non_overlapping_float_origin(work_area, occupied_rects, px_w, px_h),
     };
     let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE;
     if slot.always_on_top {
@@ -380,8 +453,9 @@ unsafe fn spawn_floating_host(
         },
     );
     let dpi_scale = (GetDpiForWindow(hwnd) as f32 / 96.0).clamp(1.0, 3.0);
-    let real_w = (FLOAT_W * dpi_scale).round() as i32;
-    let real_h = (FLOAT_H * dpi_scale).round() as i32;
+    let real_w = (fw * dpi_scale).round() as i32;
+    let real_h = (fh * dpi_scale).round() as i32;
+    occupied_rects.push((fx, fy, fx + real_w, fy + real_h));
     let insert_after = if slot.always_on_top {
         HWND_TOPMOST
     } else {
@@ -464,7 +538,15 @@ pub fn sync_floating_widgets(owner_hwnd: HWND, app: &AppState) {
             ensure_class_registered(&mut g);
         }
 
-        for (idx, slot) in desired {
+        let mut occupied_rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for host in g.hosts.values() {
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(HWND(host.hwnd as _), &mut wr) }.is_ok() {
+                occupied_rects.push((wr.left, wr.top, wr.right, wr.bottom));
+            }
+        }
+
+        for (_, slot) in desired {
             if let Some(host) = g.hosts.get_mut(&slot.id) {
                 let h = HWND(host.hwnd as _);
                 if host.always_on_top != slot.always_on_top {
@@ -516,7 +598,7 @@ pub fn sync_floating_widgets(owner_hwnd: HWND, app: &AppState) {
                 }
                 to_invalidate.push(host.hwnd);
             } else if let Some(host) =
-                unsafe { spawn_floating_host(owner_hwnd, slot, idx, exclude, ultra) }
+                unsafe { spawn_floating_host(owner_hwnd, slot, &mut occupied_rects, exclude, ultra) }
             {
                 to_invalidate.push(host.hwnd);
                 g.hosts.insert(slot.id, host);
@@ -587,22 +669,44 @@ unsafe fn paint_floating_widget(hwnd: HWND) {
             a: 0.0,
         }));
 
+        let (fw, fh) = floating_widget_dimensions(id);
         let outer_r = D2D_RECT_F {
             left: 2.0,
             top: 2.0,
-            right: FLOAT_W - 2.0,
-            bottom: FLOAT_H - 2.0,
+            right: fw - 2.0,
+            bottom: fh - 2.0,
         };
         fill_rounded(&dc, outer_r, 18.0, rgba(0, 0, 0, 0.99));
         stroke_rounded(&dc, outer_r, 18.0, rgba(255, 255, 255, 0.10), 1.0);
 
+        // Dedicated slim top micro-header chrome strip above card_r (never overlaps widget content)
+        let grip_a = if hovered { 0.72 } else { 0.28 };
+        let grip_col = rgba(255, 255, 255, grip_a);
+        for row in 0..2 {
+            for col in 0..3 {
+                let gx = 15.0 + col as f32 * 4.5;
+                let gy = 11.5 + row as f32 * 4.0;
+                fill_rounded(
+                    &dc,
+                    D2D_RECT_F {
+                        left: gx,
+                        top: gy,
+                        right: gx + 2.2,
+                        bottom: gy + 2.2,
+                    },
+                    1.1,
+                    grip_col,
+                );
+            }
+        }
+
         let card_r = D2D_RECT_F {
             left: 6.0,
-            top: 6.0,
-            right: FLOAT_W - 6.0,
-            bottom: FLOAT_H - 6.0,
+            top: 4.0 + FLOAT_HEADER_H,
+            right: fw - 6.0,
+            bottom: fh - 6.0,
         };
-        let hits = draw_widget_card_core(
+        let mut hits = draw_widget_card_core(
             &dc,
             &ren.styles.caption,
             &ren.styles.small,
@@ -617,6 +721,61 @@ unsafe fn paint_floating_widget(hwnd: HWND) {
             always_on_top,
             None,
         );
+
+        let dock_x = fw - 25.0;
+        let ctrl_y = 6.0;
+        let pin_x = dock_x - 21.0;
+        let dock_r = D2D_RECT_F {
+            left: dock_x,
+            top: ctrl_y,
+            right: dock_x + 17.0,
+            bottom: ctrl_y + 17.0,
+        };
+        let pin_r = D2D_RECT_F {
+            left: pin_x,
+            top: ctrl_y,
+            right: pin_x + 17.0,
+            bottom: ctrl_y + 17.0,
+        };
+        if hovered || always_on_top {
+            let ctrl_fade = if hovered { 0.94 } else { 0.58 };
+            let (ar, ag, ab) = snap.accent_rgb;
+            fill_rounded(&dc, pin_r, 6.0, rgba(26, 26, 29, ctrl_fade));
+            draw_pin_tiny_glyph(
+                &dc,
+                pin_x + 8.5,
+                ctrl_y + 8.5,
+                always_on_top,
+                if always_on_top {
+                    rgba(
+                        (ar * 255.0).round() as u8,
+                        (ag * 255.0).round() as u8,
+                        (ab * 255.0).round() as u8,
+                        0.96,
+                    )
+                } else {
+                    rgba(255, 255, 255, 0.72 * ctrl_fade)
+                },
+            );
+            hits.push(FloatingWidgetHit {
+                x: pin_x - 1.0,
+                y: ctrl_y - 1.0,
+                w: 19.0,
+                h: 19.0,
+                action: UiAction::WidgetToggleAlwaysOnTop(id),
+            });
+        }
+        if hovered {
+            fill_rounded(&dc, dock_r, 6.0, rgba(26, 26, 29, 0.94));
+            draw_dock_in_glyph(&dc, dock_x + 8.5, ctrl_y + 8.5, rgba(244, 244, 248, 0.92));
+            hits.push(FloatingWidgetHit {
+                x: dock_x - 1.0,
+                y: ctrl_y - 1.0,
+                w: 19.0,
+                h: 19.0,
+                action: UiAction::WidgetDock(id),
+            });
+        }
         let _ = dc.EndDraw(None, None);
         let _ = ren.swap_chain.Present(1, Default::default());
         let _ = ren.dcomp.Commit();
@@ -653,10 +812,11 @@ unsafe extern "system" fn float_wnd_proc(
         }
         WM_DPICHANGED => {
             if let Some(id) = widget_id_from_hwnd(hwnd) {
+                let (fw, fh) = floating_widget_dimensions(id);
                 let new_dpi = ((wparam.0 & 0xFFFF) as u16 as f32 / 96.0).clamp(1.0, 3.0);
                 let suggested = &*(lparam.0 as *const RECT);
-                let nw = (FLOAT_W * new_dpi).round() as i32;
-                let nh = (FLOAT_H * new_dpi).round() as i32;
+                let nw = (fw * new_dpi).round() as i32;
+                let nh = (fh * new_dpi).round() as i32;
                 let _ = SetWindowPos(
                     hwnd,
                     None,

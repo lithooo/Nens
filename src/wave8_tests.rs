@@ -561,7 +561,7 @@ mod visual_wave8 {
                 &g.app.config,
                 &g.app.api_key,
                 &g.app.monitors,
-                crate::win32::settings_window::SettingsSection::Prayer,
+                crate::win32::settings_window::SettingsSection::Productivity,
             );
         }
         pump_messages(100);

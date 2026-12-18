@@ -207,6 +207,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         }
                     }
                     c.app.maybe_sync_calendar_background(c.hwnd.0 as isize, false);
+                    crate::config::poll_debounced_config_save();
                     let prev_pre = c.app.prayer.snapshot.as_ref().is_some_and(|s| s.reminder_is_pre_10m && s.active_reminder.is_some());
                     let arrived = c.app.prayer.update(&c.app.config.prayer, now);
                     let now_pre = c.app.prayer.snapshot.as_ref().is_some_and(|s| s.reminder_is_pre_10m && s.active_reminder.is_some());
@@ -403,6 +404,13 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.media.artist.clone(),
                     );
                     if next_sum != c.last_smtc_summary {
+                        let (_, was_playing, prev_title, prev_artist) = &c.last_smtc_summary;
+                        let resumed = !*was_playing && next_sum.1;
+                        let track_changed = *prev_title != next_sum.2 || *prev_artist != next_sum.3;
+                        if track_changed || resumed {
+                            c.app.compact_marquee.reset();
+                            c.app.expanded_media_marquee.reset();
+                        }
                         c.last_smtc_summary = next_sum;
                         logger::event(&format!(
                             "SMTC update: has_session={}, playing={}, title={:?}, artist={:?}, dur_ms={}",
@@ -431,7 +439,6 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.refresh_onboarding_qr();
                         c.app.expand_page(c.app.default_open_page());
                     }
-                    c.app.sync_focus_sound_mix();
                     if c.app.config.lyrics_mode && c.app.media.has_session && c.app.media.is_playing {
                         c.app.wake_collapsed();
                     } else {
@@ -690,6 +697,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.app.seg_shelf_t.snap(0.0);
                     c.app.drag_overlay_t.snap(1.0);
                     c.app.expand_page(CarouselPage::Shelf);
+                    c.app.prev_page = None;
+                    c.app.page_transition_t.snap(1.0);
+                    c.app.page_transition_distance = 0;
                     if let Some(slot) = c.app.page_slot(CarouselPage::Shelf) {
                         c.app.page_pos.snap(slot as f32);
                     }
@@ -1193,7 +1203,12 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     let now = get_tick_ms();
                     let prev_dev = c.app.config.phone_drop.paired_device.clone();
                     let changed_dev = upd.via_route != PhoneConnectionRoute::Offline
-                        && prev_dev.as_ref() != Some(&upd.device);
+                        && prev_dev.as_ref().is_none_or(|p| {
+                            p.phone_name != upd.device.phone_name
+                                || p.phone_lan_ip != upd.device.phone_lan_ip
+                                || p.phone_tailscale_ip != upd.device.phone_tailscale_ip
+                                || p.phone_port != upd.device.phone_port
+                        });
                     c.app.phone_live_route = upd.via_route;
                     if let Some(b) = upd.battery_pct {
                         c.app.phone_battery_pct = Some(b);
@@ -1230,7 +1245,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     }
                     if upd.via_route != PhoneConnectionRoute::Offline {
                         c.app.phone_last_seen_ms = get_tick_ms();
-                        c.app.config.phone_drop.upsert_paired_device(upd.device.clone());
+                        if upd.is_new_pair || changed_dev {
+                            c.app.config.phone_drop.upsert_paired_device(upd.device.clone());
+                        }
                     }
                     if upd.is_new_pair || changed_dev {
                         let _ = crate::config::save_config(&c.app.config);

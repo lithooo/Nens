@@ -540,7 +540,7 @@
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    settings_window::SettingsSection::DisplayAutoHide,
+                    settings_window::SettingsSection::General,
                 );
             }
             pump_messages(100);
@@ -552,7 +552,7 @@
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    settings_window::SettingsSection::Ai,
+                    settings_window::SettingsSection::AiPhoneMascot,
                 );
             }
             pump_messages(100);
@@ -564,7 +564,7 @@
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    settings_window::SettingsSection::HudPopups,
+                    settings_window::SettingsSection::MediaAndHud,
                 );
             }
             pump_messages(100);
@@ -902,7 +902,7 @@
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    settings_window::SettingsSection::Pages,
+                    settings_window::SettingsSection::WidgetsAndCalendar,
                 );
             }
             pump_messages(120);
@@ -915,7 +915,7 @@
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    settings_window::SettingsSection::HudPopups,
+                    settings_window::SettingsSection::MediaAndHud,
                 );
             }
             pump_messages(120);
@@ -928,7 +928,7 @@
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    settings_window::SettingsSection::DisplayAutoHide,
+                    settings_window::SettingsSection::General,
                 );
             }
             pump_messages(120);
@@ -941,7 +941,7 @@
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    settings_window::SettingsSection::MusicLyrics,
+                    settings_window::SettingsSection::MediaAndHud,
                 );
             }
             pump_messages(120);
@@ -1266,7 +1266,7 @@
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    settings_window::SettingsSection::ShelfClipboard,
+                    settings_window::SettingsSection::Productivity,
                 );
             }
             pump_messages(100);
@@ -1468,7 +1468,7 @@
                 &g.app.config,
                 &g.app.api_key,
                 &g.app.monitors,
-                settings_window::SettingsSection::DisplayAutoHide,
+                settings_window::SettingsSection::General,
             );
         }
         pump_messages(100);
@@ -1941,7 +1941,7 @@
                 &g.app.config,
                 &g.app.api_key,
                 &g.app.monitors,
-                settings_window::SettingsSection::MusicLyrics,
+                settings_window::SettingsSection::MediaAndHud,
             );
             drop(g);
             pump_messages(90);
@@ -2103,7 +2103,7 @@
                 &g.app.config,
                 &g.app.api_key,
                 &g.app.monitors,
-                settings_window::SettingsSection::Ai,
+                settings_window::SettingsSection::AiPhoneMascot,
             );
             drop(g);
             pump_messages(90);
@@ -2303,7 +2303,7 @@
                 &g.app.config,
                 &g.app.api_key,
                 &g.app.monitors,
-                settings_window::SettingsSection::PhoneDrop,
+                settings_window::SettingsSection::AiPhoneMascot,
             );
         }
         pump_messages(110);

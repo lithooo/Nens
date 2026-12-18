@@ -1,48 +1,101 @@
 //! Real-time WASAPI loopback audio spectrum visualizer (5 spring-ready frequency bands).
 //! Active ONLY while music is actively playing so idle/hidden CPU usage remains ~0%.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+
+use super::audio_power::{
+    configured_loopback_device_id, current_audio_output_switch_state,
+    decode_wasapi_frame_to_stereo, open_wasapi_capture_client,
+};
+
+#[derive(Default)]
+struct VisualizerLogGuard {
+    last_err: Option<String>,
+    last_logged_at: Option<Instant>,
+    last_fail_at: Option<Instant>,
+}
 
 pub struct AudioLoopbackVisualizer {
     active: bool,
     stop: Option<Arc<AtomicBool>>,
     handle: Option<JoinHandle<()>>,
     pub bands: Arc<Mutex<[f32; 5]>>,
+    fail_streak: Arc<AtomicU32>,
+    log_guard: Arc<Mutex<VisualizerLogGuard>>,
+    last_switch_epoch: u64,
 }
 
 impl AudioLoopbackVisualizer {
     pub fn new() -> Self {
+        let (switch_epoch, _) = current_audio_output_switch_state();
         Self {
             active: false,
             stop: None,
             handle: None,
             bands: Arc::new(Mutex::new([0.16; 5])),
+            fail_streak: Arc::new(AtomicU32::new(0)),
+            log_guard: Arc::new(Mutex::new(VisualizerLogGuard::default())),
+            last_switch_epoch: switch_epoch,
         }
     }
 
     pub fn set_active(&mut self, enable: bool) {
+        let (switch_epoch, _) = current_audio_output_switch_state();
+        if switch_epoch != self.last_switch_epoch {
+            self.last_switch_epoch = switch_epoch;
+            self.fail_streak.store(0, Ordering::Release);
+            if let Ok(mut g) = self.log_guard.lock() {
+                g.last_err = None;
+                g.last_fail_at = None;
+            }
+            if self.active {
+                self.stop_now();
+            }
+        }
+
+        if enable && self.active && self.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            // Worker exited (e.g. device change or transient error): reap cleanly before backoff check.
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            self.stop = None;
+            self.active = false;
+        }
+
         if enable == self.active {
             return;
         }
         if enable {
+            let streak = self.fail_streak.load(Ordering::Acquire);
+            if streak > 0 {
+                let backoff_secs = (2u64 << streak.saturating_sub(1).min(4)).min(30);
+                let waiting = self
+                    .log_guard
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.last_fail_at)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(backoff_secs));
+                if waiting {
+                    return;
+                }
+            }
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = stop.clone();
             let bands_bg = self.bands.clone();
+            let streak_bg = self.fail_streak.clone();
+            let guard_bg = self.log_guard.clone();
             let handle = std::thread::spawn(move || {
-                run_loopback_thread(stop_bg, bands_bg);
+                run_loopback_thread(stop_bg, bands_bg, streak_bg, guard_bg);
             });
             self.stop = Some(stop);
             self.handle = Some(handle);
@@ -84,71 +137,58 @@ impl Drop for AudioLoopbackVisualizer {
     }
 }
 
-fn run_loopback_thread(stop: Arc<AtomicBool>, bands_out: Arc<Mutex<[f32; 5]>>) {
+fn run_loopback_thread(
+    stop: Arc<AtomicBool>,
+    bands_out: Arc<Mutex<[f32; 5]>>,
+    fail_streak: Arc<AtomicU32>,
+    log_guard: Arc<Mutex<VisualizerLogGuard>>,
+) {
     unsafe {
         let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let res = run_loopback_inner(&stop, &bands_out);
+        let res = run_loopback_inner(&stop, &bands_out, &fail_streak);
         if let Err(e) = res {
-            crate::logger::warn(&format!("[visualizer] WASAPI loopback unavailable: {e}"));
+            fail_streak.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut g) = log_guard.lock() {
+                g.last_fail_at = Some(Instant::now());
+                let should_log = g.last_err.as_deref() != Some(e.as_str())
+                    || g.last_logged_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                if should_log {
+                    g.last_err = Some(e.clone());
+                    g.last_logged_at = Some(Instant::now());
+                    crate::logger::warn(&format!("[visualizer] WASAPI loopback unavailable: {e}"));
+                }
+            }
         }
         if co_ok {
             CoUninitialize();
         }
     }
-    let _ = WAIT_OBJECT_0;
 }
 
 unsafe fn run_loopback_inner(
     stop: &AtomicBool,
     bands_out: &Mutex<[f32; 5]>,
+    fail_streak: &AtomicU32,
 ) -> Result<(), String> {
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .map_err(|e| format!("MMDeviceEnumerator failed: {e}"))?;
-    let device = enumerator
-        .GetDefaultAudioEndpoint(eRender, eMultimedia)
-        .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
-    let client: IAudioClient = device
-        .Activate(CLSCTX_ALL, None)
-        .map_err(|e| format!("Activate(IAudioClient) failed: {e}"))?;
+    let explicit_id = configured_loopback_device_id();
+    let (client, cap, spec) =
+        open_wasapi_capture_client(&enumerator, true, explicit_id.as_deref(), 400_000)?;
+    fail_streak.store(0, Ordering::Release);
 
-    let pwfx = client
-        .GetMixFormat()
-        .map_err(|e| format!("GetMixFormat failed: {e}"))?;
-    if pwfx.is_null() {
-        return Err("GetMixFormat returned null".into());
-    }
-
-    let wfx = *pwfx;
-    let channels = wfx.nChannels.max(1) as usize;
-    let sample_rate = wfx.nSamplesPerSec.max(8000) as f32;
-    let bits = wfx.wBitsPerSample;
-    let is_float = is_ieee_float_format(pwfx);
-
-    let init_res = client.Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK,
-        400_000, // 40ms buffer
-        0,
-        pwfx,
-        None,
-    );
-    CoTaskMemFree(Some(pwfx as *const _));
-    init_res.map_err(|e| format!("IAudioClient::Initialize failed: {e}"))?;
-
-    let cap: IAudioCaptureClient = client
-        .GetService()
-        .map_err(|e| format!("GetService(IAudioCaptureClient) failed: {e}"))?;
-    client
-        .Start()
-        .map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
+    let sample_rate = spec.sample_rate.max(8_000) as f32;
+    let bps = (spec.bits_per_sample as usize / 8).max(1);
+    let frame_bytes = (spec.channels.max(1) * bps).max(1);
 
     let mut ring = [0.0f32; 512];
     let mut ring_pos = 0usize;
     let mut smoothed = [0.16f32; 5];
 
     while !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        std::thread::sleep(Duration::from_millis(16));
         let mut got_audio = false;
         loop {
             let pkt_frames = match cap.GetNextPacketSize() {
@@ -175,19 +215,11 @@ unsafe fn run_loopback_inner(
                 }
             } else {
                 got_audio = true;
-                let frame_bytes = (channels * (bits as usize / 8)).max(1);
                 let total_bytes = num_frames as usize * frame_bytes;
                 let bytes = std::slice::from_raw_parts(data_ptr, total_bytes);
                 for f in 0..num_frames as usize {
-                    let off = f * frame_bytes;
-                    let sample = if is_float && bits == 32 && off + 4 <= bytes.len() {
-                        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-                    } else if bits == 16 && off + 2 <= bytes.len() {
-                        i16::from_le_bytes([bytes[off], bytes[off + 1]]) as f32 / 32768.0
-                    } else {
-                        0.0
-                    };
-                    ring[ring_pos] = sample.clamp(-1.0, 1.0);
+                    let (l, r) = decode_wasapi_frame_to_stereo(bytes, f, spec);
+                    ring[ring_pos] = ((l + r) * 0.5).clamp(-1.0, 1.0);
                     ring_pos = (ring_pos + 1) % ring.len();
                 }
             }
@@ -210,22 +242,6 @@ unsafe fn run_loopback_inner(
 
     let _ = client.Stop();
     Ok(())
-}
-
-unsafe fn is_ieee_float_format(pwfx: *const WAVEFORMATEX) -> bool {
-    let wfx = *pwfx;
-    if wfx.wFormatTag == 3 {
-        // WAVE_FORMAT_IEEE_FLOAT
-        return true;
-    }
-    if wfx.wFormatTag == 0xFFFE && wfx.cbSize >= 22 {
-        // WAVE_FORMAT_EXTENSIBLE
-        let ext = &*(pwfx as *const WAVEFORMATEXTENSIBLE);
-        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: 00000003-0000-0010-8000-00aa00389b71
-        let sub = ext.SubFormat;
-        return sub.data1 == 0x0000_0003 && sub.data2 == 0x0000 && sub.data3 == 0x0010;
-    }
-    false
 }
 
 /// Computes 5 perceptually-spaced Goertzel magnitude bands (bass -> brilliance) in `[0.14, 1.0]`.

@@ -956,7 +956,7 @@ mod visual_wave4 {
                 &g.app.config,
                 &g.app.api_key,
                 &g.app.monitors,
-                crate::win32::settings_window::SettingsSection::DisplayAutoHide,
+                crate::win32::settings_window::SettingsSection::General,
             );
         }
         pump_messages(110);
@@ -983,7 +983,7 @@ mod visual_wave4 {
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    crate::win32::settings_window::SettingsSection::ShelfClipboard,
+                    crate::win32::settings_window::SettingsSection::Productivity,
                 );
             }
             pump_messages(90);
@@ -1003,7 +1003,7 @@ mod visual_wave4 {
                     &g.app.config,
                     &g.app.api_key,
                     &g.app.monitors,
-                    crate::win32::settings_window::SettingsSection::Ai,
+                    crate::win32::settings_window::SettingsSection::AiPhoneMascot,
                 );
             }
             pump_messages(90);

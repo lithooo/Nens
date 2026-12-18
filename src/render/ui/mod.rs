@@ -90,7 +90,9 @@ use media::*;
 use oled_controls::*;
 use overlays::*;
 use primitives::*;
-pub use primitives::compute_marquee_offset;
+pub use primitives::{compute_marquee_offset, MarqueeTracker};
+pub use calendar_page::compute_calendar_grid_layout;
+pub use widgets_page::format_weather_card_texts;
 use record::*;
 use shelf::*;
 use side_islands::*;
@@ -298,6 +300,8 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
                 gpu.swap_pill_snapshots();
             }
             app.active_pill_key = pill_key;
+            app.compact_marquee.reset();
+            app.compact_sub_marquee.reset();
             let kbd_or_rec = matches!(prev_key, PillContentKey::Hud(HudKind::KeyboardLayout, _) | PillContentKey::Recording | PillContentKey::RecCountdown)
                 || matches!(pill_key, PillContentKey::Hud(HudKind::KeyboardLayout, _) | PillContentKey::Recording | PillContentKey::RecCountdown);
             if app.config.motion_preset != MotionPreset::ReducedMotion && app.pill_snapshot_valid && !kbd_or_rec {
@@ -464,12 +468,18 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
             && app.config.album_liquid_bg_enabled
             && (app.media.has_session || custom_media_bg)
         {
-            let pages = app.enabled_pages();
-            let exp_w = pages
-                .iter()
-                .position(|p| *p == CarouselPage::Music)
-                .map(|slot| (1.0 - wrapped_page_delta_n(slot, app.page_pos.value, pages.len().max(1)).abs()).clamp(0.0, 1.0))
-                .unwrap_or(0.0);
+            let trans_t = app.page_transition_t.value.clamp(0.0, 1.0);
+            let exp_w = if app.active_page == CarouselPage::Music {
+                if app.prev_page.is_some_and(|p| p != CarouselPage::Music) && trans_t < 0.995 {
+                    smooth_step(0.04, 0.90, trans_t)
+                } else {
+                    1.0
+                }
+            } else if app.prev_page == Some(CarouselPage::Music) && trans_t < 0.995 {
+                (1.0 - smooth_step(0.06, 0.88, trans_t)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             exp_w * ex * vis * (1.0 - ds * 1.4).max(0.0)
         } else {
             0.0
@@ -740,7 +750,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
                 tr_y,
                 tr_t * vis,
             );
-        } else if toast_t > 0.015 && vis > 0.05 && !app.last_toast_text.is_empty() {
+        } else if toast_t > 0.015 && vis > 0.05 && ex <= 0.45 && !app.last_toast_text.is_empty() {
             let toast_y = island_y + ph + lerp(-18.0, 9.0, toast_t);
             let msg_copy = app.last_toast_text.clone();
             if app.config.gooey_liquid_merge_enabled && toast_t > 0.03 && toast_t < 0.93 {
@@ -1282,8 +1292,6 @@ unsafe fn draw_expanded_content(
     let clip_r = rect(left + 4.0, content_y, left + pw - 4.0, content_y + content_h);
     let page_w = (inner_w - 18.0).max(200.0);
     let page_x_base = inner_x + 9.0;
-    let stride = page_w + 40.0;
-    let pos = app.page_pos.value;
     let enabled_pages = app.enabled_pages();
     let page_count = enabled_pages.len().max(1);
     let base_tx = notch_base_tx(app, cx, sc);
@@ -1305,16 +1313,20 @@ unsafe fn draw_expanded_content(
     {
         dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc.SetTransform(&vp_tx);
-        for (slot_idx, &page) in enabled_pages.iter().enumerate() {
-            let delta = wrapped_page_delta_n(slot_idx, pos, page_count);
-            let dist = delta.abs();
-            if dist >= 0.99 {
+        let frames = compute_direct_page_transition_frames(
+            app.active_page,
+            app.prev_page,
+            app.page_transition_t.value,
+            app.page_transition_dir,
+            app.page_transition_distance,
+        );
+        for (page, dx, alpha_mul, is_incoming) in frames {
+            let p_fade = vp_fade * alpha_mul;
+            if p_fade <= 0.005 {
                 continue;
             }
-            let px = page_x_base + delta * stride * 0.92;
-            let ease_dist = smooth_step(0.0, 0.92, dist);
-            let p_fade = vp_fade * (1.0 - ease_dist).clamp(0.0, 1.0);
-            let interactive = !inbox_blocking && page == app.active_page && dist < 0.25;
+            let px = page_x_base + dx;
+            let interactive = !inbox_blocking && is_incoming;
             match page {
                 CarouselPage::Music => draw_page_music(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
                 CarouselPage::Shelf => draw_page_shelf(gpu, dc, app, cx, sc, px, content_y, page_w, content_h, p_fade, interactive),
@@ -1329,6 +1341,53 @@ unsafe fn draw_expanded_content(
         }
         dc.SetTransform(&base_tx);
         dc.PopAxisAlignedClip();
+    }
+
+    // 2b. Inline Expanded Status / Info Toast Banner (clears content bottom edge & dock dots)
+    let toast_t = app.toast_pill_t.value.clamp(0.0, 1.0);
+    if toast_t > 0.02 && !app.last_toast_text.is_empty() && app.expand_t.value > 0.45 {
+        let msg_copy = app.last_toast_text.clone();
+        let pill_h = 24.0_f32;
+        let max_pill_w = (page_w - 24.0).max(160.0);
+        let pill_w = (msg_copy.chars().count() as f32 * 6.4 + 34.0).clamp(132.0, max_pill_w);
+        let target_bot = content_y + content_h - 6.0;
+        let slide_y = lerp(6.0, 0.0, toast_t);
+        let pill_y = target_bot - pill_h + slide_y;
+        let pill_r = rect(cx - pill_w * 0.5, pill_y, cx + pill_w * 0.5, pill_y + pill_h);
+        let is_err = msg_copy.to_ascii_lowercase().contains("failed")
+            || msg_copy.to_ascii_lowercase().contains("error");
+        let a = fade * toast_t;
+        paint_radial_glow(dc, cx, pill_y + pill_h * 0.5, pill_w * 0.54, 18.0, rgba(0, 0, 0, 0.62 * a));
+        fill_rounded(dc, pill_r, 12.0, rgba(16, 16, 20, 0.98 * a));
+        stroke_rounded(
+            dc,
+            pill_r,
+            12.0,
+            if is_err {
+                rgba(248, 113, 113, 0.55 * a)
+            } else {
+                rgba(255, 255, 255, 0.18 * a)
+            },
+            1.0,
+        );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            &msg_copy,
+            rect(pill_r.left + 10.0, pill_r.top, pill_r.right - 10.0, pill_r.bottom),
+            if is_err {
+                rgba(254, 202, 202, 0.98 * a)
+            } else {
+                rgba(244, 246, 252, 0.96 * a)
+            },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if !inbox_blocking {
+            if let Some(eid) = if is_err { app.last_error_notif_id } else { None } {
+                push_hit(app, cx, sc, pill_r.left, pill_r.top, pill_w, pill_h, UiAction::OpenErrorInInbox(eid));
+            }
+        }
     }
 
     // 3. Subtle Tactile Edge Chevrons (< >) — soft fade in on hover
@@ -1374,11 +1433,31 @@ unsafe fn draw_expanded_content(
 
     const MAX_DOCK: usize = 16;
     let dock_n = page_count.min(MAX_DOCK);
+    let active_slot_idx = enabled_pages.iter().position(|&p| p == app.active_page);
+    let prev_slot_idx = app
+        .prev_page
+        .filter(|&p| p != app.active_page)
+        .and_then(|p| enabled_pages.iter().position(|&ep| ep == p));
+    let trans_t = app.page_transition_t.value.clamp(0.0, 1.0);
+    let slot_closeness = |slot_idx: usize| -> f32 {
+        if prev_slot_idx.is_some() && trans_t < 0.995 {
+            if active_slot_idx == Some(slot_idx) {
+                smooth_step(0.0, 1.0, trans_t)
+            } else if prev_slot_idx == Some(slot_idx) {
+                1.0 - smooth_step(0.0, 1.0, trans_t)
+            } else {
+                0.0
+            }
+        } else if active_slot_idx == Some(slot_idx) {
+            1.0
+        } else {
+            0.0
+        }
+    };
     let mut dot_widths = [5.0_f32; MAX_DOCK];
     let mut total_dots_w = 0.0_f32;
     for (slot_idx, dw) in dot_widths[..dock_n].iter_mut().enumerate() {
-        let dist = wrapped_page_delta_n(slot_idx, pos, page_count).abs();
-        let c = (1.0 - dist).clamp(0.0, 1.0);
+        let c = slot_closeness(slot_idx);
         *dw = lerp(5.0, 15.0, c);
         total_dots_w += *dw;
     }
@@ -1472,10 +1551,8 @@ unsafe fn draw_expanded_content(
     }
 
     for (idx, &p) in enabled_pages.iter().enumerate() {
-        let dist = wrapped_page_delta_n(idx, pos, page_count).abs();
-        let closeness = (1.0 - dist).clamp(0.0, 1.0);
+        let closeness = slot_closeness(idx);
         let active = p == app.active_page;
-        let dot_cx = dot_centers[idx];
         let (ease_t, mag_prox) = item_ts[idx];
         let ix = item_xs[idx];
         let iy = item_ys[idx];
@@ -1543,71 +1620,88 @@ unsafe fn draw_expanded_content(
         }
 
         if !inbox_blocking {
-            if dt_clamped > 0.45 {
-                let sw = slot_w + dock_gap * 0.8;
-                push_hit(app, cx, sc, ix - sw * 0.5, dot_y - 14.0, sw, 28.0, UiAction::SelectPage(p));
-            } else {
-                push_hit(
-                    app,
-                    cx,
-                    sc,
-                    dot_cx - dot_widths[idx] * 0.5 - 3.0,
-                    dot_y - 8.0,
-                    dot_widths[idx] + 6.0,
-                    16.0,
-                    UiAction::SelectPage(p),
-                );
-            }
+            let sw = lerp(dot_widths[idx] + 8.0, slot_w + dock_gap * 0.8, dt_clamped);
+            let sh = lerp(18.0, 28.0, dt_clamped);
+            push_hit(app, cx, sc, ix - sw * 0.5, dot_y - sh * 0.5, sw, sh, UiAction::SelectPage(p));
         }
     }
 
-    // Split-Wrap Pagination Pill (smooth glide on adjacent, split edge dissolve on Camera <-> Media wrap)
+    // Direct / Adjacent Pagination Pill (smooth glide on adjacent, direct crossfade on non-adjacent jumps)
     if dot_fade > 0.015 && dt_clamped < 0.28 && !dot_centers.is_empty() {
-        let worm_i = app.page_worm_pos.rem_euclid(page_count as f32);
-        let i0 = (worm_i.floor() as usize) % page_count;
-        let i1 = (i0 + 1) % page_count;
-        let frac = worm_i - worm_i.floor();
         let worm_fade = (1.0 - dt_clamped / 0.28).clamp(0.0, 1.0) * dot_fade;
-        let is_wrap_boundary = page_count > 2 && i0 == page_count - 1 && i1 == 0 && frac > 0.001 && frac < 0.999;
-
-        if is_wrap_boundary {
-            let out_t = smooth_step(0.0, 0.65, frac);
-            let out_a = worm_fade * (1.0 - out_t);
-            let out_w = lerp(15.0, 5.4, out_t);
-            if out_a > 0.02 {
-                let ox = dot_centers[i0];
-                let oy = item_ys[i0];
-                fill_rounded(
-                    dc,
-                    rect(ox - out_w * 0.5, oy - 2.7, ox + out_w * 0.5, oy + 2.7),
-                    2.7,
-                    rgba(255, 255, 255, 0.96 * out_a),
-                );
-            }
-            let in_t = smooth_step(0.35, 1.0, frac);
-            let in_a = worm_fade * in_t;
-            let in_w = lerp(5.4, 15.0, in_t);
-            if in_a > 0.02 {
-                let ix = dot_centers[i1];
-                let iy = item_ys[i1];
-                fill_rounded(
-                    dc,
-                    rect(ix - in_w * 0.5, iy - 2.7, ix + in_w * 0.5, iy + 2.7),
-                    2.7,
-                    rgba(255, 255, 255, 0.96 * in_a),
-                );
+        let is_jump = app.page_transition_distance >= 2 && prev_slot_idx.is_some() && trans_t < 0.995;
+        if is_jump {
+            if let (Some(i_prev), Some(i_act)) = (prev_slot_idx, active_slot_idx) {
+                let (out_a, in_a) = crate::util::spring::crossfade_pair(trans_t);
+                if out_a > 0.02 && i_prev < dock_n {
+                    let ox = dot_centers[i_prev];
+                    let oy = item_ys[i_prev];
+                    let ow = lerp(5.4, 15.0, out_a);
+                    fill_rounded(
+                        dc,
+                        rect(ox - ow * 0.5, oy - 2.7, ox + ow * 0.5, oy + 2.7),
+                        2.7,
+                        rgba(255, 255, 255, 0.96 * worm_fade * out_a),
+                    );
+                }
+                if in_a > 0.02 && i_act < dock_n {
+                    let ix = dot_centers[i_act];
+                    let iy = item_ys[i_act];
+                    let iw = lerp(5.4, 15.0, in_a);
+                    fill_rounded(
+                        dc,
+                        rect(ix - iw * 0.5, iy - 2.7, ix + iw * 0.5, iy + 2.7),
+                        2.7,
+                        rgba(255, 255, 255, 0.96 * worm_fade * in_a),
+                    );
+                }
             }
         } else {
-            let worm_cx = lerp(dot_centers[i0], dot_centers[i1], frac);
-            let worm_cy = lerp(item_ys[i0], item_ys[i1], frac);
-            let worm_w = 15.0 + 10.0 * app.page_worm_stretch;
-            let worm_h = lerp(5.4, 4.6, (app.page_worm_stretch / 0.45).clamp(0.0, 1.0));
-            fill_rounded(
-                dc,
-                rect(worm_cx - worm_w * 0.5, worm_cy - worm_h * 0.5, worm_cx + worm_w * 0.5, worm_cy + worm_h * 0.5),
-                worm_h * 0.5,
-                rgba(255, 255, 255, 0.96 * worm_fade),
-            );
+            let worm_i = app.page_worm_pos.rem_euclid(page_count as f32);
+            let i0 = (worm_i.floor() as usize) % page_count;
+            let i1 = (i0 + 1) % page_count;
+            let frac = worm_i - worm_i.floor();
+            let is_wrap_boundary = page_count > 2 && i0 == page_count - 1 && i1 == 0 && frac > 0.001 && frac < 0.999;
+
+            if is_wrap_boundary {
+                let out_t = smooth_step(0.0, 0.65, frac);
+                let out_a = worm_fade * (1.0 - out_t);
+                let out_w = lerp(15.0, 5.4, out_t);
+                if out_a > 0.02 {
+                    let ox = dot_centers[i0];
+                    let oy = item_ys[i0];
+                    fill_rounded(
+                        dc,
+                        rect(ox - out_w * 0.5, oy - 2.7, ox + out_w * 0.5, oy + 2.7),
+                        2.7,
+                        rgba(255, 255, 255, 0.96 * out_a),
+                    );
+                }
+                let in_t = smooth_step(0.35, 1.0, frac);
+                let in_a = worm_fade * in_t;
+                let in_w = lerp(5.4, 15.0, in_t);
+                if in_a > 0.02 {
+                    let ix = dot_centers[i1];
+                    let iy = item_ys[i1];
+                    fill_rounded(
+                        dc,
+                        rect(ix - in_w * 0.5, iy - 2.7, ix + in_w * 0.5, iy + 2.7),
+                        2.7,
+                        rgba(255, 255, 255, 0.96 * in_a),
+                    );
+                }
+            } else {
+                let worm_cx = lerp(dot_centers[i0], dot_centers[i1], frac);
+                let worm_cy = lerp(item_ys[i0], item_ys[i1], frac);
+                let worm_w = 15.0 + 10.0 * app.page_worm_stretch;
+                let worm_h = lerp(5.4, 4.6, (app.page_worm_stretch / 0.45).clamp(0.0, 1.0));
+                fill_rounded(
+                    dc,
+                    rect(worm_cx - worm_w * 0.5, worm_cy - worm_h * 0.5, worm_cx + worm_w * 0.5, worm_cy + worm_h * 0.5),
+                    worm_h * 0.5,
+                    rgba(255, 255, 255, 0.96 * worm_fade),
+                );
+            }
         }
     }
 
@@ -1724,6 +1818,34 @@ unsafe fn draw_metaball_bridge(
     if let Some(b) = solid_brush(dc, color) {
         dc.FillGeometry(&path, &*b, None);
     }
+}
+
+/// Pure layout/alpha planner for Direct Two-Page Transitions:
+/// returns ONLY `(page, dx, alpha_mul, is_incoming)` for at most 2 pages (`prev_page` fading out
+/// and `active_page` fading in). Intermediate dock tabs are NEVER returned or rendered.
+#[must_use]
+pub fn compute_direct_page_transition_frames(
+    active_page: CarouselPage,
+    prev_page: Option<CarouselPage>,
+    t: f32,
+    dir: f32,
+    distance: usize,
+) -> Vec<(CarouselPage, f32, f32, bool)> {
+    let tc = t.clamp(0.0, 1.0);
+    if let Some(prev) = prev_page {
+        if prev != active_page && tc < 0.995 {
+            let glide = if distance <= 1 { 28.0_f32 } else { 16.0_f32 };
+            let ease_pos = crate::util::spring::ease_out_cubic(tc);
+            let (out_a, in_a) = crate::util::spring::crossfade_pair(tc);
+            let out_dx = -dir * glide * ease_pos;
+            let in_dx = dir * glide * (1.0 - ease_pos);
+            return vec![
+                (prev, out_dx, out_a, false),
+                (active_page, in_dx, in_a, true),
+            ];
+        }
+    }
+    vec![(active_page, 0.0, 1.0, true)]
 }
 
 #[inline]

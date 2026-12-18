@@ -1072,7 +1072,7 @@ mod visual_wave7a {
                 &g.app.config,
                 &g.app.api_key,
                 &g.app.monitors,
-                crate::win32::settings_window::SettingsSection::MusicLyrics,
+                crate::win32::settings_window::SettingsSection::MediaAndHud,
             );
         }
         pump_messages(100);

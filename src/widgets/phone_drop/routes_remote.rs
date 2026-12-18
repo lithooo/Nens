@@ -1440,7 +1440,9 @@ pub(super) fn stream_loopback_audio(
                     }
                     Err(e) => {
                         reopen_fail_streak = reopen_fail_streak.saturating_add(1);
-                        logger::warn(&format!("[phone-drop] audio hot-swap reopen pending: {e}"));
+                        if reopen_fail_streak == 1 || reopen_fail_streak % 10 == 0 {
+                            logger::warn(&format!("[phone-drop] audio hot-swap reopen pending (attempt {}): {e}", reopen_fail_streak));
+                        }
                         // Keep emitting silence keepalive frames across retry delay so playback stays continuous
                         if use_adpcm_48k {
                             let silence = encode_adpcm_stereo_frame(&[], &[], &mut st_l, &mut st_r);
@@ -1453,7 +1455,8 @@ pub(super) fn stream_loopback_audio(
                                 break;
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(75));
+                        let backoff_ms = (75u64 << reopen_fail_streak.saturating_sub(1).min(3)).min(600);
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
                         continue;
                     }
                 }

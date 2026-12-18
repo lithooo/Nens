@@ -213,21 +213,33 @@ pub(super) unsafe fn draw_page_music(
     let title_y = art_base_y + 6.0;
     let title_right = x + left_col_w - 8.0;
     let title = if app.media.has_session && !app.media.title.is_empty() {
-        app.media.title.as_str()
+        app.media.title.clone()
     } else {
-        "No Active Track"
+        "No Active Track".to_string()
     };
     let marquee_on = !app.is_ultra_battery_saver();
-    draw_text_marquee(
+    let container_moving = !app.pill_w.is_settled()
+        || !app.expand_t.is_settled()
+        || !app.page_transition_t.is_settled();
+    let ctx_key = 0x5000_u64
+        .wrapping_add(app.media.artwork_revision)
+        .wrapping_mul(31)
+        .wrapping_add(u64::from(app.media.is_playing));
+    let mut trk = std::mem::take(&mut app.expanded_media_marquee);
+    draw_text_marquee_tracked(
         gpu,
         dc,
         if lm > 0.5 { &gpu.styles.bold } else { &gpu.styles.title },
-        title,
+        &mut trk,
+        &title,
+        ctx_key,
         rect(title_x, title_y, title_right.max(title_x + 40.0), title_y + 24.0),
         rgba(255, 255, 255, 0.96 * fade),
         get_tick_ms(),
+        container_moving,
         marquee_on,
     );
+    app.expanded_media_marquee = trk;
 
     let sub = if app.media.artist.is_empty() {
         app_label.clone()

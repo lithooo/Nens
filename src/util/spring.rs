@@ -99,6 +99,92 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 #[inline]
+pub fn smooth_step_01(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = (edge1 - edge0).max(1e-5);
+    let t = ((x - edge0) / span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Computes cohesive `(outgoing_alpha, incoming_alpha)` for direct two-page / sub-tab
+/// crossfades so there are zero blank/zero-alpha dead frames mid-transition.
+#[inline]
+pub fn crossfade_pair(t: f32) -> (f32, f32) {
+    let tc = t.clamp(0.0, 1.0);
+    let out_a = (1.0 - smooth_step_01(0.06, 0.88, tc)).clamp(0.0, 1.0);
+    let in_a = smooth_step_01(0.04, 0.90, tc).clamp(0.0, 1.0);
+    (out_a, in_a)
+}
+
+/// Scales `spring_speed_scale` (`0.5..=2.0`) gracefully for tab switches and popovers
+/// so low morph speeds (e.g. `0.5`) never make tab switches or popovers feel sluggish.
+#[inline]
+pub fn crisp_ui_speed_scale(spring_speed_scale: f32) -> f32 {
+    let s = spring_speed_scale.clamp(0.5, 2.0);
+    if s < 1.0 {
+        lerp(0.86, 1.0, (s - 0.5) / 0.5)
+    } else {
+        lerp(1.0, 1.45, (s - 1.0) / 1.0)
+    }
+}
+
+/// Returns critically damped `(omega, zeta)` for direct two-page transitions across
+/// `Normal` (~200-240ms), `Light` (~150ms @ 30fps), and `UltraBatterySaver` (instant).
+#[inline]
+pub fn page_transition_curve(
+    preset_id: u8,
+    spring_speed_scale: f32,
+    is_light: bool,
+    is_ultra: bool,
+) -> (f32, f32) {
+    if is_ultra {
+        return (120.0, 1.0);
+    }
+    if is_light {
+        return (46.0, 1.0);
+    }
+    let crisp = crisp_ui_speed_scale(spring_speed_scale);
+    let base_omega = match preset_id {
+        1 => 46.0, // Snappy (~180ms settle)
+        2 => 36.0, // Silky (~240ms visual settle)
+        3 => 58.0, // ReducedMotion (~140ms)
+        _ => 40.0, // FluidIos (~200-230ms visual settle, full velocity settle <290ms)
+    };
+    (base_omega * crisp.sqrt(), 1.0)
+}
+
+/// Returns unified `(omega, zeta)` for popovers, drawers, context menus, and lightbox overlays.
+#[inline]
+pub fn popover_curve(
+    preset_id: u8,
+    spring_speed_scale: f32,
+    is_light: bool,
+    is_ultra: bool,
+    bouncy: bool,
+) -> (f32, f32) {
+    if is_ultra {
+        return (120.0, 1.0);
+    }
+    if is_light {
+        return (32.0, 1.0);
+    }
+    let crisp = crisp_ui_speed_scale(spring_speed_scale);
+    let (base_omega, base_zeta): (f32, f32) = match preset_id {
+        1 => (26.0, 0.86), // Snappy
+        2 => (20.5, 0.86), // Silky
+        3 => (42.0, 1.0),  // ReducedMotion
+        _ => (23.0, 0.86), // FluidIos
+    };
+    let zeta = if bouncy { base_zeta } else { base_zeta.max(1.0) };
+    (base_omega * crisp.sqrt(), zeta)
+}
+
+#[inline]
 pub fn exp_lerp(current: f32, target: f32, speed: f32, dt: f32) -> (f32, bool) {
     let diff = target - current;
     if diff.abs() < 0.001 {

@@ -568,6 +568,7 @@ unsafe extern "system" fn wnd_proc(
                 unregister_all_hotkeys(hwnd);
                 remove_tray_icon(hwnd);
             });
+            crate::config::flush_debounced_config_save();
             PostQuitMessage(0);
             LRESULT(0)
         }

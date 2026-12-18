@@ -1072,6 +1072,7 @@ impl WidgetSlotConfig {
 }
 
 /// Pure section identifier matching Settings Studio sections for scoped per-section reset.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigSectionId {
     General,

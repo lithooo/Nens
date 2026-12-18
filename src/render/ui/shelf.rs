@@ -184,10 +184,10 @@ pub(super) unsafe fn draw_page_shelf(
         }
     }
 
-    // Sub-tab upward motion-blur entrance (Files / Clipboard / Phone)
-    let sub_t = app.expanded_sub_trans_t.value.clamp(0.0, 1.0);
-    let sub_dy = (1.0 - sub_t) * 14.0;
-    let fade = if sub_t < 0.99 { fade * sub_t.powf(0.75) } else { fade };
+    // Sub-tab upward entrance (Files / Clipboard / Phone) with zero-dead-frame crossfade
+    let sub_t = smooth_step(0.0, 1.0, app.expanded_sub_trans_t.value.clamp(0.0, 1.0));
+    let sub_dy = (1.0 - sub_t) * 12.0;
+    let fade = if sub_t < 0.99 { fade * lerp(0.18, 1.0, sub_t) } else { fade };
     let base_tx = notch_base_tx(app, cx, sc) * Matrix3x2::translation(0.0, sub_dy * sc);
 
     // Frameless Scroll Region matching AI / Prayer / Studio (wheel outside switches tabs, inside scrolls list ONLY)
@@ -1579,6 +1579,8 @@ pub(super) unsafe fn draw_page_shelf(
             items.push(("Reveal in Explorer", ShelfCtxAction::FileReveal));
         }
         if !items.is_empty() {
+            let ctx_t = app.shelf_ctx_menu_t.value.clamp(0.0, 1.0);
+            let ctx_a = fade * ctx_t;
             let menu_w = 148.0_f32;
             let row_h = 26.0_f32;
             let menu_h = items.len() as f32 * row_h + 10.0;
@@ -1589,23 +1591,26 @@ pub(super) unsafe fn draw_page_shelf(
             if interactive {
                 push_hit(app, cx, sc, x, y, w, h, UiAction::ShelfCtxClose);
             }
+            let ctx_tx = scale_around_point(mx + menu_w * 0.5, my + menu_h * 0.5, lerp(0.94, 1.0, ctx_t))
+                * notch_base_tx(app, cx, sc);
+            dc.SetTransform(&ctx_tx);
             fill_rounded(
                 dc,
                 rect(mx - 2.0, my + 2.0, mx + menu_w + 2.0, my + menu_h + 6.0),
                 12.0,
-                rgba(0, 0, 0, 0.55 * fade),
+                rgba(0, 0, 0, 0.55 * ctx_a),
             );
             fill_rounded(
                 dc,
                 rect(mx, my, mx + menu_w, my + menu_h),
                 11.0,
-                rgba(18, 18, 20, 0.98 * fade),
+                rgba(18, 18, 20, 0.98 * ctx_a),
             );
             stroke_rounded(
                 dc,
                 rect(mx, my, mx + menu_w, my + menu_h),
                 11.0,
-                rgba(255, 255, 255, 0.08 * fade),
+                rgba(255, 255, 255, 0.08 * ctx_a),
                 1.0,
             );
             for (i, &(label, act)) in items.iter().enumerate() {
@@ -1614,21 +1619,22 @@ pub(super) unsafe fn draw_page_shelf(
                 let ui_act = UiAction::ShelfCtxInvoke(menu.target, act);
                 let (ih, _) = app.control_anim(action_control_id(&ui_act));
                 if ih > 0.04 {
-                    fill_rounded(dc, rr, 7.0, rgba(255, 255, 255, 0.08 * ih * fade));
+                    fill_rounded(dc, rr, 7.0, rgba(255, 255, 255, 0.08 * ih * ctx_a));
                 }
                 draw_text_aligned(
                     dc,
                     &gpu.styles.small,
                     label,
                     rect(rr.left + 8.0, rr.top, rr.right - 8.0, rr.bottom),
-                    rgba(244, 244, 248, 0.95 * fade),
+                    rgba(244, 244, 248, 0.95 * ctx_a),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     true,
                 );
-                if interactive {
+                if interactive && ctx_t > 0.35 {
                     push_hit(app, cx, sc, rr.left, rr.top, rr.right - rr.left, row_h - 2.0, ui_act);
                 }
             }
+            dc.SetTransform(&notch_base_tx(app, cx, sc));
         }
     }
     dc.PopAxisAlignedClip();

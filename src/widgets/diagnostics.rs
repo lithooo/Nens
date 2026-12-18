@@ -128,6 +128,22 @@ pub fn build_redacted_config_json(cfg: &AppConfig) -> String {
     redact_diagnostics_text(&json)
 }
 
+fn query_monitor_dpi_scale(rect: windows::Win32::Foundation::RECT) -> f32 {
+    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let hmon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_invalid() {
+            let mut dx = 96u32;
+            let mut dy = 96u32;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+                return (dx as f32 / 96.0).clamp(0.75, 4.0);
+            }
+        }
+    }
+    1.0
+}
+
 pub fn build_system_info_report(cfg: &AppConfig, monitors: &[MonitorRect]) -> String {
     let gpu = detected_gpu_adapter_name();
     let arch = std::env::consts::ARCH;
@@ -151,8 +167,15 @@ pub fn build_system_info_report(cfg: &AppConfig, monitors: &[MonitorRect]) -> St
         let w = m.rect.right - m.rect.left;
         let h = m.rect.bottom - m.rect.top;
         let tag = if m.is_primary { "Primary" } else { "Secondary" };
+        let name = if m.name.trim().is_empty() {
+            format!("DISPLAY{}", idx + 1)
+        } else {
+            m.name.trim().to_string()
+        };
+        let dpi_scale = query_monitor_dpi_scale(m.rect);
+        let dpi_pct = (dpi_scale * 100.0).round() as u32;
         out.push_str(&format!(
-            "  [{idx}] {tag} {w}x{h} @ ({}, {})\r\n",
+            "  [{idx}] {name} ({tag}) {w}x{h} @ ({}, {}) · DPI {dpi_pct}% ({dpi_scale:.2}x)\r\n",
             m.rect.left, m.rect.top
         ));
     }
@@ -266,7 +289,12 @@ pub fn export_diagnostics_zip_to(
 }
 
 pub fn export_diagnostics_zip(cfg: &AppConfig, monitors: &[MonitorRect]) -> Result<PathBuf, String> {
-    export_diagnostics_zip_to(cfg, monitors, &desktop_or_temp_dir())
+    if monitors.is_empty() {
+        let live = crate::win32::fullscreen::enumerate_monitors();
+        export_diagnostics_zip_to(cfg, &live, &desktop_or_temp_dir())
+    } else {
+        export_diagnostics_zip_to(cfg, monitors, &desktop_or_temp_dir())
+    }
 }
 
 fn read_combined_log_tail(max_bytes: usize) -> String {
@@ -381,7 +409,12 @@ pub fn export_full_diagnostic_log_txt_to(
 }
 
 pub fn export_full_diagnostic_log_txt(cfg: &AppConfig, monitors: &[MonitorRect]) -> Result<PathBuf, String> {
-    export_full_diagnostic_log_txt_to(cfg, monitors, &desktop_or_temp_dir())
+    if monitors.is_empty() {
+        let live = crate::win32::fullscreen::enumerate_monitors();
+        export_full_diagnostic_log_txt_to(cfg, &live, &desktop_or_temp_dir())
+    } else {
+        export_full_diagnostic_log_txt_to(cfg, monitors, &desktop_or_temp_dir())
+    }
 }
 
 pub fn reveal_in_explorer(path: &Path) {

@@ -1063,6 +1063,10 @@ pub struct AppState {
     pub expand_t: Spring,
     pub visibility_t: Spring,
     pub page_pos: Spring,
+    pub prev_page: Option<CarouselPage>,
+    pub page_transition_t: Spring,
+    pub page_transition_dir: f32,
+    pub page_transition_distance: usize,
     pub lyrics_morph_t: Spring,
     pub ear_r: Spring,
     pub bottom_r: Spring,
@@ -1507,6 +1511,7 @@ pub struct AppState {
     pub otp_detected_at_ms: u64,
     pub otp_copied_flash_until_ms: u64,
     pub shelf_ctx_menu: Option<ShelfCtxMenu>,
+    pub shelf_ctx_menu_t: Spring,
 
     // Wave 11.2 Snap-Grid & Floating Widgets State
     pub bt_battery_devices: Vec<crate::widgets::hud_monitors::BtDeviceBattery>,
@@ -1520,6 +1525,12 @@ pub struct AppState {
     pub widgets_scroll: f32,
     pub widgets_max_scroll: f32,
     pub widgets_scroll_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub widgets_customize_mode: bool,
+
+    // Wave 12.3 Smart Marquee Trackers
+    pub compact_marquee: crate::render::ui::MarqueeTracker,
+    pub compact_sub_marquee: crate::render::ui::MarqueeTracker,
+    pub expanded_media_marquee: crate::render::ui::MarqueeTracker,
 
     // Wave 11.3 Calendar Tab, Inline Event Form & Live Pill State
     pub calendar_store: crate::widgets::calendar::CalendarStore,

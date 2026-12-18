@@ -674,8 +674,53 @@ impl AppState {
                 self.active_page = first;
             }
         }
+        if self.prev_page.is_some_and(|p| !pages.contains(&p) || p == self.active_page) {
+            self.prev_page = None;
+            self.page_transition_t.snap(1.0);
+            self.page_transition_distance = 0;
+        }
         if let Some(slot) = self.page_slot(self.active_page) {
             self.page_pos.snap(slot as f32);
+        }
+    }
+
+    /// Starts a direct two-page transition between `from_page` and `to_page` so intermediate
+    /// tabs are never rendered or glimpsed during non-adjacent dock jumps or rapid clicks.
+    pub fn begin_page_transition(
+        &mut self,
+        from_page: CarouselPage,
+        to_page: CarouselPage,
+        explicit_dir: Option<f32>,
+    ) {
+        if from_page == to_page {
+            if self.page_transition_t.is_settled() {
+                self.prev_page = None;
+                self.page_transition_distance = 0;
+            }
+            return;
+        }
+        let pages = self.enabled_pages();
+        let n = pages.len().max(1) as isize;
+        let from_slot = pages.iter().position(|&p| p == from_page).unwrap_or(0) as isize;
+        let to_slot = pages.iter().position(|&p| p == to_page).unwrap_or(0) as isize;
+        let diff = (to_slot - from_slot).rem_euclid(n);
+        let signed = if diff * 2 > n { diff - n } else { diff };
+        let distance = signed.unsigned_abs().max(1);
+        let dir = explicit_dir.unwrap_or_else(|| if signed >= 0 { 1.0 } else { -1.0 });
+
+        self.page_transition_dir = dir;
+        self.page_transition_distance = distance;
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+            || self.lifecycle != NotchLifecycle::Expanded
+        {
+            self.prev_page = None;
+            self.page_transition_t.snap(1.0);
+            self.page_transition_distance = 0;
+        } else {
+            self.prev_page = Some(from_page);
+            self.page_transition_t.snap(0.0);
+            self.page_transition_t.set_target(1.0);
         }
     }
 
@@ -734,6 +779,13 @@ impl AppState {
         snap_one(&mut self.expand_t, &mut snapped);
         snap_one(&mut self.visibility_t, &mut snapped);
         snap_one(&mut self.page_pos, &mut snapped);
+        self.page_transition_t.set_target(1.0);
+        snap_one(&mut self.page_transition_t, &mut snapped);
+        if self.prev_page.take().is_some() {
+            snapped = true;
+        }
+        self.page_transition_distance = 0;
+        snap_one(&mut self.shelf_ctx_menu_t, &mut snapped);
         snap_one(&mut self.ear_r, &mut snapped);
         snap_one(&mut self.bottom_r, &mut snapped);
         snap_one(&mut self.hover_t, &mut snapped);
@@ -1736,8 +1788,16 @@ impl AppState {
 
     pub fn apply_motion_preset(&mut self) {
         let speed = self.config.spring_speed_scale.clamp(0.5, 2.0);
+        let crisp_speed = crate::util::spring::crisp_ui_speed_scale(speed);
         let light = self.is_light_power_mode();
-        let (stiff_mul, damp_mul) = if self.is_ultra_battery_saver() {
+        let ultra = self.is_ultra_battery_saver();
+        let preset_id = match self.config.motion_preset {
+            MotionPreset::FluidIos => 0,
+            MotionPreset::Snappy => 1,
+            MotionPreset::Silky => 2,
+            MotionPreset::ReducedMotion => 3,
+        };
+        let (stiff_mul, damp_mul) = if ultra {
             (12.0, 5.0)
         } else if light {
             (1.0, 1.0)
@@ -1759,11 +1819,27 @@ impl AppState {
             s.stiffness = k;
             s.damping = d;
         };
+        let (page_w, page_z) = crate::util::spring::page_transition_curve(preset_id, speed, light, ultra);
+        let (pop_w, pop_z) = crate::util::spring::popover_curve(
+            preset_id,
+            speed,
+            light,
+            ultra,
+            self.config.bouncy_animations_enabled,
+        );
+        let seg_w = if ultra { 120.0 } else if light { 30.0 } else { 23.0 * crisp_speed.sqrt() };
+        let seg_z = if light || ultra || !self.config.bouncy_animations_enabled || preset_id == 3 {
+            1.0
+        } else {
+            0.84
+        };
+
         tune(&mut self.pill_w, 300.0, 29.0);
         tune(&mut self.pill_h, 300.0, 29.0);
         tune(&mut self.expand_t, 295.0, 28.5);
         tune(&mut self.visibility_t, 250.0, 25.5);
         tune(&mut self.page_pos, 340.0, 36.8);
+        self.page_transition_t.tune_freq_damping(page_w, page_z);
         tune(&mut self.lyrics_morph_t, 270.0, 26.5);
         tune(&mut self.ear_r, 300.0, 29.0);
         tune(&mut self.bottom_r, 300.0, 29.0);
@@ -1771,9 +1847,9 @@ impl AppState {
         tune(&mut self.droplet_stretch, 320.0, 23.0);
         tune(&mut self.droplet_y_scale, 320.0, 18.0);
         tune(&mut self.dock_t, 180.0, 22.0);
-        tune(&mut self.dock_capsule_x, 380.0, 32.0);
-        tune(&mut self.dock_pill_w, 380.0, 32.0);
-        tune(&mut self.vol_popover_t, 360.0, 26.0);
+        self.dock_capsule_x.tune_freq_damping(page_w, 1.0);
+        self.dock_pill_w.tune_freq_damping(page_w, 1.0);
+        self.vol_popover_t.tune_freq_damping(pop_w, pop_z);
         tune(&mut self.art_scale, 270.0, 24.0);
         tune(&mut self.split_gap_t, 260.0, 19.0);
         tune(&mut self.hover_edge_pull_x, 210.0, 18.8);
@@ -1787,31 +1863,58 @@ impl AppState {
         tune(&mut self.expand_lead_pull, 324.0, 22.3);
         tune(&mut self.expand_trail_pull, 156.25, 18.5);
         tune(&mut self.touch_ripple_t, 250.0, 27.2);
-        tune(&mut self.model_menu_t, 380.0, 29.8);
+        self.model_menu_t.tune_freq_damping(pop_w, pop_z);
+        self.history_menu_t.tune_freq_damping(pop_w, pop_z);
+        self.app_mixer_t.tune_freq_damping(pop_w, pop_z);
+        self.audio_output_t.tune_freq_damping(pop_w, pop_z);
+        self.rec_out_menu_t.tune_freq_damping(pop_w, pop_z);
+        self.rec_in_menu_t.tune_freq_damping(pop_w, pop_z);
+        self.notif_inbox_t.tune_freq_damping(pop_w, pop_z);
+        self.clipboard_qr_t.tune_freq_damping(pop_w, pop_z);
+        self.shelf_ctx_menu_t.tune_freq_damping(pop_w * 1.12, pop_z.max(0.92));
+        self.toast_pill_t.tune_freq_damping(pop_w, pop_z.max(0.90));
+        self.update_pill_t.tune_freq_damping(pop_w, pop_z.max(0.90));
+        self.translation_pill.pill_t.tune_freq_damping(pop_w, pop_z.max(0.90));
+        self.focus_mixer_strip_t.tune_freq_damping(pop_w, 1.0);
+        self.lightbox_t.tune_freq_damping(pop_w * 1.05, pop_z.max(0.88));
         tune(&mut self.completion_pulse_t, 196.0, 20.0);
         tune(&mut self.play_pause_t, 440.0, 32.0);
         tune(&mut self.media_prev_kick, 520.0, 24.0);
         tune(&mut self.media_next_kick, 520.0, 24.0);
-        tune(&mut self.history_menu_t, 380.0, 29.8);
-        tune(&mut self.content_sharpness_t, 560.0, 41.8);
+        self.content_sharpness_t.tune_freq_damping(page_w, 1.0);
+        self.expanded_sub_trans_t.tune_freq_damping(page_w * 1.04, 1.0);
+        self.focus_sub_trans_t.tune_freq_damping(page_w * 1.04, 1.0);
+        self.shelf_filter_trans_t.tune_freq_damping(page_w * 1.04, 1.0);
+        self.onboarding_step_t.tune_freq_damping(page_w, 1.0);
+        self.pill_trans_t.tune_freq_damping(page_w, 1.0);
         tune(&mut self.art_crossfade_t, 132.0, 20.6);
         tune(&mut self.edge_glow_t, 169.0, 21.3);
         tune(&mut self.mascot_eyes.sleep_t, 95.0, 18.0);
         tune(&mut self.mascot_eyes.gaze_x, 185.0, 21.0);
         tune(&mut self.mascot_eyes.gaze_y, 185.0, 21.0);
         tune(&mut self.mascot_eyes.wake_perk_t, 240.0, 18.0);
-        tune(&mut self.seg_shelf_t, 380.0, 31.5);
-        tune(&mut self.seg_shelf_filter_t, 440.0, 34.0);
-        tune(&mut self.seg_phone_filter_t, 440.0, 34.0);
-        tune(&mut self.seg_mirror_t, 440.0, 34.0);
-        tune(&mut self.seg_rec_target_t, 440.0, 34.0);
-        tune(&mut self.seg_rec_format_t, 440.0, 34.0);
-        tune(&mut self.seg_ai_mode_t, 440.0, 34.0);
-        tune(&mut self.seg_focus_mode_t, 440.0, 34.0);
-        tune(&mut self.seg_focus_tab_t, 440.0, 34.0);
-        tune(&mut self.focus_sub_trans_t, 420.0, 35.0);
-        tune(&mut self.shelf_filter_trans_t, 420.0, 35.0);
-        tune(&mut self.lightbox_t, 340.0, 26.0);
+        self.seg_shelf_t.tune_freq_damping(seg_w, seg_z);
+        self.seg_shelf_filter_t.tune_freq_damping(seg_w, seg_z);
+        self.seg_phone_filter_t.tune_freq_damping(seg_w, seg_z);
+        self.seg_mirror_t.tune_freq_damping(seg_w, seg_z);
+        self.seg_rec_target_t.tune_freq_damping(seg_w, seg_z);
+        self.seg_rec_format_t.tune_freq_damping(seg_w, seg_z);
+        self.seg_ai_mode_t.tune_freq_damping(seg_w, seg_z);
+        self.seg_focus_mode_t.tune_freq_damping(seg_w, seg_z);
+        self.seg_focus_tab_t.tune_freq_damping(seg_w, seg_z);
+        for isl in [&mut self.side_rec, &mut self.side_focus, &mut self.side_split] {
+            let isl_w = if ultra { 120.0 } else if light { 24.0 } else { 20.0 * crisp_speed.sqrt() };
+            let isl_z = if light || ultra || !self.config.bouncy_animations_enabled || preset_id == 3 {
+                1.0
+            } else {
+                0.80
+            };
+            isl.vis_t.tune_freq_damping(isl_w, isl_z);
+            isl.expand_t.tune_freq_damping(isl_w * 1.1, isl_z.max(0.84));
+            isl.slot_y.tune_freq_damping(isl_w, if light || ultra { 1.0 } else { 0.86 });
+            tune(&mut isl.edge_bulge_x, 484.0, 24.2);
+            tune(&mut isl.edge_bulge_y, 484.0, 24.2);
+        }
         tune(&mut self.mascot_eyes.happy_squint_t, 170.0, 20.0);
     }
 

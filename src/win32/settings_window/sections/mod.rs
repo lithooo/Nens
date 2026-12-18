@@ -4,11 +4,11 @@ mod general_appearance;
 mod media_ai_prayer;
 mod phone_hud_lab;
 
-
 pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
     let Some(r) = g.renderer.take() else { return };
     g.hit_boxes.clear();
     g.page_drag_slots.clear();
+    g.search_anchors.clear();
     g.main_scroll_track = None;
     g.dd_scroll_track = None;
 
@@ -16,7 +16,8 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
     let w = (r.w_px as f32 / r.dpi_scale).max(400.0);
     let h = (r.h_px as f32 / r.dpi_scale).max(320.0);
     crate::i18n::set_active_language(g.config.language);
-    let sidebar_w = 226.0;
+    let sidebar_w = 240.0;
+    let is_searching = !g.search_query.trim().is_empty();
 
     dc.BeginDraw();
     dc.SetTransform(&Matrix3x2::identity());
@@ -32,14 +33,14 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
         dc.SetTransform(&win_tx);
     }
 
-    // Left frameless OLED Sidebar with crisp colored rounded icon badges
+    // Left frameless OLED Sidebar with pinned Search Bar + 8 non-scrolling categories
     fill_rounded(&dc, rect(0.0, 0.0, sidebar_w, h), 0.0, rgba(10, 10, 13, 1.0));
     if let Some(div) = solid_brush(&dc, rgba(255, 255, 255, 0.06)) {
         dc.DrawLine(Vector2::new(sidebar_w, 0.0), Vector2::new(sidebar_w, h), &*div, 1.0, None);
     }
 
     if let Some(ref ico) = r.brand_icon {
-        let ir = rect(20.0, 18.0, 56.0, 54.0);
+        let ir = rect(18.0, 15.0, 54.0, 51.0);
         windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
             &dc,
             ico,
@@ -48,43 +49,111 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
             windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
             None,
         );
-        draw_text_aligned(&dc, &r.f_h2, "Nens", rect(66.0, 17.0, sidebar_w - 14.0, 40.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.3.0", rect(66.0, 38.0, sidebar_w - 14.0, 56.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_h2, "Nens", rect(64.0, 14.0, sidebar_w - 14.0, 36.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.4.0", rect(64.0, 35.0, sidebar_w - 14.0, 52.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     } else {
-        draw_text_aligned(&dc, &r.f_h2, "Nens", rect(20.0, 18.0, sidebar_w - 16.0, 42.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.3.0", rect(20.0, 40.0, sidebar_w - 16.0, 58.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_h2, "Nens", rect(18.0, 15.0, sidebar_w - 14.0, 38.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.4.0", rect(18.0, 36.0, sidebar_w - 14.0, 53.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     }
 
+    // Pinned OLED Search Box at top of sidebar
+    let sr_r = rect(12.0, SIDEBAR_SEARCH_TOP, sidebar_w - 12.0, SIDEBAR_SEARCH_TOP + 32.0);
+    let sr_focused = g.focused == EditField::SearchSettings;
+    fill_rounded(&dc, sr_r, 10.0, rgba(20, 20, 25, 1.0));
+    stroke_rounded(
+        &dc,
+        sr_r,
+        10.0,
+        if sr_focused { rgba(56, 189, 248, 0.90) } else { rgba(255, 255, 255, 0.08) },
+        if sr_focused { 1.3 } else { 1.0 },
+    );
+    // Magnifying glass vector icon
+    if let Some(sb) = solid_brush(&dc, if sr_focused { rgba(125, 211, 252, 0.95) } else { rgba(142, 148, 168, 0.88) }) {
+        let gcx = sr_r.left + 14.0;
+        let gcy = sr_r.top + 14.5;
+        dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(gcx, gcy), radiusX: 4.3, radiusY: 4.3 }, &*sb, 1.4, None);
+        dc.DrawLine(Vector2::new(gcx + 3.1, gcy + 3.1), Vector2::new(gcx + 6.4, gcy + 6.4), &*sb, 1.5, None);
+    }
+    let sr_text_r = rect(
+        sr_r.left + 26.0,
+        sr_r.top,
+        if g.search_query.is_empty() && !sr_focused { sr_r.right - 46.0 } else { sr_r.right - 26.0 },
+        sr_r.bottom,
+    );
+    let sr_disp = if g.search_query.is_empty() {
+        if sr_focused { "|".to_string() } else { "Search settings...".to_string() }
+    } else if sr_focused {
+        format!("{}|", g.search_query)
+    } else {
+        g.search_query.clone()
+    };
+    draw_text_aligned(
+        &dc,
+        &r.f_small,
+        &sr_disp,
+        sr_text_r,
+        if g.search_query.is_empty() && !sr_focused { rgba(130, 136, 154, 0.85) } else { rgba(244, 244, 248, 0.96) },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    g.hit_boxes.push(HitBox {
+        x: sr_r.left,
+        y: sr_r.top,
+        w: (sr_r.right - sr_r.left) - if g.search_query.is_empty() { 0.0 } else { 24.0 },
+        h: 32.0,
+        action: SettingsAction::FocusField(EditField::SearchSettings),
+        slider: None,
+    });
+    if !g.search_query.is_empty() {
+        let clr_r = rect(sr_r.right - 26.0, sr_r.top + 4.0, sr_r.right - 4.0, sr_r.bottom - 4.0);
+        draw_text_aligned(&dc, &r.f_bold, "×", clr_r, rgba(182, 188, 206, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        g.hit_boxes.push(HitBox {
+            x: clr_r.left,
+            y: clr_r.top,
+            w: 22.0,
+            h: 24.0,
+            action: SettingsAction::ClearSearch,
+            slider: None,
+        });
+    } else if !sr_focused {
+        let kbd_r = rect(sr_r.right - 44.0, sr_r.top + 6.0, sr_r.right - 8.0, sr_r.bottom - 6.0);
+        fill_rounded(dc_ref(&dc), kbd_r, 5.0, rgba(255, 255, 255, 0.06));
+        draw_text_aligned(&dc, &r.f_small, "Ctrl+F", kbd_r, rgba(142, 148, 168, 0.78), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    }
+
+    // 8 Non-Scrolling Sidebar Categories
     let (cur_x, cur_y) = g.cursor_dip;
     let active_idx = SettingsSection::ALL.iter().position(|&s| s == g.section).unwrap_or(0);
-    let target_pill_y = 72.0 + active_idx as f32 * 34.0;
+    let target_pill_y = SIDEBAR_LIST_TOP + active_idx as f32 * SIDEBAR_ROW_PITCH;
     if (g.sidebar_pill_y.target - target_pill_y).abs() > 0.5 {
         g.sidebar_pill_y.target = target_pill_y;
         if g.config.motion_preset == MotionPreset::ReducedMotion {
             g.sidebar_pill_y.snap(target_pill_y);
         }
     }
-    let pill_y = g.sidebar_pill_y.value.clamp(70.0, 72.0 + (SettingsSection::ALL.len() as f32 - 1.0) * 34.0);
-    fill_rounded(&dc, rect(12.0, pill_y, sidebar_w - 12.0, pill_y + 31.5), 10.0, rgba(28, 30, 38, 1.0));
+    let max_pill_y = SIDEBAR_LIST_TOP + (SettingsSection::ALL.len() as f32 - 1.0) * SIDEBAR_ROW_PITCH;
+    let pill_y = g.sidebar_pill_y.value.clamp(SIDEBAR_LIST_TOP - 2.0, max_pill_y);
+    if !is_searching {
+        fill_rounded(&dc, rect(12.0, pill_y, sidebar_w - 12.0, pill_y + SIDEBAR_ROW_H), 10.0, rgba(28, 30, 38, 1.0));
+    }
 
-    let mut sy = 72.0;
+    let mut sy = SIDEBAR_LIST_TOP;
     for sec in SettingsSection::ALL {
-        let row_r = rect(12.0, sy, sidebar_w - 12.0, sy + 31.5);
-        let active = g.section == sec;
+        let row_r = rect(12.0, sy, sidebar_w - 12.0, sy + SIDEBAR_ROW_H);
+        let active = !is_searching && g.section == sec;
         let hovered = cur_x >= row_r.left && cur_x <= row_r.right && cur_y >= row_r.top && cur_y <= row_r.bottom;
         if !active && hovered {
             fill_rounded(&dc, row_r, 10.0, rgba(255, 255, 255, 0.045));
         }
-        // Colored rounded squircle icon badge (22x22)
-        let icon_r = rect(20.0, sy + 4.5, 43.0, sy + 27.5);
+        let icon_r = rect(20.0, sy + 6.5, 43.0, sy + 29.5);
         fill_rounded(&dc, icon_r, 7.0, sec.badge_color());
-        draw_sidebar_glyph(&dc, sec, 31.5, sy + 16.0);
+        draw_sidebar_glyph(&dc, sec, 31.5, sy + 18.0);
 
         draw_text_aligned(
             &dc,
             if active { &r.f_bold } else { &r.f_body },
             sec.title(),
-            rect(53.0, sy, sidebar_w - 18.0, sy + 31.5),
+            rect(52.0, sy, sidebar_w - 14.0, sy + SIDEBAR_ROW_H),
             if active { rgba(255, 255, 255, 1.0) } else { rgba(212, 214, 224, 0.88) },
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
@@ -93,89 +162,86 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
             x: 12.0,
             y: sy,
             w: sidebar_w - 24.0,
-            h: 31.5,
+            h: SIDEBAR_ROW_H,
             action: SettingsAction::SelectSection(sec),
             slider: None,
         });
-        sy += 34.0;
+        sy += SIDEBAR_ROW_PITCH;
     }
 
-    // Right Content Pane + Live Top Search Settings Bar + Per-Section Reset across tabs
+    // Subtle status footer at bottom of sidebar
+    draw_text_aligned(
+        &dc,
+        &r.f_small,
+        &g.status_msg,
+        rect(16.0, h - 34.0, sidebar_w - 16.0, h - 12.0),
+        rgba(130, 136, 154, 0.78),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    // Right Content Pane Header (Category Title + 1-line Description + Reset Section)
     let px = sidebar_w + 24.0;
     let pw = (w - px - 24.0).max(260.0);
-    let has_reset = g.section.to_config_section().is_some();
-    let rst_w = if has_reset { 108.0 } else { 0.0 };
-    let sr_w = 240.0f32.min((pw - 220.0 - rst_w).max(150.0));
-    let sr_x = px + pw - sr_w - (if has_reset { rst_w + 8.0 } else { 0.0 });
-    draw_text_aligned(&dc, &r.f_h1, g.section.title(), rect(px, 20.0, sr_x - 10.0, 50.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    if has_reset {
-        let rst_x = px + pw - rst_w;
-        let rst_r = rect(rst_x, 19.0, rst_x + rst_w, 47.0);
-        let hov = cur_x >= rst_r.left && cur_x <= rst_r.right && cur_y >= rst_r.top && cur_y <= rst_r.bottom;
-        fill_rounded(&dc, rst_r, 11.0, if hov { rgba(244, 63, 94, 0.22) } else { rgba(22, 22, 26, 1.0) });
-        stroke_rounded(&dc, rst_r, 11.0, rgba(255, 255, 255, 0.08), 1.0);
-        draw_text_aligned(&dc, &r.f_small, "Reset Section", rst_r, if hov { rgba(254, 205, 211, 1.0) } else { rgba(203, 213, 225, 0.92) }, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    let btn_w = 108.0_f32;
+    let btn_x = px + pw - btn_w;
+    let btn_r = rect(btn_x, 18.0, btn_x + btn_w, 46.0);
+    let btn_hov = cur_x >= btn_r.left && cur_x <= btn_r.right && cur_y >= btn_r.top && cur_y <= btn_r.bottom;
+
+    if is_searching {
+        let matches = search_settings_entries(&g.search_query);
+        let match_lbl = format!(
+            "Search Results  ·  {} {}",
+            matches.len(),
+            if matches.len() == 1 { "match" } else { "matches" }
+        );
+        draw_text_aligned(&dc, &r.f_h1, &match_lbl, rect(px, 14.0, btn_x - 12.0, 40.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Click any result to jump straight to its setting and auto-expand Advanced sections if needed.", rect(px, 41.0, btn_x - 12.0, 60.0), rgba(148, 154, 174, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+
+        fill_rounded(&dc, btn_r, 10.0, if btn_hov { rgba(56, 189, 248, 0.22) } else { rgba(22, 22, 26, 1.0) });
+        stroke_rounded(&dc, btn_r, 10.0, rgba(255, 255, 255, 0.08), 1.0);
+        draw_text_aligned(&dc, &r.f_small, "Clear Search", btn_r, rgba(226, 232, 240, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER, true);
         g.hit_boxes.push(HitBox {
-            x: rst_r.left,
-            y: rst_r.top,
-            w: rst_w,
+            x: btn_r.left,
+            y: btn_r.top,
+            w: btn_w,
+            h: 28.0,
+            action: SettingsAction::ClearSearch,
+            slider: None,
+        });
+    } else {
+        draw_text_aligned(&dc, &r.f_h1, g.section.title(), rect(px, 14.0, btn_x - 12.0, 40.0), rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, g.section.subtitle(), rect(px, 41.0, btn_x - 12.0, 60.0), rgba(148, 154, 174, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+
+        fill_rounded(&dc, btn_r, 10.0, if btn_hov { rgba(244, 63, 94, 0.22) } else { rgba(22, 22, 26, 1.0) });
+        stroke_rounded(&dc, btn_r, 10.0, rgba(255, 255, 255, 0.08), 1.0);
+        draw_text_aligned(&dc, &r.f_small, "Reset Section", btn_r, if btn_hov { rgba(254, 205, 211, 1.0) } else { rgba(203, 213, 225, 0.92) }, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        g.hit_boxes.push(HitBox {
+            x: btn_r.left,
+            y: btn_r.top,
+            w: btn_w,
             h: 28.0,
             action: SettingsAction::ResetCurrentSection,
             slider: None,
         });
     }
-    let sr_r = rect(sr_x, 19.0, sr_x + sr_w, 47.0);
-    let sr_focused = g.focused == EditField::SearchSettings;
-    fill_rounded(&dc, sr_r, 12.0, rgba(22, 22, 26, 1.0));
-    stroke_rounded(
-        &dc,
-        sr_r,
-        12.0,
-        if sr_focused { rgba(10, 132, 255, 0.90) } else { rgba(255, 255, 255, 0.08) },
-        if sr_focused { 1.3 } else { 1.0 },
-    );
-    let sr_disp = if g.search_query.is_empty() {
-        "Search Settings..."
-    } else {
-        g.search_query.as_str()
-    };
-    draw_text_aligned(
-        &dc,
-        &r.f_small,
-        sr_disp,
-        rect(sr_r.left + 12.0, sr_r.top, sr_r.right - 26.0, sr_r.bottom),
-        if g.search_query.is_empty() { rgba(130, 136, 154, 0.85) } else { rgba(244, 244, 248, 0.96) },
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    );
-    g.hit_boxes.push(HitBox {
-        x: sr_r.left,
-        y: sr_r.top,
-        w: sr_w - 24.0,
-        h: 28.0,
-        action: SettingsAction::FocusField(EditField::SearchSettings),
-        slider: None,
-    });
-    if !g.search_query.is_empty() {
-        let clr_r = rect(sr_r.right - 24.0, sr_r.top + 4.0, sr_r.right - 4.0, sr_r.bottom - 4.0);
-        draw_text_aligned(&dc, &r.f_small, "×", clr_r, rgba(161, 161, 175, 0.9), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        g.hit_boxes.push(HitBox { x: clr_r.left, y: clr_r.top, w: 20.0, h: 20.0, action: SettingsAction::ClearSearch, slider: None });
-    }
 
-    let body_top = 60.0;
+    let body_top = 68.0;
     let body_bot = h - 14.0;
-
-    // Section Body (clipped) with dynamic scroll height — no heavy footer bar (instant auto-save)
     let view_h = (body_bot - body_top).max(120.0);
-    dc.PushAxisAlignedClip(&rect(px - 2.0, body_top, px + pw + 8.0, body_bot), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    dc.PushAxisAlignedClip(&rect(px - 2.0, body_top, px + pw + 8.0, body_bot), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     let sec_u = g.section_trans_t.value.clamp(0.0, 1.0);
     let sec_ease = sec_u * sec_u * (3.0 - 2.0 * sec_u);
     let cy = body_top - g.scroll_y + (1.0 - sec_ease) * 7.0;
-    let end_y = draw_active_section(&dc, &r, g, px, cy, pw - 4.0);
+    let end_y = if is_searching {
+        draw_search_results(&dc, &r, g, px, cy, pw - 4.0)
+    } else {
+        draw_active_section(&dc, &r, g, px, cy, pw - 4.0, cy)
+    };
     dc.PopAxisAlignedClip();
 
     // Floating Gemini Model Dropdown Popover (drawn above clipped body when open)
-    if g.ai_model_dropdown_open && g.section == SettingsSection::Ai {
+    if !is_searching && g.ai_model_dropdown_open && g.section == SettingsSection::AiPhoneMascot {
         if let Some(trig_r) = g.ai_model_dropdown_rect {
             let models = g.config.effective_models();
             let row_h = 30.0_f32;
@@ -194,7 +260,7 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
             fill_rounded(&dc, dd_r, 12.0, rgba(16, 17, 22, 0.98));
             stroke_rounded(&dc, dd_r, 12.0, rgba(255, 255, 255, 0.14), 1.0);
             let inner_dd = rect(dd_r.left + 4.0, dd_r.top + 5.0, dd_r.right - 4.0, dd_r.bottom - 5.0);
-            dc.PushAxisAlignedClip(&inner_dd, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc.PushAxisAlignedClip(&inner_dd, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let max_scroll = (models.len() as f32 * row_h - (inner_dd.bottom - inner_dd.top)).max(0.0);
             g.ai_model_dropdown_scroll = g.ai_model_dropdown_scroll.clamp(0.0, max_scroll);
             for (idx, m) in models.into_iter().enumerate() {
@@ -246,41 +312,17 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
         }
     }
 
-    if !g.search_query.trim().is_empty() {
-        let matches = search_settings_matches(&g.search_query);
-        let row_h = 32.0f32;
-        let pop_w = 320.0f32.min(pw);
-        let pop_x = px + pw - pop_w;
-        let pop_y = 52.0f32;
-        let rows_n = matches.len().min(6).max(1);
-        let pop_h = rows_n as f32 * row_h + 12.0;
-        let pop_r = rect(pop_x, pop_y, pop_x + pop_w, pop_y + pop_h);
-        fill_rounded(&dc, pop_r, 13.0, rgba(16, 16, 20, 0.98));
-        stroke_rounded(&dc, pop_r, 13.0, rgba(255, 255, 255, 0.14), 1.0);
-        if matches.is_empty() {
-            draw_text_aligned(&dc, &r.f_small, "No matching settings", pop_r, rgba(142, 148, 168, 0.9), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        } else {
-            for (mi, (title, _kw, sec)) in matches.iter().take(6).enumerate() {
-                let ry = pop_y + 6.0 + mi as f32 * row_h;
-                let rr = rect(pop_x + 6.0, ry, pop_x + pop_w - 6.0, ry + row_h - 2.0);
-                fill_rounded(&dc, rr, 8.0, rgba(26, 26, 32, 0.94));
-                draw_text_aligned(&dc, &r.f_small, title, rect(rr.left + 10.0, ry, rr.right - 98.0, ry + row_h - 2.0), rgba(244, 244, 248, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                draw_text_aligned(&dc, &r.f_small, sec.title(), rect(rr.right - 96.0, ry, rr.right - 8.0, ry + row_h - 2.0), rgba(125, 211, 252, 0.92), DWRITE_TEXT_ALIGNMENT_TRAILING, true);
-                g.hit_boxes.push(HitBox {
-                    x: rr.left,
-                    y: rr.top,
-                    w: rr.right - rr.left,
-                    h: row_h - 2.0,
-                    action: SettingsAction::JumpSearchResult(*sec),
-                    slider: None,
-                });
-            }
-        }
-    }
-
     let total_h = (end_y - cy).max(0.0);
     g.max_scroll_y = (total_h - view_h + 16.0).max(0.0);
     g.scroll_y = g.scroll_y.clamp(0.0, g.max_scroll_y);
+
+    // Resolve pending search jump scroll target once layout anchors are recorded
+    if let Some(target_id) = g.pending_scroll_id.take() {
+        if let Some(&(_, anchor_y, anchor_h)) = g.search_anchors.iter().find(|&&(id, _, _)| id == target_id) {
+            let desired = (anchor_y - (view_h - anchor_h) * 0.30).clamp(0.0, g.max_scroll_y);
+            g.target_scroll_y = Some(desired);
+        }
+    }
 
     if g.max_scroll_y > 4.0 {
         let trk = SettingsScrollTrack {
@@ -315,6 +357,122 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
     g.renderer = Some(r);
 }
 
+#[inline]
+fn dc_ref(dc: &ID2D1DeviceContext) -> &ID2D1DeviceContext {
+    dc
+}
+
+unsafe fn draw_search_results(
+    dc: &ID2D1DeviceContext,
+    r: &SettingsRenderer,
+    g: &mut SettingsBridge,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    let matches = search_settings_entries(&g.search_query);
+    if matches.is_empty() {
+        let empty_r = rect(x, y + 14.0, x + w, y + 132.0);
+        draw_card_box(dc, empty_r);
+        draw_text_aligned(
+            dc,
+            &r.f_h2,
+            "No matching settings",
+            rect(empty_r.left + 20.0, empty_r.top + 28.0, empty_r.right - 20.0, empty_r.top + 56.0),
+            rgba(244, 244, 248, 0.94),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        draw_text_aligned(
+            dc,
+            &r.f_small,
+            "Try another keyword such as theme, damping, ics, ocr, battery, hotkey, or monitor.",
+            rect(empty_r.left + 24.0, empty_r.top + 60.0, empty_r.right - 24.0, empty_r.bottom - 20.0),
+            rgba(148, 154, 174, 0.90),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        return y + 146.0;
+    }
+
+    let (cur_x, cur_y) = g.cursor_dip;
+    for entry in matches {
+        let cat_title = entry.category.title();
+        let cat_w = (cat_title.chars().count() as f32 * 6.4 + 20.0).clamp(72.0, 148.0);
+        let adv_w = if entry.in_advanced_drawer.is_some() { 76.0 } else { 0.0 };
+        let sub_h = measure_wrapped_text_h(&r.dwrite, &r.f_small, entry.subtitle, (w - 48.0).max(160.0)).max(16.0);
+        let card_h = 12.0 + 22.0 + 5.0 + sub_h + 12.0;
+
+        let card_r = rect(x, y, x + w, y + card_h);
+        let hov = cur_x >= card_r.left && cur_x <= card_r.right && cur_y >= card_r.top && cur_y <= card_r.bottom;
+        fill_rounded(
+            dc,
+            card_r,
+            12.0,
+            if hov { rgba(26, 27, 33, 1.0) } else { rgba(18, 18, 21, 1.0) },
+        );
+        stroke_rounded(
+            dc,
+            card_r,
+            12.0,
+            if hov { rgba(56, 189, 248, 0.45) } else { rgba(255, 255, 255, 0.055) },
+            1.0,
+        );
+
+        // Category pill badge
+        let cat_col = entry.category.badge_color();
+        let cat_r = rect(x + 14.0, y + 11.0, x + 14.0 + cat_w, y + 32.0);
+        fill_rounded(dc, cat_r, 7.0, rgba((cat_col.r * 255.0) as u8, (cat_col.g * 255.0) as u8, (cat_col.b * 255.0) as u8, 0.24));
+        draw_text_aligned(dc, &r.f_small, cat_title, cat_r, rgba(244, 244, 248, 0.96), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+
+        // Setting Title + optional Advanced pill
+        let title_right = x + w - 16.0 - if adv_w > 0.0 { adv_w + 8.0 } else { 0.0 };
+        draw_text_aligned(
+            dc,
+            &r.f_bold,
+            entry.label,
+            rect(cat_r.right + 10.0, y + 10.0, title_right, y + 33.0),
+            rgba(248, 250, 252, 0.98),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+
+        if entry.in_advanced_drawer.is_some() {
+            let adv_r = rect(x + w - 14.0 - adv_w, y + 11.0, x + w - 14.0, y + 32.0);
+            fill_rounded(dc, adv_r, 7.0, rgba(139, 92, 246, 0.20));
+            stroke_rounded(dc, adv_r, 7.0, rgba(139, 92, 246, 0.36), 0.8);
+            draw_text_aligned(dc, &r.f_small, "Advanced", adv_r, rgba(216, 180, 254, 0.98), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        }
+
+        // 1-line explanatory subtitle
+        draw_text_aligned(
+            dc,
+            &r.f_small,
+            entry.subtitle,
+            rect(x + 14.0, y + 38.0, x + w - 14.0, y + card_h - 10.0),
+            rgba(148, 154, 174, 0.92),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+
+        g.hit_boxes.push(HitBox {
+            x: card_r.left,
+            y: card_r.top,
+            w,
+            h: card_h,
+            action: SettingsAction::JumpSearchResult {
+                category: entry.category,
+                id: entry.id,
+                drawer: entry.in_advanced_drawer,
+            },
+            slider: None,
+        });
+
+        y += card_h + 10.0;
+    }
+    y
+}
+
 pub(super) unsafe fn draw_active_section(
     dc: &ID2D1DeviceContext,
     r: &SettingsRenderer,
@@ -322,22 +480,16 @@ pub(super) unsafe fn draw_active_section(
     x: f32,
     y: f32,
     w: f32,
+    cy_base: f32,
 ) -> f32 {
     match g.section {
-        SettingsSection::General => general_appearance::draw_general(dc, r, g, x, y, w),
-        SettingsSection::DisplayAutoHide => general_appearance::draw_display_auto_hide(dc, r, g, x, y, w),
-        SettingsSection::Appearance => general_appearance::draw_appearance(dc, r, g, x, y, w),
-        SettingsSection::Pages => general_appearance::draw_pages(dc, r, g, x, y, w),
-        SettingsSection::Widgets => general_appearance::draw_widgets(dc, r, g, x, y, w),
-        SettingsSection::Calendar => phone_hud_lab::draw_calendar(dc, r, g, x, y, w),
-        SettingsSection::MusicLyrics => media_ai_prayer::draw_music_lyrics(dc, r, g, x, y, w),
-        SettingsSection::Ai => media_ai_prayer::draw_ai(dc, r, g, x, y, w),
-        SettingsSection::Prayer => media_ai_prayer::draw_prayer(dc, r, g, x, y, w),
-        SettingsSection::ShelfClipboard => media_ai_prayer::draw_shelf_clipboard(dc, r, g, x, y, w),
-        SettingsSection::Recorder => media_ai_prayer::draw_recorder(dc, r, g, x, y, w),
-        SettingsSection::PhoneDrop => phone_hud_lab::draw_phone_drop(dc, r, g, x, y, w),
-        SettingsSection::HudPopups => phone_hud_lab::draw_hud_popups(dc, r, g, x, y, w),
-        SettingsSection::Diagnostics => phone_hud_lab::draw_diagnostics(dc, r, g, x, y, w),
-        SettingsSection::TestLab => phone_hud_lab::draw_test_lab(dc, r, g, x, y, w),
+        SettingsSection::General => general_appearance::draw_general(dc, r, g, x, y, w, cy_base),
+        SettingsSection::Appearance => general_appearance::draw_appearance(dc, r, g, x, y, w, cy_base),
+        SettingsSection::MotionAndFeel => general_appearance::draw_motion_and_feel(dc, r, g, x, y, w, cy_base),
+        SettingsSection::MediaAndHud => media_ai_prayer::draw_media_and_hud(dc, r, g, x, y, w, cy_base),
+        SettingsSection::WidgetsAndCalendar => media_ai_prayer::draw_widgets_and_calendar(dc, r, g, x, y, w, cy_base),
+        SettingsSection::Productivity => phone_hud_lab::draw_productivity(dc, r, g, x, y, w, cy_base),
+        SettingsSection::AiPhoneMascot => phone_hud_lab::draw_ai_phone_mascot(dc, r, g, x, y, w, cy_base),
+        SettingsSection::ShortcutsDiagnostics => phone_hud_lab::draw_shortcuts_diagnostics(dc, r, g, x, y, w, cy_base),
     }
 }

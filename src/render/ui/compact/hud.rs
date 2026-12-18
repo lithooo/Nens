@@ -688,48 +688,41 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                         b.body.clone()
                     };
                     let marquee_on = !app.is_ultra_battery_saver();
-                    if marquee_on && !crate::render::markdown::contains_arabic_rtl(&top_hdr) {
-                        draw_text_marquee(
-                            gpu,
-                            dc,
-                            &gpu.styles.bold,
-                            &top_hdr,
-                            rect(msg_l, 5.0, right_edge, row1_h * 0.50),
-                            rgba(248, 250, 252, 0.98 * fade),
-                            now,
-                            true,
-                        );
-                    } else {
-                        draw_text_content_bidi(
-                            dc,
-                            &gpu.styles.bold,
-                            &top_hdr,
-                            rect(msg_l, 5.0, right_edge, row1_h * 0.50),
-                            rgba(248, 250, 252, 0.98 * fade),
-                            true,
-                        );
-                    }
-                    if marquee_on && !crate::render::markdown::contains_arabic_rtl(&sub_line) {
-                        draw_text_marquee(
-                            gpu,
-                            dc,
-                            &gpu.styles.small,
-                            &sub_line,
-                            rect(msg_l, row1_h * 0.48, right_edge, row1_h - 5.0),
-                            rgba(226, 232, 240, 0.88 * fade),
-                            now,
-                            true,
-                        );
-                    } else {
-                        draw_text_content_bidi(
-                            dc,
-                            &gpu.styles.small,
-                            &sub_line,
-                            rect(msg_l, row1_h * 0.48, right_edge, row1_h - 5.0),
-                            rgba(226, 232, 240, 0.88 * fade),
-                            true,
-                        );
-                    }
+                    let container_moving = !app.pill_w.is_settled()
+                        || app.pill_trans_active
+                        || !app.pill_trans_t.is_settled()
+                        || !app.expand_t.is_settled();
+                    let ctx_key = 0x4000_u64.wrapping_add(app.hud_event_rev);
+                    let mut trk_h = std::mem::take(&mut app.compact_marquee);
+                    draw_text_marquee_tracked(
+                        gpu,
+                        dc,
+                        &gpu.styles.bold,
+                        &mut trk_h,
+                        &top_hdr,
+                        ctx_key,
+                        rect(msg_l, 5.0, right_edge, row1_h * 0.50),
+                        rgba(248, 250, 252, 0.98 * fade),
+                        now,
+                        container_moving,
+                        marquee_on,
+                    );
+                    app.compact_marquee = trk_h;
+                    let mut trk_s = std::mem::take(&mut app.compact_sub_marquee);
+                    draw_text_marquee_tracked(
+                        gpu,
+                        dc,
+                        &gpu.styles.small,
+                        &mut trk_s,
+                        &sub_line,
+                        ctx_key,
+                        rect(msg_l, row1_h * 0.48, right_edge, row1_h - 5.0),
+                        rgba(226, 232, 240, 0.88 * fade),
+                        now,
+                        container_moving,
+                        marquee_on,
+                    );
+                    app.compact_sub_marquee = trk_s;
 
                     if app.phone_notif_reply_open && ph > 64.0 {
                         let bar_top = row1_h + 4.0;

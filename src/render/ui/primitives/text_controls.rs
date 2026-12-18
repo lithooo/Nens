@@ -1,24 +1,40 @@
 use super::*;
 
-pub(in crate::render::ui) unsafe fn measure_single_line_w(
+pub(in crate::render::ui) unsafe fn measure_single_line_w_bidi(
     dwrite: &IDWriteFactory,
     fmt: &IDWriteTextFormat,
     text: &str,
     max_h: f32,
+    rtl: bool,
 ) -> f32 {
-    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    let _ = fmt.SetReadingDirection(if rtl {
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+    } else {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    });
     let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    with_utf16_buf(text, |w| {
-        if let Ok(layout) = dwrite.CreateTextLayout(w, fmt, 2000.0, max_h.max(12.0)) {
+    let w = with_utf16_buf(text, |w| {
+        if let Ok(layout) = dwrite.CreateTextLayout(w, fmt, 4000.0, max_h.max(12.0)) {
             let mut metrics = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut metrics).is_ok() {
                 return metrics.widthIncludingTrailingWhitespace;
             }
         }
         text.chars().count() as f32 * 7.5
-    })
+    });
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    w
+}
+
+pub(in crate::render::ui) unsafe fn measure_single_line_w(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_h: f32,
+) -> f32 {
+    measure_single_line_w_bidi(dwrite, fmt, text, max_h, contains_arabic_rtl(text))
 }
 pub(in crate::render::ui) fn format_mmss(ms: i64) -> String {
     let secs = (ms / 1000).max(0);
@@ -47,20 +63,121 @@ pub(in crate::render::ui) fn format_header_datetime() -> String {
     format!("{dow}, {mon} {}  ·  {h12}:{:02} {ap}", st.wDay, st.wMinute)
 }
 
-/// Computes horizontal marquee scroll offset `(x_shift_px, should_animate)` for overflowing single-line text.
-/// Pauses 1.4s at start, scrolls at 28 px/s to show trailing characters, pauses 1.2s at end, and loops smoothly.
+/// Stateful Smart Marquee tracker ensuring smooth, glitch-free scrolling:
+/// - Resets immediately when text or context key changes.
+/// - Holds offset `0.0` while container width/springs are animating or until `avail_w`
+///   has settled within `<= 1.0 px` for at least `150 ms`.
+/// - Locks cycle width during an active marquee pass so sub-pixel jitter never causes jumps.
+#[derive(Debug, Clone, Default)]
+pub struct MarqueeTracker {
+    pub last_text: String,
+    pub last_context_key: u64,
+    pub last_avail_w: f32,
+    pub stable_since_ms: Option<u64>,
+    pub marquee_start_ms: Option<u64>,
+    pub locked_avail_w: f32,
+    pub is_rtl: bool,
+    pub overflowing: bool,
+}
+
+impl MarqueeTracker {
+    /// Width settle tolerance in logical DIPs before starting the marquee settle timer.
+    pub const SETTLE_TOLERANCE_PX: f32 = 1.0;
+    /// Duration container width must remain settled before beginning the 1.4s start hold.
+    pub const SETTLE_HOLD_MS: u64 = 150;
+
+    pub fn reset(&mut self) {
+        self.last_text.clear();
+        self.last_context_key = 0;
+        self.last_avail_w = 0.0;
+        self.stable_since_ms = None;
+        self.marquee_start_ms = None;
+        self.locked_avail_w = 0.0;
+        self.is_rtl = false;
+        self.overflowing = false;
+    }
+
+    #[must_use]
+    pub fn is_pending_or_active(&self) -> bool {
+        self.overflowing
+    }
+
+    /// Advances stabilization state and computes `(dx_neg, active, rtl)`:
+    /// - `dx_neg <= 0.0` is the magnitude (`-mag`) along reading progress (caller shifts left for LTR, right for RTL).
+    /// - `active` is true once settled `>= 150ms` and enabled.
+    pub fn update(
+        &mut self,
+        text: &str,
+        context_key: u64,
+        text_w: f32,
+        avail_w: f32,
+        now_ms: u64,
+        container_moving: bool,
+        enabled: bool,
+    ) -> (f32, bool, bool) {
+        let rtl = contains_arabic_rtl(text);
+        self.is_rtl = rtl;
+
+        if self.last_text != text || self.last_context_key != context_key {
+            self.last_text.clear();
+            self.last_text.push_str(text);
+            self.last_context_key = context_key;
+            self.last_avail_w = avail_w;
+            self.stable_since_ms = None;
+            self.marquee_start_ms = None;
+            self.locked_avail_w = avail_w;
+        }
+
+        let overflows = avail_w > 8.0 && text_w > avail_w + 4.0;
+        self.overflowing = enabled && overflows;
+
+        if !enabled || !overflows {
+            self.last_avail_w = avail_w;
+            self.stable_since_ms = None;
+            self.marquee_start_ms = None;
+            return (0.0, false, rtl);
+        }
+
+        if container_moving || (avail_w - self.last_avail_w).abs() > Self::SETTLE_TOLERANCE_PX {
+            self.last_avail_w = avail_w;
+            self.stable_since_ms = None;
+            self.marquee_start_ms = None;
+            self.locked_avail_w = avail_w;
+            return (0.0, false, rtl);
+        }
+
+        let settled_at = *self.stable_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(settled_at) < Self::SETTLE_HOLD_MS {
+            self.marquee_start_ms = None;
+            self.locked_avail_w = avail_w;
+            return (0.0, false, rtl);
+        }
+
+        let start_ms = *self.marquee_start_ms.get_or_insert_with(|| {
+            self.locked_avail_w = avail_w;
+            now_ms
+        });
+        let elapsed = now_ms.saturating_sub(start_ms);
+        let (dx, active) = compute_marquee_offset(text_w, self.locked_avail_w.max(avail_w.min(self.locked_avail_w)), elapsed, true);
+        (dx, active, rtl)
+    }
+}
+
+/// Computes horizontal marquee scroll offset `(x_shift_px, should_animate)` from **elapsed** settle time.
+/// Pauses 1.4s at start, scrolls at 28 px/s to show trailing characters, pauses 1.2s at end, and smoothly eases back.
 /// Returns `(0.0, false)` when `enabled` is false (Ultra Battery Saver) or `text_w <= avail_w`.
 #[must_use]
-pub fn compute_marquee_offset(text_w: f32, avail_w: f32, now_ms: u64, enabled: bool) -> (f32, bool) {
+pub fn compute_marquee_offset(text_w: f32, avail_w: f32, elapsed_ms: u64, enabled: bool) -> (f32, bool) {
     if !enabled || avail_w <= 8.0 || text_w <= avail_w + 4.0 {
         return (0.0, false);
     }
     let overflow = (text_w - avail_w + 10.0).max(0.0);
     const PAUSE_START_MS: u64 = 1400;
     const PAUSE_END_MS: u64 = 1200;
+    const RETURN_MS: u64 = 500;
     let scroll_ms = ((overflow / 28.0) * 1000.0).round().max(600.0) as u64;
-    let cycle = PAUSE_START_MS + scroll_ms + PAUSE_END_MS + 400;
-    let t = now_ms % cycle;
+    let cycle = PAUSE_START_MS + scroll_ms + PAUSE_END_MS + RETURN_MS;
+    let t = elapsed_ms % cycle;
     if t < PAUSE_START_MS {
         (0.0, true)
     } else if t < PAUSE_START_MS + scroll_ms {
@@ -69,13 +186,171 @@ pub fn compute_marquee_offset(text_w: f32, avail_w: f32, now_ms: u64, enabled: b
     } else if t < PAUSE_START_MS + scroll_ms + PAUSE_END_MS {
         (-overflow, true)
     } else {
-        let ret_p = (t - PAUSE_START_MS - scroll_ms - PAUSE_END_MS) as f32 / 400.0;
-        (-overflow * (1.0 - ret_p.clamp(0.0, 1.0)), true)
+        let raw = ((t - PAUSE_START_MS - scroll_ms - PAUSE_END_MS) as f32 / RETURN_MS as f32).clamp(0.0, 1.0);
+        let smooth = raw * raw * (3.0 - 2.0 * raw);
+        (-overflow * (1.0 - smooth), true)
     }
 }
 
-/// Draws single-line text with smooth horizontal marquee scrolling when overflowing and `enabled` is true;
-/// falls back cleanly to static ellipsis clipping when `enabled` is false or text fits.
+unsafe fn create_horizontal_edge_fade_mask(
+    dc: &ID2D1DeviceContext,
+    left: f32,
+    right: f32,
+    fade_left: bool,
+    fade_right: bool,
+    fade_px: f32,
+) -> Option<ID2D1LinearGradientBrush> {
+    let w = (right - left).max(1.0);
+    let frac = (fade_px / w).clamp(0.02, 0.24);
+    let a_l = if fade_left { 0.0 } else { 1.0 };
+    let a_r = if fade_right { 0.0 } else { 1.0 };
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba(255, 255, 255, a_l),
+        },
+        D2D1_GRADIENT_STOP {
+            position: frac,
+            color: rgba(255, 255, 255, 1.0),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0 - frac,
+            color: rgba(255, 255, 255, 1.0),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba(255, 255, 255, a_r),
+        },
+    ];
+    let col = ID2D1RenderTarget::CreateGradientStopCollection(
+        dc,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    )
+    .ok()?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2::new(left, 0.0),
+        endPoint: Vector2::new(right, 0.0),
+    };
+    dc.CreateLinearGradientBrush(&props, None, &col).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_marquee_clipped(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    text_w: f32,
+    avail_w: f32,
+    dx_neg: f32,
+    rtl: bool,
+) {
+    let mag = (-dx_neg).max(0.0);
+    let overflow = (text_w - avail_w + 10.0).max(0.0);
+    let (fade_left, fade_right) = if rtl {
+        (mag + 0.5 < overflow, mag > 0.5)
+    } else {
+        (mag > 0.5, mag + 0.5 < overflow)
+    };
+    let fade_w = (avail_w * 0.10).clamp(6.0, 14.0);
+    let mask_opt = if fade_left || fade_right {
+        create_horizontal_edge_fade_mask(dc, dst.left, dst.right, fade_left, fade_right, fade_w)
+    } else {
+        None
+    };
+
+    if let Some(mask) = mask_opt.as_ref() {
+        let layer_params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: dst,
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(Some(mask.clone().into())),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        dc.PushLayer(&layer_params, None);
+    }
+
+    dc.PushAxisAlignedClip(&dst, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let span_w = text_w + 20.0;
+    let wide_r = if rtl {
+        // Anchor start edge at dst.right; shift rightward (+mag) to reveal overflowing left tail
+        rect(dst.right - span_w + mag, dst.top, dst.right + mag, dst.bottom)
+    } else {
+        // Anchor start edge at dst.left; shift leftward (-mag) to reveal overflowing right tail
+        rect(dst.left - mag, dst.top, dst.left - mag + span_w, dst.bottom)
+    };
+    let _ = fmt.SetReadingDirection(if rtl {
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+    } else {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    });
+    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    with_utf16_buf(text, |w| {
+        if let Some(brush) = solid_brush(dc, color) {
+            dc.DrawText(
+                w,
+                fmt,
+                &wide_r,
+                &*brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    });
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    dc.PopAxisAlignedClip();
+
+    if mask_opt.is_some() {
+        dc.PopLayer();
+    }
+}
+
+/// Stateful Smart Marquee drawing with automatic text/context reset, width-settle stabilization,
+/// BiDi Arabic RTL awareness, edge-fade masking, and UltraBatterySaver static ellipsis fallback.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::render::ui) unsafe fn draw_text_marquee_tracked(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    tracker: &mut MarqueeTracker,
+    text: &str,
+    context_key: u64,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    now_ms: u64,
+    container_moving: bool,
+    enabled: bool,
+) {
+    let avail_w = (dst.right - dst.left).max(0.0);
+    let rtl = contains_arabic_rtl(text);
+    let text_w = measure_single_line_w_bidi(&gpu.dwrite, fmt, text, (dst.bottom - dst.top).max(16.0), rtl);
+    let (dx_neg, active, rtl) = tracker.update(
+        text,
+        context_key,
+        text_w,
+        avail_w,
+        now_ms,
+        container_moving,
+        enabled,
+    );
+    let overflows = avail_w > 8.0 && text_w > avail_w + 4.0;
+    if !enabled || !overflows {
+        draw_text_content_bidi(dc, fmt, text, dst, color, true);
+        return;
+    }
+    let effective_dx = if active { dx_neg } else { 0.0 };
+    render_marquee_clipped(dc, fmt, text, dst, color, text_w, avail_w, effective_dx, rtl);
+}
+
+/// Stateless BiDi-safe Smart Marquee helper for transient pills (uses elapsed time passed by caller).
+/// Falls back cleanly to static ellipsis clipping when `enabled` is false or text fits.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::render::ui) unsafe fn draw_text_marquee(
     gpu: &GpuRenderer,
@@ -84,20 +359,18 @@ pub(in crate::render::ui) unsafe fn draw_text_marquee(
     text: &str,
     dst: D2D_RECT_F,
     color: D2D1_COLOR_F,
-    now_ms: u64,
+    elapsed_ms: u64,
     enabled: bool,
 ) {
     let avail_w = (dst.right - dst.left).max(0.0);
-    let text_w = measure_single_line_w(&gpu.dwrite, fmt, text, (dst.bottom - dst.top).max(16.0));
-    let (dx, active) = compute_marquee_offset(text_w, avail_w, now_ms, enabled);
+    let rtl = contains_arabic_rtl(text);
+    let text_w = measure_single_line_w_bidi(&gpu.dwrite, fmt, text, (dst.bottom - dst.top).max(16.0), rtl);
+    let (dx, active) = compute_marquee_offset(text_w, avail_w, elapsed_ms, enabled);
     if !active {
-        draw_text_aligned(dc, fmt, text, dst, color, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_content_bidi(dc, fmt, text, dst, color, true);
         return;
     }
-    dc.PushAxisAlignedClip(&dst, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    let wide_r = rect(dst.left + dx, dst.top, dst.left + dx + text_w + 16.0, dst.bottom);
-    draw_text_aligned(dc, fmt, text, wide_r, color, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    dc.PopAxisAlignedClip();
+    render_marquee_clipped(dc, fmt, text, dst, color, text_w, avail_w, dx, rtl);
 }
 
 // =================================================================================================

@@ -30,6 +30,8 @@ mod wave11_2_tests;
 #[cfg(test)]
 mod wave11_3_tests;
 #[cfg(test)]
+mod wave12_tests;
+#[cfg(test)]
 mod visual_verify;
 
 use std::time::{Duration, Instant};

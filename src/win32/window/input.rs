@@ -36,6 +36,7 @@ pub(super) unsafe fn try_handle_input_msg(
                 // Moving onto a different-DPI monitor updates GetDpiForWindow; sync once more to guarantee crisp scale.
                 c.sync_window_geometry();
                 c.sync_fullscreen_visibility();
+                settings_window::sync_monitors(&c.app.monitors);
                 c.app.dirty = true;
             });
             LRESULT(0)
@@ -1230,6 +1231,18 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.app.ai_ctx_menu_pt = None;
                 }
                 c.app.shelf_ctx_menu = c.app.resolve_shelf_context_menu_for_point(x, y);
+                if c.app.shelf_ctx_menu.is_some() {
+                    if c.app.config.motion_preset == crate::config::MotionPreset::ReducedMotion
+                        || c.app.is_ultra_battery_saver()
+                    {
+                        c.app.shelf_ctx_menu_t.snap(1.0);
+                    } else {
+                        c.app.shelf_ctx_menu_t.snap(0.0);
+                        c.app.shelf_ctx_menu_t.set_target(1.0);
+                    }
+                } else {
+                    c.app.shelf_ctx_menu_t.set_target(0.0);
+                }
                 c.app.dirty = true;
             });
             LRESULT(0)
@@ -1279,7 +1292,7 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.app.config.lyrics_font_scale =
                         (c.app.config.lyrics_font_scale + delta * 0.08).clamp(0.70, 1.80);
                     c.gpu.set_lyrics_font_scale(c.app.config.lyrics_font_scale);
-                    let _ = crate::config::save_config(&c.app.config);
+                    crate::config::request_debounced_config_save(&c.app.config, 650);
                     c.app.set_status(format!(
                         "Lyrics Size {:.0}%",
                         c.app.config.lyrics_font_scale * 100.0

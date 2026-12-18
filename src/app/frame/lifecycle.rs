@@ -120,16 +120,24 @@ impl AppState {
             logger::event(&format!("Notch expand -> page={}", resolved.label()));
         }
         let was_expanded = self.lifecycle == NotchLifecycle::Expanded;
-        let page_changed = !was_expanded || self.active_page != resolved;
+        let prev_active = self.active_page;
+        let page_changed = !was_expanded || prev_active != resolved;
         if !was_expanded {
             self.play_ui_sound_kind(UiSoundKind::NotchExpand);
-        } else if self.active_page != resolved {
+        } else if prev_active != resolved {
             self.play_ui_sound_kind(UiSoundKind::TabSwitch);
         }
         self.lifecycle = NotchLifecycle::Expanded;
         self.eyes_peek_isolated = false;
         self.droplet_dir_opening = true;
         self.active_page = resolved;
+        if !was_expanded {
+            self.prev_page = None;
+            self.page_transition_t.snap(1.0);
+            self.page_transition_distance = 0;
+        } else {
+            self.begin_page_transition(prev_active, resolved, None);
+        }
         self.notif_reply_open = false;
         self.phone_notif_reply_open = false;
         self.hover_edge_pull_x.set_target(0.0);
@@ -201,10 +209,14 @@ impl AppState {
             self.maybe_fetch_lyrics(self.notch_hwnd_raw);
         }
         if let Some(slot) = self.page_slot(resolved) {
-            let n = self.enabled_pages().len().max(1) as f32;
-            let norm = slot as f32;
-            if (self.page_pos.target.rem_euclid(n) - norm).abs() > 0.01 {
-                self.set_carousel_target_shortest(resolved);
+            if !was_expanded {
+                self.page_pos.snap(slot as f32);
+            } else {
+                let n = self.enabled_pages().len().max(1) as f32;
+                let norm = slot as f32;
+                if (self.page_pos.target.rem_euclid(n) - norm).abs() > 0.01 {
+                    self.set_carousel_target_shortest(resolved);
+                }
             }
         }
         self.recompute_targets();
@@ -233,8 +245,10 @@ impl AppState {
         let cur_i = self.page_pos.target.round() as isize;
 
         let target_page = pages[wrapped_slot];
-        let page_changed = self.active_page != target_page;
+        let prev_active = self.active_page;
+        let page_changed = prev_active != target_page;
         self.active_page = target_page;
+        self.shelf_ctx_menu = None;
         self.webcam_overlay_open = false;
         self.vol_popover_open = false;
         self.vol_popover_hover = false;
@@ -266,6 +280,11 @@ impl AppState {
                 self.dock_icon_kicks[target_page as usize].impulse(11.5);
             }
         }
+        self.begin_page_transition(
+            prev_active,
+            target_page,
+            Some(if delta_steps >= 0 { 1.0 } else { -1.0 }),
+        );
         self.page_pos.set_target((cur_i + delta_steps) as f32);
         self.recompute_targets();
         self.dirty = true;
@@ -1001,11 +1020,27 @@ impl AppState {
         );
         self.ear_r.tune_freq_damping(eff_omega, zeta);
         self.bottom_r.tune_freq_damping(eff_omega, zeta);
-        self.dock_t.tune_freq_damping(12.0 * dock_spd * spd.sqrt(), dock_zeta);
+        let crisp_spd = crate::util::spring::crisp_ui_speed_scale(spd);
+        let preset_id = match self.config.motion_preset {
+            MotionPreset::FluidIos => 0,
+            MotionPreset::Snappy => 1,
+            MotionPreset::Silky => 2,
+            MotionPreset::ReducedMotion => 3,
+        };
+        let (pop_w, pop_z) = crate::util::spring::popover_curve(
+            preset_id,
+            spd,
+            light_mode,
+            self.is_ultra_battery_saver(),
+            self.config.bouncy_animations_enabled,
+        );
+        self.dock_t.tune_freq_damping(14.5 * dock_spd * crisp_spd.sqrt(), dock_zeta);
         self.edge_bulge_x.tune_freq_damping(22.0 * spd.sqrt(), 0.55);
         self.edge_bulge_y.tune_freq_damping(22.0 * spd.sqrt(), 0.55);
         self.edge_ripple_amp.tune_freq_damping(12.0 * spd.sqrt(), 0.48);
-        self.vol_popover_t.tune_freq_damping(18.0 * spd.sqrt(), 0.74);
+        self.vol_popover_t.tune_freq_damping(pop_w, pop_z);
+        self.shelf_ctx_menu_t
+            .set_target(if self.shelf_ctx_menu.is_some() { 1.0 } else { 0.0 });
         self.model_menu_t
             .set_target(if self.ai_show_model_menu { 1.0 } else { 0.0 });
         self.history_menu_t
@@ -1084,6 +1119,8 @@ impl AppState {
             || !self.expand_t.is_settled()
             || !self.visibility_t.is_settled()
             || !self.page_pos.is_settled()
+            || !self.page_transition_t.is_settled()
+            || !self.shelf_ctx_menu_t.is_settled()
             || !self.lyrics_morph_t.is_settled()
             || !self.ear_r.is_settled()
             || !self.bottom_r.is_settled()
@@ -1285,18 +1322,21 @@ impl AppState {
         let active_toast = !self.toast_pill_t.is_settled();
         let long_marquee_active = !reduced
             && visible_now
-            && ((self.media.has_session
-                && self.media.title.chars().count() >= 22
-                && (self.lifecycle == NotchLifecycle::Collapsed
-                    || (self.lifecycle == NotchLifecycle::Expanded
-                        && self.active_page == CarouselPage::Music)))
+            && (self.compact_marquee.is_pending_or_active()
+                || self.compact_sub_marquee.is_pending_or_active()
+                || self.expanded_media_marquee.is_pending_or_active()
+                || (self.media.has_session
+                    && self.media.title.chars().count() >= 18
+                    && (self.lifecycle == NotchLifecycle::Collapsed
+                        || (self.lifecycle == NotchLifecycle::Expanded
+                            && self.active_page == CarouselPage::Music)))
                 || self.active_notification.as_ref().is_some_and(|n| {
                     now < self.notif_expires_ms
-                        && (n.title.chars().count() >= 24 || n.body.chars().count() >= 34)
+                        && (n.title.chars().count() >= 20 || n.body.chars().count() >= 28)
                 })
                 || self.phone_notif_banner.as_ref().is_some_and(|b| {
                     now < b.expires_ms
-                        && (b.title.chars().count() >= 24 || b.body.chars().count() >= 34)
+                        && (b.title.chars().count() >= 20 || b.body.chars().count() >= 28)
                 }));
 
         self.dirty
@@ -1339,6 +1379,8 @@ impl AppState {
             || !self.expand_t.is_settled()
             || !self.visibility_t.is_settled()
             || !self.page_pos.is_settled()
+            || !self.page_transition_t.is_settled()
+            || !self.shelf_ctx_menu_t.is_settled()
             || !self.lyrics_morph_t.is_settled()
             || !self.dock_t.is_settled()
             || !self.dock_capsule_x.is_settled()

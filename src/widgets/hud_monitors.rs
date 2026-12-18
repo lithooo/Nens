@@ -29,9 +29,10 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    GetProcessMemoryInfo, K32EmptyWorkingSet, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     PROCESS_MEMORY_COUNTERS_EX2,
 };
+use windows::Win32::System::Memory::SetProcessWorkingSetSizeEx;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, REG_QWORD, REG_SZ,
@@ -40,8 +41,12 @@ use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GetSystemTimeAsFileTime, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     SYSTEM_INFO,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, GetSystemTimes,
+    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, GetSystemTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL,
@@ -79,6 +84,158 @@ pub struct SystemVitals {
     pub gpu_pct: Option<u8>,
     pub battery_pct: Option<u8>,
     pub charging: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceSpikeKind {
+    Cpu,
+    Ram,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceSpikeAlert {
+    pub kind: ResourceSpikeKind,
+    pub value_pct: u8,
+    pub top_process: String,
+}
+
+pub const SPIKE_CPU_THRESHOLD_PCT: f32 = 95.0;
+pub const SPIKE_RAM_THRESHOLD_PCT: f32 = 92.0;
+pub const SPIKE_SUSTAINED_MS: u64 = 30_000;
+pub const SPIKE_COOLDOWN_MS: u64 = 180_000;
+
+/// Pure threshold, 30s sustained-window, and cooldown tracker for sustained resource spikes.
+#[derive(Debug, Clone, Default)]
+pub struct ResourceSpikeMonitor {
+    pub high_since_ms: Option<u64>,
+    pub last_alert_ms: Option<u64>,
+}
+
+impl ResourceSpikeMonitor {
+    pub fn update(
+        &mut self,
+        enabled: bool,
+        now_ms: u64,
+        cpu_pct: f32,
+        ram_pct: f32,
+    ) -> Option<ResourceSpikeKind> {
+        if !enabled {
+            self.high_since_ms = None;
+            return None;
+        }
+        let cpu_high = cpu_pct >= SPIKE_CPU_THRESHOLD_PCT;
+        let ram_high = ram_pct >= SPIKE_RAM_THRESHOLD_PCT;
+        let kind = if cpu_high {
+            Some(ResourceSpikeKind::Cpu)
+        } else if ram_high {
+            Some(ResourceSpikeKind::Ram)
+        } else {
+            self.high_since_ms = None;
+            return None;
+        };
+        let since = *self.high_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) < SPIKE_SUSTAINED_MS {
+            return None;
+        }
+        if let Some(last) = self.last_alert_ms {
+            if now_ms.saturating_sub(last) < SPIKE_COOLDOWN_MS {
+                return None;
+            }
+        }
+        self.last_alert_ms = Some(now_ms);
+        kind
+    }
+}
+
+/// Identifies the top CPU or RAM process when a sustained 30s resource spike occurs.
+/// Called strictly off the UI thread inside `TelemetryWorker` only when an alert fires.
+pub fn find_top_resource_culprit(kind: ResourceSpikeKind) -> String {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return "System".to_string();
+        };
+        let self_pid = GetCurrentProcessId();
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut procs: Vec<(u32, String)> = Vec::new();
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                if pe.th32ProcessID > 4 && pe.th32ProcessID != self_pid {
+                    let end = pe
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(pe.szExeFile.len());
+                    let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                    if !name.is_empty() {
+                        procs.push((pe.th32ProcessID, name));
+                    }
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+
+        let read_time = |pid: u32| -> Option<u64> {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut c = FILETIME::default();
+            let mut e = FILETIME::default();
+            let mut k = FILETIME::default();
+            let mut u = FILETIME::default();
+            let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
+            let _ = CloseHandle(h);
+            if !ok {
+                return None;
+            }
+            let kt = ((k.dwHighDateTime as u64) << 32) | k.dwLowDateTime as u64;
+            let ut = ((u.dwHighDateTime as u64) << 32) | u.dwLowDateTime as u64;
+            Some(kt.saturating_add(ut))
+        };
+
+        match kind {
+            ResourceSpikeKind::Ram => {
+                let mut best: (usize, String) = (0, "System".to_string());
+                for (pid, name) in procs {
+                    if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                        let mut pmc = PROCESS_MEMORY_COUNTERS {
+                            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                            ..Default::default()
+                        };
+                        if GetProcessMemoryInfo(h, &mut pmc, pmc.cb).is_ok()
+                            && pmc.WorkingSetSize > best.0
+                        {
+                            best = (pmc.WorkingSetSize, name);
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                }
+                best.1
+            }
+            ResourceSpikeKind::Cpu => {
+                let mut t0: HashMap<u32, u64> = HashMap::new();
+                for &(pid, _) in &procs {
+                    if let Some(t) = read_time(pid) {
+                        t0.insert(pid, t);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                let mut best: (u64, String) = (0, "System".to_string());
+                for (pid, name) in procs {
+                    if let (Some(&prev), Some(cur)) = (t0.get(&pid), read_time(pid)) {
+                        let delta = cur.saturating_sub(prev);
+                        if delta > best.0 {
+                            best = (delta, name);
+                        }
+                    }
+                }
+                best.1
+            }
+        }
+    }
 }
 
 /// Pure gating helper for Meeting Auto-DND: suppresses transient notification popups
@@ -1072,6 +1229,15 @@ pub fn read_process_ram_mb() -> u32 {
             return ((bytes as f64) / (1024.0 * 1024.0)).round().max(1.0) as u32;
         }
         0
+    }
+}
+
+/// Releases cold working-set pages back to the OS standby list after extended idle/hidden periods.
+pub fn trim_process_working_set() {
+    unsafe {
+        let proc_h = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSizeEx(proc_h, usize::MAX, usize::MAX, Default::default());
+        let _ = K32EmptyWorkingSet(proc_h);
     }
 }
 
@@ -2116,6 +2282,7 @@ pub struct TelemetryDemand {
     pub stats_net_enabled: bool,
     pub proc_mon_enabled: bool,
     pub brightness_enabled: bool,
+    pub spike_alert_enabled: bool,
 }
 
 /// Snapshot of updated background process monitor state pushed from `TelemetryWorker`.
@@ -2135,6 +2302,7 @@ pub struct TelemetrySnapshot {
     pub stats: Option<SystemStats>,
     pub brightness_changed: Option<u8>,
     pub process_update: Option<TelemetryProcessUpdate>,
+    pub resource_spike: Option<ResourceSpikeAlert>,
 }
 
 /// Dedicated background worker thread (`NensTelemetryWorker`) that owns blocking COM, PDH,
@@ -2170,6 +2338,9 @@ impl TelemetryWorker {
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 let mut monitors = SmartHudMonitors::new();
                 let mut proc_mon = crate::widgets::process_monitor::ProcessMonitorState::new();
+                let mut spike_mon = ResourceSpikeMonitor::default();
+                let mut prev_spike_cpu = read_system_cpu_times();
+                let mut last_spike_poll_ms = 0u64;
 
                 // Populate expensive Bluetooth + DXVA2/WMI baselines off the UI thread.
                 let init_bt: HashSet<String> = query_connected_bt_devices().into_keys().collect();
@@ -2244,12 +2415,43 @@ impl TelemetryWorker {
                     } else {
                         None
                     };
+                    let spike_upd = if !cur_demand.spike_alert_enabled {
+                        spike_mon.update(false, now, 0.0, 0.0);
+                        prev_spike_cpu = None;
+                        None
+                    } else if now.saturating_sub(last_spike_poll_ms) >= 1000 {
+                        last_spike_poll_ms = now;
+                        let cur_cpu = read_system_cpu_times();
+                        let cpu_pct = match (prev_spike_cpu, cur_cpu) {
+                            (Some(p), Some(c)) => compute_system_cpu_pct(p, c),
+                            _ => 0.0,
+                        };
+                        if cur_cpu.is_some() {
+                            prev_spike_cpu = cur_cpu;
+                        }
+                        let (_, _, ram_pct) = read_system_ram_gb_and_pct();
+                        spike_mon.update(true, now, cpu_pct, ram_pct).map(|kind| {
+                            let val = match kind {
+                                ResourceSpikeKind::Cpu => cpu_pct.round().clamp(0.0, 100.0) as u8,
+                                ResourceSpikeKind::Ram => ram_pct.round().clamp(0.0, 100.0) as u8,
+                            };
+                            let top_process = find_top_resource_culprit(kind);
+                            ResourceSpikeAlert {
+                                kind,
+                                value_pct: val,
+                                top_process,
+                            }
+                        })
+                    } else {
+                        None
+                    };
 
                     if priv_upd.is_some()
                         || vitals_upd.is_some()
                         || stats_upd.is_some()
                         || br_upd.is_some()
                         || proc_upd.is_some()
+                        || spike_upd.is_some()
                     {
                         if let Ok(mut snap) = s_bg.write() {
                             if let Some(p) = priv_upd {
@@ -2266,6 +2468,9 @@ impl TelemetryWorker {
                             }
                             if let Some(pu) = proc_upd {
                                 snap.process_update = Some(pu);
+                            }
+                            if let Some(sp) = spike_upd {
+                                snap.resource_spike = Some(sp);
                             }
                         }
                         unsafe {

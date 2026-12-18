@@ -96,6 +96,10 @@ impl FrameHub {
             (0, Vec::new(), 0.0)
         }
     }
+
+    pub fn snapshot_fps(&self) -> f32 {
+        self.slot.lock().map(|g| g.fps).unwrap_or(0.0)
+    }
 }
 
 static GLOBAL_HUB: OnceLock<Arc<FrameHub>> = OnceLock::new();
@@ -286,7 +290,7 @@ pub fn sync_virtual_cam_bridge(enabled: bool, port: u16) {
 
 pub fn current_virtual_cam_status() -> VirtualCamStatus {
     let hub = global_hub();
-    let (_, _, fps) = hub.snapshot();
+    let fps = hub.snapshot_fps();
     let port = ACTIVE_PORT.load(Ordering::Relaxed);
     let (has_mf, detected) = probe_virtual_cam_capabilities();
     VirtualCamStatus {

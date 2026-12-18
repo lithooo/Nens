@@ -784,6 +784,15 @@ pub(crate) fn extract_file_thumbnail_jpeg(path: &Path, max_dim: u32) -> Result<V
     Ok(bytes)
 }
 
+pub(crate) fn clear_file_thumb_cache() {
+    if let Some(cache) = FILE_THUMB_CACHE.get() {
+        if let Ok(mut g) = cache.lock() {
+            g.clear();
+            g.shrink_to_fit();
+        }
+    }
+}
+
 struct ComMtaGuard(bool);
 
 impl ComMtaGuard {

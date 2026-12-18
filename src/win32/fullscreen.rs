@@ -2,20 +2,25 @@
 //! SetWinEventHook, SHQueryUserNotificationState, window class heuristics, and monitor bounds checks.
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
     ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHAppBarMessage, SHQueryUserNotificationState, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA,
+    QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
-    IsWindowVisible, IsZoomed, PostMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
-    GWL_EXSTYLE, GWL_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION,
-    WS_EX_TOPMOST, WS_THICKFRAME,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_EX_TOPMOST, WS_THICKFRAME,
 };
 
 pub const WM_APP_FOREGROUND_CHANGED: u32 = 0x8000 + 8;
@@ -306,6 +311,112 @@ fn is_shell_window_class(name: &str) -> bool {
         name,
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "SecondaryTrayWnd"
     )
+}
+
+/// Case-insensitive basename matcher for Per-App Auto-Hide rules (accepts `app` or `app.exe`).
+#[must_use]
+pub fn is_app_hidden(exe_name: &str, hidden_apps: &[String]) -> bool {
+    let fg = exe_name
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if fg.is_empty() || hidden_apps.is_empty() {
+        return false;
+    }
+    let fg_stem = fg.strip_suffix(".exe").unwrap_or(&fg);
+    hidden_apps.iter().any(|rule| {
+        let r = rule
+            .trim()
+            .trim_matches('"')
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if r.is_empty() {
+            return false;
+        }
+        let r_stem = r.strip_suffix(".exe").unwrap_or(&r);
+        fg == r || fg_stem == r_stem
+    })
+}
+
+/// Reads the executable filename (`foo.exe`) owning `hwnd` without UI-blocking IPC.
+pub fn read_window_process_exe(hwnd: HWND) -> Option<String> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = full.rsplit(['\\', '/']).next().unwrap_or(&full).trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+}
+
+/// Reads the active external foreground window's executable filename (skips Nens windows itself).
+pub fn read_foreground_process_exe(notch_hwnd: HWND) -> Option<String> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == notch_hwnd || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        read_window_process_exe(fg)
+    }
+}
+
+/// Queries whether the Windows 11 taskbar has auto-hide (`ABS_AUTOHIDE`) active.
+pub fn is_taskbar_auto_hide_active() -> bool {
+    unsafe {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        (SHAppBarMessage(ABM_GETSTATE, &mut abd) & (ABS_AUTOHIDE as usize)) != 0
+    }
+}
+
+/// Returns `true` when the user is interacting with the Windows taskbar / tray flyouts
+/// so Nens avoids re-asserting topmost Z-order on top of active shell taskbar menus.
+pub fn is_foreground_shell_tray_or_popup() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let cls = read_window_class_name(fg);
+        matches!(
+            cls.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "SecondaryTrayWnd"
+        )
+    }
 }
 
 unsafe extern "system" fn enum_mon_proc(

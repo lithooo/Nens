@@ -39,7 +39,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -335,7 +335,7 @@ impl GpuRenderer {
             ID2D1Factory::CreateStrokeStyle(&d2d_factory, &props, None).ok()
         };
 
-        Ok(Self {
+        let gpu = Self {
             _dq_controller: dq_controller,
             _compositor: compositor,
             _desktop_target: desktop_target,
@@ -383,7 +383,34 @@ impl GpuRenderer {
             live_preview_rev: 0,
             live_preview_size: (0, 0),
             live_preview_bmp: None,
-        })
+        };
+        gpu.prewarm_text_caches();
+        Ok(gpu)
+    }
+
+    /// Lightweight DirectWrite layout warmup so first tab expand/switch compiles zero cold glyph runs on UI interaction.
+    pub fn prewarm_text_caches(&self) {
+        let sample_w: Vec<u16> = "Nens 0123456789 AM PM % Ask Gemini Media Focus Shelf Widgets\u{2600}\u{263E}"
+            .encode_utf16()
+            .collect();
+        let formats = [
+            &self.styles.title,
+            &self.styles.body,
+            &self.styles.bold,
+            &self.styles.small,
+            &self.styles.caption,
+            &self.styles.mono,
+            &self.styles.hero,
+            &self.styles.display,
+        ];
+        unsafe {
+            for fmt in formats {
+                if let Ok(layout) = self.dwrite.CreateTextLayout(&sample_w, fmt, 420.0, 64.0) {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let _ = layout.GetMetrics(&mut m);
+                }
+            }
+        }
     }
 
     pub fn set_font_scale(&mut self, new_scale: f32) {
@@ -742,12 +769,19 @@ impl GpuRenderer {
 
     pub fn trim_caches(&mut self, keep_webcam: bool, keep_lightbox: bool) {
         self.shelf_icons.clear();
+        self.shelf_icons.shrink_to_fit();
         self.shelf_thumbs.clear();
+        self.shelf_thumbs.shrink_to_fit();
         self.clipboard_thumbs.clear();
+        self.clipboard_thumbs.shrink_to_fit();
         self.phone_gallery_thumbs.clear();
+        self.phone_gallery_thumbs.shrink_to_fit();
         self.phone_clip_thumbs.clear();
+        self.phone_clip_thumbs.shrink_to_fit();
         self.attachment_thumbs.clear();
+        self.attachment_thumbs.shrink_to_fit();
         self.animated_images.clear();
+        self.animated_images.shrink_to_fit();
         self.ai_img_bmp = None;
         if !keep_lightbox {
             self.lightbox_file_cache = None;

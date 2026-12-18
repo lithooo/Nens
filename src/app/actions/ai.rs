@@ -491,12 +491,17 @@ impl AppState {
             }
             UiAction::AiClearHistory => {
                 self.ai_history.clear();
+                self.ai_history.shrink_to_fit();
                 self.ai_code_snippets.clear();
+                self.ai_code_snippets.shrink_to_fit();
                 self.ai_prompt.clear();
+                self.ai_prompt.shrink_to_fit();
                 self.ai_editing_idx = None;
                 self.ai_edit_backup = None;
                 self.ai_attachments.clear();
+                self.ai_attachments.shrink_to_fit();
                 self.ai_last_sent_attachments.clear();
+                self.ai_last_sent_attachments.shrink_to_fit();
                 self.ai_audio = None;
                 self.ai_last_sent_audio = None;
                 self.ai_scroll = 0.0;
@@ -512,11 +517,16 @@ impl AppState {
                 self.cancel_ai_edit();
                 self.sync_saved_chat_history();
                 self.ai_history.clear();
+                self.ai_history.shrink_to_fit();
                 self.ai_code_snippets.clear();
+                self.ai_code_snippets.shrink_to_fit();
                 self.ai_prompt.clear();
+                self.ai_prompt.shrink_to_fit();
                 self.ai_editor.clear();
                 self.ai_attachments.clear();
+                self.ai_attachments.shrink_to_fit();
                 self.ai_last_sent_attachments.clear();
+                self.ai_last_sent_attachments.shrink_to_fit();
                 self.ai_audio = None;
                 self.ai_last_sent_audio = None;
                 self.ai_scroll = 0.0;
@@ -693,6 +703,7 @@ impl AppState {
             UiAction::AiRefreshModels => {
                 if !self.ai_models_busy {
                     self.ai_models_busy = true;
+                    self.ai_models_manual_refresh = true;
                     let local_base = self.config.effective_local_ai_base_url();
                     crate::widgets::gemini::set_active_ai_provider_config(
                         self.config.ai_provider,

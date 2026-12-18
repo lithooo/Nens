@@ -20,21 +20,22 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetFocus, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
+    GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, FindWindowW, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
     IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS,
-    GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDC_SIZENS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
-    WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CS_DBLCLKS, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, LWA_ALPHA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
+    WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CREATE,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -78,6 +79,21 @@ use crate::widgets::ui_sounds::UiSoundKind;
 pub const WM_APP_PHONE_PROBE_REQ: u32 = 0x8000 + 58;
 pub const WM_APP_PHONE_RING_REQ: u32 = 0x8000 + 60;
 pub const WM_APP_TEST_LAB_ACTION: u32 = 0x8000 + 68;
+pub const WM_APP_AUDIO_WARM_DONE: u32 = 0x8000 + 70;
+
+static WARMED_AUDIO_CACHE: std::sync::Mutex<
+    Option<(
+        Vec<crate::widgets::audio_power::AudioOutputDevice>,
+        Vec<crate::widgets::audio_power::AudioOutputDevice>,
+    )>,
+> = std::sync::Mutex::new(None);
+
+pub(super) fn take_warmed_audio_devices() -> Option<(
+    Vec<crate::widgets::audio_power::AudioOutputDevice>,
+    Vec<crate::widgets::audio_power::AudioOutputDevice>,
+)> {
+    WARMED_AUDIO_CACHE.lock().ok().and_then(|mut g| g.take())
+}
 use crate::win32::basket_window::{self, BasketTileIntent, WM_APP_BASKET_ACTION};
 use crate::win32::transform_window::{self, WM_APP_TRANSFORM_DONE};
 use crate::widgets::screen_recorder::{WM_APP_REC_DONE, WM_APP_REC_TICK};
@@ -208,6 +224,9 @@ mod context;
 mod input;
 mod messages;
 
+#[cfg(test)]
+pub(crate) use context::compute_hidden_trigger_center_x;
+
 use input::*;
 #[cfg(test)]
 pub(crate) use input::{is_point_inside_base_notch, should_be_click_through};
@@ -278,6 +297,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
         app.notch_hwnd_raw = hwnd.0 as usize;
         // Clear any legacy GDI clip region so DirectComposition / Direct2D keeps crisp anti-aliased edges.
         let _ = SetWindowRgn(hwnd, None, true);
+        apply_capture_exclusion(hwnd, app.config.exclude_from_capture);
         let gpu = GpuRenderer::new(hwnd, CANVAS_LOGICAL_W, CANVAS_LOGICAL_H, actual_scale)?;
         let drop_mb = app.drop_mailbox.clone();
 
@@ -375,6 +395,25 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
                 app.phone_pair_mailbox.clone(),
             );
         }
+        // Warm COM audio endpoint device cache off the UI thread so first expand to Record/Media is instant.
+        {
+            let raw_hwnd = hwnd.0 as usize;
+            let _ = std::thread::Builder::new()
+                .name("NensAudioWarm".into())
+                .spawn(move || {
+                    let outs = crate::widgets::audio_power::enumerate_audio_outputs();
+                    let ins = crate::widgets::audio_power::enumerate_audio_inputs();
+                    if let Ok(mut g) = WARMED_AUDIO_CACHE.lock() {
+                        *g = Some((outs, ins));
+                    }
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
+                        WM_APP_AUDIO_WARM_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                });
+        }
         let _ = SetTimer(Some(hwnd), TIMER_PRAYER_TICK, 1000, None);
         let _ = SetTimer(Some(hwnd), TIMER_INTERACT_POLL, 25, None);
 
@@ -446,6 +485,16 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
         ));
 
         Ok(ctx)
+    }
+}
+
+pub fn apply_capture_exclusion(hwnd: HWND, exclude: bool) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let aff = WINDOW_DISPLAY_AFFINITY(if exclude { 0x11 } else { 0x00 });
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, aff);
     }
 }
 

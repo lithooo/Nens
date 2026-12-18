@@ -34,7 +34,8 @@ use crate::widgets::gemini::{
 };
 use crate::widgets::gemini_live::{GeminiLiveSession, LiveUiSnapshot};
 use crate::widgets::hud_monitors::{
-    spawn_fetch_local_weather, DeviceEventInfo, LocalWeatherSnapshot, PrivacyState, SystemStats,
+    spawn_fetch_local_weather, DeviceEventInfo, LocalWeatherSnapshot, PrivacyState,
+    ResourceSpikeAlert, SystemStats,
 };
 use crate::widgets::lyrics::{
     active_line_index, make_track_key, spawn_lyrics_fetch, LyricsCache, LyricsMailbox, LyricsState,

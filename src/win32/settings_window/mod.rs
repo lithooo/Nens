@@ -40,18 +40,16 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, LWA_ALPHA, SIZE_MINIMIZED, SWP_NOMOVE,
-    SWP_NOSIZE, SW_RESTORE, SW_SHOWNORMAL, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    GetClientRect, GetForegroundWindow, IsIconic, IsWindow, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    ShowWindow, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, LWA_ALPHA, SIZE_MINIMIZED,
+    SW_RESTORE, SW_SHOWNORMAL, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETICON,
     WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU,
@@ -68,9 +66,10 @@ use crate::config::{
 use crate::logger::{self, redact_secret};
 use crate::render::geometry::{rgba, sample_desktop_wallpaper_palette};
 use crate::render::ui::{
-    draw_floating_lyrics_styled, draw_mascot_eyes_expr, draw_media_bg_backdrop_custom,
-    draw_page_dock_icon, draw_text_aligned, draw_text_aligned_rtl, draw_text_bi, fill_rounded, rect,
-    resolve_media_bg_palette, stroke_rounded,
+    clear_brush_pool_for_dc, draw_floating_lyrics_styled, draw_mascot_eyes_expr,
+    draw_media_bg_backdrop_custom, draw_page_dock_icon, draw_text_aligned,
+    draw_text_aligned_rtl, draw_text_bi, fill_rounded, rect, resolve_media_bg_palette,
+    solid_brush, stroke_rounded,
 };
 use crate::util::spring::{Spring, SymmetricWindowAnim};
 use crate::widgets::ui_sounds::preview_ui_sound;
@@ -85,6 +84,7 @@ use crate::win32::window::{
 };
 
 pub(super) static PHONE_STATUS_SNAPSHOT: OnceLock<Mutex<(PhoneConnectionRoute, Option<u8>, Option<bool>)>> = OnceLock::new();
+static SETTINGS_HWND_ATOMIC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub fn set_phone_status_snapshot(
     route: PhoneConnectionRoute,
@@ -99,14 +99,12 @@ pub fn set_phone_status_snapshot(
 }
 
 pub fn refresh_if_open() {
-    if let Ok(g) = get_bridge().lock() {
-        if g.settings_hwnd != 0 {
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
-                    Some(HWND(g.settings_hwnd as _)),
-                    None,
-                    false,
-                );
+    let raw = SETTINGS_HWND_ATOMIC.load(std::sync::atomic::Ordering::Relaxed);
+    if raw != 0 {
+        let hwnd = HWND(raw as _);
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
             }
         }
     }
@@ -208,6 +206,7 @@ pub(super) enum EditField {
     ShelfCleanCustom,
     CloudflareTunnelUrl,
     CloudflareTunnelToken,
+    HiddenAppInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +269,7 @@ pub(super) enum SettingsAction {
     ToggleTopEdgeHint,
     ToggleHideFullscreen,
     ToggleRememberLastTab,
+    ToggleClock12hFormat,
     ToggleTrackChangeToast,
     AdjustTrackChangeSecs(f32),
     SetTtsVoicePref(TtsVoicePref),
@@ -394,6 +394,13 @@ pub(super) enum SettingsAction {
     ToggleGamingMode,
     ToggleDownloadsAutoShelf,
     SetDownloadsAutoShelfTtl(u32),
+    ToggleBouncyAnimations,
+    ToggleClipboardIgnorePasswords,
+    ToggleExcludeFromCapture,
+    ToggleOledPixelShift,
+    ToggleResourceSpikeAlert,
+    AddHiddenApp,
+    RemoveHiddenApp(usize),
     SetAiProvider(AiProvider),
     ResetLocalAiBaseUrl,
     ApplyLocalAiModel,
@@ -459,6 +466,45 @@ pub(super) struct SettingsRenderer {
     pub(super) dpi_scale: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SettingsScrollTrack {
+    pub(super) right_x: f32,
+    pub(super) top_y: f32,
+    pub(super) bot_y: f32,
+    pub(super) view_h: f32,
+    pub(super) scroll: f32,
+    pub(super) max_scroll: f32,
+}
+
+impl SettingsScrollTrack {
+    pub(super) fn thumb_metrics(&self) -> (f32, f32, f32) {
+        let track_h = (self.bot_y - self.top_y).max(16.0);
+        let content_h = (self.view_h + self.max_scroll).max(self.view_h).max(1.0);
+        let ratio = (self.view_h / content_h).clamp(0.12, 1.0);
+        let thumb_h = (track_h * ratio).clamp(track_h.min(22.0), track_h);
+        let travel = (track_h - thumb_h).max(0.0);
+        let frac = if self.max_scroll > 0.5 {
+            (self.scroll / self.max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (self.top_y + travel * frac, thumb_h, travel)
+    }
+
+    pub(super) fn hit_contains(&self, x: f32, y: f32) -> bool {
+        x >= self.right_x - 16.0 && x <= self.right_x + 8.0 && y >= self.top_y - 4.0 && y <= self.bot_y + 4.0
+    }
+
+    pub(super) fn scroll_for_drag_y(&self, y: f32, grab_y: f32) -> f32 {
+        let (_, _, travel) = self.thumb_metrics();
+        if travel <= 0.5 || self.max_scroll <= 0.5 {
+            return 0.0;
+        }
+        let thumb_top = (y - grab_y - self.top_y).clamp(0.0, travel);
+        (thumb_top / travel).clamp(0.0, 1.0) * self.max_scroll
+    }
+}
+
 pub(super) struct SettingsBridge {
     pub(super) notch_hwnd: usize,
     pub(super) settings_hwnd: usize,
@@ -475,6 +521,7 @@ pub(super) struct SettingsBridge {
     pub(super) shelf_clean_buf: String,
     pub(super) cf_tunnel_url_buf: String,
     pub(super) cf_tunnel_token_buf: String,
+    pub(super) hidden_app_buf: String,
     pub(super) cf_token_saved: bool,
     pub(super) show_cf_token: bool,
     pub(super) search_query: String,
@@ -505,6 +552,20 @@ pub(super) struct SettingsBridge {
     pub(super) motion_preview_target_high: bool,
     pub(super) sidebar_pill_y: Spring,
     pub(super) section_trans_t: Spring,
+    pub(super) cached_audio_outputs: Vec<crate::widgets::audio_power::AudioOutputDevice>,
+    pub(super) cached_audio_inputs: Vec<crate::widgets::audio_power::AudioOutputDevice>,
+    pub(super) audio_devices_cached_ms: u64,
+    pub(super) audio_refresh_in_flight: bool,
+    pub(super) cached_phone_qr_key: (u16, String, String),
+    pub(super) cached_phone_qr_mat: Option<Vec<Vec<bool>>>,
+    pub(super) cached_phone_pc_name: String,
+    pub(super) cached_phone_lan_ip: String,
+    pub(super) cached_phone_ts_ip: String,
+    pub(super) phone_net_cached_ms: u64,
+    pub(super) phone_net_refresh_in_flight: bool,
+    pub(super) main_scroll_track: Option<SettingsScrollTrack>,
+    pub(super) dd_scroll_track: Option<SettingsScrollTrack>,
+    pub(super) dragging_settings_scroll: Option<(bool, f32)>,
 }
 
 static BRIDGE: OnceLock<Arc<Mutex<SettingsBridge>>> = OnceLock::new();
@@ -554,6 +615,7 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             shelf_clean_buf: "120m".to_string(),
             cf_tunnel_url_buf: String::new(),
             cf_tunnel_token_buf: String::new(),
+            hidden_app_buf: String::new(),
             cf_token_saved: false,
             show_cf_token: false,
             search_query: String::new(),
@@ -584,6 +646,20 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             motion_preview_target_high: true,
             sidebar_pill_y: Spring::from_freq_damping(72.0, 28.0, 0.84),
             section_trans_t: Spring::from_freq_damping(1.0, 26.0, 0.88),
+            cached_audio_outputs: Vec::new(),
+            cached_audio_inputs: Vec::new(),
+            audio_devices_cached_ms: 0,
+            audio_refresh_in_flight: false,
+            cached_phone_qr_key: (0, String::new(), String::new()),
+            cached_phone_qr_mat: None,
+            cached_phone_pc_name: String::new(),
+            cached_phone_lan_ip: String::new(),
+            cached_phone_ts_ip: String::new(),
+            phone_net_cached_ms: 0,
+            phone_net_refresh_in_flight: false,
+            main_scroll_track: None,
+            dd_scroll_track: None,
+            dragging_settings_scroll: None,
         }))
     })
 }
@@ -630,9 +706,96 @@ pub(super) fn section_needs_continuous_preview(sec: SettingsSection) -> bool {
     )
 }
 
+pub(super) fn spawn_refresh_audio_devices_if_stale(hwnd: HWND, force: bool) {
+    let should_spawn = {
+        let Ok(mut g) = get_bridge().lock() else { return };
+        let now = crate::app::get_tick_ms();
+        let stale = g.audio_devices_cached_ms == 0 || now.saturating_sub(g.audio_devices_cached_ms) >= 5_000;
+        if (force || stale) && !g.audio_refresh_in_flight {
+            g.audio_refresh_in_flight = true;
+            true
+        } else {
+            false
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("SettingsAudioDevs".into())
+        .spawn(move || {
+            let outs = crate::widgets::audio_power::enumerate_audio_outputs();
+            let ins = crate::widgets::audio_power::enumerate_audio_inputs();
+            if let Ok(mut g) = get_bridge().lock() {
+                g.cached_audio_outputs = outs;
+                g.cached_audio_inputs = ins;
+                g.audio_devices_cached_ms = crate::app::get_tick_ms();
+                g.audio_refresh_in_flight = false;
+            }
+            if hwnd_raw != 0 {
+                let h = HWND(hwnd_raw as _);
+                unsafe {
+                    if IsWindow(Some(h)).as_bool() {
+                        let _ = InvalidateRect(Some(h), None, false);
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+pub(super) fn spawn_refresh_phone_net_if_stale(hwnd: HWND, force: bool) {
+    let cfg_opt = {
+        let Ok(mut g) = get_bridge().lock() else { return };
+        let now = crate::app::get_tick_ms();
+        let key = (
+            g.config.phone_drop.listen_port,
+            g.config.phone_drop.pair_token.clone(),
+            g.config.phone_drop.cloudflare_named_tunnel_url.clone(),
+        );
+        let key_changed = g.cached_phone_qr_key != key;
+        let stale = g.phone_net_cached_ms == 0 || now.saturating_sub(g.phone_net_cached_ms) >= 5_000;
+        if (force || key_changed || stale) && !g.phone_net_refresh_in_flight {
+            g.phone_net_refresh_in_flight = true;
+            g.cached_phone_qr_key = key;
+            Some(g.config.phone_drop.clone())
+        } else {
+            None
+        }
+    };
+    let Some(cfg) = cfg_opt else { return };
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("SettingsPhoneNet".into())
+        .spawn(move || {
+            let (_json, qr_mat) = build_pairing_qr_payload(&cfg);
+            let pc_name = detect_pc_name();
+            let lan_ip = detect_lan_ip().unwrap_or_else(|| "Not connected".into());
+            let ts_ip = detect_tailscale_ip().unwrap_or_else(|| "Not running".into());
+            if let Ok(mut g) = get_bridge().lock() {
+                g.cached_phone_qr_mat = qr_mat;
+                g.cached_phone_pc_name = pc_name;
+                g.cached_phone_lan_ip = lan_ip;
+                g.cached_phone_ts_ip = ts_ip;
+                g.phone_net_cached_ms = crate::app::get_tick_ms();
+                g.phone_net_refresh_in_flight = false;
+            }
+            if hwnd_raw != 0 {
+                let h = HWND(hwnd_raw as _);
+                unsafe {
+                    if IsWindow(Some(h)).as_bool() {
+                        let _ = InvalidateRect(Some(h), None, false);
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
 pub(super) fn sync_preview_timer(hwnd: HWND, sec: SettingsSection) {
     unsafe {
-        if IsIconic(hwnd).as_bool() {
+        if IsIconic(hwnd).as_bool() || !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() {
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
             return;
         }
@@ -640,8 +803,10 @@ pub(super) fn sync_preview_timer(hwnd: HWND, sec: SettingsSection) {
             .lock()
             .map(|g| !g.sidebar_pill_y.is_settled() || !g.section_trans_t.is_settled())
             .unwrap_or(false);
-        if section_needs_continuous_preview(sec) || spring_active {
+        if spring_active {
             let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 16, None);
+        } else if section_needs_continuous_preview(sec) {
+            let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 33, None);
         } else {
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
         }
@@ -700,7 +865,7 @@ pub fn notify_models_failed() {
 }
 
 pub fn active_settings_hwnd() -> Option<HWND> {
-    let raw = get_bridge().lock().ok()?.settings_hwnd;
+    let raw = SETTINGS_HWND_ATOMIC.load(std::sync::atomic::Ordering::Relaxed);
     if raw == 0 {
         return None;
     }
@@ -722,21 +887,8 @@ unsafe fn bring_settings_to_foreground(hwnd: HWND) {
     } else {
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
     }
-    let fg = GetForegroundWindow();
-    let cur_tid = GetCurrentThreadId();
-    let fg_tid = if !fg.is_invalid() && fg != hwnd {
-        GetWindowThreadProcessId(fg, None)
-    } else {
-        0
-    };
-    let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-    let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     let _ = BringWindowToTop(hwnd);
     let _ = SetForegroundWindow(hwnd);
-    if attached {
-        let _ = AttachThreadInput(cur_tid, fg_tid, false);
-    }
 }
 
 pub fn open_or_focus(
@@ -781,7 +933,11 @@ pub fn open_or_focus(
 
     if let Some(existing) = active_settings_hwnd() {
         logger::event("Bringing Dark Mode Settings window to foreground");
-        sync_preview_timer(existing, section);
+        if section == SettingsSection::Recorder {
+            spawn_refresh_audio_devices_if_stale(existing, false);
+        } else if section == SettingsSection::PhoneDrop {
+            spawn_refresh_phone_net_if_stale(existing, false);
+        }
         unsafe {
             let a_u8 = get_bridge()
                 .lock()
@@ -790,6 +946,7 @@ pub fn open_or_focus(
             let _ = SetLayeredWindowAttributes(existing, COLORREF(0), a_u8, LWA_ALPHA);
             let _ = SetTimer(Some(existing), TIMER_SETTINGS_WIN_ANIM, 16, None);
             bring_settings_to_foreground(existing);
+            sync_preview_timer(existing, section);
             let _ = InvalidateRect(Some(existing), None, false);
         }
         return;
@@ -855,6 +1012,7 @@ pub fn open_or_focus(
                 let sml_ico = crate::win32::hooks::load_app_icon(true);
                 let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big_ico.0 as isize)));
                 let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(sml_ico.0 as isize)));
+                SETTINGS_HWND_ATOMIC.store(hwnd.0 as usize, std::sync::atomic::Ordering::Relaxed);
                 if let Ok(mut g) = get_bridge().lock() {
                     g.settings_hwnd = hwnd.0 as usize;
                     g.window_anim.begin_open();
@@ -862,6 +1020,12 @@ pub fn open_or_focus(
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 20, LWA_ALPHA);
                 let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM, 16, None);
                 bring_settings_to_foreground(hwnd);
+                sync_preview_timer(hwnd, section);
+                if section == SettingsSection::Recorder {
+                    spawn_refresh_audio_devices_if_stale(hwnd, false);
+                } else if section == SettingsSection::PhoneDrop {
+                    spawn_refresh_phone_net_if_stale(hwnd, false);
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 logger::event(&format!(
                     "Opened Dark Mode Settings Studio window HWND=0x{:X} ({}x{})",
@@ -944,14 +1108,17 @@ unsafe extern "system" fn settings_wnd_proc(
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             } else if wparam.0 == TIMER_SETTINGS_PREVIEW {
-                if IsIconic(hwnd).as_bool() {
+                if IsIconic(hwnd).as_bool() || !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() {
                     let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
                     return LRESULT(0);
                 }
                 let mut kill_preview = false;
+                let mut need_fast_timer = false;
+                let mut active_sec = SettingsSection::General;
                 if let Ok(mut g) = get_bridge().lock() {
                     g.sidebar_pill_y.step(0.016);
                     g.section_trans_t.step(0.016);
+                    active_sec = g.section;
                     if g.section == SettingsSection::Appearance {
                         let now = crate::app::get_tick_ms();
                         if now.saturating_sub(g.motion_preview_cycle_ms) >= 1450 {
@@ -964,18 +1131,25 @@ unsafe extern "system" fn settings_wnd_proc(
                                 g.motion_preview_spring.target = tgt;
                             }
                         } else {
-                            g.motion_preview_spring.step(0.016);
+                            g.motion_preview_spring.step(0.033);
                         }
                     }
-                    if !section_needs_continuous_preview(g.section)
-                        && g.sidebar_pill_y.is_settled()
-                        && g.section_trans_t.is_settled()
-                    {
+                    let spring_active = !g.sidebar_pill_y.is_settled() || !g.section_trans_t.is_settled();
+                    need_fast_timer = spring_active;
+                    if !section_needs_continuous_preview(g.section) && !spring_active {
                         kill_preview = true;
                     }
                 }
+                if active_sec == SettingsSection::Recorder {
+                    spawn_refresh_audio_devices_if_stale(hwnd, false);
+                } else if active_sec == SettingsSection::PhoneDrop {
+                    spawn_refresh_phone_net_if_stale(hwnd, false);
+                }
                 if kill_preview {
                     let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
+                } else if !need_fast_timer && section_needs_continuous_preview(active_sec) {
+                    // Step down from 16ms spring cadence to 33ms (~30fps) once section springs settle
+                    let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 33, None);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -1018,6 +1192,19 @@ unsafe extern "system" fn settings_wnd_proc(
                 if (x - prev.0).abs() > 1.0 || (y - prev.1).abs() > 1.0 {
                     needs_redraw = true;
                 }
+                if let Some((is_dd, grab_y)) = g.dragging_settings_scroll {
+                    let track_opt = if is_dd { g.dd_scroll_track } else { g.main_scroll_track };
+                    if let Some(trk) = track_opt {
+                        let next_scroll = trk.scroll_for_drag_y(y, grab_y);
+                        if is_dd {
+                            g.ai_model_dropdown_scroll = next_scroll;
+                        } else {
+                            g.scroll_y = next_scroll;
+                        }
+                        needs_redraw = true;
+                    }
+                    return None;
+                }
                 if let Some((pid, _, _cur_slot)) = g.dragging_page {
                     let next_slot = g
                         .page_drag_slots
@@ -1053,6 +1240,23 @@ unsafe extern "system" fn settings_wnd_proc(
                 let x = x_px / sc;
                 let y = y_px / sc;
                 g.cursor_dip = (x, y);
+                for (is_dd, trk_opt) in [(true, g.dd_scroll_track), (false, g.main_scroll_track)] {
+                    if let Some(trk) = trk_opt {
+                        if trk.hit_contains(x, y) {
+                            let (ty, th, _) = trk.thumb_metrics();
+                            let grab_y = if y >= ty && y <= ty + th { y - ty } else { th * 0.5 };
+                            let next_scroll = trk.scroll_for_drag_y(y, grab_y);
+                            if is_dd {
+                                g.ai_model_dropdown_scroll = next_scroll;
+                            } else {
+                                g.scroll_y = next_scroll;
+                            }
+                            g.dragging_settings_scroll = Some((is_dd, grab_y));
+                            capture_drag = true;
+                            return None;
+                        }
+                    }
+                }
                 if let Some(hb) = g.hit_boxes.iter().rev().find(|hb| hb.contains(x, y)).cloned() {
                     if let SettingsAction::StartDragPage(pid, idx) = hb.action {
                         g.dragging_page = Some((pid, y, idx));
@@ -1071,6 +1275,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if let Some((kind, ratio)) = slider_hit {
+                windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                 handle_action(hwnd, SettingsAction::SetSliderRatio(kind, ratio));
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -1105,10 +1310,13 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONUP => {
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let (was_slider, slider_kind_opt, drag_commit, act_opt) = get_bridge()
+            let (was_scroll, was_slider, slider_kind_opt, drag_commit, act_opt) = get_bridge()
                 .lock()
                 .ok()
                 .map(|mut g| {
+                    if g.dragging_settings_scroll.take().is_some() {
+                        return (true, false, None, None, None);
+                    }
                     let prev_slider = g.active_slider.take();
                     let was = prev_slider.is_some();
                     let kind_opt = prev_slider.map(|(k, _, _)| k);
@@ -1118,7 +1326,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     let y = y_px / sc;
                     g.cursor_dip = (x, y);
                     if drag.is_some() {
-                        return (false, None, drag, None);
+                        return (false, false, None, drag, None);
                     }
                     let hit = g
                         .hit_boxes
@@ -1126,14 +1334,18 @@ unsafe extern "system" fn settings_wnd_proc(
                         .rev()
                         .find(|hb| hb.contains(x, y))
                         .map(|hb| hb.action.clone());
-                    (was, kind_opt, None, hit)
+                    (false, was, kind_opt, None, hit)
                 })
-                .unwrap_or((false, None, None, None));
-            if let Some((pid, _, target_idx)) = drag_commit {
+                .unwrap_or((false, false, None, None, None));
+            if was_scroll {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else if let Some((pid, _, target_idx)) = drag_commit {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
                 handle_action(hwnd, SettingsAction::ReorderPageTo(pid, target_idx));
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if was_slider {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
                 if slider_kind_opt == Some(SliderKind::UiSoundVolume) {
                     if let Ok(g) = get_bridge().lock() {
                         preview_ui_sound(g.config.ui_sound_profile, g.config.ui_sound_volume);
@@ -1224,9 +1436,12 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_WIN_ANIM);
             let _ = KillTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW);
+            SETTINGS_HWND_ATOMIC.store(0, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut g) = get_bridge().lock() {
                 g.settings_hwnd = 0;
-                g.renderer = None;
+                if let Some(r) = g.renderer.take() {
+                    clear_brush_pool_for_dc(&r.dc);
+                }
             }
             logger::event("Standalone Dark Mode Settings window closed");
             LRESULT(0)
@@ -1396,10 +1611,29 @@ impl SettingsRenderer {
 }
 
 pub(super) fn read_log_tail(max_lines: usize) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(logger::log_file_path()) else {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(logger::log_file_path()) else {
         return vec!["No log lines captured yet.".to_string()];
     };
-    let all: Vec<&str> = raw.lines().collect();
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return vec!["No log lines captured yet.".to_string()];
+    };
+    const TAIL_BYTES: u64 = 16 * 1024;
+    if len > TAIL_BYTES {
+        let _ = f.seek(SeekFrom::End(-(TAIL_BYTES as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(TAIL_BYTES) as usize);
+    if f.read_to_end(&mut buf).is_err() {
+        return vec!["No log lines captured yet.".to_string()];
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let lines_iter = raw.lines();
+    let all: Vec<&str> = if len > TAIL_BYTES {
+        // First partial line after mid-file seek may be truncated
+        lines_iter.skip(1).collect()
+    } else {
+        lines_iter.collect()
+    };
     let start = all.len().saturating_sub(max_lines);
     all[start..].iter().map(|s| (*s).to_string()).collect()
 }

@@ -16,7 +16,12 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
 
 use crate::config::pinned_clipboard_file_path;
 use crate::logger;
@@ -803,9 +808,13 @@ impl ClipboardHistory {
         self.enforce_limits();
     }
 
-    pub fn capture_current(&mut self, hwnd: HWND) -> bool {
+    pub fn capture_current(&mut self, hwnd: HWND, ignore_passwords: bool) -> bool {
         if self.suppress_next_update {
             self.suppress_next_update = false;
+            return false;
+        }
+        if ignore_passwords && should_ignore_sensitive_clipboard(hwnd) {
+            logger::event("[clipboard] skipped sensitive/password-manager clipboard entry");
             return false;
         }
 
@@ -1131,6 +1140,97 @@ pub fn spawn_fetch_url_preview(hwnd_raw: usize, entry_id: u64, url: String) {
             }
         }
     });
+}
+
+/// Returns `true` when `exe_name` belongs to a known password manager (case-insensitive).
+#[must_use]
+pub fn is_password_manager_exe(exe_name: &str) -> bool {
+    let base = exe_name
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(
+        stem,
+        "bitwarden" | "1password" | "keepass" | "keepassxc" | "lastpass" | "dashlane"
+    )
+}
+
+/// Evaluates Windows OS clipboard exclusion format states:
+/// - Presence of `ExcludeClipboardContentFromMonitorProcessing` or `Clipboard Viewer Ignore`
+/// - Explicit `DWORD == 0` in `CanIncludeInClipboardHistory` or `CanUploadToCloudClipboard`
+#[must_use]
+pub fn should_skip_os_exclusion_flags(
+    has_exclude_monitor: bool,
+    has_viewer_ignore: bool,
+    can_include_history_dword: Option<u32>,
+    can_upload_cloud_dword: Option<u32>,
+) -> bool {
+    has_exclude_monitor
+        || has_viewer_ignore
+        || can_include_history_dword == Some(0)
+        || can_upload_cloud_dword == Some(0)
+}
+
+fn reg_fmt_once(name: &str) -> u32 {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
+}
+
+/// Inspects current Windows clipboard for OS privacy/exclusion markers.
+pub fn is_clipboard_excluded_by_os(hwnd: HWND) -> bool {
+    static FMTS: OnceLock<(u32, u32, u32, u32)> = OnceLock::new();
+    let (fmt_excl_mon, fmt_viewer_ign, fmt_can_hist, fmt_can_cloud) = *FMTS.get_or_init(|| {
+        (
+            reg_fmt_once("ExcludeClipboardContentFromMonitorProcessing"),
+            reg_fmt_once("Clipboard Viewer Ignore"),
+            reg_fmt_once("CanIncludeInClipboardHistory"),
+            reg_fmt_once("CanUploadToCloudClipboard"),
+        )
+    });
+    unsafe {
+        let has_excl = fmt_excl_mon != 0 && IsClipboardFormatAvailable(fmt_excl_mon).is_ok();
+        let has_ign = fmt_viewer_ign != 0 && IsClipboardFormatAvailable(fmt_viewer_ign).is_ok();
+        if has_excl || has_ign {
+            return true;
+        }
+        let check_hist = fmt_can_hist != 0 && IsClipboardFormatAvailable(fmt_can_hist).is_ok();
+        let check_cloud = fmt_can_cloud != 0 && IsClipboardFormatAvailable(fmt_can_cloud).is_ok();
+        if !check_hist && !check_cloud {
+            return false;
+        }
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let read_dword = |fmt: u32| -> Option<u32> {
+            let h = GetClipboardData(fmt).ok()?;
+            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0));
+            if ptr.is_null() {
+                return None;
+            }
+            let val = *(ptr as *const u32);
+            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0));
+            Some(val)
+        };
+        let hist_dw = if check_hist { read_dword(fmt_can_hist) } else { None };
+        let cloud_dw = if check_cloud { read_dword(fmt_can_cloud) } else { None };
+        let _ = CloseClipboard();
+        should_skip_os_exclusion_flags(has_excl, has_ign, hist_dw, cloud_dw)
+    }
+}
+
+/// Checks OS clipboard exclusion markers and whether the foreground window is a password manager.
+pub fn should_ignore_sensitive_clipboard(hwnd: HWND) -> bool {
+    if is_clipboard_excluded_by_os(hwnd) {
+        return true;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    crate::win32::fullscreen::read_window_process_exe(fg)
+        .is_some_and(|exe| is_password_manager_exe(&exe))
 }
 
 #[cfg(test)]

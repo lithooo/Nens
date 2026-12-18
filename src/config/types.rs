@@ -1,0 +1,909 @@
+use super::*;
+
+pub(super) fn default_collapse_delay() -> f32 {
+    3.0
+}
+
+pub(super) fn default_hide_delay() -> f32 {
+    4.0
+}
+
+pub(super) fn default_outside_click_hide_delay() -> f32 {
+    2.5
+}
+
+pub(super) fn default_true() -> bool {
+    true
+}
+
+pub fn default_media_ambient_glow() -> bool {
+    true
+}
+
+pub(super) fn default_one() -> f32 {
+    1.0
+}
+
+pub(super) fn default_focus_volume() -> f32 {
+    0.45
+}
+
+pub(super) fn default_peek_interval() -> f32 {
+    30.0
+}
+
+pub(super) fn default_peek_duration() -> f32 {
+    4.0
+}
+
+pub(super) fn default_spring_speed() -> f32 {
+    0.50
+}
+
+pub(super) fn default_dock_reveal_speed() -> f32 {
+    1.0
+}
+
+pub(super) fn default_spring_damping() -> f32 {
+    1.0
+}
+
+pub(super) fn default_magnetic_strength() -> f32 {
+    1.46
+}
+
+pub(super) fn default_snap_break_distance() -> f32 {
+    57.0
+}
+
+pub(super) fn default_droplet_ripple() -> f32 {
+    1.07
+}
+
+pub(super) fn default_specular_rim() -> f32 {
+    0.0
+}
+
+pub(super) fn default_corner_roundness() -> f32 {
+    1.35
+}
+
+pub(super) fn default_visualizer_sensitivity() -> f32 {
+    1.71
+}
+
+pub(super) fn default_eye_tint() -> [u8; 3] {
+    [255, 255, 255]
+}
+
+pub(super) fn default_hint_opacity() -> f32 {
+    0.32
+}
+
+pub(super) fn default_float_lyrics_max_w() -> f32 {
+    606.0
+}
+
+pub(super) fn default_album_liquid_intensity() -> f32 {
+    0.78
+}
+
+pub(super) fn default_micro_sound_vol() -> f32 {
+    0.38
+}
+
+pub const EYE_TINT_PRESETS: [(&str, [u8; 3]); 5] = [
+    ("White", [255, 255, 255]),
+    ("Sky", [125, 211, 252]),
+    ("Mint", [110, 231, 183]),
+    ("Amber", [253, 214, 120]),
+    ("Rose", [253, 164, 175]),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PageId {
+    Music,
+    Shelf,
+    Ai,
+    Prayer,
+    #[serde(alias = "Studio")]
+    Focus,
+    Record,
+    Mirror,
+    Widgets,
+}
+
+impl PageId {
+    pub const ALL: [PageId; 8] = [
+        PageId::Music,
+        PageId::Shelf,
+        PageId::Ai,
+        PageId::Prayer,
+        PageId::Focus,
+        PageId::Record,
+        PageId::Mirror,
+        PageId::Widgets,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PageId::Music => "Music",
+            PageId::Shelf => "Shelf",
+            PageId::Ai => "Ask AI",
+            PageId::Prayer => "Prayer",
+            PageId::Focus => "Focus",
+            PageId::Record => "Record",
+            PageId::Mirror => "Cam Mirror",
+            PageId::Widgets => "Widgets",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            PageId::Music => "Now Playing, Audio Visualizer & Synced Lyrics",
+            PageId::Shelf => "Drag-and-Drop File Shelf, Clipboard History & Quick Look",
+            PageId::Ai => "Ask Gemini AI, Screen Snip, OCR & Voice",
+            PageId::Prayer => "Egypt Prayer Times, Hijri Date, Qibla & Reminders",
+            PageId::Focus => "Ambient Focus Rain, Nature Sounds & Volume Mixer",
+            PageId::Record => "Region Screen & GIF Recorder with Cursor Effects",
+            PageId::Mirror => "Instant Rounded Webcam Mirror Preview",
+            PageId::Widgets => "Live Weather, Clock, System Vitals & Quick Actions",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageConfig {
+    pub id: PageId,
+    pub enabled: bool,
+}
+
+pub fn default_pages() -> Vec<PageConfig> {
+    vec![
+        PageConfig { id: PageId::Music, enabled: true },
+        PageConfig { id: PageId::Shelf, enabled: true },
+        PageConfig { id: PageId::Ai, enabled: true },
+        PageConfig { id: PageId::Prayer, enabled: true },
+        PageConfig { id: PageId::Focus, enabled: true },
+        PageConfig { id: PageId::Record, enabled: true },
+        PageConfig { id: PageId::Mirror, enabled: true },
+        PageConfig { id: PageId::Widgets, enabled: true },
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FocusSoundKind {
+    #[serde(alias = "Rain")]
+    RainLight,
+    RainHeavy,
+    #[serde(alias = "BrownNoise")]
+    RainIndoor,
+    #[serde(alias = "PinkNoise", alias = "WhiteNoise")]
+    RainForest,
+    Fireplace,
+    Thunder,
+    #[serde(alias = "SoftCafe")]
+    Cafe,
+    Ocean,
+    Wind,
+}
+
+impl Default for FocusSoundKind {
+    fn default() -> Self {
+        Self::RainLight
+    }
+}
+
+impl FocusSoundKind {
+    pub const ALL: [Self; 9] = [
+        Self::RainLight,
+        Self::RainHeavy,
+        Self::RainIndoor,
+        Self::RainForest,
+        Self::Fireplace,
+        Self::Thunder,
+        Self::Cafe,
+        Self::Ocean,
+        Self::Wind,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FocusSoundKind::RainLight => "Light Rain",
+            FocusSoundKind::RainHeavy => "Heavy Rain",
+            FocusSoundKind::RainIndoor => "Indoor Rain",
+            FocusSoundKind::RainForest => "Forest Rain",
+            FocusSoundKind::Fireplace => "Fireplace",
+            FocusSoundKind::Thunder => "Thunder",
+            FocusSoundKind::Cafe => "Warm Cafe",
+            FocusSoundKind::Ocean => "Ocean Waves",
+            FocusSoundKind::Wind => "Forest Wind",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::RainLight => 0,
+            Self::RainHeavy => 1,
+            Self::RainIndoor => 2,
+            Self::RainForest => 3,
+            Self::Fireplace => 4,
+            Self::Thunder => 5,
+            Self::Cafe => 6,
+            Self::Ocean => 7,
+            Self::Wind => 8,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::RainLight => "rain_light",
+            Self::RainHeavy => "rain_heavy",
+            Self::RainIndoor => "rain_indoor",
+            Self::RainForest => "rain_forest",
+            Self::Fireplace => "fireplace",
+            Self::Thunder => "thunder",
+            Self::Cafe => "cafe",
+            Self::Ocean => "ocean",
+            Self::Wind => "wind",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rain_light" | "light rain" => Some(Self::RainLight),
+            "rain_heavy" | "heavy rain" => Some(Self::RainHeavy),
+            "rain_indoor" | "indoor rain" => Some(Self::RainIndoor),
+            "rain_forest" | "forest rain" => Some(Self::RainForest),
+            "fireplace" => Some(Self::Fireplace),
+            "thunder" => Some(Self::Thunder),
+            "cafe" | "warm cafe" => Some(Self::Cafe),
+            "ocean" | "ocean waves" => Some(Self::Ocean),
+            "wind" | "forest wind" => Some(Self::Wind),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FocusCustomMix {
+    pub name: String,
+    #[serde(default = "default_focus_mixer_active")]
+    pub active: [bool; 9],
+    #[serde(default = "default_focus_mixer_volumes")]
+    pub volumes: [f32; 9],
+}
+
+pub fn default_focus_mixer_active() -> [bool; 9] {
+    [true, false, false, false, false, false, false, false, false]
+}
+
+pub fn default_focus_mixer_volumes() -> [f32; 9] {
+    [0.75; 9]
+}
+
+pub fn default_focus_custom_mixes() -> Vec<FocusCustomMix> {
+    vec![
+        FocusCustomMix {
+            name: "Rainy Café".into(),
+            active: [false, false, true, false, false, false, true, false, false],
+            volumes: [0.75, 0.75, 0.72, 0.75, 0.75, 0.75, 0.52, 0.75, 0.75],
+        },
+        FocusCustomMix {
+            name: "Stormy Cabin".into(),
+            active: [false, false, true, false, true, true, false, false, false],
+            volumes: [0.75, 0.75, 0.68, 0.75, 0.48, 0.30, 0.75, 0.75, 0.75],
+        },
+        FocusCustomMix {
+            name: "Coastal Breeze".into(),
+            active: [false, false, false, false, false, false, false, true, true],
+            volumes: [0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.42],
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpandedSizePreset {
+    Compact,
+    Standard,
+    Spacious,
+}
+
+impl Default for ExpandedSizePreset {
+    fn default() -> Self {
+        Self::Compact
+    }
+}
+
+impl ExpandedSizePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Standard => "Standard",
+            Self::Spacious => "Spacious",
+        }
+    }
+
+    pub fn all() -> [Self; 3] {
+        [Self::Compact, Self::Standard, Self::Spacious]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MascotExpression {
+    SoftBlink,
+    DoubleBlink,
+    PlayfulWink,
+    HappyArcs,
+    CuriousLook,
+    SleepyDoze,
+    SurprisedWide,
+    SparkleStarry,
+    ShyGlance,
+    CheekySideEye,
+    BouncyJoy,
+    CozySquint,
+    HeartGlow,
+    CozyDrowsy,
+    HappyBounce,
+    CheekyWink,
+    CuriousLookAround,
+    StarburstJoy,
+    ShyPeek,
+    ZenCalm,
+}
+
+impl Default for MascotExpression {
+    fn default() -> Self {
+        Self::SoftBlink
+    }
+}
+
+impl MascotExpression {
+    pub const ALL: [Self; 20] = [
+        Self::SoftBlink,
+        Self::DoubleBlink,
+        Self::PlayfulWink,
+        Self::HappyArcs,
+        Self::CuriousLook,
+        Self::SleepyDoze,
+        Self::SurprisedWide,
+        Self::SparkleStarry,
+        Self::ShyGlance,
+        Self::CheekySideEye,
+        Self::BouncyJoy,
+        Self::CozySquint,
+        Self::HeartGlow,
+        Self::CozyDrowsy,
+        Self::HappyBounce,
+        Self::CheekyWink,
+        Self::CuriousLookAround,
+        Self::StarburstJoy,
+        Self::ShyPeek,
+        Self::ZenCalm,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::SoftBlink => 0,
+            Self::DoubleBlink => 1,
+            Self::PlayfulWink => 2,
+            Self::HappyArcs => 3,
+            Self::CuriousLook => 4,
+            Self::SleepyDoze => 5,
+            Self::SurprisedWide => 6,
+            Self::SparkleStarry => 7,
+            Self::ShyGlance => 8,
+            Self::CheekySideEye => 9,
+            Self::BouncyJoy => 10,
+            Self::CozySquint => 11,
+            Self::HeartGlow => 12,
+            Self::CozyDrowsy => 13,
+            Self::HappyBounce => 14,
+            Self::CheekyWink => 15,
+            Self::CuriousLookAround => 16,
+            Self::StarburstJoy => 17,
+            Self::ShyPeek => 18,
+            Self::ZenCalm => 19,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SoftBlink => "Soft Blink",
+            Self::DoubleBlink => "Double Blink",
+            Self::PlayfulWink => "Playful Wink",
+            Self::HappyArcs => "Happy ^ ^ Arcs",
+            Self::CuriousLook => "Curious Look",
+            Self::SleepyDoze => "Sleepy Doze",
+            Self::SurprisedWide => "Surprised Wide",
+            Self::SparkleStarry => "Sparkle Starry",
+            Self::ShyGlance => "Shy Glance",
+            Self::CheekySideEye => "Cheeky Side-Eye",
+            Self::BouncyJoy => "Bouncy Joy",
+            Self::CozySquint => "Cozy Squint",
+            Self::HeartGlow => "Heart Glow",
+            Self::CozyDrowsy => "Cozy Drowsy",
+            Self::HappyBounce => "Happy Bounce",
+            Self::CheekyWink => "Cheeky Wink",
+            Self::CuriousLookAround => "Look Around",
+            Self::StarburstJoy => "Starburst Joy",
+            Self::ShyPeek => "Shy Peek",
+            Self::ZenCalm => "Zen Calm",
+        }
+    }
+}
+
+pub fn default_mascot_expr_enabled() -> [bool; 20] {
+    [true; 20]
+}
+
+pub(super) fn deserialize_mascot_expr_enabled<'de, D>(deserializer: D) -> Result<[bool; 20], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items: Vec<bool> = Vec::deserialize(deserializer)?;
+    let mut out = [true; 20];
+    for (i, val) in items.into_iter().take(20).enumerate() {
+        out[i] = val;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FloatingLyricsStyle {
+    ClassicGlide,
+    RetroArcadePixelPop,
+    LeftToRightSweep,
+    KaraokeSpotlightFill,
+    BlurMaterialize,
+    #[default]
+    KineticWavePop,
+    AppleGlowCascade,
+    ElasticSpringRise,
+    CrispTypewriterReveal,
+    BeatSpotlightPulse,
+}
+
+impl FloatingLyricsStyle {
+    pub const ALL: [Self; 10] = [
+        Self::ClassicGlide,
+        Self::RetroArcadePixelPop,
+        Self::LeftToRightSweep,
+        Self::KaraokeSpotlightFill,
+        Self::BlurMaterialize,
+        Self::KineticWavePop,
+        Self::AppleGlowCascade,
+        Self::ElasticSpringRise,
+        Self::CrispTypewriterReveal,
+        Self::BeatSpotlightPulse,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClassicGlide => "Classic Glide",
+            Self::RetroArcadePixelPop => "Retro Arcade Pixel Pop",
+            Self::LeftToRightSweep => "Left-to-Right Sweep",
+            Self::KaraokeSpotlightFill => "Karaoke Spotlight Fill",
+            Self::BlurMaterialize => "Blur Dissolve",
+            Self::KineticWavePop => "Kinetic Wave Pop",
+            Self::AppleGlowCascade => "Apple Glow Cascade",
+            Self::ElasticSpringRise => "Elastic Spring Rise",
+            Self::CrispTypewriterReveal => "Crisp Typewriter Reveal",
+            Self::BeatSpotlightPulse => "Beat Spotlight Pulse",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::ClassicGlide => "Smooth vertical crossfade & slide",
+            Self::RetroArcadePixelPop => "8-bit pixel font · chunky word pop",
+            Self::LeftToRightSweep => "Soft directional gradient fade wipe",
+            Self::KaraokeSpotlightFill => "Progressive highlight lyric fill",
+            Self::BlurMaterialize => "Soft ghost haze sharpening to crisp",
+            Self::KineticWavePop => "Staggered elastic word-by-word wave",
+            Self::AppleGlowCascade => "Soft luminous word-by-word bloom",
+            Self::ElasticSpringRise => "Buoyant iOS spring rise per word",
+            Self::CrispTypewriterReveal => "Paced razor-sharp character reveal",
+            Self::BeatSpotlightPulse => "Harmonic pulse sweep synced to line",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MotionPreset {
+    FluidIos,
+    Snappy,
+    Silky,
+    ReducedMotion,
+}
+
+impl Default for MotionPreset {
+    fn default() -> Self {
+        Self::FluidIos
+    }
+}
+
+impl MotionPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            MotionPreset::FluidIos => "Fluid",
+            MotionPreset::Snappy => "Snappy",
+            MotionPreset::Silky => "Silky",
+            MotionPreset::ReducedMotion => "Reduced",
+        }
+    }
+
+    pub fn all() -> [Self; 4] {
+        [
+            Self::FluidIos,
+            Self::Snappy,
+            Self::Silky,
+            Self::ReducedMotion,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccentColorMode {
+    AutoAlbumArt,
+    Custom([u8; 3]),
+}
+
+impl Default for AccentColorMode {
+    fn default() -> Self {
+        Self::AutoAlbumArt
+    }
+}
+
+pub const ACCENT_PRESETS: [(&str, [u8; 3]); 5] = [
+    ("Indigo", [104, 138, 255]),
+    ("Mint", [64, 224, 158]),
+    ("Rose", [255, 114, 138]),
+    ("Amber", [255, 198, 92]),
+    ("Sky", [76, 208, 255]),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaBgPreset {
+    MidnightIndigo,
+    DeepCrimson,
+    EmeraldAurora,
+    WarmAmber,
+    PureOledBlack,
+}
+
+impl MediaBgPreset {
+    pub const ALL: [Self; 5] = [
+        Self::MidnightIndigo,
+        Self::DeepCrimson,
+        Self::EmeraldAurora,
+        Self::WarmAmber,
+        Self::PureOledBlack,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MidnightIndigo => "Midnight Indigo",
+            Self::DeepCrimson => "Deep Crimson",
+            Self::EmeraldAurora => "Emerald Aurora",
+            Self::WarmAmber => "Warm Amber",
+            Self::PureOledBlack => "Pure OLED",
+        }
+    }
+
+    pub fn swatch_rgb(self) -> [u8; 3] {
+        match self {
+            Self::MidnightIndigo => [72, 102, 232],
+            Self::DeepCrimson => [204, 48, 82],
+            Self::EmeraldAurora => [36, 194, 146],
+            Self::WarmAmber => [232, 146, 54],
+            Self::PureOledBlack => [16, 16, 20],
+        }
+    }
+
+    pub fn palette_rgb(self) -> [[f32; 3]; 4] {
+        match self {
+            Self::MidnightIndigo => [
+                [60.0, 92.0, 224.0],
+                [96.0, 68.0, 208.0],
+                [42.0, 128.0, 228.0],
+                [30.0, 54.0, 156.0],
+            ],
+            Self::DeepCrimson => [
+                [210.0, 44.0, 80.0],
+                [162.0, 32.0, 108.0],
+                [224.0, 74.0, 64.0],
+                [128.0, 24.0, 56.0],
+            ],
+            Self::EmeraldAurora => [
+                [28.0, 194.0, 142.0],
+                [40.0, 146.0, 206.0],
+                [56.0, 218.0, 162.0],
+                [24.0, 114.0, 138.0],
+            ],
+            Self::WarmAmber => [
+                [236.0, 142.0, 48.0],
+                [206.0, 92.0, 58.0],
+                [248.0, 174.0, 72.0],
+                [164.0, 88.0, 34.0],
+            ],
+            Self::PureOledBlack => [[0.0, 0.0, 0.0]; 4],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaBgMode {
+    AlbumArtAdaptive,
+    DesktopWallpaperAdaptive,
+    Preset(MediaBgPreset),
+    CustomColor,
+}
+
+impl Default for MediaBgMode {
+    fn default() -> Self {
+        Self::AlbumArtAdaptive
+    }
+}
+
+pub(super) fn default_media_bg_custom_rgb() -> [u8; 3] {
+    [88, 126, 236]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiPersona {
+    pub id: String,
+    pub name: String,
+    pub instruction: String,
+}
+
+pub fn default_ai_personas() -> Vec<AiPersona> {
+    vec![
+        AiPersona {
+            id: "default".into(),
+            name: "Default".into(),
+            instruction: String::new(),
+        },
+        AiPersona {
+            id: "concise".into(),
+            name: "Concise".into(),
+            instruction: "Be crisp, concise, and direct. Use brief bullets and avoid filler.".into(),
+        },
+        AiPersona {
+            id: "code".into(),
+            name: "Code".into(),
+            instruction: "Act as a senior software engineer. Provide clean, idiomatic, production-ready code with terse technical explanations.".into(),
+        },
+        AiPersona {
+            id: "study".into(),
+            name: "Study".into(),
+            instruction: "Act as a helpful tutor. Explain concepts clearly step-by-step and summarize key takeaways.".into(),
+        },
+        AiPersona {
+            id: "translate".into(),
+            name: "Translate".into(),
+            instruction: "Translate accurately and naturally between the input language and clear English (or Arabic for English text), preserving tone and meaning.".into(),
+        },
+    ]
+}
+
+pub(super) fn default_persona_id() -> String {
+    "default".to_string()
+}
+
+pub(super) fn default_hover_open_delay_ms() -> u32 {
+    140
+}
+
+pub(super) fn default_hidden_trigger_width() -> f32 {
+    68.0
+}
+
+pub(super) fn default_hidden_trigger_height() -> f32 {
+    5.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OcrLanguageMode {
+    #[default]
+    Auto,
+    English,
+    Arabic,
+}
+
+impl OcrLanguageMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::English, Self::Arabic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (EN + AR)",
+            Self::English => "English Only",
+            Self::Arabic => "Arabic Only",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::English => "EN",
+            Self::Arabic => "AR",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiSoundProfile {
+    Off,
+    #[default]
+    SoftMinimal,
+    GlassTap,
+    CrispMechanical,
+    ApplePop,
+}
+
+impl UiSoundProfile {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::SoftMinimal,
+        Self::GlassTap,
+        Self::CrispMechanical,
+        Self::ApplePop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::SoftMinimal => "Soft Minimal",
+            Self::GlassTap => "Glass Tap",
+            Self::CrispMechanical => "Crisp Mechanical",
+            Self::ApplePop => "Apple Pop",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ClosedNotchScrollAction {
+    #[default]
+    Volume,
+    Brightness,
+    MediaTrack,
+    SwitchTab,
+    Disabled,
+}
+
+impl ClosedNotchScrollAction {
+    pub const ALL: [Self; 5] = [
+        Self::Volume,
+        Self::Brightness,
+        Self::MediaTrack,
+        Self::SwitchTab,
+        Self::Disabled,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Volume => "Volume",
+            Self::Brightness => "Brightness",
+            Self::MediaTrack => "Media Track",
+            Self::SwitchTab => "Switch Tab",
+            Self::Disabled => "Disabled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AiProvider {
+    #[default]
+    GeminiCloud,
+    OllamaLocal,
+    LmStudioLocal,
+}
+
+impl AiProvider {
+    pub const ALL: [Self; 3] = [Self::GeminiCloud, Self::OllamaLocal, Self::LmStudioLocal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GeminiCloud => "Gemini Cloud",
+            Self::OllamaLocal => "Ollama (Local)",
+            Self::LmStudioLocal => "LM Studio (Local)",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::GeminiCloud => "",
+            Self::OllamaLocal => "http://127.0.0.1:11434",
+            Self::LmStudioLocal => "http://127.0.0.1:1234/v1",
+        }
+    }
+}
+
+pub(super) fn default_ui_sound_volume() -> f32 {
+    0.75
+}
+
+pub(super) fn default_downloads_auto_shelf_ttl_mins() -> u32 {
+    5
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AiMode {
+    #[default]
+    Chat,
+    Live,
+}
+
+impl AiMode {
+    pub const ALL: [Self; 2] = [Self::Chat, Self::Live];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Live => "Live",
+        }
+    }
+}
+
+pub fn default_ai_models() -> Vec<String> {
+    vec![
+        "gemini-3.5-flash-lite".to_string(),
+        "gemini-flash-lite-latest".to_string(),
+        "gemini-3-flash-preview".to_string(),
+        "gemini-3.8-flash".to_string(),
+    ]
+}
+
+pub(super) fn default_ai_model() -> String {
+    "gemini-3.5-flash-lite".to_string()
+}
+
+pub fn default_live_models() -> Vec<String> {
+    vec![
+        "gemini-2.5-flash-native-audio-latest".to_string(),
+        "gemini-2.5-flash-native-audio-preview-12-2025".to_string(),
+        "gemini-3.1-flash-live-preview".to_string(),
+    ]
+}
+
+pub(super) fn default_live_model() -> String {
+    "gemini-2.5-flash-native-audio-latest".to_string()
+}
+
+pub fn is_conversational_model_id(id: &str) -> bool {
+    let low = id.trim().trim_start_matches("models/").to_ascii_lowercase();
+    if !low.starts_with("gemini-") {
+        return false;
+    }
+    !(low.contains("embedding")
+        || low.contains("aqa")
+        || low.contains("imagen")
+        || low.contains("veo")
+        || low.contains("-tts")
+        || low.contains("tts-")
+        || low.contains("native-audio")
+        || low.contains("-image")
+        || low.contains("nano-banana")
+        || low.contains("-live")
+        || low.contains("live-")
+        || low.contains("transcribe")
+        || low.contains("robotics")
+        || low.contains("deep-research")
+        || low.contains("computer-use")
+        || is_deprecated_model(id))
+}
+
+pub fn is_live_model_id(id: &str) -> bool {
+    let low = id.trim().trim_start_matches("models/").to_ascii_lowercase();
+    (low.contains("-live") || low.contains("live-") || low.contains("native-audio"))
+        && !low.contains("transcribe")
+        && !low.contains("translate")
+        && !low.contains("robotics")
+        && !low.contains("embedding")
+}
+

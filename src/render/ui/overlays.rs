@@ -191,6 +191,8 @@ pub(super) unsafe fn draw_scrolled_text_preview(
     gpu: &GpuRenderer,
     dc: &ID2D1DeviceContext,
     app: &mut AppState,
+    cx: f32,
+    sc: f32,
     text: &str,
     box_r: D2D_RECT_F,
     vis_a: f32,
@@ -222,10 +224,21 @@ pub(super) unsafe fn draw_scrolled_text_preview(
     dc.PopAxisAlignedClip();
 
     if app.lightbox_max_scroll > 1.0 && vis_h > 24.0 {
-        let track_h = vis_h;
-        let thumb_h = (track_h * (vis_h / total_h.max(vis_h))).clamp(18.0, track_h);
-        let ty = box_r.top + pad + (app.lightbox_scroll / app.lightbox_max_scroll) * (track_h - thumb_h);
-        fill_rounded(dc, rect(box_r.right - 6.5, ty, box_r.right - 3.0, ty + thumb_h), 1.5, rgba(255, 255, 255, 0.28 * vis_a));
+        draw_oled_scrollbar(
+            dc,
+            app,
+            cx,
+            sc,
+            OledScrollId::LightboxText,
+            box_r.right - 3.0,
+            box_r.top + pad,
+            box_r.bottom - pad,
+            app.lightbox_scroll,
+            app.lightbox_max_scroll,
+            vis_h,
+            vis_a,
+            None,
+        );
     }
 }
 
@@ -356,12 +369,29 @@ pub(super) unsafe fn draw_clipboard_lightbox(
 
     match target {
         LightboxTarget::Clipboard(target_id) => {
-            if let Some(entry) = app.clipboard_history.items.iter().find(|e| e.id == target_id).cloned() {
-                match entry.payload {
-                    ClipboardPayload::Image(img) => {
-                        let info = format!("{}×{}  ·  {}  ·  Esc / Space to close", img.width, img.height, entry.time_label);
-                        draw_text_aligned(dc, &gpu.styles.small, &info, header_r, rgba(255, 255, 255, 0.72 * vis_a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                        if let Some(bmp) = gpu.get_or_load_clipboard_thumb(target_id, &img.bytes) {
+            enum ClipPreviewKind {
+                Image,
+                Text,
+            }
+            let clip_info = app.clipboard_history.items.iter().find(|e| e.id == target_id).map(|entry| {
+                match &entry.payload {
+                    ClipboardPayload::Image(img) => (
+                        ClipPreviewKind::Image,
+                        format!("{}×{}  ·  {}  ·  Esc / Space to close", img.width, img.height, entry.time_label),
+                        gpu.get_or_load_clipboard_thumb(target_id, &img.bytes),
+                    ),
+                    ClipboardPayload::Text(txt) => (
+                        ClipPreviewKind::Text,
+                        format!("Clipboard Text  ·  {} chars  ·  {}  ·  Esc / Space", txt.chars().count(), entry.time_label),
+                        None,
+                    ),
+                }
+            });
+            if let Some((kind, info, bmp_opt)) = clip_info {
+                draw_text_aligned(dc, &gpu.styles.small, &info, header_r, rgba(255, 255, 255, 0.72 * vis_a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                match kind {
+                    ClipPreviewKind::Image => {
+                        if let Some(bmp) = bmp_opt {
                             draw_fitted_bitmap(dc, &bmp, box_r, 8.0, vis_a, false);
                         }
                         draw_lightbox_action_bar(
@@ -383,10 +413,13 @@ pub(super) unsafe fn draw_clipboard_lightbox(
                             vis_a,
                         );
                     }
-                    ClipboardPayload::Text(txt) => {
-                        let info = format!("Clipboard Text  ·  {} chars  ·  {}  ·  Esc / Space", txt.chars().count(), entry.time_label);
-                        draw_text_aligned(dc, &gpu.styles.small, &info, header_r, rgba(255, 255, 255, 0.72 * vis_a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                        draw_scrolled_text_preview(gpu, dc, app, &txt, box_r, vis_a);
+                    ClipPreviewKind::Text => {
+                        if let Some(txt) = app.clipboard_history.items.iter().find(|e| e.id == target_id).and_then(|e| match &e.payload {
+                            ClipboardPayload::Text(t) => Some(t.clone()),
+                            _ => None,
+                        }) {
+                            draw_scrolled_text_preview(gpu, dc, app, cx, sc, &txt, box_r, vis_a);
+                        }
                         draw_lightbox_action_bar(
                             gpu,
                             dc,
@@ -409,21 +442,26 @@ pub(super) unsafe fn draw_clipboard_lightbox(
             }
         }
         LightboxTarget::Shelf(idx) => {
-            if let Some(item) = app.active_shelf_items().get(idx).cloned() {
-                let kind = classify_preview_path(&item.path);
-                let title_hdr = format!("{}  ·  {}  ·  Esc / Space", item.name, item.formatted_size());
+            if let Some((kind, title_hdr, path, item_name)) = app.active_shelf_items().get(idx).map(|item| {
+                (
+                    classify_preview_path(&item.path),
+                    format!("{}  ·  {}  ·  Esc / Space", item.name, item.formatted_size()),
+                    item.path.clone(),
+                    item.name.clone(),
+                )
+            }) {
                 draw_text_aligned(dc, &gpu.styles.small, &title_hdr, header_r, rgba(255, 255, 255, 0.74 * vis_a), DWRITE_TEXT_ALIGNMENT_LEADING, true);
 
                 match kind {
                     PreviewKind::Image => {
                         let now_ms = get_tick_ms();
-                        if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&item.path, now_ms) {
+                        if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&path, now_ms) {
                             draw_fitted_bitmap(dc, &anim_bmp, box_r, 8.0, vis_a, false);
                             if is_multi {
                                 app.lightbox_has_animated_media = true;
                                 app.dirty = true;
                             }
-                        } else if let Some(bmp) = gpu.get_or_load_lightbox_file_image(&item.path) {
+                        } else if let Some(bmp) = gpu.get_or_load_lightbox_file_image(&path) {
                             draw_fitted_bitmap(dc, &bmp, box_r, 8.0, vis_a, false);
                         }
                         draw_lightbox_action_bar(
@@ -488,7 +526,7 @@ pub(super) unsafe fn draw_clipboard_lightbox(
                         draw_text_aligned(
                             dc,
                             &gpu.styles.bold,
-                            &item.name,
+                            &item_name,
                             rect(vis_r.left + 16.0, vis_r.top + 14.0, vis_r.right - 16.0, vis_r.top + 38.0),
                             rgba(255, 255, 255, 0.94 * vis_a),
                             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -603,7 +641,7 @@ pub(super) unsafe fn draw_clipboard_lightbox(
                     }
                     PreviewKind::TextCode | PreviewKind::Unsupported => {
                         let txt = app.text_preview.clone();
-                        draw_scrolled_text_preview(gpu, dc, app, &txt, box_r, vis_a);
+                        draw_scrolled_text_preview(gpu, dc, app, cx, sc, &txt, box_r, vis_a);
                         draw_lightbox_action_bar(
                             gpu,
                             dc,
@@ -819,25 +857,40 @@ pub(super) unsafe fn draw_vertical_metaball_bridge(
 pub(super) unsafe fn draw_detached_toast_pill(
     dc: &ID2D1DeviceContext,
     gpu: &GpuRenderer,
+    app: &mut AppState,
     cx: f32,
+    sc: f32,
     y: f32,
     msg: &str,
     alpha: f32,
 ) {
-    let w = (msg.chars().count() as f32 * 6.4 + 28.0).clamp(112.0, 390.0);
+    let is_err = msg.to_ascii_lowercase().contains("failed");
+    let err_id = if is_err { app.last_error_notif_id } else { None };
+    let w = (msg.chars().count() as f32 * 6.4 + 34.0).clamp(118.0, 400.0);
     let r = rect(cx - w * 0.5, y, cx + w * 0.5, y + 24.0);
     paint_radial_glow(dc, cx, y + 12.0, w * 0.52, 16.0, rgba(0, 0, 0, 0.55 * alpha));
     fill_rounded(dc, r, 12.0, rgba(0, 0, 0, 0.98 * alpha));
-    stroke_rounded(dc, r, 12.0, rgba(255, 255, 255, 0.14 * alpha), 1.0);
+    stroke_rounded(
+        dc,
+        r,
+        12.0,
+        if is_err { rgba(248, 113, 113, 0.55 * alpha) } else { rgba(255, 255, 255, 0.14 * alpha) },
+        1.0,
+    );
     draw_text_aligned(
         dc,
         &gpu.styles.caption,
         msg,
         r,
-        rgba(248, 250, 252, 0.96 * alpha),
+        if is_err { rgba(254, 202, 202, 0.98 * alpha) } else { rgba(248, 250, 252, 0.96 * alpha) },
         DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
+    if let Some(eid) = err_id {
+        if alpha > 0.3 {
+            push_hit(app, cx, sc, r.left, r.top, w, 24.0, UiAction::OpenErrorInInbox(eid));
+        }
+    }
 }
 
 /// Sleek detached OLED pill shown below the closed Notch when a newer GitHub Release exists.
@@ -1140,6 +1193,13 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                 || grp.lead.voice_note_secs.is_some()
                 || grp.lead.audio_path.is_some();
             let voice_extra = if has_voice { 30.0 } else { 0.0 };
+            let error_extra = if let Some(ref ferr) = grp.lead.full_error {
+                let err_w = (vp.right - vp.left - 84.0).max(160.0);
+                let mh = measure_wrapped_height(gpu, &gpu.styles.caption, ferr, err_w).clamp(24.0, 120.0);
+                mh + 40.0
+            } else {
+                0.0
+            };
             let reply_extra = if grp.items.iter().any(|n| app.inbox_reply_id == Some(n.id)) {
                 40.0
             } else {
@@ -1150,7 +1210,7 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             } else {
                 body_h
             };
-            let h: f32 = (38.0 + content_slot_h + voice_extra + reply_extra + 10.0).max(66.0);
+            let h: f32 = (38.0 + content_slot_h + voice_extra + error_extra + reply_extra + 10.0).max(66.0);
             let collapse = app
                 .notif_dismiss_anims
                 .get(&grp.lead.id)
@@ -1365,6 +1425,43 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
                 h_b
             };
 
+            // Full wrapped error log + Retry / Copy Error buttons for Activity/Error cards
+            if let Some(ref ferr) = it.full_error {
+                let err_box_w = (body_right - content_left).max(160.0);
+                let err_txt_h = measure_wrapped_height(gpu, &gpu.styles.caption, ferr, err_box_w - 14.0).clamp(24.0, 120.0);
+                let ey = body_top + msg_h + 4.0;
+                let err_r = rect(content_left, ey, body_right, ey + err_txt_h + 10.0);
+                fill_rounded(dc, err_r, 9.0, rgba(26, 26, 29, 0.96 * card_a));
+                stroke_rounded(dc, err_r, 9.0, rgba(248, 113, 113, 0.34 * card_a), 0.75);
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    ferr,
+                    rect(err_r.left + 7.0, err_r.top + 5.0, err_r.right - 7.0, err_r.bottom - 5.0),
+                    rgba(254, 202, 202, 0.94 * card_a),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                let act_y = err_r.bottom + 6.0;
+                let mut bx = content_left;
+                if it.retry_paths.is_some() {
+                    let ret_r = rect(bx, act_y, bx + 66.0, act_y + 22.0);
+                    fill_rounded(dc, ret_r, 8.0, rgba(248, 250, 252, 0.94 * card_a));
+                    draw_text_aligned(dc, &gpu.styles.caption, "↻ Retry", ret_r, rgba(10, 10, 12, card_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    if inbox_interactive && !dismissing {
+                        push_hit(app, cx, sc, ret_r.left, ret_r.top, 66.0, 22.0, UiAction::RetryErrorNotif(it.id));
+                    }
+                    bx += 72.0;
+                }
+                let cp_r = rect(bx, act_y, bx + 80.0, act_y + 22.0);
+                fill_rounded(dc, cp_r, 8.0, rgba(26, 26, 29, 0.96 * card_a));
+                stroke_rounded(dc, cp_r, 8.0, rgba(255, 255, 255, 0.14 * card_a), 0.6);
+                draw_text_aligned(dc, &gpu.styles.caption, "Copy Error", cp_r, rgba(226, 232, 240, 0.94 * card_a), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                if inbox_interactive && !dismissing {
+                    push_hit(app, cx, sc, cp_r.left, cp_r.top, 80.0, 22.0, UiAction::CopyErrorNotif(it.id));
+                }
+            }
+
             // Rich visual slot: interactive inline voice-note / audio attachment player + waveform scrubbing
             if it.is_voice_note || it.voice_note_secs.is_some() || it.audio_path.is_some() {
                 let vy = body_top + msg_h + 4.0;
@@ -1524,18 +1621,20 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             app.notif_inbox_scroll > 2.0,
             app.notif_inbox_scroll < app.notif_inbox_max_scroll - 2.0,
         );
-        // Subtle thin pure-OLED scrollbar indicator
-        let sb_track = rect(vp.right - 3.5, vp.top + 4.0, vp.right, vp.bottom - 4.0);
-        let track_h = (sb_track.bottom - sb_track.top).max(20.0);
-        let thumb_h = ((vp_h / (vp_h + app.notif_inbox_max_scroll)) * track_h).clamp(22.0, track_h);
-        let frac = (app.notif_inbox_scroll / app.notif_inbox_max_scroll).clamp(0.0, 1.0);
-        let ty = sb_track.top + frac * (track_h - thumb_h);
-        fill_rounded(dc, sb_track, 1.75, rgba(255, 255, 255, 0.06 * a));
-        fill_rounded(
+        draw_oled_scrollbar(
             dc,
-            rect(sb_track.left, ty, sb_track.right, ty + thumb_h),
-            1.75,
-            rgba(226, 232, 240, 0.34 * a),
+            app,
+            cx,
+            sc,
+            OledScrollId::NotifInbox,
+            vp.right,
+            vp.top + 4.0,
+            vp.bottom - 4.0,
+            app.notif_inbox_scroll,
+            app.notif_inbox_max_scroll,
+            vp_h,
+            a,
+            Some((acc_r, acc_g, acc_b)),
         );
     }
     dc.PopAxisAlignedClip();

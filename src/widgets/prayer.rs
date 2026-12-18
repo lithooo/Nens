@@ -276,6 +276,7 @@ impl HijriDate {
             .unwrap_or("محرم")
     }
 
+    #[allow(dead_code)]
     pub fn format_short(self) -> String {
         format!("{} {}", self.month_name(), self.day)
     }

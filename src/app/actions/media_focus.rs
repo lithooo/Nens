@@ -480,12 +480,14 @@ impl AppState {
                 if let Some(ep) = &self.audio_endpoint {
                     ep.toggle_mute();
                     self.volume = ep.current();
-                    self.sync_remote_pc_status();
-                    self.mute_shake_t.snap(0.0);
-                    self.mute_shake_t.velocity = 14.0;
-                    self.mute_shake_t.set_target(0.0);
-                    self.show_hud(HudKind::Volume, 2200);
+                } else if let Ok(st) = crate::widgets::audio_power::set_default_endpoint_volume_mt(None, true) {
+                    self.volume = st;
                 }
+                self.sync_remote_pc_status();
+                self.mute_shake_t.snap(0.0);
+                self.mute_shake_t.velocity = 14.0;
+                self.mute_shake_t.set_target(0.0);
+                self.show_hud(HudKind::Volume, 2200);
             }
             UiAction::ToggleVolumePopover => {
                 self.vol_popover_open = !self.vol_popover_open;
@@ -496,10 +498,12 @@ impl AppState {
                 if let Some(ep) = &self.audio_endpoint {
                     ep.set_volume(ratio);
                     self.volume = ep.current();
-                    self.sync_remote_pc_status();
-                    self.recompute_targets();
-                    self.dirty = true;
+                } else if let Ok(st) = crate::widgets::audio_power::set_default_endpoint_volume_mt(Some(ratio), false) {
+                    self.volume = st;
                 }
+                self.sync_remote_pc_status();
+                self.recompute_targets();
+                self.dirty = true;
             }
             UiAction::LyricsScrollDelta(delta) => {
                 self.lyrics_manual_until = get_tick_ms() + 4500;
@@ -874,7 +878,8 @@ impl AppState {
                     self.rec_countdown_until_ms = None;
                     self.rec_banner_until_ms = None;
                     self.rec_pending_target_rect = None;
-                    self.screen_recorder.stop();
+                    self.screen_recorder
+                        .stop_with_capture_policy(self.config.exclude_from_capture);
                     self.recompute_targets();
                     self.dirty = true;
                 } else {
@@ -1075,7 +1080,8 @@ impl AppState {
             }
             UiAction::RecorderStart => {
                 if self.screen_recorder.is_recording() {
-                    self.screen_recorder.stop();
+                    self.screen_recorder
+                        .stop_with_capture_policy(self.config.exclude_from_capture);
                 } else {
                     match self.config.recorder.target {
                         RecTarget::Region => {
@@ -1139,7 +1145,8 @@ impl AppState {
                 self.rec_countdown_until_ms = None;
                 self.rec_banner_until_ms = None;
                 self.rec_pending_target_rect = None;
-                self.screen_recorder.stop();
+                self.screen_recorder
+                    .stop_with_capture_policy(self.config.exclude_from_capture);
                 self.recompute_targets();
                 self.dirty = true;
             }

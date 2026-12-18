@@ -366,6 +366,10 @@ impl ScreenRecorder {
     }
 
     pub fn stop(&mut self) {
+        self.stop_with_capture_policy(false);
+    }
+
+    pub fn stop_with_capture_policy(&mut self, keep_exclude_from_capture: bool) {
         if let Some(s) = self.stop.take() {
             s.store(true, Ordering::SeqCst);
         }
@@ -375,8 +379,15 @@ impl ScreenRecorder {
         if let Some(hwnd_raw) = self.excluded_hwnd.take() {
             let hwnd = HWND(hwnd_raw as _);
             if !hwnd.0.is_null() {
-                let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE_VAL) };
-                crate::logger::event("[recorder] restored WDA_NONE on NotchWindow");
+                let target_aff = if keep_exclude_from_capture {
+                    WDA_EXCLUDEFROMCAPTURE_VAL
+                } else {
+                    WDA_NONE_VAL
+                };
+                let _ = unsafe { SetWindowDisplayAffinity(hwnd, target_aff) };
+                crate::logger::event(&format!(
+                    "[recorder] restored display affinity keep_excluded={keep_exclude_from_capture}"
+                ));
             }
         }
     }

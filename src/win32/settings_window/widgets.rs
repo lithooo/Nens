@@ -49,8 +49,8 @@ pub(super) unsafe fn draw_card_box(dc: &ID2D1DeviceContext, r_box: D2D_RECT_F) {
 }
 
 pub(super) unsafe fn draw_row_divider(dc: &ID2D1DeviceContext, x: f32, y: f32, w: f32) {
-    if let Ok(br) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.06), None) {
-        dc.DrawLine(Vector2::new(x + 14.0, y), Vector2::new(x + w - 14.0, y), &br, 1.0, None);
+    if let Some(br) = solid_brush(dc, rgba(255, 255, 255, 0.06)) {
+        dc.DrawLine(Vector2::new(x + 14.0, y), Vector2::new(x + w - 14.0, y), &*br, 1.0, None);
     }
 }
 
@@ -94,12 +94,23 @@ pub(super) unsafe fn draw_slider_row(
     let track_x = x + w - 196.0;
     let track_w = 132.0;
     let cy = y + 24.0;
-    let fill_w = (track_w * ratio.clamp(0.0, 1.0)).max(4.0);
-    fill_rounded(dc, rect(track_x, cy - 3.0, track_x + track_w, cy + 3.0), 3.0, rgba(255, 255, 255, 0.14));
-    fill_rounded(dc, rect(track_x, cy - 3.0, track_x + fill_w, cy + 3.0), 3.0, rgba(10, 132, 255, 0.95));
-    let kx = track_x + fill_w;
-    fill_rounded(dc, rect(kx - 6.0, cy - 6.0, kx + 6.0, cy + 6.0), 6.0, rgba(255, 255, 255, 1.0));
-    draw_text_aligned(dc, &r.f_mono, val_label, rect(track_x + track_w + 8.0, y, x + w - 12.0, y + 48.0), rgba(147, 197, 253, 1.0), DWRITE_TEXT_ALIGNMENT_TRAILING, true);
+    let (cx_d, cy_d) = g.cursor_dip;
+    let dragging = g.active_slider.is_some_and(|(k, _, _)| k == kind);
+    let hovered = cx_d >= track_x - 6.0 && cx_d <= track_x + track_w + 6.0 && cy_d >= y + 6.0 && cy_d <= y + 42.0;
+    crate::render::ui::oled_controls::draw_oled_slider(
+        dc,
+        track_x,
+        track_w,
+        cy,
+        ratio.clamp(0.0, 1.0),
+        if hovered { 0.9 } else { 0.0 },
+        dragging,
+        false,
+        1.0,
+        None,
+        0.0,
+    );
+    draw_text_aligned(dc, &r.f_mono, val_label, rect(track_x + track_w + 8.0, y, x + w - 12.0, y + 48.0), rgba(226, 232, 240, 0.90), DWRITE_TEXT_ALIGNMENT_TRAILING, true);
     g.hit_boxes.push(HitBox {
         x: track_x - 4.0,
         y: y + 8.0,
@@ -229,50 +240,50 @@ pub(super) unsafe fn draw_coord_inputs(
 }
 
 pub(super) unsafe fn draw_sidebar_glyph(dc: &ID2D1DeviceContext, sec: SettingsSection, cx: f32, cy: f32) {
-    let Ok(w) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.96), None) else { return };
+    let Some(w) = solid_brush(dc, rgba(255, 255, 255, 0.96)) else { return };
     match sec {
         SettingsSection::General | SettingsSection::Diagnostics => {
-            dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 4.5, radiusY: 4.5 }, &w, 1.8, None);
+            dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 4.5, radiusY: 4.5 }, &*w, 1.8, None);
         }
         SettingsSection::DisplayAutoHide => {
-            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 5.5, cy - 4.0, cx + 5.5, cy + 3.5), radiusX: 1.5, radiusY: 1.5 }, &w, 1.5, None);
+            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 5.5, cy - 4.0, cx + 5.5, cy + 3.5), radiusX: 1.5, radiusY: 1.5 }, &*w, 1.5, None);
         }
         SettingsSection::Appearance => {
-            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 4.8, radiusY: 4.8 }, &w);
+            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 4.8, radiusY: 4.8 }, &*w);
         }
         SettingsSection::Pages => {
-            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 5.0, cy - 4.5, cx - 0.8, cy + 4.5), radiusX: 1.2, radiusY: 1.2 }, &w, 1.3, None);
-            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx + 0.8, cy - 4.5, cx + 5.0, cy + 4.5), radiusX: 1.2, radiusY: 1.2 }, &w, 1.3, None);
+            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 5.0, cy - 4.5, cx - 0.8, cy + 4.5), radiusX: 1.2, radiusY: 1.2 }, &*w, 1.3, None);
+            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx + 0.8, cy - 4.5, cx + 5.0, cy + 4.5), radiusX: 1.2, radiusY: 1.2 }, &*w, 1.3, None);
         }
         SettingsSection::MusicLyrics => {
-            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx - 2.0, cy + 3.0), radiusX: 2.5, radiusY: 2.0 }, &w);
-            dc.DrawLine(Vector2::new(cx + 0.5, cy + 3.0), Vector2::new(cx + 0.5, cy - 5.0), &w, 1.6, None);
-            dc.DrawLine(Vector2::new(cx + 0.5, cy - 5.0), Vector2::new(cx + 5.0, cy - 3.5), &w, 1.8, None);
+            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx - 2.0, cy + 3.0), radiusX: 2.5, radiusY: 2.0 }, &*w);
+            dc.DrawLine(Vector2::new(cx + 0.5, cy + 3.0), Vector2::new(cx + 0.5, cy - 5.0), &*w, 1.6, None);
+            dc.DrawLine(Vector2::new(cx + 0.5, cy - 5.0), Vector2::new(cx + 5.0, cy - 3.5), &*w, 1.8, None);
         }
         SettingsSection::Ai => {
-            dc.DrawLine(Vector2::new(cx, cy - 5.5), Vector2::new(cx, cy + 5.5), &w, 1.6, None);
-            dc.DrawLine(Vector2::new(cx - 5.5, cy), Vector2::new(cx + 5.5, cy), &w, 1.6, None);
+            dc.DrawLine(Vector2::new(cx, cy - 5.5), Vector2::new(cx, cy + 5.5), &*w, 1.6, None);
+            dc.DrawLine(Vector2::new(cx - 5.5, cy), Vector2::new(cx + 5.5, cy), &*w, 1.6, None);
         }
         SettingsSection::Prayer => {
-            dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 5.0, radiusY: 5.0 }, &w, 1.8, None);
-            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx + 2.0, cy - 1.0), radiusX: 2.0, radiusY: 2.0 }, &w);
+            dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 5.0, radiusY: 5.0 }, &*w, 1.8, None);
+            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx + 2.0, cy - 1.0), radiusX: 2.0, radiusY: 2.0 }, &*w);
         }
         SettingsSection::ShelfClipboard | SettingsSection::HudPopups => {
-            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 5.0, cy - 4.5, cx + 5.0, cy + 4.5), radiusX: 2.0, radiusY: 2.0 }, &w);
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 5.0, cy - 4.5, cx + 5.0, cy + 4.5), radiusX: 2.0, radiusY: 2.0 }, &*w);
         }
         SettingsSection::Recorder => {
-            dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 5.0, radiusY: 5.0 }, &w, 1.6, None);
-            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 2.3, radiusY: 2.3 }, &w);
+            dc.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 5.0, radiusY: 5.0 }, &*w, 1.6, None);
+            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 2.3, radiusY: 2.3 }, &*w);
         }
         SettingsSection::PhoneDrop => {
-            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 3.6, cy - 5.4, cx + 3.6, cy + 5.4), radiusX: 1.5, radiusY: 1.5 }, &w, 1.5, None);
-            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy + 3.4), radiusX: 0.9, radiusY: 0.9 }, &w);
+            dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - 3.6, cy - 5.4, cx + 3.6, cy + 5.4), radiusX: 1.5, radiusY: 1.5 }, &*w, 1.5, None);
+            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy + 3.4), radiusX: 0.9, radiusY: 0.9 }, &*w);
         }
         SettingsSection::TestLab => {
-            dc.DrawLine(Vector2::new(cx - 4.0, cy - 3.5), Vector2::new(cx + 4.0, cy - 3.5), &w, 1.5, None);
-            dc.DrawLine(Vector2::new(cx - 2.0, cy - 3.5), Vector2::new(cx - 4.2, cy + 4.2), &w, 1.5, None);
-            dc.DrawLine(Vector2::new(cx + 2.0, cy - 3.5), Vector2::new(cx + 4.2, cy + 4.2), &w, 1.5, None);
-            dc.DrawLine(Vector2::new(cx - 4.2, cy + 4.2), Vector2::new(cx + 4.2, cy + 4.2), &w, 1.5, None);
+            dc.DrawLine(Vector2::new(cx - 4.0, cy - 3.5), Vector2::new(cx + 4.0, cy - 3.5), &*w, 1.5, None);
+            dc.DrawLine(Vector2::new(cx - 2.0, cy - 3.5), Vector2::new(cx - 4.2, cy + 4.2), &*w, 1.5, None);
+            dc.DrawLine(Vector2::new(cx + 2.0, cy - 3.5), Vector2::new(cx + 4.2, cy + 4.2), &*w, 1.5, None);
+            dc.DrawLine(Vector2::new(cx - 4.2, cy + 4.2), Vector2::new(cx + 4.2, cy + 4.2), &*w, 1.5, None);
         }
     }
 }

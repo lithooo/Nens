@@ -725,30 +725,43 @@ impl WindowContext {
             self.app.config.gaming_mode_enabled,
             self.app.config.hide_in_fullscreen,
         );
-        // Gaming Mode hides Notch, top-edge hint, detached toasts, and Side Dynamic Islands
-        // unconditionally when a fullscreen/borderless game occupies the monitor.
+        let hidden_by_app = !self.app.config.hidden_apps.is_empty()
+            && crate::win32::fullscreen::read_foreground_process_exe(self.hwnd)
+                .is_some_and(|exe| crate::win32::fullscreen::is_app_hidden(&exe, &self.app.config.hidden_apps));
+        // Gaming Mode and Per-App Auto-Hide hide Notch, top-edge hint, detached toasts,
+        // and Side Dynamic Islands unconditionally while that app is focused.
         let blocked_by_user_state = !decision.is_game_fullscreen
+            && !hidden_by_app
             && (self.app.pinned
                 || self.app.lifecycle == NotchLifecycle::Expanded
                 || self.typing_active);
-        let should_hide = decision.hide_for_fullscreen && !blocked_by_user_state;
+        let should_hide = (decision.hide_for_fullscreen || hidden_by_app) && !blocked_by_user_state;
         self.app.gaming_mode_active = decision.is_game_fullscreen && should_hide;
 
         if should_hide != self.app.fullscreen_hidden {
             self.app.fullscreen_hidden = should_hide;
             logger::event(&format!(
-                "Fullscreen visibility change: fullscreen_hidden={should_hide}, gaming_mode={}",
+                "Fullscreen visibility change: fullscreen_hidden={should_hide}, gaming_mode={}, hidden_by_app={hidden_by_app}",
                 self.app.gaming_mode_active
             ));
             unsafe {
                 if should_hide {
-                    if decision.is_game_fullscreen && self.app.lifecycle == NotchLifecycle::Expanded {
+                    if (decision.is_game_fullscreen || hidden_by_app)
+                        && self.app.lifecycle == NotchLifecycle::Expanded
+                    {
                         self.app.collapse_to_pill();
                         self.focus_for_typing_opt(false, false);
                     }
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 } else {
                     let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+                    let z_flags = if crate::win32::fullscreen::is_taskbar_auto_hide_active()
+                        || crate::win32::fullscreen::is_foreground_shell_tray_or_popup()
+                    {
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
+                    } else {
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                    };
                     let _ = SetWindowPos(
                         self.hwnd,
                         Some(HWND_TOPMOST),
@@ -756,7 +769,7 @@ impl WindowContext {
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        z_flags,
                     );
                     self.app.recompute_targets();
                     self.sync_window_geometry();
@@ -901,8 +914,6 @@ impl WindowContext {
                 }
             }
 
-            let mon = self.app.active_monitor().rect;
-            let mon_cx = mon.left + (mon.right - mon.left) / 2;
             let scale = self.app.dpi_scale;
 
             if !self.app.fullscreen_hidden
@@ -979,9 +990,10 @@ impl WindowContext {
 
                 let half_trig_w = (self.app.config.hidden_trigger_width_px.clamp(36.0, 180.0) * 0.5 * dpi).round() as i32;
                 let trig_h = (self.app.config.hidden_trigger_height_px.clamp(3.0, 10.0) * dpi).ceil() as i32;
+                let trig_cx = compute_hidden_trigger_center_x(self.last_window_pos.0, dpi);
                 let top_y = self.last_window_pos.1;
-                let in_top_trigger = pt.x >= mon_cx - half_trig_w
-                    && pt.x <= mon_cx + half_trig_w
+                let in_top_trigger = pt.x >= trig_cx - half_trig_w
+                    && pt.x <= trig_cx + half_trig_w
                     && pt.y >= top_y
                     && pt.y <= top_y + trig_h;
 
@@ -1036,14 +1048,11 @@ impl WindowContext {
                     let win_y = self.last_window_pos.1;
                     let lx = (pt.x - win_x) as f32 / dpi;
                     let ly = (pt.y - win_y) as f32 / dpi;
-                    let (bx, _by, bw, bh) = self.app.last_pill_bounds;
-                    let top_dip = self.app.notch_top_y_dip / self.app.effective_scale().max(0.5);
                     let pad = if self.app.lifecycle == NotchLifecycle::Expanded { 5.0 } else { 4.0 };
-                    let inside = bw > 4.0
-                        && lx >= bx - pad
-                        && lx <= bx + bw + pad
-                        && ly >= top_dip - 2.0
-                        && ly <= top_dip + bh + pad;
+                    let inside = self.app.is_cursor_inside_any_island(lx, ly, pad);
+                    if inside {
+                        self.app.mouse_left_expanded_at = None;
+                    }
 
                     if self.app.notch_resizing {
                         self.app.hover_edge_pull_x.set_target(0.0);
@@ -1118,8 +1127,23 @@ impl WindowContext {
         if let Some(caps) = self.hud_monitors.poll_caps_changed() {
             self.app.caps_lock_on = caps;
             logger::event(&format!("Caps Lock state changed: on={caps}"));
-            self.app.show_hud(HudKind::CapsLock, 1800);
-            self.sync_window_geometry();
+            if self.app.config.caps_lock_notice_enabled && self.app.config.hud.caps_lock {
+                self.app.show_hud(HudKind::CapsLock, 1800);
+                self.sync_window_geometry();
+            }
+        }
+        if self.poll_tick_count % 80 == 0 && self.app.config.oled_pixel_shift_enabled {
+            let idle_for_shift = self.app.lifecycle == NotchLifecycle::Collapsed
+                && self.app.visibility_t.is_settled()
+                && self.app.expand_t.is_settled()
+                && !self.app.any_island_hovered();
+            let next_shift = crate::app::compute_pixel_shift_offset(now, true, idle_for_shift);
+            if (next_shift.0 - self.app.pixel_shift_offset.0).abs() > 0.05
+                || (next_shift.1 - self.app.pixel_shift_offset.1).abs() > 0.05
+            {
+                self.app.pixel_shift_offset = next_shift;
+                self.app.dirty = true;
+            }
         }
         if let Some(kbd) = self.hud_monitors.poll_keyboard_layout_changed() {
             let changed_from = self.app.kbd_short.clone();
@@ -1207,8 +1231,16 @@ impl WindowContext {
                 || self.app.config.show_telemetry_pill,
             proc_mon_enabled: self.app.config.process_monitor_enabled,
             brightness_enabled: self.app.config.hud.brightness,
+            spike_alert_enabled: self.app.config.resource_spike_alert_enabled,
         });
     }
+}
+
+/// Computes horizontal center X (physical screen px) for the hidden Notch trigger strip,
+/// locked strictly to the centered main Notch X regardless of detached side islands.
+#[inline]
+pub(crate) fn compute_hidden_trigger_center_x(win_x: i32, dpi: f32) -> i32 {
+    win_x + (CANVAS_LOGICAL_W * 0.5 * dpi.max(1.0)).round() as i32
 }
 
 /// Pure gating predicate for the Floating File Basket: suppresses window move/size

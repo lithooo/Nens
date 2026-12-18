@@ -61,6 +61,9 @@ impl AppState {
             }
             let total_files = valid.len();
             let target_name = dev.phone_name.clone();
+            self.last_phone_drop_paths = valid.clone();
+            self.phone_send_anim_t.snap(0.0);
+            self.phone_send_anim_t.set_target(1.0);
             self.hud_kind = Some(HudKind::PhoneTransfer);
             self.hud_until_tick = get_tick_ms() + 60_000;
             self.phone_recv_banner = None;
@@ -1649,6 +1652,57 @@ impl AppState {
                         }
                         Err(e) => self.set_status(format!("ZIP failed: {e}")),
                     }
+                }
+                self.dirty = true;
+            }
+            UiAction::OpenErrorInInbox(id) => {
+                if self.lifecycle != NotchLifecycle::Expanded {
+                    let page = self.default_open_page();
+                    self.expand_page(page);
+                }
+                self.notif_inbox_open = true;
+                self.notif_inbox_scroll = 0.0;
+                self.notif_inbox_t.set_target(1.0);
+                if let Some(n) = self.notif_inbox.iter_mut().find(|n| n.id == id) {
+                    n.is_read = true;
+                    n.unread_count = 0;
+                }
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::RetryErrorNotif(id) => {
+                let retry_paths = self
+                    .notif_inbox
+                    .iter()
+                    .find(|n| n.id == id)
+                    .and_then(|n| n.retry_paths.clone())
+                    .or_else(|| {
+                        if self.last_phone_drop_paths.is_empty() {
+                            None
+                        } else {
+                            Some(self.last_phone_drop_paths.clone())
+                        }
+                    });
+                self.notif_inbox_open = false;
+                self.notif_inbox_t.set_target(0.0);
+                if let Some(paths) = retry_paths {
+                    self.collapse_to_pill_at(get_tick_ms());
+                    self.send_files_to_paired_phone(hwnd, paths);
+                } else {
+                    self.set_status("Nothing to retry");
+                }
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::CopyErrorNotif(id) => {
+                let txt = self
+                    .notif_inbox
+                    .iter()
+                    .find(|n| n.id == id)
+                    .and_then(|n| n.full_error.clone().or_else(|| Some(n.body.clone())));
+                if let Some(t) = txt {
+                    let _ = clipboard::write_text(hwnd, &t);
+                    self.set_status("Full error log copied ✓");
                 }
                 self.dirty = true;
             }

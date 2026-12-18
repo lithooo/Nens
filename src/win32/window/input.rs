@@ -36,7 +36,9 @@ pub(super) unsafe fn try_handle_input_msg(
             with_ctx(|c| {
                 let now = get_tick_ms();
                 let skip_phone_sync = std::mem::take(&mut c.app.suppress_next_auto_sync_to_phone);
-                if c.app.config.clipboard_history_enabled && c.app.clipboard_history.capture_current(hwnd) {
+                if c.app.config.clipboard_history_enabled
+                    && c.app.clipboard_history.capture_current(hwnd, c.app.config.clipboard_ignore_passwords)
+                {
                     if !skip_phone_sync && c.app.config.phone_drop.auto_sync_clipboard_to_phone {
                         if let Some(dev) = c.app.config.phone_drop.paired_device.clone() {
                             if let Some(newest) = c.app.clipboard_history.items.iter().find(|e| !e.pinned).cloned() {
@@ -187,6 +189,24 @@ pub(super) unsafe fn try_handle_input_msg(
                 if new_shelf_hov != c.app.hovered_shelf_key {
                     c.app.hovered_shelf_key = new_shelf_hov;
                     c.app.dirty = true;
+                }
+                let next_sb_hov = c
+                    .app
+                    .scrollbar_tracks
+                    .iter()
+                    .rev()
+                    .find(|sb| sb.hit_contains(x, y))
+                    .map(|sb| sb.id);
+                if next_sb_hov != c.app.hovered_scrollbar {
+                    c.app.hovered_scrollbar = next_sb_hov;
+                    c.app.dirty = true;
+                }
+                if let Some((sb_id, grab_y)) = c.app.dragging_scrollbar {
+                    if let Some(sb) = c.app.scrollbar_tracks.iter().find(|s| s.id == sb_id).copied() {
+                        let next_scroll = sb.scroll_for_drag_y(y, grab_y);
+                        c.app.set_scroll_offset(sb_id, next_scroll);
+                    }
+                    return None;
                 }
 
                 if c.app.lifecycle == NotchLifecycle::EyesPeek {
@@ -488,12 +508,14 @@ pub(super) unsafe fn try_handle_input_msg(
                 }
                 c.app.hovered_control_id = None;
                 c.app.hovered_shelf_key = None;
+                c.app.hovered_scrollbar = None;
                 c.app.pressed_control_id = None;
                 c.app.dragging_volume = false;
                 c.app.dragging_seek = false;
                 c.app.dragging_preview_seek = false;
                 c.app.dragging_preview_vol = false;
                 c.app.dragging_focus_vol = false;
+                c.app.dragging_scrollbar = None;
                 c.dragging_focus_mix_sound = None;
                 c.dragging_app_vol_pid = None;
                 c.app.ai_selecting = false;
@@ -529,7 +551,13 @@ pub(super) unsafe fn try_handle_input_msg(
                         return match t.action {
                             UiAction::AiFocusPrompt
                             | UiAction::ClipFocusSearch
-                            | UiAction::NotifInboxFocusReply(_) => 2,
+                            | UiAction::NotifInboxFocusReply(_)
+                            | UiAction::NotifInboxOpenReply(_)
+                            | UiAction::NotificationStartReply
+                            | UiAction::PhoneNotifStartReply
+                            | UiAction::FocusCustomDurationFocus
+                            | UiAction::NotesFocusTodoInput
+                            | UiAction::NotesFocusQuickNote => 2,
                             _ => 1,
                         };
                     }
@@ -589,6 +617,26 @@ pub(super) unsafe fn try_handle_input_msg(
                     return;
                 }
 
+                if let Some(sb) = c
+                    .app
+                    .scrollbar_tracks
+                    .iter()
+                    .rev()
+                    .find(|sb| sb.hit_contains(x, y))
+                    .copied()
+                {
+                    let (ty, th, _) = sb.thumb_metrics();
+                    let grab_y = if y >= ty && y <= ty + th { y - ty } else { th * 0.5 };
+                    let next_scroll = sb.scroll_for_drag_y(y, grab_y);
+                    c.app.set_scroll_offset(sb.id, next_scroll);
+                    c.app.dragging_scrollbar = Some((sb.id, grab_y));
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    c.app.dirty = true;
+                    return;
+                }
+
                 if let Some(t) = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).cloned()
                 {
                     c.app.pressed_control_id = Some(t.control_id);
@@ -596,12 +644,27 @@ pub(super) unsafe fn try_handle_input_msg(
                     if matches!(t.action, UiAction::AiFocusPrompt) {
                         let shift = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
                         c.app.focused_field = FocusedField::AiPrompt;
+                        c.app.single_line_select_all = false;
                         if let Some(bp) = c.hit_test_ai_editor(x, y) {
                             c.app.ai_editor.set_caret_from_click(bp, shift);
                         }
                         c.app.ai_editor.dragging = true;
                         c.focus_for_typing(true);
                         return;
+                    }
+                    if matches!(
+                        t.action,
+                        UiAction::ClipFocusSearch
+                            | UiAction::NotificationStartReply
+                            | UiAction::PhoneNotifStartReply
+                            | UiAction::NotifInboxOpenReply(_)
+                            | UiAction::NotifInboxFocusReply(_)
+                            | UiAction::FocusCustomDurationFocus
+                            | UiAction::NotesFocusTodoInput
+                            | UiAction::NotesFocusQuickNote
+                    ) {
+                        c.app.single_line_select_all = false;
+                        c.focus_for_typing(true);
                     }
                     if t.volume_drag {
                         c.app.dragging_volume = true;
@@ -770,6 +833,13 @@ pub(super) unsafe fn try_handle_input_msg(
                     return;
                 }
                 c.app.ai_editor.dragging = false;
+                if c.app.dragging_scrollbar.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    c.app.dirty = true;
+                    return;
+                }
                 if c.app.notch_resizing {
                     c.app.notch_resizing = false;
                     c.app.notch_resize_live_h = None;
@@ -859,6 +929,26 @@ pub(super) unsafe fn try_handle_input_msg(
                 let pressed_idx = c.app.pressed_shelf_drag.take().map(|v| v.0);
                 c.app.pressed_phone_photo_drag = None;
 
+                if let Some(sb) = c
+                    .app
+                    .scrollbar_tracks
+                    .iter()
+                    .rev()
+                    .find(|sb| sb.hit_contains(x, y))
+                    .copied()
+                {
+                    let (ty, th, _) = sb.thumb_metrics();
+                    let grab_y = if y >= ty && y <= ty + th { y - ty } else { th * 0.5 };
+                    let next_scroll = sb.scroll_for_drag_y(y, grab_y);
+                    c.app.set_scroll_offset(sb.id, next_scroll);
+                    c.app.dragging_scrollbar = Some((sb.id, grab_y));
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    c.app.dirty = true;
+                    return;
+                }
+
                 if let Some(t) = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).cloned()
                 {
                     let ctrl_held = unsafe {
@@ -893,6 +983,9 @@ pub(super) unsafe fn try_handle_input_msg(
                                 | UiAction::PhoneNotifStartReply
                                 | UiAction::NotifInboxOpenReply(_)
                                 | UiAction::NotifInboxFocusReply(_)
+                                | UiAction::FocusCustomDurationFocus
+                                | UiAction::NotesFocusTodoInput
+                                | UiAction::NotesFocusQuickNote
                         );
                         if !keep_focus {
                             c.app.focused_field = FocusedField::None;
@@ -931,6 +1024,9 @@ pub(super) unsafe fn try_handle_input_msg(
         }
         WM_CAPTURECHANGED => {
             with_ctx(|c| {
+                if c.app.dragging_scrollbar.take().is_some() {
+                    c.app.dirty = true;
+                }
                 if c.app.notch_resizing {
                     c.app.notch_resizing = false;
                     c.app.notch_resize_live_h = None;
@@ -1080,8 +1176,32 @@ pub(super) unsafe fn try_handle_input_msg(
                     ) {
                         ClosedNotchWheelOutcome::None => {}
                         ClosedNotchWheelOutcome::AdjustVolume { delta_ratio } => {
-                            let new_vol = (c.app.volume.level + delta_ratio).clamp(0.0, 1.0);
-                            c.handle_action(UiAction::SetVolumeRatio(new_vol));
+                            let cur = crate::widgets::audio_power::query_default_endpoint_volume_mt()
+                                .unwrap_or(c.app.volume);
+                            let base = if cur.muted && delta_ratio > 0.0 && cur.level <= 0.01 {
+                                0.0
+                            } else {
+                                cur.level
+                            };
+                            let new_vol = (base + delta_ratio).clamp(0.0, 1.0);
+                            match crate::widgets::audio_power::set_default_endpoint_volume_mt(
+                                Some(new_vol),
+                                false,
+                            ) {
+                                Ok(applied) => {
+                                    c.app.volume = applied;
+                                    if let Some(ep) = &c.app.audio_endpoint {
+                                        if let Ok(mut st) = ep.state.lock() {
+                                            *st = applied;
+                                        }
+                                    }
+                                    c.app.sync_remote_pc_status();
+                                }
+                                Err(err) => {
+                                    logger::warn(&format!("[audio] wheel volume adjust failed: {err}"));
+                                    c.handle_action(UiAction::SetVolumeRatio(new_vol));
+                                }
+                            }
                             c.app.show_hud(HudKind::Volume, 2200);
                             c.sync_window_geometry();
                         }
@@ -1337,8 +1457,10 @@ pub(super) unsafe fn try_handle_input_msg(
         WM_KEYDOWN => {
             let vk = wparam.0 as u32;
             with_ctx(|c| {
-                let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let ctrl_down = ((GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0)
+                    || ((GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0);
+                let shift_down = ((GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0)
+                    || ((GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0);
 
                 if c.app.focused_field == FocusedField::AiPrompt {
                     if ctrl_down {
@@ -1444,6 +1566,13 @@ pub(super) unsafe fn try_handle_input_msg(
                 }
 
                 if ctrl_down && vk == b'C' as u32 && c.app.focused_field != FocusedField::AiPrompt {
+                    if let Some(txt) = c.app.active_single_line_buf() {
+                        if !txt.is_empty() {
+                            let _ = clipboard::write_text(c.hwnd, txt);
+                            c.app.set_status("Copied text");
+                        }
+                        return;
+                    }
                     if let Some(txt) = c.app.selected_ai_text() {
                         let _ = clipboard::write_text(c.hwnd, &txt);
                         c.app.set_status(format!("Copied {} chars", txt.chars().count()));
@@ -1453,16 +1582,54 @@ pub(super) unsafe fn try_handle_input_msg(
                     }
                 }
 
-                if ctrl_down && vk == b'V' as u32 {
-                    if c.app.focused_field == FocusedField::OnboardingApiKey {
-                        if let Some(txt) = clipboard::read_text(c.hwnd) {
-                            let clean = txt.trim();
-                            let space = 160usize.saturating_sub(c.app.onboarding_api_input.len());
-                            c.app.onboarding_api_input.extend(clean.chars().take(space));
+                if ctrl_down && !matches!(c.app.focused_field, FocusedField::None | FocusedField::AiPrompt) {
+                    let cur_field = c.app.focused_field;
+                    match vk {
+                        0x41 => {
+                            c.app.single_line_select_all = true;
                             c.app.dirty = true;
+                            return;
                         }
-                        return;
-                    } else if c.app.focused_field == FocusedField::AiPrompt {
+                        0x58 => {
+                            if let Some(cur_txt) = c.app.active_single_line_buf().map(|s| s.to_string()) {
+                                if !cur_txt.is_empty() {
+                                    let _ = clipboard::write_text(c.hwnd, &cur_txt);
+                                    c.app.single_line_undo = Some((cur_field, cur_txt));
+                                }
+                            }
+                            if let Some(buf) = c.app.active_single_line_buf_mut() {
+                                buf.clear();
+                            }
+                            if cur_field == FocusedField::ClipSearch {
+                                c.app.clip_scroll_x = 0.0;
+                            }
+                            c.app.single_line_select_all = false;
+                            c.app.dirty = true;
+                            return;
+                        }
+                        0x5A => {
+                            if let Some((ufield, prev)) = c.app.single_line_undo.take() {
+                                if ufield == cur_field {
+                                    if let Some(buf) = c.app.active_single_line_buf_mut() {
+                                        *buf = prev;
+                                    }
+                                    if cur_field == FocusedField::ClipSearch {
+                                        c.app.clip_scroll_x = 0.0;
+                                    }
+                                    c.app.single_line_select_all = false;
+                                    c.app.dirty = true;
+                                } else {
+                                    c.app.single_line_undo = Some((ufield, prev));
+                                }
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if ctrl_down && vk == b'V' as u32 {
+                    if c.app.focused_field == FocusedField::AiPrompt {
                         if let Some(txt) = clipboard::read_text(c.hwnd) {
                             c.app.ai_editor.insert_str(&txt);
                             c.app.ai_prompt = c.app.ai_editor.text.clone();
@@ -1472,32 +1639,62 @@ pub(super) unsafe fn try_handle_input_msg(
                             c.app.attach_image(img);
                             c.app.set_status(format!("Attached {lbl}"));
                         }
-                    } else if c.app.focused_field == FocusedField::ClipSearch {
-                        if let Some(txt) = clipboard::read_text(c.hwnd) {
-                            c.app.clip_search_query.push_str(txt.trim());
-                            c.app.clip_scroll_x = 0.0;
-                            c.app.dirty = true;
+                        return;
+                    }
+                    let cur_field = c.app.focused_field;
+                    if let Some(txt) = clipboard::read_text(c.hwnd) {
+                        if let Some(prev) = c.app.active_single_line_buf().map(|s| s.to_string()) {
+                            c.app.single_line_undo = Some((cur_field, prev));
                         }
-                    } else if c.app.focused_field == FocusedField::NotificationReply {
-                        if let Some(txt) = clipboard::read_text(c.hwnd) {
-                            if c.app.inbox_reply_id.is_some() {
-                                c.app.inbox_reply_text.push_str(&txt);
-                            } else {
-                                c.app.notif_reply_text.push_str(&txt);
-                            }
-                            c.app.dirty = true;
-                        }
-                    } else if c.app.focused_field == FocusedField::FocusCustomDuration {
-                        if let Some(txt) = clipboard::read_text(c.hwnd) {
-                            for ch in txt.trim().chars() {
-                                if c.app.focus_custom_input.len() >= 10 {
-                                    break;
+                        let clear_first = c.app.single_line_select_all;
+                        c.app.single_line_select_all = false;
+                        match cur_field {
+                            FocusedField::OnboardingApiKey => {
+                                if clear_first {
+                                    c.app.onboarding_api_input.clear();
                                 }
-                                if ch.is_ascii_digit() || matches!(ch, ':' | 's' | 'S' | 'm' | 'M') {
-                                    c.app.focus_custom_input.push(ch);
-                                }
+                                let clean = txt.trim();
+                                let space = 160usize.saturating_sub(c.app.onboarding_api_input.len());
+                                c.app.onboarding_api_input.extend(clean.chars().take(space));
+                                c.app.dirty = true;
                             }
-                            c.app.dirty = true;
+                            FocusedField::ClipSearch => {
+                                if clear_first {
+                                    c.app.clip_search_query.clear();
+                                }
+                                let space = 80usize.saturating_sub(c.app.clip_search_query.len());
+                                c.app.clip_search_query.extend(txt.trim().chars().take(space));
+                                c.app.clip_scroll_x = 0.0;
+                                c.app.dirty = true;
+                            }
+                            FocusedField::NotificationReply => {
+                                let buf = if c.app.inbox_reply_id.is_some() {
+                                    &mut c.app.inbox_reply_text
+                                } else {
+                                    &mut c.app.notif_reply_text
+                                };
+                                if clear_first {
+                                    buf.clear();
+                                }
+                                let space = 400usize.saturating_sub(buf.len());
+                                buf.extend(txt.chars().take(space));
+                                c.app.dirty = true;
+                            }
+                            FocusedField::FocusCustomDuration => {
+                                if clear_first {
+                                    c.app.focus_custom_input.clear();
+                                }
+                                for ch in txt.trim().chars() {
+                                    if c.app.focus_custom_input.len() >= 10 {
+                                        break;
+                                    }
+                                    if ch.is_ascii_digit() || matches!(ch, ':' | 's' | 'S' | 'm' | 'M') {
+                                        c.app.focus_custom_input.push(ch);
+                                    }
+                                }
+                                c.app.dirty = true;
+                            }
+                            FocusedField::None | FocusedField::AiPrompt => {}
                         }
                     }
                     return;
@@ -1639,24 +1836,26 @@ pub(super) unsafe fn try_handle_input_msg(
                             }
                         }
                     }
-                    0x08 => {
-                        if c.app.focused_field == FocusedField::OnboardingApiKey {
-                            c.app.onboarding_api_input.pop();
-                            c.app.dirty = true;
-                        } else if c.app.focused_field == FocusedField::ClipSearch {
-                            c.app.clip_search_query.pop();
-                            c.app.clip_scroll_x = 0.0;
-                            c.app.dirty = true;
-                        } else if c.app.focused_field == FocusedField::FocusCustomDuration {
-                            c.app.focus_custom_input.pop();
-                            c.app.dirty = true;
-                        } else if c.app.focused_field == FocusedField::NotificationReply {
-                            if c.app.inbox_reply_id.is_some() {
-                                c.app.inbox_reply_text.pop();
-                            } else {
-                                c.app.notif_reply_text.pop();
+                    0x08 | 0x2E => {
+                        let cur_field = c.app.focused_field;
+                        if !matches!(cur_field, FocusedField::None | FocusedField::AiPrompt) {
+                            if let Some(prev) = c.app.active_single_line_buf().map(|s| s.to_string()) {
+                                if c.app.single_line_select_all {
+                                    c.app.single_line_undo = Some((cur_field, prev));
+                                    if let Some(buf) = c.app.active_single_line_buf_mut() {
+                                        buf.clear();
+                                    }
+                                    c.app.single_line_select_all = false;
+                                } else if vk == 0x08 {
+                                    if let Some(buf) = c.app.active_single_line_buf_mut() {
+                                        buf.pop();
+                                    }
+                                }
+                                if cur_field == FocusedField::ClipSearch {
+                                    c.app.clip_scroll_x = 0.0;
+                                }
+                                c.app.dirty = true;
                             }
-                            c.app.dirty = true;
                         }
                     }
                     0x0D => {
@@ -1700,6 +1899,24 @@ pub(super) unsafe fn try_handle_input_msg(
             let code = wparam.0 as u32;
             with_ctx(|c| {
                 if let Some(ch) = char::from_u32(code) {
+                    if !ch.is_control()
+                        && !matches!(c.app.focused_field, FocusedField::None | FocusedField::AiPrompt)
+                        && c.app.single_line_select_all
+                    {
+                        let cur_field = c.app.focused_field;
+                        let allowed = cur_field != FocusedField::FocusCustomDuration
+                            || ch.is_ascii_digit()
+                            || matches!(ch, ':' | 's' | 'S' | 'm' | 'M');
+                        if allowed {
+                            if let Some(prev) = c.app.active_single_line_buf().map(|s| s.to_string()) {
+                                c.app.single_line_undo = Some((cur_field, prev));
+                            }
+                            if let Some(buf) = c.app.active_single_line_buf_mut() {
+                                buf.clear();
+                            }
+                            c.app.single_line_select_all = false;
+                        }
+                    }
                     if !ch.is_control() && c.app.focused_field == FocusedField::AiPrompt {
                         let mut buf = [0u8; 4];
                         let s = ch.encode_utf8(&mut buf);
@@ -1812,6 +2029,7 @@ pub(crate) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_
         for (vis_val, bounds) in [
             (app.side_rec.vis_t.value, app.side_rec.base_bounds_dip),
             (app.side_focus.vis_t.value, app.side_focus.base_bounds_dip),
+            (app.split_gap_t.value, app.side_split.base_bounds_dip),
         ] {
             if vis_val > 0.05 {
                 if let Some((l, t, r, b)) = bounds {
@@ -1854,6 +2072,20 @@ pub(crate) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_
     if tr_t > 0.05 && app.visibility_t.value > 0.05 {
         let tr_y = top + ph + (-18.0 + 27.0 * tr_t);
         if is_point_inside_rounded_rect(lx, ly, cx - 204.0, tr_y, cx + 204.0, tr_y + 68.0, 16.0, 16.0) {
+            return true;
+        }
+    }
+
+    // Clickable failure toast pill below Notch (opens full error entry in Inbox)
+    let toast_t = app.toast_pill_t.value.clamp(0.0, 1.0);
+    if toast_t > 0.05
+        && app.visibility_t.value > 0.05
+        && app.last_error_notif_id.is_some()
+        && app.last_toast_text.to_ascii_lowercase().contains("failed")
+    {
+        let ty = top + ph + (-18.0 + 27.0 * toast_t);
+        let hw = (app.last_toast_text.chars().count() as f32 * 6.4 + 34.0).clamp(118.0, 400.0) * 0.5;
+        if is_point_inside_rounded_rect(lx, ly, cx - hw, ty, cx + hw, ty + 24.0, 12.0, 12.0) {
             return true;
         }
     }

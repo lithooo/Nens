@@ -257,6 +257,24 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         }
                     }
 
+                    // Extended idle/hidden (>10s closed): release disposable thumbnail caches and trim OS working set once
+                    if !c.app.idle_trimmed_for_close
+                        && c.app.lifecycle != NotchLifecycle::Expanded
+                        && !c.app.notif_inbox_open
+                        && c.app.lightbox_target.is_none()
+                        && !c.app.webcam_overlay_open
+                        && !c.app.rec_state.active
+                        && c.app
+                            .closed_since_ms
+                            .is_some_and(|t| now.saturating_sub(t) >= 10_000)
+                    {
+                        c.gpu.trim_caches(false, false);
+                        c.app.trim_memory_caches();
+                        crate::widgets::phone_drop::clear_file_thumb_cache();
+                        crate::widgets::hud_monitors::trim_process_working_set();
+                        c.app.idle_trimmed_for_close = true;
+                    }
+
                     // 30s self-health RAM monitor: automatically trim non-visible decode/cache buffers
                     if (now / 1000) % 30 == 0 {
                         let ram_mb = crate::widgets::hud_monitors::read_process_ram_mb();
@@ -268,6 +286,9 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         {
                             c.gpu.trim_caches(keep_webcam, keep_lightbox);
                             c.app.trim_memory_caches();
+                            if c.app.lifecycle != NotchLifecycle::Expanded {
+                                crate::widgets::hud_monitors::trim_process_working_set();
+                            }
                             let after_mb = crate::widgets::hud_monitors::read_process_ram_mb();
                             logger::info(&format!(
                                 "[health] self-trim caches: RAM {ram_mb} MB -> {after_mb} MB"
@@ -323,6 +344,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.app.update_liquid_palette(c.gpu.media_palette);
                     c.app.sync_remote_pc_status();
                     c.app.maybe_fetch_lyrics(c.hwnd.0 as usize);
+                    c.sync_fullscreen_visibility();
                     if !c.app.config.onboarding_completed && !c.app.onboarding_active {
                         c.app.onboarding_active = true;
                         c.app.onboarding_step = 0;
@@ -514,7 +536,13 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                     "Refreshed {n} live Gemini models via API (active={})",
                                     c.app.config.ai_model
                                 ));
-                                c.app.set_status(format!("Discovered {n} Gemini models"));
+                                let show_toast = c.app.ai_models_manual_refresh
+                                    || (c.app.lifecycle == NotchLifecycle::Expanded
+                                        && c.app.active_page == CarouselPage::Ai);
+                                c.app.ai_models_manual_refresh = false;
+                                if show_toast {
+                                    c.app.set_status(format!("Discovered {n} Gemini models"));
+                                }
                                 settings_window::notify_models_refreshed(&c.app.config);
                             } else {
                                 if c.app.config.local_ai_model.trim().is_empty() {
@@ -533,7 +561,13 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                     c.app.config.ai_provider,
                                     c.app.config.local_ai_model
                                 ));
-                                c.app.set_status(format!("Discovered {n} local models"));
+                                let show_toast = c.app.ai_models_manual_refresh
+                                    || (c.app.lifecycle == NotchLifecycle::Expanded
+                                        && c.app.active_page == CarouselPage::Ai);
+                                c.app.ai_models_manual_refresh = false;
+                                if show_toast {
+                                    c.app.set_status(format!("Discovered {n} local models"));
+                                }
                                 settings_window::notify_models_refreshed(&c.app.config);
                             }
                         }
@@ -575,7 +609,12 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                 if !(c.app.lifecycle == NotchLifecycle::Expanded && c.app.active_page == CarouselPage::Ai) {
                     c.app.shelf_mode = ShelfMode::Files;
                     c.app.seg_shelf_t.snap(0.0);
+                    c.app.drag_overlay_t.snap(1.0);
                     c.app.expand_page(CarouselPage::Shelf);
+                    if let Some(slot) = c.app.page_slot(CarouselPage::Shelf) {
+                        c.app.page_pos.snap(slot as f32);
+                    }
+                    c.app.dock_hover = false;
                 }
                 let _ = ShowWindow(c.hwnd, SW_SHOWNA);
                 c.app.recompute_targets();
@@ -675,6 +714,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     let prev_tr = c.app.config.translate_hotkey;
                     c.app.config = upd.config;
                     c.app.api_key = upd.api_key;
+                    apply_capture_exclusion(c.hwnd, c.app.config.exclude_from_capture);
                     crate::widgets::audio_power::set_configured_loopback_device_id(
                         c.app.config.recorder.audio_output_device_id.clone(),
                     );
@@ -794,6 +834,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         Some(c.app.phone_charging),
                     );
                     c.app.maybe_fetch_lyrics(c.hwnd.0 as usize);
+                    c.sync_fullscreen_visibility();
                     if !c.app.config.onboarding_completed && !c.app.onboarding_active {
                         c.app.onboarding_active = true;
                         c.app.onboarding_step = 0;
@@ -928,7 +969,8 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
         }
         WM_APP_REC_DONE => {
             with_ctx(|c| {
-                c.app.screen_recorder.stop();
+                c.app.screen_recorder
+                    .stop_with_capture_policy(c.app.config.exclude_from_capture);
                 let (completed, err_opt) = if let Ok(mut st) = c.app.screen_recorder.state.lock() {
                     let p = st.completed_path.take();
                     let e = st.last_error.take();
@@ -1151,9 +1193,21 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                 if snap.active {
                     let _ = c.app.update_phone_transfer_anim(now, 0.0);
                 } else if snap.finished && !snap.success {
-                    c.app.phone_transfer_hold_until_ms = 0;
+                    c.app.phone_transfer_hold_until_ms = now + 4500;
                     if let Some(ref e) = snap.error {
-                        c.app.set_status(format!("Phone transfer failed: {e}"));
+                        let retry_paths = if c.app.last_phone_drop_paths.is_empty() {
+                            None
+                        } else {
+                            Some(c.app.last_phone_drop_paths.clone())
+                        };
+                        let eid = c.app.push_error_notification(
+                            format!("Phone Drop Failed ({})", snap.file_name),
+                            "Transfer could not complete — click Details or Retry below.".to_string(),
+                            e.clone(),
+                            retry_paths,
+                        );
+                        c.app.last_error_notif_id = Some(eid);
+                        c.app.set_status("Phone Drop failed — click for details");
                     }
                 } else if snap.finished && snap.success {
                     let _ = c.app.update_phone_transfer_anim(now, 0.0);
@@ -1996,6 +2050,15 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.sync_window_geometry();
                     c.app.dirty = true;
                 }
+                if let Some(sp) = snap.resource_spike.take() {
+                    logger::event(&format!(
+                        "[telemetry] sustained resource spike: {:?} {}% (top: {})",
+                        sp.kind, sp.value_pct, sp.top_process
+                    ));
+                    c.app.resource_spike_alert = Some(sp);
+                    c.app.show_hud(HudKind::ResourceSpike, 5500);
+                    c.sync_window_geometry();
+                }
             });
             LRESULT(0)
         }
@@ -2030,6 +2093,22 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.sync_window_geometry();
                 });
             }
+            LRESULT(0)
+        }
+        WM_APP_AUDIO_WARM_DONE => {
+            with_ctx(|c| {
+                if let Some((outs, ins)) = super::take_warmed_audio_devices() {
+                    if c.app.audio_output_devices.is_empty() {
+                        c.app.audio_output_devices = outs.clone();
+                    }
+                    if c.app.rec_output_devices.is_empty() {
+                        c.app.rec_output_devices = outs;
+                    }
+                    if c.app.rec_input_devices.is_empty() {
+                        c.app.rec_input_devices = ins;
+                    }
+                }
+            });
             LRESULT(0)
         }
         _ => return None,

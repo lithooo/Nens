@@ -97,7 +97,7 @@ pub use routes_remote::{
     is_safe_http_url, lock_workstation, open_url_in_default_browser, schedule_shutdown_timer,
     sleep_workstation, turn_off_monitor,
 };
-pub(crate) use routes_remote::extract_file_thumbnail_jpeg;
+pub(crate) use routes_remote::{clear_file_thumb_cache, extract_file_thumbnail_jpeg};
 pub use server::{PhoneDropDaemon, PhoneDropServer};
 
 use client::*;

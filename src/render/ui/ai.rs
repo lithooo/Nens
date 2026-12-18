@@ -332,9 +332,8 @@ pub(super) unsafe fn draw_page_ai(
             );
         }
     } else {
-        // Measure conversation stream accurately before rendering & clipping
-        let turns_snap: Vec<_> = app.ai_history.iter().cloned().collect();
-        let last_turn_idx = turns_snap.len().saturating_sub(1);
+        // Measure conversation stream accurately without cloning AiTurn history
+        let last_turn_idx = app.ai_history.len().saturating_sub(1);
         let mut total_h = 2.0_f32;
         let mut block_idx_global = 0usize;
         struct TurnRender {
@@ -344,9 +343,9 @@ pub(super) unsafe fn draw_page_ai(
             footer_meta: String,
             has_footer: bool,
         }
-        let mut turn_layouts: Vec<TurnRender> = Vec::with_capacity(turns_snap.len());
+        let mut turn_layouts: Vec<TurnRender> = Vec::with_capacity(app.ai_history.len());
 
-        for (ti, t) in turns_snap.iter().enumerate() {
+        for (ti, t) in app.ai_history.iter().enumerate() {
             let mut prefix = String::new();
             if !t.attachment_labels.is_empty() {
                 prefix.push_str(&format!("[{}] ", t.attachment_labels.join(" · ")));
@@ -662,13 +661,21 @@ pub(super) unsafe fn draw_page_ai(
 
         if app.ai_max_scroll > 2.0 {
             dc.PopLayer();
-            let track_top = chat_r.top + 8.0;
-            let track_bot = chat_r.bottom - 8.0;
-            let track_h = (track_bot - track_top).max(16.0);
-            let thumb_h = (track_h * (view_h / (view_h + app.ai_max_scroll))).clamp(18.0, track_h);
-            let ratio = (app.ai_scroll / app.ai_max_scroll).clamp(0.0, 1.0);
-            let ty = track_top + ratio * (track_h - thumb_h);
-            fill_rounded(dc, rect(chat_r.right - 5.5, ty, chat_r.right - 2.5, ty + thumb_h), 1.5, rgba(255, 255, 255, 0.24 * fade));
+            draw_oled_scrollbar(
+                dc,
+                app,
+                cx,
+                sc,
+                OledScrollId::AiChat,
+                chat_r.right - 2.0,
+                chat_r.top + 8.0,
+                chat_r.bottom - 8.0,
+                app.ai_scroll,
+                app.ai_max_scroll,
+                view_h,
+                fade,
+                Some((acc_r, acc_g, acc_b)),
+            );
         } else {
             dc.PopAxisAlignedClip();
         }
@@ -676,11 +683,14 @@ pub(super) unsafe fn draw_page_ai(
 
     // 4. Optional Removable Attachment Chips Row (Images, PDF, DOCX, TXT/Code, Audio, Video)
     if has_atts {
-        let atts_snap = app.ai_attachments.clone();
         let mut chip_x = inner_l;
-        let shown_len = atts_snap.len();
-        for (ai, att) in atts_snap.iter().enumerate() {
-            let cw = (att.label.chars().count() as f32 * 5.6 + 46.0).clamp(74.0, 150.0);
+        let shown_len = app.ai_attachments.len();
+        for ai in 0..shown_len {
+            let (att_id, att_kind, att_label, att_mime) = {
+                let att = &app.ai_attachments[ai];
+                (att.id, att.kind, att.label.clone(), att.mime_type.clone())
+            };
+            let cw = (att_label.chars().count() as f32 * 5.6 + 46.0).clamp(74.0, 150.0);
             if chip_x + cw > inner_r - 24.0 {
                 let rem = shown_len.saturating_sub(ai);
                 let more_r = rect(chip_x, att_y, (chip_x + 34.0).min(inner_r), att_y + 22.0);
@@ -690,27 +700,27 @@ pub(super) unsafe fn draw_page_ai(
             }
             let cr = rect(chip_x, att_y, chip_x + cw, att_y + 22.0);
             fill_rounded(dc, cr, 11.0, rgba(255, 255, 255, 0.11 * fade));
-            if att.kind == crate::widgets::gemini::AttachmentKind::Image {
-                if let Some(bmp) = gpu.get_or_load_attachment_thumb(att.id, &att.bytes) {
+            if att_kind == crate::widgets::gemini::AttachmentKind::Image {
+                if let Some(bmp) = gpu.get_or_load_attachment_thumb(att_id, &app.ai_attachments[ai].bytes) {
                     draw_rounded_bitmap(dc, &bmp, rect(chip_x + 3.0, att_y + 2.0, chip_x + 21.0, att_y + 20.0), 4.0, fade);
                 } else {
                     fill_rounded(dc, rect(chip_x + 3.0, att_y + 2.0, chip_x + 21.0, att_y + 20.0), 4.0, rgba(255, 255, 255, 0.16 * fade));
                 }
             } else {
-                let is_docx = att.mime_type.contains("wordprocessingml") || att.label.to_ascii_lowercase().ends_with(".docx");
-                let badge_col = match att.kind {
+                let is_docx = att_mime.contains("wordprocessingml") || att_label.to_ascii_lowercase().ends_with(".docx");
+                let badge_col = match att_kind {
                     crate::widgets::gemini::AttachmentKind::Document if is_docx => rgba(59, 130, 246, 0.42 * fade),
                     crate::widgets::gemini::AttachmentKind::Document => rgba(239, 68, 68, 0.42 * fade),
                     crate::widgets::gemini::AttachmentKind::Audio => rgba(236, 72, 153, 0.42 * fade),
                     crate::widgets::gemini::AttachmentKind::Video => rgba(168, 85, 247, 0.42 * fade),
                     _ => rgba(148, 163, 184, 0.35 * fade),
                 };
-                let tag_lbl = if is_docx { "DOC" } else { att.kind.short_tag() };
+                let tag_lbl = if is_docx { "DOC" } else { att_kind.short_tag() };
                 let br_tag = rect(chip_x + 3.0, att_y + 3.0, chip_x + 27.0, att_y + 19.0);
                 fill_rounded(dc, br_tag, 6.0, badge_col);
                 draw_text_aligned(dc, &gpu.styles.caption, tag_lbl, br_tag, rgba(255, 255, 255, 0.96 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
             }
-            let lbl_start = if att.kind == crate::widgets::gemini::AttachmentKind::Image {
+            let lbl_start = if att_kind == crate::widgets::gemini::AttachmentKind::Image {
                 chip_x + 24.0
             } else {
                 chip_x + 30.0
@@ -718,7 +728,7 @@ pub(super) unsafe fn draw_page_ai(
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,
-                &att.label,
+                &att_label,
                 rect(lbl_start, att_y, chip_x + cw - 18.0, att_y + 22.0),
                 rgba(255, 255, 255, 0.90 * fade),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -734,7 +744,7 @@ pub(super) unsafe fn draw_page_ai(
                 true,
             );
             if allow_ui_hits {
-                push_hit(app, cx, sc, chip_x + cw - 19.0, att_y, 19.0, 22.0, UiAction::AiRemoveAttachment(att.id));
+                push_hit(app, cx, sc, chip_x + cw - 19.0, att_y, 19.0, 22.0, UiAction::AiRemoveAttachment(att_id));
             }
             chip_x += cw + 5.0;
         }
@@ -841,7 +851,7 @@ pub(super) unsafe fn draw_page_ai(
         let slot = rect(inner_l + 6.0, bar_y + 20.0, inner_r - 6.0, annot_box_y + annot_panel_h - 4.0);
         fill_rounded(dc, slot, 8.0, rgba(6, 6, 8, 0.96 * fade));
         let mut draw_r = slot;
-        if let Some(img_att) = app.ai_attachments.iter().rev().find(|a| a.kind == crate::widgets::gemini::AttachmentKind::Image).cloned() {
+        if let Some(img_att) = app.ai_attachments.iter().rev().find(|a| a.kind == crate::widgets::gemini::AttachmentKind::Image) {
             if let Some(bmp) = gpu.get_or_load_attachment_thumb(img_att.id, &img_att.bytes) {
                 let sz = bmp.GetSize();
                 let sw = (slot.right - slot.left).max(1.0);
@@ -880,11 +890,11 @@ pub(super) unsafe fn draw_page_ai(
                         crate::app::SnipAnnotTool::Highlight => (rgba(250, 204, 21, 0.42 * fade), 7.5),
                         _ => (rgba(244, 63, 94, 0.96 * fade), 2.2),
                     };
-                    if let Ok(br) = dc.CreateSolidColorBrush(&col, None) {
+                    if let Some(br) = solid_brush(dc, col) {
                         for pair in pts.windows(2) {
                             let p0 = Vector2::new(draw_r.left + pair[0].0 * cw, draw_r.top + pair[0].1 * ch);
                             let p1 = Vector2::new(draw_r.left + pair[1].0 * cw, draw_r.top + pair[1].1 * ch);
-                            dc.DrawLine(p0, p1, &br, sw, None);
+                            dc.DrawLine(p0, p1, &*br, sw, None);
                         }
                     }
                 }
@@ -893,14 +903,14 @@ pub(super) unsafe fn draw_page_ai(
                     let y0 = draw_r.top + start.1 * ch;
                     let x1 = draw_r.left + end.0 * cw;
                     let y1 = draw_r.top + end.1 * ch;
-                    if let Ok(br) = dc.CreateSolidColorBrush(&rgba(244, 63, 94, 0.96 * fade), None) {
-                        dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x1, y1), &br, 2.2, None);
+                    if let Some(br) = solid_brush(dc, rgba(244, 63, 94, 0.96 * fade)) {
+                        dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x1, y1), &*br, 2.2, None);
                         let ang = (y1 - y0).atan2(x1 - x0);
                         let hl = 8.0_f32;
                         for delta in [-0.45_f32, 0.45_f32] {
                             let hx = x1 - hl * (ang + delta).cos();
                             let hy = y1 - hl * (ang + delta).sin();
-                            dc.DrawLine(Vector2::new(x1, y1), Vector2::new(hx, hy), &br, 2.2, None);
+                            dc.DrawLine(Vector2::new(x1, y1), Vector2::new(hx, hy), &*br, 2.2, None);
                         }
                     }
                 }
@@ -950,8 +960,8 @@ pub(super) unsafe fn draw_page_ai(
         icon_x += 24.0;
     }
 
-    if let Ok(db) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10 * fade), None) {
-        dc.DrawLine(Vector2::new(icon_x - 5.0, cap_cy - 8.0), Vector2::new(icon_x - 5.0, cap_cy + 8.0), &db, 0.9, None);
+    if let Some(db) = solid_brush(dc, rgba(255, 255, 255, 0.10 * fade)) {
+        dc.DrawLine(Vector2::new(icon_x - 5.0, cap_cy - 8.0), Vector2::new(icon_x - 5.0, cap_cy + 8.0), &*db, 0.9, None);
     }
 
     // Circular ↑ Send button cleanly nested inside right end of Input Capsule
@@ -1246,10 +1256,21 @@ pub(super) unsafe fn draw_ai_model_popover(
             }
         }
         if app.ai_model_menu_max_scroll > 1.0 && vis_list_h > 20.0 {
-            let tr_h = vis_list_h - 4.0;
-            let th_h = (tr_h * (vis_list_h / total_list_h)).clamp(16.0, tr_h);
-            let ty = list_vp.top + 2.0 + (app.ai_model_menu_scroll / app.ai_model_menu_max_scroll) * (tr_h - th_h);
-            fill_rounded(dc, rect(pop_r.right - 5.5, ty, pop_r.right - 2.5, ty + th_h), 1.5, rgba(255, 255, 255, 0.26 * mf));
+            draw_oled_scrollbar(
+                dc,
+                app,
+                cx,
+                sc,
+                OledScrollId::AiModelDropdown,
+                pop_r.right - 2.5,
+                list_vp.top + 2.0,
+                list_vp.bottom - 2.0,
+                app.ai_model_menu_scroll,
+                app.ai_model_menu_max_scroll,
+                vis_list_h,
+                mf,
+                Some((acc_r, acc_g, acc_b)),
+            );
         }
         dc.PopAxisAlignedClip();
 
@@ -1290,7 +1311,9 @@ pub(super) unsafe fn draw_ai_live_panel(
     let inner_r = x + w - 8.0;
     let top = y + 30.0;
     let bot_controls_y = y + h - 40.0;
-    let ls = app.live_state.clone();
+    let ls = &app.live_state;
+    let ls_active = ls.active;
+    let ls_mic_muted = ls.mic_muted;
     let amp = ls.voice_amp.clamp(0.0, 1.0);
 
     // Top Status & Voice Pulse Card + Screen Share Preview Thumbnail
@@ -1453,7 +1476,7 @@ pub(super) unsafe fn draw_ai_live_panel(
         dc,
         r_main,
         17.0,
-        if ls.active {
+        if ls_active {
             rgba(244, 63, 94, lerp(0.76, 0.92, mh) * fade)
         } else {
             rgba(16, 185, 129, lerp(0.72, 0.90, mh) * fade)
@@ -1462,7 +1485,7 @@ pub(super) unsafe fn draw_ai_live_panel(
     draw_text_aligned(
         dc,
         &gpu.styles.bold,
-        if ls.active { "End Live" } else { "Start Live" },
+        if ls_active { "End Live" } else { "Start Live" },
         r_main,
         rgba(255, 255, 255, fade),
         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1503,7 +1526,7 @@ pub(super) unsafe fn draw_ai_live_panel(
         dc,
         r_mute,
         17.0,
-        if ls.mic_muted {
+        if ls_mic_muted {
             rgba(251, 191, 36, lerp(0.32, 0.48, muh) * fade)
         } else {
             rgba(255, 255, 255, lerp(0.08, 0.16, muh) * fade)
@@ -1512,7 +1535,7 @@ pub(super) unsafe fn draw_ai_live_panel(
     draw_text_aligned(
         dc,
         &gpu.styles.small,
-        if ls.mic_muted { "Unmute Mic" } else { "Mute Mic" },
+        if ls_mic_muted { "Unmute Mic" } else { "Mute Mic" },
         r_mute,
         rgba(255, 255, 255, 0.94 * fade),
         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -2067,10 +2090,19 @@ pub(super) unsafe fn draw_ai_multiline_editor(
     dc.PopAxisAlignedClip();
 
     if app.ai_editor.max_scroll_y > 1.0 {
-        let trk_h = (edit_h - 14.0).max(16.0);
-        let th_h = (trk_h * (view_h / total_h)).clamp(12.0, trk_h);
-        let sy = edit_top + 7.0 + (app.ai_editor.scroll_y / app.ai_editor.max_scroll_y) * (trk_h - th_h);
-        fill_rounded(dc, rect(edit_r - 2.5, sy, edit_r, sy + th_h), 1.25, rgba(255, 255, 255, 0.28 * fade));
+        draw_oled_scrollbar_visual(
+            dc,
+            edit_r,
+            edit_top + 7.0,
+            edit_top + edit_h - 7.0,
+            app.ai_editor.scroll_y,
+            app.ai_editor.max_scroll_y,
+            view_h,
+            0.0,
+            false,
+            fade,
+            Some(accent),
+        );
     }
     let _ = gpu.styles.body.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 }

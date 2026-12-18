@@ -32,8 +32,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::app::{
     action_control_id, get_tick_ms, AppState, CarouselPage, FocusedField, HitTarget, HudKind,
-    LightboxTarget, LiveActivity, NotchLifecycle, PhoneContinuityBanner, PillContentKey,
-    ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
+    LightboxTarget, LiveActivity, NotchLifecycle, OledScrollId, PhoneContinuityBanner,
+    PillContentKey, ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
     AccentColorMode, AiMode, ExpandedSizePreset, FloatingLyricsStyle, FocusSoundKind,
@@ -63,6 +63,7 @@ mod ai;
 mod compact;
 mod focus;
 mod media;
+pub(crate) mod oled_controls;
 mod overlays;
 mod primitives;
 mod record;
@@ -73,15 +74,17 @@ mod widgets_page;
 pub use compact::{draw_floating_lyrics_styled, draw_mascot_eyes_expr};
 pub use overlays::compute_metaball_neck;
 pub(crate) use primitives::{
-    button_magnetic_offset, draw_media_bg_backdrop_custom, draw_page_dock_icon,
-    draw_rounded_bitmap, draw_text_aligned, draw_text_aligned_rtl, draw_text_bi, draw_text_tabular,
-    fill_rounded, mirror_rect_x, rect, resolve_media_bg_palette, stroke_rounded,
+    button_magnetic_offset, clear_brush_pool_for_dc, draw_media_bg_backdrop_custom,
+    draw_page_dock_icon, draw_rounded_bitmap, draw_text_aligned, draw_text_aligned_rtl,
+    draw_text_bi, draw_text_tabular, fill_rounded, mirror_rect_x, rect, resolve_media_bg_palette,
+    solid_brush, stroke_rounded,
 };
 
 use ai::*;
 use compact::*;
 use focus::*;
 use media::*;
+use oled_controls::*;
 use overlays::*;
 use primitives::*;
 use record::*;
@@ -91,6 +94,15 @@ use widgets_page::*;
 
 static LOGGED_END_DRAW_ERR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Pure top-edge reveal indicator rect in logical DIPs: strictly anchored to the
+/// centered main Notch horizontal center and base width regardless of active side islands.
+#[must_use]
+pub fn compute_top_edge_hint_rect_dip(cfg: &crate::config::AppConfig) -> (f32, f32, f32, f32) {
+    let cx = CANVAS_LOGICAL_W * 0.5;
+    let w = (cfg.hidden_trigger_width_px.clamp(36.0, 180.0) - 18.0).max(18.0);
+    (cx - w * 0.5, 0.0, cx + w * 0.5, 2.0)
+}
 
 pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     crate::i18n::set_active_language(app.config.language);
@@ -136,6 +148,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     app.update_liquid_palette(gpu.media_palette);
 
     app.hit_targets.clear();
+    app.scrollbar_tracks.clear();
     app.shelf_card_bounds_dip.clear();
     app.ai_scroll_bounds_dip = None;
     app.shelf_scroll_bounds_dip = None;
@@ -145,11 +158,11 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     app.vol_popover_bounds_dip = None;
     app.side_rec.base_bounds_dip = None;
     app.side_focus.base_bounds_dip = None;
+    app.side_split.base_bounds_dip = None;
 
     let vis = app.visibility_t.value.clamp(0.0, 1.0);
     if vis <= 0.008 && app.lifecycle == NotchLifecycle::Hidden {
         let dc = gpu.dc.clone();
-        let cx_hidden = CANVAS_LOGICAL_W * 0.5;
         unsafe {
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
@@ -160,20 +173,10 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
                 a: 0.0,
             }));
             if app.config.top_edge_hint && !app.fullscreen_hidden {
-                let cx = cx_hidden;
+                let (hl, ht, hr, hb) = compute_top_edge_hint_rect_dip(&app.config);
                 let hint_op = app.config.top_edge_hint_opacity.clamp(0.05, 1.0);
                 let hint_col = rgba(255, 255, 255, hint_op);
-                fill_rounded(
-                    &dc,
-                    rect(
-                        cx - (app.config.hidden_trigger_width_px.clamp(36.0, 180.0) - 18.0) * 0.5,
-                        0.0,
-                        cx + (app.config.hidden_trigger_width_px.clamp(36.0, 180.0) - 18.0) * 0.5,
-                        2.0,
-                    ),
-                    1.0,
-                    hint_col,
-                );
+                fill_rounded(&dc, rect(hl, ht, hr, hb), 1.0, hint_col);
             }
             let _ = dc.EndDraw(None, None);
         }
@@ -217,14 +220,23 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     };
 
     let is_island = !is_eyes_isolated && app.config.shape_mode == NotchShapeMode::DynamicIsland;
-    let island_y = if is_island {
+    let base_island_y = if is_island {
         (8.0 * sc * vis.clamp(0.0, 1.0)).max(0.0)
     } else {
         0.0
     };
+    let (ps_dx, ps_dy) = if !is_eyes_isolated && app.config.oled_pixel_shift_enabled {
+        (app.pixel_shift_offset.0 * sc, app.pixel_shift_offset.1 * sc)
+    } else {
+        (0.0, 0.0)
+    };
+    let island_y = base_island_y + ps_dy;
 
-    let base_cx = CANVAS_LOGICAL_W * 0.5 + mag_x * (1.0 - ex).clamp(0.0, 1.0);
-    let center_x = if !is_eyes_isolated && ex > 0.01 && ex < 0.99 {
+    let base_cx = CANVAS_LOGICAL_W * 0.5 + mag_x * (1.0 - ex).clamp(0.0, 1.0) + ps_dx;
+    // Keep centered Notch open/close strictly anchored at base_cx; only glide horizontally when expanding from a detached Side Island.
+    let from_side_island =
+        app.droplet_dir_opening && (app.expand_origin_x.value - base_cx).abs() > 160.0;
+    let center_x = if !is_eyes_isolated && from_side_island && ex > 0.01 && ex < 0.99 {
         lerp(app.expand_origin_x.value, base_cx, smooth_step(0.0, 1.0, ex))
     } else {
         base_cx
@@ -234,7 +246,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     let br = lerp(app.bottom_r.value, pw * 0.49, ds.max(pour_round)).min(ph * 0.49).max(2.0);
     let ts = resolve_theme_spec(app);
 
-    let deform = if is_eyes_isolated || ds > 0.35 {
+    let deform = if is_eyes_isolated || ds > 0.35 || !app.config.bouncy_animations_enabled {
         ElasticNotchDeform::default()
     } else {
         ElasticNotchDeform {
@@ -300,7 +312,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
         app.active_pill_key = pill_key;
     }
 
-    app.notch_top_y_dip = island_y;
+    app.notch_top_y_dip = base_island_y;
 
     let split_t = if !is_eyes_isolated && ex < 0.20 && ds < 0.45 {
         app.split_gap_t.value.clamp(0.0, 1.0)
@@ -557,15 +569,36 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
 
             if ex > 0.16 {
                 let sharp = app.content_sharpness_t.value.clamp(0.0, 1.0);
+                let (target_w, target_h) = app.unified_expanded_dims();
+                let (layout_w, layout_h, layout_left) = if ex >= 0.995 {
+                    (base_w, base_h, base_left)
+                } else {
+                    (target_w, target_h, center_x - target_w * 0.5)
+                };
                 let morph_sc = if ex < 0.995 && app.config.motion_preset != MotionPreset::ReducedMotion {
-                    lerp(0.92, 1.0, smooth_step(0.0, 1.0, ex))
+                    let t = smooth_step(0.16, 1.0, ex);
+                    let w_ratio = (base_w / target_w.max(1.0)).clamp(0.45, 1.04);
+                    lerp(0.84, 1.0, t).max(w_ratio * 0.96).min(1.0)
                 } else {
                     1.0
                 };
-                let eff_exp_sc = sc * morph_sc;
-                dc.SetTransform(&content_tx);
-                let fade = ((ex - 0.16) / 0.65).clamp(0.0, 1.0) * (vis / 0.15).clamp(0.0, 1.0) * (1.0 - ds * 1.8).max(0.0);
-                draw_expanded_content(gpu, &dc, app, center_x, eff_exp_sc, base_left, base_w, base_h, fade, sharp);
+                let exp_tx = scale_around_point(center_x, island_y + ph * 0.42, morph_sc) * content_tx;
+                dc.SetTransform(&exp_tx);
+                let fade = ((ex - 0.16) / 0.68).clamp(0.0, 1.0)
+                    * (vis / 0.15).clamp(0.0, 1.0)
+                    * (1.0 - ds * 1.8).max(0.0);
+                draw_expanded_content(
+                    gpu,
+                    &dc,
+                    app,
+                    center_x,
+                    sc,
+                    layout_left,
+                    layout_w,
+                    layout_h,
+                    fade,
+                    sharp,
+                );
             }
 
             // Matched-Geometry Album Art glide when expanding/collapsing Music tab
@@ -679,8 +712,9 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
             );
         } else if toast_t > 0.015 && vis > 0.05 && !app.last_toast_text.is_empty() {
             let toast_y = island_y + ph + lerp(-18.0, 9.0, toast_t);
+            let msg_copy = app.last_toast_text.clone();
             if app.config.gooey_liquid_merge_enabled && toast_t > 0.03 && toast_t < 0.93 {
-                let tw = (app.last_toast_text.chars().count() as f32 * 6.4 + 28.0).clamp(112.0, 390.0);
+                let tw = (msg_copy.chars().count() as f32 * 6.4 + 34.0).clamp(118.0, 400.0);
                 draw_vertical_metaball_bridge(
                     gpu,
                     &dc,
@@ -696,9 +730,11 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
             draw_detached_toast_pill(
                 &dc,
                 gpu,
+                app,
                 center_x,
+                sc,
                 toast_y,
-                &app.last_toast_text,
+                &msg_copy,
                 toast_t * vis,
             );
             app.update_pill_bounds_dip = None;
@@ -1192,8 +1228,8 @@ unsafe fn draw_expanded_content(
     let enabled_pages = app.enabled_pages();
     let page_count = enabled_pages.len().max(1);
     let base_tx = notch_base_tx(app, cx, sc);
-    let vp_tx = scale_around_point(cx, content_y + content_h * 0.45, lerp(0.975, 1.0, sharp)) * base_tx;
-    let vp_fade = fade * (0.76 + 0.24 * sharp);
+    let vp_tx = base_tx;
+    let vp_fade = fade * (0.85 + 0.15 * sharp);
 
     if app.webcam_overlay_open {
         dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1276,18 +1312,18 @@ unsafe fn draw_expanded_content(
     // 4. Nusa-Style Downward-Expanding Icon-Only Dock (zero inline text labels, zero neighbor push, zero overlap)
     let dot_y = lerp(ph - 11.5, ph - 22.0, smooth_step(0.0, 1.0, dt_clamped));
 
-    let dot_widths: Vec<f32> = enabled_pages
-        .iter()
-        .enumerate()
-        .map(|(slot_idx, _)| {
-            let dist = wrapped_page_delta_n(slot_idx, pos, page_count).abs();
-            let c = (1.0 - dist).clamp(0.0, 1.0);
-            lerp(5.0, 15.0, c)
-        })
-        .collect();
+    const MAX_DOCK: usize = 16;
+    let dock_n = page_count.min(MAX_DOCK);
+    let mut dot_widths = [5.0_f32; MAX_DOCK];
+    let mut total_dots_w = 0.0_f32;
+    for (slot_idx, dw) in dot_widths[..dock_n].iter_mut().enumerate() {
+        let dist = wrapped_page_delta_n(slot_idx, pos, page_count).abs();
+        let c = (1.0 - dist).clamp(0.0, 1.0);
+        *dw = lerp(5.0, 15.0, c);
+        total_dots_w += *dw;
+    }
     let dot_gap = 6.5;
-    let total_dots_w: f32 =
-        dot_widths.iter().sum::<f32>() + dot_gap * (page_count.saturating_sub(1) as f32);
+    total_dots_w += dot_gap * (dock_n.saturating_sub(1) as f32);
 
     let dock_gap = 8.0;
     let slot_w = 34.0_f32;
@@ -1314,20 +1350,21 @@ unsafe fn draw_expanded_content(
     let cursor_log_x = cx + (app.cursor_pos.0 - cx) / sc;
     let cursor_over_dock = app.dock_hover && app.cursor_pos.0 > 0.0;
 
-    let mut dot_centers = Vec::with_capacity(page_count);
+    let mut dot_centers = [0.0_f32; MAX_DOCK];
     {
         let mut dx = cx - total_dots_w * 0.5;
-        for dw in &dot_widths {
-            dot_centers.push(dx + dw * 0.5);
+        for idx in 0..dock_n {
+            let dw = dot_widths[idx];
+            dot_centers[idx] = dx + dw * 0.5;
             dx += dw + dot_gap;
         }
     }
 
-    let mut slot_centers = Vec::with_capacity(page_count);
+    let mut slot_centers = [0.0_f32; MAX_DOCK];
     {
         let mut sx = cx - total_dock_w * 0.5;
-        for _ in 0..page_count {
-            slot_centers.push(sx + slot_w * 0.5);
+        for idx in 0..dock_n {
+            slot_centers[idx] = sx + slot_w * 0.5;
             sx += slot_w + dock_gap;
         }
     }
@@ -1336,10 +1373,10 @@ unsafe fn draw_expanded_content(
     let icon_alpha = smooth_step(0.14, 0.72, dt_clamped) * fade;
     let base_tx = notch_base_tx(app, cx, sc);
 
-    let mut item_ts = Vec::with_capacity(page_count);
-    let mut item_xs = Vec::with_capacity(page_count);
-    let mut item_ys = Vec::with_capacity(page_count);
-    for (idx, _) in enabled_pages.iter().enumerate() {
+    let mut item_ts = [(0.0_f32, 0.0_f32); MAX_DOCK];
+    let mut item_xs = [0.0_f32; MAX_DOCK];
+    let mut item_ys = [0.0_f32; MAX_DOCK];
+    for idx in 0..dock_n {
         let wave_delay = idx as f32 * 0.022;
         let raw_t = ((dt - wave_delay) / (1.0 - (page_count as f32 * 0.018)).max(0.62)).clamp(0.0, 1.05);
         let ease_t = smooth_step(0.0, 1.0, raw_t.clamp(0.0, 1.0)) + (raw_t - 1.0).max(0.0) * 0.45;
@@ -1353,17 +1390,16 @@ unsafe fn draw_expanded_content(
             0.0
         };
         let iy = dot_y + float_lift - mag_prox * 1.4;
-        item_ts.push((ease_t, mag_prox));
-        item_xs.push(if dt_clamped >= 0.99 { slot_centers[idx] } else { base_ix });
-        item_ys.push(iy);
+        item_ts[idx] = (ease_t, mag_prox);
+        item_xs[idx] = if dt_clamped >= 0.99 { slot_centers[idx] } else { base_ix };
+        item_ys[idx] = iy;
     }
 
-    // Borderless #1C1C20 active icon squircle (fixed uniform 34x26 pill, strictly aligned to slot_center_x)
+    // Track dock capsule spring internally (no background pill drawn behind active dock icons)
     if icon_alpha > 0.015 {
         if let Some(active_slot) = enabled_pages.iter().position(|&p| p == app.active_page) {
             let target_ix = slot_centers[active_slot];
             let target_w = 34.0;
-            let target_iy = dot_y;
             if !app.dock_capsule_initialized {
                 app.dock_capsule_x.snap(target_ix);
                 app.dock_pill_w.snap(target_w);
@@ -1372,10 +1408,6 @@ unsafe fn draw_expanded_content(
                 app.dock_capsule_x.set_target(target_ix);
                 app.dock_pill_w.set_target(target_w);
             }
-            let cap_x = app.dock_capsule_x.value.clamp(left + 20.0, left + pw - 20.0);
-            let cap_w = 34.0;
-            let cap_r = rect(cap_x - cap_w * 0.5, target_iy - 13.0, cap_x + cap_w * 0.5, target_iy + 13.0);
-            fill_rounded(dc, cap_r, 10.5, rgba(28, 28, 32, 0.96 * icon_alpha));
         }
     }
 
@@ -1422,9 +1454,9 @@ unsafe fn draw_expanded_content(
             let icon_cx = slot_centers[idx];
 
             let ic_col = if active {
-                rgba(248, 250, 252, 0.98 * icon_alpha)
+                rgba(255, 255, 255, 1.0 * icon_alpha)
             } else {
-                rgba(255, 255, 255, lerp(0.54, 0.96, focus_p) * icon_alpha)
+                rgba(255, 255, 255, lerp(0.36, 0.84, focus_p) * icon_alpha)
             };
             let sc_eff = 1.06
                 * lerp(0.74, 1.0, ease_t.clamp(0.0, 1.05))
@@ -1629,8 +1661,8 @@ unsafe fn draw_metaball_bridge(
     });
     sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED);
     let _ = sink.Close();
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.FillGeometry(&path, &b, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.FillGeometry(&path, &*b, None);
     }
 }
 
@@ -1773,8 +1805,8 @@ unsafe fn draw_page_prayer(
     let arc_lift = (top_h - 52.0).clamp(24.0, 48.0);
     let arc_mid_x = (arc_l + arc_r) * 0.5;
 
-    if let Ok(hbr) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08 * fade), None) {
-        dc.DrawLine(Vector2::new(arc_l - 6.0, arc_y), Vector2::new(arc_r + 6.0, arc_y), &hbr, 1.0, None);
+    if let Some(hbr) = solid_brush(dc, rgba(255, 255, 255, 0.08 * fade)) {
+        dc.DrawLine(Vector2::new(arc_l - 6.0, arc_y), Vector2::new(arc_r + 6.0, arc_y), &*hbr, 1.0, None);
     }
 
     if let Ok(path) = gpu.d2d_factory.CreatePathGeometry() {
@@ -1788,8 +1820,8 @@ unsafe fn draw_page_prayer(
             );
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             let _ = sink.Close();
-            if let Ok(track_br) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.16 * fade), None) {
-                dc.DrawGeometry(&path, &track_br, 2.0, None);
+            if let Some(track_br) = solid_brush(dc, rgba(255, 255, 255, 0.16 * fade)) {
+                dc.DrawGeometry(&path, &*track_br, 2.0, None);
             }
         }
     }
@@ -1812,11 +1844,11 @@ unsafe fn draw_page_prayer(
             }
             psink.EndFigure(D2D1_FIGURE_END_OPEN);
             let _ = psink.Close();
-            if let Ok(glow_br) = dc.CreateSolidColorBrush(&rgba_f(orb_r, orb_g, orb_b, 0.28 * fade), None) {
-                dc.DrawGeometry(&prog_path, &glow_br, 6.5, None);
+            if let Some(glow_br) = solid_brush(dc, rgba_f(orb_r, orb_g, orb_b, 0.28 * fade)) {
+                dc.DrawGeometry(&prog_path, &*glow_br, 6.5, None);
             }
-            if let Ok(core_br) = dc.CreateSolidColorBrush(&rgba(110, 231, 183, 0.96 * fade), None) {
-                dc.DrawGeometry(&prog_path, &core_br, 2.4, None);
+            if let Some(core_br) = solid_brush(dc, rgba(110, 231, 183, 0.96 * fade)) {
+                dc.DrawGeometry(&prog_path, &*core_br, 2.4, None);
             }
         }
     }

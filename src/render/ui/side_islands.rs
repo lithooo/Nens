@@ -78,6 +78,68 @@ pub(super) fn push_side_hit(app: &mut AppState, x: f32, y: f32, w: f32, h: f32, 
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(in crate::render::ui) unsafe fn draw_side_island_chrome(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    icx: f32,
+    top: f32,
+    w: f32,
+    h: f32,
+    rad: f32,
+    deform: ElasticNotchDeform,
+    vis: f32,
+    exp: f32,
+    rim_int: f32,
+    sheen_phase: f32,
+    accent: (f32, f32, f32),
+) {
+    paint_radial_glow(
+        dc,
+        icx,
+        top + h * 0.55,
+        w * 0.56,
+        h * 0.58,
+        rgba(0, 0, 0, 0.48 * vis),
+    );
+    if exp > 0.04 {
+        paint_radial_glow(
+            dc,
+            icx,
+            top + h * 0.5,
+            w * 0.52,
+            h * 0.52,
+            rgba_f(accent.0, accent.1, accent.2, 0.16 * exp * vis),
+        );
+    }
+    if let Some(geom) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, true) {
+        if let Ok(bg) = dc.CreateSolidColorBrush(&rgba(0, 0, 0, 0.98 * vis), None) {
+            dc.FillGeometry(&geom, &bg, None);
+        }
+    }
+    // Animated OLED border & specular top-edge sheen matching main Notch
+    if let Some(out) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, false) {
+        let base_a = (0.14 + 0.18 * exp + 0.04 * sheen_phase.sin().abs()) * rim_int.max(0.45) * vis;
+        if let Ok(rbr) = dc.CreateSolidColorBrush(
+            &rgba_f(
+                lerp(1.0, accent.0, 0.25 + 0.35 * exp),
+                lerp(1.0, accent.1, 0.25 + 0.35 * exp),
+                lerp(1.0, accent.2, 0.25 + 0.35 * exp),
+                base_a,
+            ),
+            None,
+        ) {
+            dc.DrawGeometry(&out, &rbr, lerp(0.95, 1.25, exp), None);
+        }
+    }
+    let sheen_w = w * 0.44;
+    let travel = (w - sheen_w - rad * 1.4).max(0.0);
+    let sx = (icx - w * 0.5) + rad * 0.7 + travel * (0.5 + 0.5 * sheen_phase.sin());
+    let sy = top + 1.0;
+    let sheen_a = (0.08 + 0.22 * exp) * vis;
+    fill_rounded(dc, rect(sx, sy, sx + sheen_w, sy + 1.2), 0.6, rgba(255, 255, 255, sheen_a));
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_side_dynamic_islands(
     gpu: &GpuRenderer,
     dc: &ID2D1DeviceContext,
@@ -91,6 +153,8 @@ pub(super) unsafe fn draw_side_dynamic_islands(
     main_vis: f32,
     rim_int: f32,
 ) {
+    let bouncy_border = app.config.bouncy_animations_enabled
+        && app.config.motion_preset != MotionPreset::ReducedMotion;
     let now_tick = crate::app::get_tick_ms();
     let h = 34.0 * sc;
     let aligned_top = notch_top_y_dip + ((closed_notch_h - h) * 0.5).max(0.0);
@@ -99,52 +163,48 @@ pub(super) unsafe fn draw_side_dynamic_islands(
     let rec_vis = (app.side_rec.vis_t.value.clamp(0.0, 1.0)) * main_vis.clamp(0.0, 1.0);
     if rec_vis > 0.015 {
         let exp = app.side_rec.expand_t.value.clamp(0.0, 1.0);
-        let w = lerp(104.0 * sc, 168.0 * sc, exp);
+        let w = lerp(146.0 * sc, 168.0 * sc, exp);
         let top = aligned_top;
         let target_left = (main_right_dip + 14.0 * sc).min(CANVAS_LOGICAL_W - 10.0 * sc - w);
         let emerge_left = (main_right_dip - w * 0.55).max(10.0 * sc);
         let left = lerp(emerge_left, target_left, rec_vis);
         let isl_sc = lerp(0.86, 1.0, rec_vis);
         app.side_rec.base_bounds_dip = Some((target_left, top, target_left + w, top + h));
-        let deform = crate::render::geometry::ElasticNotchDeform {
-            anchor_x: app.side_rec.edge_anchor.0,
-            anchor_y: app.side_rec.edge_anchor.1,
-            vec_x: app.side_rec.edge_bulge_x.value,
-            vec_y: app.side_rec.edge_bulge_y.value,
-            sigma: 26.0 * sc,
-            ripple_anchor_x: left + w * 0.5,
-            ripple_anchor_y: top + h * 0.5,
-            ripple_amp: 0.0,
-            ripple_phase: 0.0,
+        let deform = if bouncy_border {
+            crate::render::geometry::ElasticNotchDeform {
+                anchor_x: app.side_rec.edge_anchor.0,
+                anchor_y: app.side_rec.edge_anchor.1,
+                vec_x: app.side_rec.edge_bulge_x.value,
+                vec_y: app.side_rec.edge_bulge_y.value,
+                sigma: 26.0 * sc,
+                ripple_anchor_x: left + w * 0.5,
+                ripple_anchor_y: top + h * 0.5,
+                ripple_amp: 0.0,
+                ripple_phase: 0.0,
+            }
+        } else {
+            ElasticNotchDeform::default()
         };
         let icx = left + w * 0.5;
         let icy = top + h * 0.5;
         let isl_tx = scale_around_point(icx, icy, isl_sc);
         dc.SetTransform(&isl_tx);
         let rad = h * 0.49;
-        paint_radial_glow(
+        draw_side_island_chrome(
+            gpu,
             dc,
             icx,
-            top + h * 0.55,
-            w * 0.54,
-            h * 0.56,
-            rgba(0, 0, 0, 0.46 * rec_vis),
+            top,
+            w,
+            h,
+            rad,
+            deform,
+            rec_vis,
+            exp,
+            rim_int,
+            app.spinner_radians * 0.65,
+            (0.96, 0.25, 0.37),
         );
-        if let Some(geom) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, true) {
-            if let Ok(bg) = dc.CreateSolidColorBrush(&rgba(0, 0, 0, 0.98 * rec_vis), None) {
-                dc.FillGeometry(&geom, &bg, None);
-            }
-        }
-        if rim_int > 0.02 {
-            if let Some(out) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, false) {
-                if let Ok(rbr) = dc.CreateSolidColorBrush(
-                    &rgba(255, 255, 255, (0.14 + 0.08 * exp) * rim_int * rec_vis),
-                    None,
-                ) {
-                    dc.DrawGeometry(&out, &rbr, 1.05, None);
-                }
-            }
-        }
 
         // Body click opens Record tab (pushed first so Pause/Stop buttons override)
         push_side_hit(app, left, top, w, h, UiAction::ExpandTo(CarouselPage::Record));
@@ -191,8 +251,8 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        if exp > 0.14 {
-            let a = rec_vis * ((exp - 0.14) / 0.86).clamp(0.0, 1.0);
+        {
+            let a = rec_vis * lerp(0.86, 1.0, exp);
             let btn_sz = 22.0 * sc;
             let btn_y = top + (h - btn_sz) * 0.5;
             if is_cd {
@@ -253,56 +313,62 @@ pub(super) unsafe fn draw_side_dynamic_islands(
         app.side_rec.base_bounds_dip = None;
     }
 
-    // 2. Focus Timer Side Dynamic Island -> strictly horizontally LEFT of main Notch, exact Y baseline
+    // 2. Focus / Timer / Stopwatch Side Dynamic Island -> strictly horizontally LEFT of main Notch, exact Y baseline
     let foc_vis = (app.side_focus.vis_t.value.clamp(0.0, 1.0)) * main_vis.clamp(0.0, 1.0);
     if foc_vis > 0.015 {
         let exp = app.side_focus.expand_t.value.clamp(0.0, 1.0);
-        let w = lerp(104.0 * sc, 168.0 * sc, exp);
+        let w = lerp(146.0 * sc, 168.0 * sc, exp);
         let top = aligned_top;
         let target_left = (main_left_dip - 14.0 * sc - w).max(10.0 * sc);
         let emerge_left = (main_left_dip - w * 0.45).max(10.0 * sc);
         let left = lerp(emerge_left, target_left, foc_vis);
         let isl_sc = lerp(0.86, 1.0, foc_vis);
         app.side_focus.base_bounds_dip = Some((target_left, top, target_left + w, top + h));
-        let deform = crate::render::geometry::ElasticNotchDeform {
-            anchor_x: app.side_focus.edge_anchor.0,
-            anchor_y: app.side_focus.edge_anchor.1,
-            vec_x: app.side_focus.edge_bulge_x.value,
-            vec_y: app.side_focus.edge_bulge_y.value,
-            sigma: 26.0 * sc,
-            ripple_anchor_x: left + w * 0.5,
-            ripple_anchor_y: top + h * 0.5,
-            ripple_amp: 0.0,
-            ripple_phase: 0.0,
+        let deform = if bouncy_border {
+            crate::render::geometry::ElasticNotchDeform {
+                anchor_x: app.side_focus.edge_anchor.0,
+                anchor_y: app.side_focus.edge_anchor.1,
+                vec_x: app.side_focus.edge_bulge_x.value,
+                vec_y: app.side_focus.edge_bulge_y.value,
+                sigma: 26.0 * sc,
+                ripple_anchor_x: left + w * 0.5,
+                ripple_anchor_y: top + h * 0.5,
+                ripple_amp: 0.0,
+                ripple_phase: 0.0,
+            }
+        } else {
+            ElasticNotchDeform::default()
         };
         let icx = left + w * 0.5;
         let icy = top + h * 0.5;
         let isl_tx = scale_around_point(icx, icy, isl_sc);
         dc.SetTransform(&isl_tx);
         let rad = h * 0.49;
-        paint_radial_glow(
+        let (t_mode_c, _, _, is_brk_c) = app
+            .left_island_timer_snapshot()
+            .unwrap_or((FocusTimerMode::Pomodoro, "00:00".into(), false, false));
+        let focus_acc = if is_brk_c {
+            (0.98, 0.75, 0.14)
+        } else if t_mode_c == FocusTimerMode::Timer {
+            (0.22, 0.74, 0.97)
+        } else {
+            (0.20, 0.83, 0.60)
+        };
+        draw_side_island_chrome(
+            gpu,
             dc,
             icx,
-            top + h * 0.55,
-            w * 0.54,
-            h * 0.56,
-            rgba(0, 0, 0, 0.46 * foc_vis),
+            top,
+            w,
+            h,
+            rad,
+            deform,
+            foc_vis,
+            exp,
+            rim_int,
+            app.spinner_radians * 0.65 + 1.2,
+            focus_acc,
         );
-        if let Some(geom) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, true) {
-            if let Ok(bg) = dc.CreateSolidColorBrush(&rgba(0, 0, 0, 0.98 * foc_vis), None) {
-                dc.FillGeometry(&geom, &bg, None);
-            }
-        }
-        if rim_int > 0.02 {
-            if let Some(out) = gpu.floating_island_path_dip(icx, top, w, h, rad, deform, false) {
-                if let Ok(rbr) = dc.CreateSolidColorBrush(
-                    &rgba(255, 255, 255, (0.14 + 0.08 * exp) * rim_int * foc_vis),
-                    None,
-                ) {
-                    dc.DrawGeometry(&out, &rbr, 1.05, None);
-                }
-            }
-        }
 
         // Body click opens Focus tab (pushed first so Pause/Stop buttons override)
         push_side_hit(app, left, top, w, h, UiAction::ExpandTo(CarouselPage::Focus));
@@ -359,8 +425,8 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        if exp > 0.14 {
-            let a = foc_vis * ((exp - 0.14) / 0.86).clamp(0.0, 1.0);
+        {
+            let a = foc_vis * lerp(0.86, 1.0, exp);
             let btn_sz = 22.0 * sc;
             let btn_y = top + (h - btn_sz) * 0.5;
             let stop_x = left + w - 10.0 * sc - btn_sz;

@@ -983,16 +983,27 @@ pub(super) unsafe fn draw_page_focus(
         mx += mw + 5.0;
     }
 
-    // Master Focus Volume Slider (pure neutral OLED monochrome fill)
+    // Master Focus Volume Slider (unified Pure-OLED slider with hover/drag thumb)
     let fvol_y = (body_y + avail_h - 12.0).max(cust_y + 30.0);
     draw_vector_speaker(dc, right_x + 10.0, fvol_y, false, rgba(248, 250, 252, 0.78 * fade));
     let rb = app.focus_vol_rubber_band;
-    let vx = right_x + 26.0 + rb.min(0.0) * 10.0;
-    let vw = (right_w - 74.0).max(90.0) + rb.abs() * 10.0;
+    let vx = right_x + 26.0;
+    let vw = (right_w - 74.0).max(90.0);
     let vol_ratio = app.config.focus_sound_volume.clamp(0.0, 1.0);
-    let bar_h_v = if app.dragging_focus_vol { 7.0 } else { 5.2 };
-    fill_rounded(dc, rect(vx, fvol_y - bar_h_v * 0.5, vx + vw, fvol_y + bar_h_v * 0.5), bar_h_v * 0.5, rgba(255, 255, 255, 0.13 * fade));
-    fill_rounded(dc, rect(vx, fvol_y - bar_h_v * 0.5, vx + (vw * vol_ratio + rb * 8.0).clamp(bar_h_v, vw), fvol_y + bar_h_v * 0.5), bar_h_v * 0.5, rgba(244, 244, 248, 0.92 * fade));
+    let (h_fvol, _) = app.control_anim(action_control_id(&UiAction::FocusSetVolume(0.0)));
+    draw_oled_slider(
+        dc,
+        vx,
+        vw,
+        fvol_y,
+        vol_ratio,
+        h_fvol,
+        app.dragging_focus_vol,
+        false,
+        fade,
+        None,
+        rb,
+    );
     draw_text_aligned(
         dc,
         &gpu.styles.caption,

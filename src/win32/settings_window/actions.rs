@@ -51,7 +51,65 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
         return;
     }
 
-    let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+    let ctrl_down = unsafe {
+        ((GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0)
+            || ((windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0)
+    };
+    if ctrl_down {
+        let cur_buf = |g: &mut SettingsBridge| -> Option<String> {
+            let s = match g.focused {
+                EditField::ApiKey => g.api_key.clone(),
+                EditField::Lat => g.lat_buf.clone(),
+                EditField::Lng => g.lng_buf.clone(),
+                EditField::CustomModel => g.custom_model_buf.clone(),
+                EditField::LocalAiBaseUrl => g.local_ai_base_url_buf.clone(),
+                EditField::LocalAiModel => g.local_ai_model_buf.clone(),
+                EditField::ShelfCleanCustom => g.shelf_clean_buf.clone(),
+                EditField::CloudflareTunnelUrl => g.cf_tunnel_url_buf.clone(),
+                EditField::CloudflareTunnelToken => g.cf_tunnel_token_buf.clone(),
+                EditField::HiddenAppInput => g.hidden_app_buf.clone(),
+                EditField::SearchSettings => g.search_query.clone(),
+                EditField::None => return None,
+            };
+            Some(s)
+        };
+        if vk == b'C' as u32 || vk == b'X' as u32 {
+            let text_opt = get_bridge().lock().ok().and_then(|mut g| {
+                let txt = cur_buf(&mut g)?;
+                if vk == b'X' as u32 {
+                    match g.focused {
+                        EditField::ApiKey => g.api_key.clear(),
+                        EditField::Lat => g.lat_buf.clear(),
+                        EditField::Lng => g.lng_buf.clear(),
+                        EditField::CustomModel => g.custom_model_buf.clear(),
+                        EditField::LocalAiBaseUrl => g.local_ai_base_url_buf.clear(),
+                        EditField::LocalAiModel => g.local_ai_model_buf.clear(),
+                        EditField::ShelfCleanCustom => g.shelf_clean_buf.clear(),
+                        EditField::CloudflareTunnelUrl => g.cf_tunnel_url_buf.clear(),
+                        EditField::CloudflareTunnelToken => g.cf_tunnel_token_buf.clear(),
+                        EditField::HiddenAppInput => g.hidden_app_buf.clear(),
+                        EditField::SearchSettings => g.search_query.clear(),
+                        EditField::None => {}
+                    }
+                }
+                Some(txt)
+            });
+            if let Some(txt) = text_opt {
+                if !txt.is_empty() {
+                    let _ = clipboard::write_text(hwnd, &txt);
+                }
+            }
+            return;
+        }
+        if vk == b'A' as u32 {
+            if let Ok(mut g) = get_bridge().lock() {
+                if g.focused != EditField::None {
+                    g.status_msg = "Selected field text (Ctrl+C copy / Ctrl+V replace / Ctrl+X cut)".into();
+                }
+            }
+            return;
+        }
+    }
     if ctrl_down && vk == b'V' as u32 {
         if let Some(txt) = clipboard::read_text(hwnd) {
             if let Ok(mut g) = get_bridge().lock() {
@@ -77,6 +135,9 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                     EditField::CloudflareTunnelToken => {
                         g.cf_tunnel_token_buf = txt.trim().chars().take(512).collect();
                     }
+                    EditField::HiddenAppInput => {
+                        g.hidden_app_buf = txt.trim().chars().take(96).collect();
+                    }
                     EditField::SearchSettings => {
                         let clean = txt.trim().chars().take(48).collect::<String>();
                         g.search_query.push_str(&clean);
@@ -101,24 +162,27 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 EditField::ShelfCleanCustom => { g.shelf_clean_buf.pop(); }
                 EditField::CloudflareTunnelUrl => { g.cf_tunnel_url_buf.pop(); }
                 EditField::CloudflareTunnelToken => { g.cf_tunnel_token_buf.pop(); }
+                EditField::HiddenAppInput => { g.hidden_app_buf.pop(); }
                 EditField::None => {}
             }
         }
     } else if vk == 0x0D {
-        let jump_sec = get_bridge().lock().ok().and_then(|mut g| {
+        let enter_action = get_bridge().lock().ok().and_then(|mut g| {
             if g.focused == EditField::SearchSettings && !g.search_query.trim().is_empty() {
                 let sec = search_settings_matches(&g.search_query).first().map(|m| m.2);
                 if sec.is_some() {
                     g.search_query.clear();
                     g.focused = EditField::None;
                 }
-                sec
+                sec.map(SettingsAction::SelectSection)
+            } else if g.focused == EditField::HiddenAppInput {
+                Some(SettingsAction::AddHiddenApp)
             } else {
                 None
             }
         });
-        if let Some(sec) = jump_sec {
-            handle_action(hwnd, SettingsAction::SelectSection(sec));
+        if let Some(act) = enter_action {
+            handle_action(hwnd, act);
         } else {
             save_and_apply(hwnd);
         }
@@ -197,6 +261,11 @@ pub(super) fn handle_char_input(code: u32) {
                     g.cf_tunnel_token_buf.push(ch);
                 }
             }
+            EditField::HiddenAppInput => {
+                if g.hidden_app_buf.len() < 96 && !ch.is_control() {
+                    g.hidden_app_buf.push(ch);
+                }
+            }
             EditField::SearchSettings => {
                 if g.search_query.chars().count() < 48 {
                     g.search_query.push(ch);
@@ -242,6 +311,11 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 }
                 drop(g);
                 sync_preview_timer(hwnd, s);
+                if s == SettingsSection::Recorder {
+                    spawn_refresh_audio_devices_if_stale(hwnd, false);
+                } else if s == SettingsSection::PhoneDrop {
+                    spawn_refresh_phone_net_if_stale(hwnd, false);
+                }
                 return;
             }
             SettingsAction::SetLanguage(lang) => {
@@ -333,6 +407,10 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.remember_last_tab = !g.config.remember_last_tab;
                 should_save_immediate = true;
             }
+            SettingsAction::ToggleClock12hFormat => {
+                g.config.clock_12h_format = !g.config.clock_12h_format;
+                should_save_immediate = true;
+            }
             SettingsAction::ToggleTrackChangeToast => {
                 g.config.track_change_toast_enabled = !g.config.track_change_toast_enabled;
                 should_save_immediate = true;
@@ -415,7 +493,25 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 should_save_immediate = true;
             }
             SettingsAction::CycleRecAudioOutputDevice => {
-                let devs = crate::widgets::audio_power::enumerate_audio_outputs();
+                let mut devs = g.cached_audio_outputs.clone();
+                if devs.is_empty() {
+                    drop(g);
+                    devs = crate::widgets::audio_power::enumerate_audio_outputs();
+                    let Ok(mut g2) = get_bridge().lock() else { return };
+                    g2.cached_audio_outputs = devs.clone();
+                    g2.audio_devices_cached_ms = crate::app::get_tick_ms();
+                    let next_id = crate::widgets::audio_power::cycle_audio_device_id(
+                        g2.config.recorder.audio_output_device_id.as_deref(),
+                        &devs,
+                    );
+                    let label = crate::widgets::audio_power::audio_device_label(next_id.as_deref(), &devs);
+                    g2.config.recorder.audio_output_device_id = next_id.clone();
+                    crate::widgets::audio_power::set_configured_loopback_device_id(next_id);
+                    g2.status_msg = format!("Audio Output -> {label}");
+                    drop(g2);
+                    save_and_apply(hwnd);
+                    return;
+                }
                 let next_id = crate::widgets::audio_power::cycle_audio_device_id(
                     g.config.recorder.audio_output_device_id.as_deref(),
                     &devs,
@@ -427,7 +523,24 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 should_save_immediate = true;
             }
             SettingsAction::CycleRecAudioInputDevice => {
-                let devs = crate::widgets::audio_power::enumerate_audio_inputs();
+                let mut devs = g.cached_audio_inputs.clone();
+                if devs.is_empty() {
+                    drop(g);
+                    devs = crate::widgets::audio_power::enumerate_audio_inputs();
+                    let Ok(mut g2) = get_bridge().lock() else { return };
+                    g2.cached_audio_inputs = devs.clone();
+                    g2.audio_devices_cached_ms = crate::app::get_tick_ms();
+                    let next_id = crate::widgets::audio_power::cycle_audio_device_id(
+                        g2.config.recorder.audio_input_device_id.as_deref(),
+                        &devs,
+                    );
+                    let label = crate::widgets::audio_power::audio_device_label(next_id.as_deref(), &devs);
+                    g2.config.recorder.audio_input_device_id = next_id;
+                    g2.status_msg = format!("Microphone -> {label}");
+                    drop(g2);
+                    save_and_apply(hwnd);
+                    return;
+                }
                 let next_id = crate::widgets::audio_power::cycle_audio_device_id(
                     g.config.recorder.audio_input_device_id.as_deref(),
                     &devs,
@@ -792,7 +905,9 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 should_save_immediate = true;
             }
             SettingsAction::ToggleHudCaps => {
-                g.config.hud.caps_lock = !g.config.hud.caps_lock;
+                let next = !(g.config.caps_lock_notice_enabled && g.config.hud.caps_lock);
+                g.config.caps_lock_notice_enabled = next;
+                g.config.hud.caps_lock = next;
                 should_save_immediate = true;
             }
             SettingsAction::ToggleHudDeviceConnections => {
@@ -871,9 +986,13 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 should_save_immediate = true;
             }
             SettingsAction::PhoneCopyPairJson => {
-                let (json, _) = build_pairing_qr_payload(&g.config.phone_drop);
+                let pd_cfg = g.config.phone_drop.clone();
+                drop(g);
+                let (json, _) = build_pairing_qr_payload(&pd_cfg);
                 let _ = clipboard::write_text(hwnd, &json);
-                g.status_msg = "Copied pairing JSON to clipboard".into();
+                if let Ok(mut g2) = get_bridge().lock() {
+                    g2.status_msg = "Copied pairing JSON to clipboard".into();
+                }
                 return;
             }
             SettingsAction::PhoneRegenerateToken => {
@@ -884,7 +1003,10 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 crate::widgets::phone_drop::clear_replay_cache();
                 crate::widgets::phone_drop::set_peer_aes_gcm_supported(false);
                 g.status_msg = "Generated new 256-bit pairing token — scan QR once from phone".into();
-                should_save_immediate = true;
+                drop(g);
+                spawn_refresh_phone_net_if_stale(hwnd, true);
+                save_and_apply(hwnd);
+                return;
             }
             SettingsAction::PhoneProbeNow => {
                 let nh = g.notch_hwnd;
@@ -894,6 +1016,8 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                     }
                     g.status_msg = "Probing phone over Wi-Fi / Tailscale...".into();
                 }
+                drop(g);
+                spawn_refresh_phone_net_if_stale(hwnd, true);
                 return;
             }
             SettingsAction::PhoneRingNow => {
@@ -913,9 +1037,12 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.phone_drop.active_device_idx = 0;
                 crate::widgets::phone_drop::clear_replay_cache();
                 crate::widgets::phone_drop::set_peer_aes_gcm_supported(false);
-                set_phone_status_snapshot(PhoneConnectionRoute::Unpaired, None, None);
                 g.status_msg = "Unpaired & rotated 256-bit token — scan new QR to pair".into();
-                should_save_immediate = true;
+                drop(g);
+                set_phone_status_snapshot(PhoneConnectionRoute::Unpaired, None, None);
+                spawn_refresh_phone_net_if_stale(hwnd, true);
+                save_and_apply(hwnd);
+                return;
             }
             SettingsAction::PhoneSelectDevice(idx) => {
                 if g.config.phone_drop.select_active_device(idx) {
@@ -927,8 +1054,9 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                         .map(|d| d.phone_name.clone())
                         .unwrap_or_else(|| "Device".into());
                     g.status_msg = format!("Switched active phone to {name}");
-                    save_and_apply(hwnd);
                     let nh = g.notch_hwnd;
+                    drop(g);
+                    save_and_apply(hwnd);
                     if nh != 0 {
                         unsafe {
                             let _ = PostMessageW(Some(HWND(nh as _)), WM_APP_PHONE_PROBE_REQ, WPARAM(0), LPARAM(0));
@@ -939,11 +1067,14 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::PhoneRemoveDevice(idx) => {
                 if let Some(removed) = g.config.phone_drop.remove_paired_device(idx) {
-                    if g.config.phone_drop.paired_device.is_none() {
+                    let now_empty = g.config.phone_drop.paired_device.is_none();
+                    g.status_msg = format!("Removed {}", removed.phone_name);
+                    drop(g);
+                    if now_empty {
                         set_phone_status_snapshot(PhoneConnectionRoute::Unpaired, None, None);
                     }
-                    g.status_msg = format!("Removed {}", removed.phone_name);
-                    should_save_immediate = true;
+                    save_and_apply(hwnd);
+                    return;
                 }
             }
             SettingsAction::TogglePhoneAutoSyncClipboard => {
@@ -955,11 +1086,15 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 should_save_immediate = true;
             }
             SettingsAction::PhonePickReceiveDir => {
+                drop(g);
                 if let Some(dir) = crate::win32::hooks::pick_folder_dialog(hwnd) {
-                    g.config.phone_drop.receive_dir = dir.to_string_lossy().into_owned();
-                    g.status_msg = format!("Receive folder set: {}", g.config.phone_drop.receive_dir);
-                    should_save_immediate = true;
+                    if let Ok(mut g2) = get_bridge().lock() {
+                        g2.config.phone_drop.receive_dir = dir.to_string_lossy().into_owned();
+                        g2.status_msg = format!("Receive folder set: {}", g2.config.phone_drop.receive_dir);
+                    }
+                    save_and_apply(hwnd);
                 }
+                return;
             }
             SettingsAction::PhoneOpenReceiveDir => {
                 let dir = g.config.phone_drop.effective_receive_dir();
@@ -1182,6 +1317,55 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.magnetic_hover_buttons_enabled = !g.config.magnetic_hover_buttons_enabled;
                 should_save_immediate = true;
             }
+            SettingsAction::ToggleBouncyAnimations => {
+                g.config.bouncy_animations_enabled = !g.config.bouncy_animations_enabled;
+                g.trigger_motion_preview();
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleClipboardIgnorePasswords => {
+                g.config.clipboard_ignore_passwords = !g.config.clipboard_ignore_passwords;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleExcludeFromCapture => {
+                g.config.exclude_from_capture = !g.config.exclude_from_capture;
+                let excl = g.config.exclude_from_capture;
+                let notch = HWND(g.notch_hwnd as _);
+                crate::win32::window::apply_capture_exclusion(notch, excl);
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleOledPixelShift => {
+                g.config.oled_pixel_shift_enabled = !g.config.oled_pixel_shift_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleResourceSpikeAlert => {
+                g.config.resource_spike_alert_enabled = !g.config.resource_spike_alert_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::AddHiddenApp => {
+                let parts: Vec<String> = g
+                    .hidden_app_buf
+                    .split([',', ';'])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    g.status_msg = "Enter an executable name (e.g. vlc.exe)".into();
+                    g.focused = EditField::HiddenAppInput;
+                    return;
+                }
+                g.config.hidden_apps.extend(parts);
+                crate::config::normalize_hidden_apps_list(&mut g.config.hidden_apps);
+                g.hidden_app_buf.clear();
+                g.status_msg = format!("Per-App Auto-Hide list updated ({} apps)", g.config.hidden_apps.len());
+                should_save_immediate = true;
+            }
+            SettingsAction::RemoveHiddenApp(idx) => {
+                if idx < g.config.hidden_apps.len() {
+                    let removed = g.config.hidden_apps.remove(idx);
+                    g.status_msg = format!("Removed {removed} from Per-App Auto-Hide");
+                    should_save_immediate = true;
+                }
+            }
             SettingsAction::ToggleSmartGreetingOnWake => {
                 g.config.smart_greeting_on_wake = !g.config.smart_greeting_on_wake;
                 should_save_immediate = true;
@@ -1399,6 +1583,11 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 }
                 drop(g);
                 sync_preview_timer(hwnd, s);
+                if s == SettingsSection::Recorder {
+                    spawn_refresh_audio_devices_if_stale(hwnd, false);
+                } else if s == SettingsSection::PhoneDrop {
+                    spawn_refresh_phone_net_if_stale(hwnd, false);
+                }
                 return;
             }
             SettingsAction::ClearSearch => {

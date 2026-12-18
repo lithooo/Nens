@@ -588,25 +588,18 @@ pub(super) unsafe fn draw_page_music(
                 let bar_x = row_r.left + 172.0;
                 let bar_w = (row_r.right - bar_x - 46.0).max(60.0);
                 let frac = if ses.muted { 0.0 } else { (ses.volume_pct as f32 / 100.0).clamp(0.0, 1.0) };
-                fill_rounded(dc, rect(bar_x, mute_cy - 1.5, bar_x + bar_w, mute_cy + 1.5), 1.5, rgba(255, 255, 255, 0.14 * m_a));
-                let fw = (bar_w * frac).clamp(0.0, bar_w);
-                if fw > 1.5 {
-                    fill_rounded(
-                        dc,
-                        rect(bar_x, mute_cy - 1.5, bar_x + fw, mute_cy + 1.5),
-                        1.5,
-                        if ses.muted { rgba(248, 113, 113, m_a) } else { rgba_f(acc_r, acc_g, acc_b, 0.95 * m_a) },
-                    );
-                }
-                let thumb_x = (bar_x + fw).clamp(bar_x + 3.5, bar_x + bar_w - 3.5);
-                if !ses.muted {
-                    paint_radial_glow(dc, thumb_x, mute_cy, 7.0, 7.0, rgba_f(acc_r, acc_g, acc_b, 0.34 * m_a));
-                }
-                fill_rounded(
+                draw_oled_slider(
                     dc,
-                    rect(thumb_x - 3.5, mute_cy - 3.5, thumb_x + 3.5, mute_cy + 3.5),
-                    3.5,
-                    if ses.muted { rgba(248, 113, 113, 0.92 * m_a) } else { rgba(248, 250, 252, 0.98 * m_a) },
+                    bar_x,
+                    bar_w,
+                    mute_cy,
+                    frac,
+                    0.0,
+                    false,
+                    ses.muted,
+                    m_a,
+                    Some((acc_r, acc_g, acc_b)),
+                    0.0,
                 );
                 draw_text_tabular(
                     gpu,
@@ -634,6 +627,21 @@ pub(super) unsafe fn draw_page_music(
                     m_a,
                     app.app_mixer_scroll > 2.0,
                     app.app_mixer_scroll < app.app_mixer_max_scroll - 2.0,
+                );
+                draw_oled_scrollbar(
+                    dc,
+                    app,
+                    cx,
+                    sc,
+                    OledScrollId::AppMixer,
+                    dr.right - 4.0,
+                    list_vp.top + 2.0,
+                    list_vp.bottom - 2.0,
+                    app.app_mixer_scroll,
+                    app.app_mixer_max_scroll,
+                    vp_h,
+                    m_a,
+                    Some((acc_r, acc_g, acc_b)),
                 );
             }
             dc.PopAxisAlignedClip();
@@ -829,46 +837,18 @@ pub(super) unsafe fn draw_music_volume_trigger_and_popover(
         let vx = cap_l_x + 32.0;
         let vw = (actual_w - 68.0).max(20.0);
         if vw > 24.0 {
-            let track_h = 3.0;
-            let vol = if app.volume.muted { 0.0 } else { app.volume_bar_t.value.clamp(0.0, 1.0) };
-            fill_rounded(
+            draw_oled_slider(
                 dc,
-                rect(vx, row_cy - track_h * 0.5, vx + vw, row_cy + track_h * 0.5),
-                track_h * 0.5,
-                rgba(255, 255, 255, 0.14 * vp_c * fade),
-            );
-            let stretch_w = (vw * vol + rb * 10.0).clamp(0.0, vw + 3.0);
-            if stretch_w > 1.0 {
-                fill_rounded(
-                    dc,
-                    rect(vx, row_cy - track_h * 0.5, vx + stretch_w, row_cy + track_h * 0.5),
-                    track_h * 0.5,
-                    if app.volume.muted {
-                        rgba(248, 113, 113, vp_c * fade)
-                    } else {
-                        rgba(255, 255, 255, 0.94 * vp_c * fade)
-                    },
-                );
-            }
-            let thumb_r = if app.dragging_volume { 4.2 } else { 3.5 };
-            let thumb_x = (vx + stretch_w).clamp(vx + thumb_r, vx + vw - thumb_r);
-            paint_radial_glow(
-                dc,
-                thumb_x,
+                vx,
+                vw,
                 row_cy,
-                8.0,
-                8.0,
-                rgba(255, 255, 255, (if app.dragging_volume { 0.36 } else { 0.22 }) * vp_c * fade),
-            );
-            fill_rounded(
-                dc,
-                rect(thumb_x - thumb_r, row_cy - thumb_r, thumb_x + thumb_r, row_cy + thumb_r),
-                thumb_r,
-                if app.volume.muted {
-                    rgba(248, 113, 113, vp_c * fade)
-                } else {
-                    rgba(255, 255, 255, 0.98 * vp_c * fade)
-                },
+                app.volume_bar_t.value,
+                if app.vol_popover_hover { 0.85 } else { 0.0 },
+                app.dragging_volume,
+                app.volume.muted,
+                vp_c * fade,
+                None,
+                rb,
             );
             let pct_txt: String = if app.volume.muted {
                 "0%".into()

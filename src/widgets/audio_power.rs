@@ -139,7 +139,10 @@ impl AudioEndpointMonitor {
                         return;
                     }
                 };
-            let device = match enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+            let device = match enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia))
+            {
                 Ok(v) => v,
                 Err(e) => {
                     crate::logger::warn(&format!("[audio] GetDefaultAudioEndpoint failed: {e}"));
@@ -191,63 +194,54 @@ impl AudioEndpointMonitor {
 
     pub fn set_volume(&self, scalar: f32) {
         let clamped = scalar.clamp(0.0, 1.0);
-        let try_apply = || -> Option<VolumeState> {
-            let ep = self.handles.lock().ok()?.endpoint.clone()?;
+        match set_default_endpoint_volume_mt(Some(clamped), false) {
+            Ok(st) => {
+                if let Ok(mut g) = self.state.lock() {
+                    *g = st;
+                }
+                return;
+            }
+            Err(e) => {
+                crate::logger::warn(&format!("[audio] set_default_endpoint_volume_mt({clamped:.2}) failed: {e}"));
+            }
+        }
+        if let Some(ep) = self.handles.lock().ok().and_then(|h| h.endpoint.clone()) {
             unsafe {
-                ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null::<GUID>())
-                    .ok()?;
-                let lvl = ep.GetMasterVolumeLevelScalar().ok().unwrap_or(clamped);
-                let muted = ep.GetMute().ok().map(|b| b.as_bool()).unwrap_or(false);
-                Some(VolumeState {
-                    level: lvl.clamp(0.0, 1.0),
-                    muted,
-                })
-            }
-        };
-
-        let applied = try_apply().or_else(|| {
-            if self.hwnd_raw != 0 {
-                self.attach(HWND(self.hwnd_raw as _));
-                try_apply()
-            } else {
-                None
-            }
-        });
-
-        if let Some(st) = applied {
-            if let Ok(mut g) = self.state.lock() {
-                *g = st;
+                if let Err(e) = ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null::<GUID>()) {
+                    crate::logger::warn(&format!("[audio] cached SetMasterVolumeLevelScalar failed: {e}"));
+                } else {
+                    let lvl = ep.GetMasterVolumeLevelScalar().ok().unwrap_or(clamped);
+                    let muted = ep.GetMute().ok().map(|b| b.as_bool()).unwrap_or(false);
+                    if let Ok(mut g) = self.state.lock() {
+                        *g = VolumeState { level: lvl.clamp(0.0, 1.0), muted };
+                    }
+                }
             }
         }
     }
 
     pub fn toggle_mute(&self) {
-        let try_toggle = || -> Option<VolumeState> {
-            let ep = self.handles.lock().ok()?.endpoint.clone()?;
+        match set_default_endpoint_volume_mt(None, true) {
+            Ok(st) => {
+                if let Ok(mut g) = self.state.lock() {
+                    *g = st;
+                }
+                return;
+            }
+            Err(e) => {
+                crate::logger::warn(&format!("[audio] toggle_mute failed: {e}"));
+            }
+        }
+        if let Some(ep) = self.handles.lock().ok().and_then(|h| h.endpoint.clone()) {
             unsafe {
-                let muted = ep.GetMute().ok()?.as_bool();
-                ep.SetMute(!muted, std::ptr::null::<GUID>()).ok()?;
-                let lvl = ep.GetMasterVolumeLevelScalar().ok().unwrap_or(0.5);
-                let next_muted = ep.GetMute().ok().map(|b| b.as_bool()).unwrap_or(!muted);
-                Some(VolumeState {
-                    level: lvl.clamp(0.0, 1.0),
-                    muted: next_muted,
-                })
-            }
-        };
-
-        let applied = try_toggle().or_else(|| {
-            if self.hwnd_raw != 0 {
-                self.attach(HWND(self.hwnd_raw as _));
-                try_toggle()
-            } else {
-                None
-            }
-        });
-
-        if let Some(st) = applied {
-            if let Ok(mut g) = self.state.lock() {
-                *g = st;
+                if let Ok(m) = ep.GetMute() {
+                    let cur = m.as_bool();
+                    let _ = ep.SetMute(!cur, std::ptr::null::<GUID>());
+                    let lvl = ep.GetMasterVolumeLevelScalar().ok().unwrap_or(0.5);
+                    if let Ok(mut g) = self.state.lock() {
+                        *g = VolumeState { level: lvl.clamp(0.0, 1.0), muted: !cur };
+                    }
+                }
             }
         }
     }
@@ -395,35 +389,69 @@ where
     }
 }
 
-/// Thread-safe direct Core Audio (`COINIT_MULTITHREADED`) volume/mute setter for remote HTTP handlers.
+/// Queries the active Windows default render endpoint (`eConsole`, falling back to `eMultimedia`).
+pub fn query_default_endpoint_volume_mt() -> Result<VolumeState, String> {
+    with_default_endpoint_mt(eRender, eConsole, |ep| unsafe {
+        let lvl = ep
+            .GetMasterVolumeLevelScalar()
+            .map_err(|e| format!("GetMasterVolumeLevelScalar failed: {e}"))?;
+        let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        Ok(VolumeState {
+            level: lvl.clamp(0.0, 1.0),
+            muted,
+        })
+    })
+    .or_else(|_| {
+        with_default_endpoint_mt(eRender, eMultimedia, |ep| unsafe {
+            let lvl = ep
+                .GetMasterVolumeLevelScalar()
+                .map_err(|e| format!("GetMasterVolumeLevelScalar failed: {e}"))?;
+            let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            Ok(VolumeState {
+                level: lvl.clamp(0.0, 1.0),
+                muted,
+            })
+        })
+    })
+}
+
+/// Thread-safe direct Core Audio (`COINIT_MULTITHREADED` / existing STA) volume/mute setter.
+/// Updates both `eConsole` (system master slider) and `eMultimedia` endpoints cleanly.
 pub fn set_default_endpoint_volume_mt(
     level: Option<f32>,
     toggle_mute: bool,
 ) -> Result<VolumeState, String> {
-    with_default_endpoint_mt(eRender, eMultimedia, |ep| unsafe {
-        if toggle_mute {
-            let cur = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-            ep.SetMute(!cur, std::ptr::null::<GUID>())
-                .map_err(|e| format!("SetMute failed: {e}"))?;
-        }
-        if let Some(lvl) = level {
-            ep.SetMasterVolumeLevelScalar(lvl.clamp(0.0, 1.0), std::ptr::null::<GUID>())
-                .map_err(|e| format!("SetMasterVolumeLevelScalar failed: {e}"))?;
-        }
+    let apply_role = |role: ERole| -> Result<VolumeState, String> {
+        with_default_endpoint_mt(eRender, role, |ep| unsafe {
+            let cur_mute = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            if toggle_mute {
+                ep.SetMute(!cur_mute, std::ptr::null::<GUID>())
+                    .map_err(|e| format!("SetMute failed: {e}"))?;
+            } else if let Some(lvl) = level {
+                if cur_mute && lvl > 0.001 {
+                    let _ = ep.SetMute(false, std::ptr::null::<GUID>());
+                }
+            }
+            if let Some(lvl) = level {
+                ep.SetMasterVolumeLevelScalar(lvl.clamp(0.0, 1.0), std::ptr::null::<GUID>())
+                    .map_err(|e| format!("SetMasterVolumeLevelScalar failed: {e}"))?;
+            }
 
-        let final_lvl = ep
-            .GetMasterVolumeLevelScalar()
-            .map_err(|e| format!("GetMasterVolumeLevelScalar failed: {e}"))?;
-        let final_mute = ep
-            .GetMute()
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
+            let final_lvl = ep
+                .GetMasterVolumeLevelScalar()
+                .map_err(|e| format!("GetMasterVolumeLevelScalar failed: {e}"))?;
+            let final_mute = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
 
-        Ok(VolumeState {
-            level: final_lvl.clamp(0.0, 1.0),
-            muted: final_mute,
+            Ok(VolumeState {
+                level: final_lvl.clamp(0.0, 1.0),
+                muted: final_mute,
+            })
         })
-    })
+    };
+
+    let console_res = apply_role(eConsole);
+    let multi_res = apply_role(eMultimedia);
+    console_res.or(multi_res)
 }
 
 /// Reads whether the default OS capture (microphone) endpoint is muted.

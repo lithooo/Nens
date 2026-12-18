@@ -231,7 +231,7 @@ fn main() {
         return;
     }
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.0".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.2.0".to_string());
     let mut parts = pkg_ver.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
     let maj = parts.next().unwrap_or(1);
     let min = parts.next().unwrap_or(0);

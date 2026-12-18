@@ -432,10 +432,18 @@ pub(super) unsafe fn draw_page_shelf(
         } else {
             &ShelfFileFilter::ALL
         };
-        let filter_items: Vec<(&'static str, UiAction)> = filter_slice
-            .iter()
-            .map(|&f| (f.label(), UiAction::SetShelfFileFilter(f)))
-            .collect();
+        let mut filter_buf: [(&'static str, UiAction); 5] = [
+            ("", UiAction::NoOp),
+            ("", UiAction::NoOp),
+            ("", UiAction::NoOp),
+            ("", UiAction::NoOp),
+            ("", UiAction::NoOp),
+        ];
+        let filter_n = filter_slice.len().min(5);
+        for (fi, &f) in filter_slice[..filter_n].iter().enumerate() {
+            filter_buf[fi] = (f.label(), UiAction::SetShelfFileFilter(f));
+        }
+        let filter_items = &filter_buf[..filter_n];
         let filter_right = if selected_count > 0 {
             x + w - 134.0
         } else {
@@ -534,14 +542,14 @@ pub(super) unsafe fn draw_page_shelf(
             } else {
                 app.shelf_select_mode
             };
-            let (is_empty_all, paths_snapshot): (bool, Vec<_>) = {
+            let (is_empty_all, filtered_indices): (bool, Vec<usize>) = {
                 let items = app.active_shelf_items();
-                let snap = items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, i)| active_filter.matches(&i.ext, i.pinned))
-                    .map(|(orig_idx, i)| (orig_idx, i.path.clone(), i.name.clone(), i.ext.clone(), i.pinned))
-                    .collect();
+                let mut snap = Vec::with_capacity(items.len());
+                for (orig_idx, i) in items.iter().enumerate() {
+                    if active_filter.matches(&i.ext, i.pinned) {
+                        snap.push(orig_idx);
+                    }
+                }
                 (items.is_empty(), snap)
             };
 
@@ -575,7 +583,7 @@ pub(super) unsafe fn draw_page_shelf(
             let filter_fade = fade * lerp(0.18, 1.0, ft);
             let filter_dy = (1.0 - ft) * 4.5;
 
-            if paths_snapshot.is_empty() {
+            if filtered_indices.is_empty() {
                 app.shelf_max_scroll = 0.0;
                 let empty_filter_msg = if is_phone {
                     format!("No {} files received from Phone.", active_filter.label())
@@ -596,7 +604,7 @@ pub(super) unsafe fn draw_page_shelf(
                 return;
             }
 
-            let total_rows = paths_snapshot.len().div_ceil(cols);
+            let total_rows = filtered_indices.len().div_ceil(cols);
             let total_h = total_rows as f32 * (card_h + 6.0);
             app.shelf_max_scroll = (total_h - gh).max(0.0);
             app.shelf_scroll = app.shelf_scroll.clamp(0.0, app.shelf_max_scroll);
@@ -608,7 +616,7 @@ pub(super) unsafe fn draw_page_shelf(
             };
             let clip_box = rect(list_r.left - 2.0, list_r.top, list_r.right + 2.0, list_r.bottom);
             dc.PushAxisAlignedClip(&clip_box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            for (slot_idx, (idx, path, name, ext, item_pinned)) in paths_snapshot.into_iter().enumerate() {
+            for (slot_idx, idx) in filtered_indices.into_iter().enumerate() {
                 let row = slot_idx / cols;
                 let col = slot_idx % cols;
                 let cx_c = gx + col as f32 * (card_w + gap);
@@ -627,11 +635,13 @@ pub(super) unsafe fn draw_page_shelf(
                     app.shelf_card_bounds_dip.push((card_key, dl, dt, dr, db));
                 }
 
+                let item_pinned = app.active_shelf_items()[idx].pinned;
                 let dismiss_t = if is_phone {
                     0.0
                 } else {
+                    let p = &app.active_shelf_items()[idx].path;
                     app.shelf_dismiss_anims
-                        .get(&path)
+                        .get(p)
                         .map(|da| da.slide_t.value.clamp(0.0, 1.0))
                         .unwrap_or(0.0)
                 };
@@ -665,56 +675,70 @@ pub(super) unsafe fn draw_page_shelf(
                 let icon_y = cy_c + 7.0;
                 let thumb_r = rect(icon_x, icon_y, icon_x + icon_sz, icon_y + icon_sz);
                 let now_ms = get_tick_ms();
-                let preview_kind = classify_preview_path(&path);
-                if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&path, now_ms) {
-                    draw_rounded_bitmap(dc, &anim_bmp, thumb_r, 8.0, card_fade);
-                    if is_multi {
-                        app.dirty = true;
+                let mut animated_multi = false;
+                let (is_multi_sel, select_path_opt) = {
+                    let item = &app.active_shelf_items()[idx];
+                    let preview_kind = classify_preview_path(&item.path);
+                    if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&item.path, now_ms) {
+                        draw_rounded_bitmap(dc, &anim_bmp, thumb_r, 8.0, card_fade);
+                        if is_multi {
+                            animated_multi = true;
+                        }
+                    } else if let Some(thumb) = gpu.get_or_load_shelf_thumb(&item.path, &item.ext) {
+                        draw_rounded_bitmap(dc, &thumb, thumb_r, 8.0, card_fade);
+                        if preview_kind == PreviewKind::Video {
+                            let play_r = rect(thumb_r.right - 15.0, thumb_r.bottom - 15.0, thumb_r.right - 2.0, thumb_r.bottom - 2.0);
+                            fill_rounded(dc, play_r, 6.5, rgba(0, 0, 0, 0.72 * card_fade));
+                            draw_vector_play(dc, (play_r.left + play_r.right) * 0.5, (play_r.top + play_r.bottom) * 0.5, rgba(255, 255, 255, 0.96 * card_fade));
+                        }
+                    } else if preview_kind == PreviewKind::Video {
+                        fill_rounded(dc, thumb_r, 8.0, rgba(26, 26, 29, card_fade));
+                        draw_vector_play(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5 - 3.0, rgba(248, 250, 252, 0.94 * card_fade));
+                        draw_text_aligned(
+                            dc,
+                            &gpu.styles.caption,
+                            "VID",
+                            rect(thumb_r.left, thumb_r.bottom - 13.0, thumb_r.right, thumb_r.bottom - 1.0),
+                            rgba(161, 161, 175, 0.88 * card_fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                    } else if let Some(bmp) = gpu.get_or_load_file_icon(&item.path) {
+                        draw_fitted_bitmap(dc, &bmp, thumb_r, 4.0, card_fade, false);
+                    } else {
+                        draw_vector_folder(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5, rgba(255, 255, 255, 0.72 * card_fade));
                     }
-                } else if let Some(thumb) = gpu.get_or_load_shelf_thumb(&path, &ext) {
-                    draw_rounded_bitmap(dc, &thumb, thumb_r, 8.0, card_fade);
-                    if preview_kind == PreviewKind::Video {
-                        let play_r = rect(thumb_r.right - 15.0, thumb_r.bottom - 15.0, thumb_r.right - 2.0, thumb_r.bottom - 2.0);
-                        fill_rounded(dc, play_r, 6.5, rgba(0, 0, 0, 0.72 * card_fade));
-                        draw_vector_play(dc, (play_r.left + play_r.right) * 0.5, (play_r.top + play_r.bottom) * 0.5, rgba(255, 255, 255, 0.96 * card_fade));
-                    }
-                } else if preview_kind == PreviewKind::Video {
-                    fill_rounded(dc, thumb_r, 8.0, rgba(26, 26, 29, card_fade));
-                    draw_vector_play(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5 - 3.0, rgba(248, 250, 252, 0.94 * card_fade));
+
+                    // Neat 2-line centered filename below the large icon
+                    let lbl_bot = if hov > 0.25 { cy_c + card_h - 19.0 } else { cy_c + card_h - 4.0 };
                     draw_text_aligned(
                         dc,
                         &gpu.styles.caption,
-                        "VID",
-                        rect(thumb_r.left, thumb_r.bottom - 13.0, thumb_r.right, thumb_r.bottom - 1.0),
-                        rgba(161, 161, 175, 0.88 * card_fade),
+                        &item.name,
+                        rect(cx_c + 4.0, icon_y + icon_sz + 3.0, cx_c + card_w - 4.0, lbl_bot),
+                        rgba(255, 255, 255, lerp(0.86, 0.98, hov) * card_fade),
                         DWRITE_TEXT_ALIGNMENT_CENTER,
-                        true,
+                        false,
                     );
-                } else if let Some(bmp) = gpu.get_or_load_file_icon(&path) {
-                    draw_fitted_bitmap(dc, &bmp, thumb_r, 4.0, card_fade, false);
-                } else {
-                    draw_vector_folder(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5, rgba(255, 255, 255, 0.72 * card_fade));
+
+                    let multi_sel = if is_phone {
+                        app.phone_selected_paths.iter().any(|p| p == &item.path)
+                    } else {
+                        app.shelf_selected_paths.iter().any(|p| p == &item.path)
+                    };
+                    let sp = if select_mode && allow_hits && dismiss_t <= 0.05 {
+                        Some(item.path.clone())
+                    } else {
+                        None
+                    };
+                    (multi_sel, sp)
+                };
+                if animated_multi {
+                    app.dirty = true;
                 }
 
-                // Neat 2-line centered filename below the large icon
-                let lbl_bot = if hov > 0.25 { cy_c + card_h - 19.0 } else { cy_c + card_h - 4.0 };
-                draw_text_aligned(
-                    dc,
-                    &gpu.styles.caption,
-                    &name,
-                    rect(cx_c + 4.0, icon_y + icon_sz + 3.0, cx_c + card_w - 4.0, lbl_bot),
-                    rgba(255, 255, 255, lerp(0.86, 0.98, hov) * card_fade),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                );
-
-                let is_multi_sel = if is_phone {
-                    app.phone_selected_paths.iter().any(|p| p == &path)
-                } else {
-                    app.shelf_selected_paths.iter().any(|p| p == &path)
-                };
-                let single_click_act = if select_mode {
-                    UiAction::ShelfToggleSelectPath(path.clone())
+                let single_click_act = if let Some(sp) = select_path_opt {
+                    UiAction::ShelfToggleSelectPath(sp)
                 } else {
                     UiAction::ShelfSelect(idx)
                 };
@@ -860,13 +884,13 @@ pub(super) unsafe fn draw_page_shelf(
                 let qr_draw_w = cell * n as f32;
                 let pad_x = qr_x + (qr_box_sz - qr_draw_w) * 0.5;
                 let pad_y = qr_y + (qr_box_sz - qr_draw_w) * 0.5;
-                if let Ok(dark_br) = dc.CreateSolidColorBrush(&rgba(0, 0, 0, fade), None) {
+                if let Some(dark_br) = solid_brush(dc, rgba(0, 0, 0, fade)) {
                     for (r_i, row) in srv.qr_matrix.iter().enumerate() {
                         for (c_i, &bit) in row.iter().enumerate() {
                             if bit {
                                 let mx = pad_x + c_i as f32 * cell;
                                 let my = pad_y + r_i as f32 * cell;
-                                dc.FillRectangle(&rect(mx, my, mx + cell + 0.25, my + cell + 0.25), &dark_br);
+                                dc.FillRectangle(&rect(mx, my, mx + cell + 0.25, my + cell + 0.25), &*dark_br);
                             }
                         }
                     }
@@ -935,14 +959,11 @@ pub(super) unsafe fn draw_page_shelf(
             let has_q = !app.clip_search_query.is_empty();
             let q_lower = app.clip_search_query.trim().to_ascii_lowercase();
             let total_clip_cnt = app.clipboard_history.items.len();
-            let items: Vec<_> = app
-                .clipboard_history
-                .items
-                .iter()
-                .filter(|item| {
-                    if q_lower.is_empty() {
-                        return true;
-                    }
+            let mut item_indices: Vec<usize> = Vec::with_capacity(total_clip_cnt);
+            for (ci, item) in app.clipboard_history.items.iter().enumerate() {
+                let matched = if q_lower.is_empty() {
+                    true
+                } else {
                     item.preview.to_ascii_lowercase().contains(&q_lower)
                         || matches!(&item.payload, ClipboardPayload::Text(t) if t.to_ascii_lowercase().contains(&q_lower))
                         || item
@@ -953,9 +974,11 @@ pub(super) unsafe fn draw_page_shelf(
                                     || m.domain.to_ascii_lowercase().contains(&q_lower)
                             })
                             .unwrap_or(false)
-                })
-                .cloned()
-                .collect();
+                };
+                if matched {
+                    item_indices.push(ci);
+                }
+            }
 
             let s_txt = if has_q {
                 app.clip_search_query.clone()
@@ -981,7 +1004,7 @@ pub(super) unsafe fn draw_page_shelf(
                 draw_text_aligned(
                     dc,
                     &gpu.styles.small,
-                    &format!("{}/{}", items.len(), total_clip_cnt),
+                    &format!("{}/{}", item_indices.len(), total_clip_cnt),
                     cnt_r,
                     rgba(148, 163, 184, 0.85 * fade),
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -1031,7 +1054,7 @@ pub(super) unsafe fn draw_page_shelf(
                 ));
             }
 
-            if items.is_empty() {
+            if item_indices.is_empty() {
                 app.clip_max_scroll_x = 0.0;
                 let empty_msg = if app.clipboard_history.items.is_empty() {
                     "Clipboard history is empty — copied text, links, or screenshots appear here automatically."
@@ -1058,30 +1081,40 @@ pub(super) unsafe fn draw_page_shelf(
                 .unwrap_or(0);
             let card_w = 176.0_f32;
             let gap = 10.0_f32;
-            let total_w = items.len() as f32 * (card_w + gap) - gap;
+            let total_w = item_indices.len() as f32 * (card_w + gap) - gap;
             app.clip_max_scroll_x = (total_w - gw).max(0.0);
             app.clip_scroll_x = app.clip_scroll_x.clamp(0.0, app.clip_max_scroll_x);
 
             let clip_box = rect(gx - 2.0, strip_top - 2.0, gx + gw + 2.0, strip_bot + 2.0);
             dc.PushAxisAlignedClip(&clip_box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            for (idx, item) in items.iter().enumerate() {
+            for (idx, orig_idx) in item_indices.into_iter().enumerate() {
                 let cx_c = gx + idx as f32 * (card_w + gap) - app.clip_scroll_x;
                 let cy_c = strip_top;
                 if cx_c + card_w < gx - 8.0 || cx_c > gx + gw + 8.0 {
                     continue;
                 }
 
-                let card_key = 0x8000_0000_0000_0000u64 | item.id;
+                let (item_id, item_pinned, is_img, smart, rel_time) = {
+                    let item = &app.clipboard_history.items[orig_idx];
+                    (
+                        item.id,
+                        item.pinned,
+                        matches!(&item.payload, ClipboardPayload::Image(_)),
+                        item.smart_kind(),
+                        item.relative_time_label(now_secs),
+                    )
+                };
+                let card_key = 0x8000_0000_0000_0000u64 | item_id;
                 if allow_hits {
                     let (dl, dt, dr, db) = scale_bounds_dip(app.notch_top_y_dip, cx, sc, cx_c, cy_c, cx_c + card_w, cy_c + card_h);
                     app.shelf_card_bounds_dip.push((card_key, dl, dt, dr, db));
                 }
 
                 let hov = app.shelf_card_hover(card_key).clamp(0.0, 1.0);
-                let is_sel = app.selected_clip_id == Some(item.id);
-                let rest_id = action_control_id(&UiAction::ClipRestore(item.id));
+                let is_sel = app.selected_clip_id == Some(item_id);
+                let rest_id = action_control_id(&UiAction::ClipRestore(item_id));
                 let (rh, _) = app.control_anim(rest_id);
-                let swipe_dx = app.swipe_card_offsets.get(&item.id).copied().unwrap_or(0.0);
+                let swipe_dx = app.swipe_card_offsets.get(&item_id).copied().unwrap_or(0.0);
                 let swipe_fade = (1.0 - (swipe_dx.abs() / 160.0)).clamp(0.18, 1.0);
                 let card_fade = fade * swipe_fade;
                 let lift_tx = Matrix3x2::translation(swipe_dx, 0.0)
@@ -1092,18 +1125,15 @@ pub(super) unsafe fn draw_page_shelf(
                 let cr = rect(cx_c, cy_c, cx_c + card_w, cy_c + card_h);
                 let fill_col = if is_sel {
                     rgba_f(acc_r, acc_g, acc_b, lerp(0.20, 0.28, hov.max(rh)) * card_fade)
-                } else if item.pinned {
+                } else if item_pinned {
                     rgba_f(acc_r, acc_g, acc_b, lerp(0.11, 0.17, hov.max(rh)) * card_fade)
                 } else {
                     rgba(18 + (8.0 * hov.max(rh)) as u8, 18 + (8.0 * hov.max(rh)) as u8, 20 + (10.0 * hov.max(rh)) as u8, card_fade)
                 };
                 fill_rounded(dc, cr, 14.0, fill_col);
 
-                let smart = item.smart_kind();
-                let is_img = matches!(&item.payload, ClipboardPayload::Image(_));
-
                 // Top metadata bar inside card: Smart tag + relative timestamp
-                let tag_lbl = if item.pinned {
+                let tag_lbl = if item_pinned {
                     "PIN"
                 } else if is_img {
                     "IMG"
@@ -1117,13 +1147,12 @@ pub(super) unsafe fn draw_page_shelf(
                         SmartClipKind::Plain => "TEXT",
                     }
                 };
-                let rel_time = item.relative_time_label(now_secs);
                 draw_text_aligned(
                     dc,
                     &gpu.styles.caption,
                     tag_lbl,
                     rect(cx_c + 10.0, cy_c + 6.0, cx_c + 68.0, cy_c + 20.0),
-                    if item.pinned { rgba_f(acc_r, acc_g, acc_b, 0.94 * fade) } else { rgba(255, 255, 255, 0.52 * fade) },
+                    if item_pinned { rgba_f(acc_r, acc_g, acc_b, 0.94 * fade) } else { rgba(255, 255, 255, 0.52 * fade) },
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     true,
                 );
@@ -1139,81 +1168,84 @@ pub(super) unsafe fn draw_page_shelf(
 
                 let body_top = cy_c + 22.0;
                 let body_bot = cy_c + card_h - 24.0;
-                match &item.payload {
-                    ClipboardPayload::Image(img) => {
-                        let tr = rect(cx_c + 10.0, body_top + 1.0, cx_c + card_w - 10.0, body_bot);
-                        if let Some(bmp) = gpu.get_or_load_clipboard_thumb(item.id, &img.bytes) {
-                            draw_fitted_bitmap(dc, &bmp, tr, 8.0, fade, false);
-                        } else {
-                            fill_rounded(dc, tr, 8.0, rgba(255, 255, 255, 0.08 * fade));
+                {
+                    let item = &app.clipboard_history.items[orig_idx];
+                    match &item.payload {
+                        ClipboardPayload::Image(img) => {
+                            let tr = rect(cx_c + 10.0, body_top + 1.0, cx_c + card_w - 10.0, body_bot);
+                            if let Some(bmp) = gpu.get_or_load_clipboard_thumb(item.id, &img.bytes) {
+                                draw_fitted_bitmap(dc, &bmp, tr, 8.0, fade, false);
+                            } else {
+                                fill_rounded(dc, tr, 8.0, rgba(255, 255, 255, 0.08 * fade));
+                            }
                         }
-                    }
-                    ClipboardPayload::Text(_) => {
-                        if let SmartClipKind::Color { rgb, .. } = &smart {
-                            let sw_r = rect(cx_c + 10.0, body_top + 4.0, cx_c + 34.0, body_top + 28.0);
-                            fill_rounded(dc, sw_r, 8.0, rgba(rgb[0], rgb[1], rgb[2], fade));
-                            draw_text_aligned(
-                                dc,
-                                &gpu.styles.small,
-                                &item.preview,
-                                rect(cx_c + 40.0, body_top + 2.0, cx_c + card_w - 10.0, body_bot),
-                                rgba(255, 255, 255, 0.92 * fade),
-                                DWRITE_TEXT_ALIGNMENT_LEADING,
-                                false,
-                            );
-                        } else if matches!(smart, SmartClipKind::Url { .. }) {
-                            let mut txt_l = cx_c + 10.0;
-                            if let Some(meta) = &item.url_meta {
-                                if let Some(fav_bytes) = &meta.favicon_bytes {
-                                    if let Some(fbmp) = gpu.get_or_load_attachment_thumb(item.id ^ 0xFA01_0000, fav_bytes) {
-                                        draw_rounded_bitmap(dc, &fbmp, rect(cx_c + 10.0, body_top + 3.0, cx_c + 26.0, body_top + 19.0), 4.0, fade);
-                                        txt_l = cx_c + 31.0;
-                                    }
-                                }
-                                let title_str = if !meta.title.trim().is_empty() {
-                                    meta.title.as_str()
-                                } else {
-                                    item.preview.as_str()
-                                };
+                        ClipboardPayload::Text(_) => {
+                            if let SmartClipKind::Color { rgb, .. } = &smart {
+                                let sw_r = rect(cx_c + 10.0, body_top + 4.0, cx_c + 34.0, body_top + 28.0);
+                                fill_rounded(dc, sw_r, 8.0, rgba(rgb[0], rgb[1], rgb[2], fade));
                                 draw_text_aligned(
                                     dc,
                                     &gpu.styles.small,
-                                    title_str,
-                                    rect(txt_l, body_top + 1.0, cx_c + card_w - 10.0, body_bot - 14.0),
-                                    rgba(255, 255, 255, 0.94 * fade),
+                                    &item.preview,
+                                    rect(cx_c + 40.0, body_top + 2.0, cx_c + card_w - 10.0, body_bot),
+                                    rgba(255, 255, 255, 0.92 * fade),
                                     DWRITE_TEXT_ALIGNMENT_LEADING,
                                     false,
                                 );
-                                draw_text_aligned(
-                                    dc,
-                                    &gpu.styles.caption,
-                                    &meta.domain,
-                                    rect(cx_c + 10.0, body_bot - 14.0, cx_c + card_w - 10.0, body_bot),
-                                    rgba(147, 197, 253, 0.78 * fade),
-                                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                                    true,
-                                );
+                            } else if matches!(smart, SmartClipKind::Url { .. }) {
+                                let mut txt_l = cx_c + 10.0;
+                                if let Some(meta) = &item.url_meta {
+                                    if let Some(fav_bytes) = &meta.favicon_bytes {
+                                        if let Some(fbmp) = gpu.get_or_load_attachment_thumb(item.id ^ 0xFA01_0000, fav_bytes) {
+                                            draw_rounded_bitmap(dc, &fbmp, rect(cx_c + 10.0, body_top + 3.0, cx_c + 26.0, body_top + 19.0), 4.0, fade);
+                                            txt_l = cx_c + 31.0;
+                                        }
+                                    }
+                                    let title_str = if !meta.title.trim().is_empty() {
+                                        meta.title.as_str()
+                                    } else {
+                                        item.preview.as_str()
+                                    };
+                                    draw_text_aligned(
+                                        dc,
+                                        &gpu.styles.small,
+                                        title_str,
+                                        rect(txt_l, body_top + 1.0, cx_c + card_w - 10.0, body_bot - 14.0),
+                                        rgba(255, 255, 255, 0.94 * fade),
+                                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                                        false,
+                                    );
+                                    draw_text_aligned(
+                                        dc,
+                                        &gpu.styles.caption,
+                                        &meta.domain,
+                                        rect(cx_c + 10.0, body_bot - 14.0, cx_c + card_w - 10.0, body_bot),
+                                        rgba(147, 197, 253, 0.78 * fade),
+                                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                                        true,
+                                    );
+                                } else {
+                                    draw_text_aligned(
+                                        dc,
+                                        &gpu.styles.small,
+                                        &item.preview,
+                                        rect(cx_c + 10.0, body_top + 1.0, cx_c + card_w - 10.0, body_bot),
+                                        rgba(255, 255, 255, 0.92 * fade),
+                                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                                        false,
+                                    );
+                                }
                             } else {
-                                draw_text_aligned(
+                                let rtl = contains_arabic_rtl(&item.preview);
+                                draw_wrapped_text_rtl(
                                     dc,
                                     &gpu.styles.small,
                                     &item.preview,
                                     rect(cx_c + 10.0, body_top + 1.0, cx_c + card_w - 10.0, body_bot),
                                     rgba(255, 255, 255, 0.92 * fade),
-                                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                                    false,
+                                    rtl,
                                 );
                             }
-                        } else {
-                            let rtl = contains_arabic_rtl(&item.preview);
-                            draw_wrapped_text_rtl(
-                                dc,
-                                &gpu.styles.small,
-                                &item.preview,
-                                rect(cx_c + 10.0, body_top + 1.0, cx_c + card_w - 10.0, body_bot),
-                                rgba(255, 255, 255, 0.92 * fade),
-                                rtl,
-                            );
                         }
                     }
                 }
@@ -1221,45 +1253,42 @@ pub(super) unsafe fn draw_page_shelf(
                 // Primary left action pill stays visible & clickable at all times (rest AND hover):
                 // Open (URLs), Preview (Images/Text), or Smart action chip.
                 let left_action: (&str, D2D1_COLOR_F, UiAction) = if is_img {
-                    ("Preview", rgba(147, 197, 253, 0.95 * fade), UiAction::LightboxOpenClip(item.id))
+                    ("Preview", rgba(147, 197, 253, 0.95 * fade), UiAction::LightboxOpenClip(item_id))
                 } else {
                     match &smart {
                         SmartClipKind::Url { .. } => (
                             "Open Link",
                             rgba(147, 197, 253, 0.96 * fade),
-                            UiAction::ClipSmartAction(item.id),
+                            UiAction::ClipSmartAction(item_id),
                         ),
                         SmartClipKind::Color { .. } => (
                             "Convert",
                             rgba(196, 181, 253, 0.95 * fade),
-                            UiAction::ClipSmartAction(item.id),
+                            UiAction::ClipSmartAction(item_id),
                         ),
-                        SmartClipKind::MathResult { result, .. } => {
-                            let _ = result;
-                            (
-                                "Copy =",
-                                rgba(110, 231, 183, 0.96 * fade),
-                                UiAction::ClipSmartAction(item.id),
-                            )
-                        }
+                        SmartClipKind::MathResult { .. } => (
+                            "Copy =",
+                            rgba(110, 231, 183, 0.96 * fade),
+                            UiAction::ClipSmartAction(item_id),
+                        ),
                         SmartClipKind::CodeJson { pretty_json, .. } => (
                             if pretty_json.is_some() { "Format" } else { "Preview" },
                             rgba(253, 224, 71, 0.94 * fade),
                             if pretty_json.is_some() {
-                                UiAction::ClipSmartAction(item.id)
+                                UiAction::ClipSmartAction(item_id)
                             } else {
-                                UiAction::LightboxOpenClip(item.id)
+                                UiAction::LightboxOpenClip(item_id)
                             },
                         ),
                         SmartClipKind::FilePath { .. } => (
                             "Reveal",
                             rgba(165, 180, 252, 0.95 * fade),
-                            UiAction::ClipSmartAction(item.id),
+                            UiAction::ClipSmartAction(item_id),
                         ),
                         SmartClipKind::Plain => (
                             "Preview",
                             rgba(226, 232, 240, 0.88 * fade),
-                            UiAction::LightboxOpenClip(item.id),
+                            UiAction::LightboxOpenClip(item_id),
                         ),
                     }
                 };
@@ -1276,7 +1305,7 @@ pub(super) unsafe fn draw_page_shelf(
                 draw_text_aligned(dc, &gpu.styles.caption, chip_txt, ch_r, chip_col, DWRITE_TEXT_ALIGNMENT_CENTER, true);
 
                 let is_url_card = !is_img && matches!(smart, SmartClipKind::Url { .. });
-                let handoff_act = UiAction::ClipOpenUrlOnPhone(item.id);
+                let handoff_act = UiAction::ClipOpenUrlOnPhone(item_id);
                 let handoff_r = rect(ch_r.right + 5.0, ch_r.top, ch_r.right + 58.0, ch_r.bottom);
                 if is_url_card && handoff_r.right <= cx_c + card_w - 64.0 {
                     let (hh, _) = app.control_anim(action_control_id(&handoff_act));
@@ -1306,9 +1335,9 @@ pub(super) unsafe fn draw_page_shelf(
                         cy_c,
                         card_w,
                         (card_h - 24.0).max(32.0),
-                        item.id,
+                        item_id,
                         true,
-                        UiAction::ClipRestore(item.id),
+                        UiAction::ClipRestore(item_id),
                     );
                     push_hit_dblclick(
                         app,
@@ -1318,8 +1347,8 @@ pub(super) unsafe fn draw_page_shelf(
                         cy_c,
                         card_w,
                         (card_h - 24.0).max(32.0),
-                        UiAction::ClipRestore(item.id),
-                        UiAction::LightboxOpenClip(item.id),
+                        UiAction::ClipRestore(item_id),
+                        UiAction::LightboxOpenClip(item_id),
                     );
                     if is_url_card {
                         push_hit(
@@ -1330,7 +1359,7 @@ pub(super) unsafe fn draw_page_shelf(
                             body_bot - 15.0,
                             card_w - 16.0,
                             15.0,
-                            UiAction::ClipSmartAction(item.id),
+                            UiAction::ClipSmartAction(item_id),
                         );
                         if handoff_r.right <= cx_c + card_w - 64.0 {
                             push_hit(app, cx, sc, handoff_r.left, handoff_r.top, 53.0, 16.0, handoff_act);
@@ -1352,7 +1381,7 @@ pub(super) unsafe fn draw_page_shelf(
                         x_cursor,
                         icy,
                         ShelfHoverIcon::Trash,
-                        UiAction::ClipRemove(item.id),
+                        UiAction::ClipRemove(item_id),
                         false,
                         (0.98, 0.45, 0.45),
                         tray_a,
@@ -1367,7 +1396,7 @@ pub(super) unsafe fn draw_page_shelf(
                         x_cursor,
                         icy,
                         ShelfHoverIcon::Phone,
-                        UiAction::ClipSendToPhone(item.id),
+                        UiAction::ClipSendToPhone(item_id),
                         true,
                         (acc_r, acc_g, acc_b),
                         tray_a,
@@ -1383,7 +1412,7 @@ pub(super) unsafe fn draw_page_shelf(
                             x_cursor,
                             icy,
                             ShelfHoverIcon::Ocr,
-                            UiAction::ClipOcrImage(item.id),
+                            UiAction::ClipOcrImage(item_id),
                             false,
                             (acc_r, acc_g, acc_b),
                             tray_a,
@@ -1391,9 +1420,15 @@ pub(super) unsafe fn draw_page_shelf(
                         );
                     } else {
                         // 1-Tap QR button on text/URL clipboard items
-                        let qr_payload = match &item.payload {
-                            ClipboardPayload::Text(t) => t.clone(),
-                            _ => item.preview.clone(),
+                        let qr_interactive = allow_hits && hov > 0.30;
+                        let qr_payload = if qr_interactive {
+                            let item = &app.clipboard_history.items[orig_idx];
+                            match &item.payload {
+                                ClipboardPayload::Text(t) => t.clone(),
+                                _ => item.preview.clone(),
+                            }
+                        } else {
+                            String::new()
                         };
                         x_cursor -= 17.5;
                         draw_shelf_borderless_icon(
@@ -1408,7 +1443,7 @@ pub(super) unsafe fn draw_page_shelf(
                             false,
                             (acc_r, acc_g, acc_b),
                             tray_a,
-                            allow_hits && hov > 0.30,
+                            qr_interactive,
                         );
                         x_cursor -= 17.5;
                         draw_shelf_borderless_icon(
@@ -1419,7 +1454,7 @@ pub(super) unsafe fn draw_page_shelf(
                             x_cursor,
                             icy,
                             ShelfHoverIcon::Translate,
-                            UiAction::ClipTranslate(item.id),
+                            UiAction::ClipTranslate(item_id),
                             true,
                             (acc_r, acc_g, acc_b),
                             tray_a,
@@ -1435,7 +1470,7 @@ pub(super) unsafe fn draw_page_shelf(
                         x_cursor,
                         icy,
                         ShelfHoverIcon::Copy,
-                        UiAction::ClipRestore(item.id),
+                        UiAction::ClipRestore(item_id),
                         false,
                         (acc_r, acc_g, acc_b),
                         tray_a,
@@ -1449,9 +1484,9 @@ pub(super) unsafe fn draw_page_shelf(
                         sc,
                         x_cursor,
                         icy,
-                        ShelfHoverIcon::Pin(item.pinned),
-                        UiAction::ClipTogglePin(item.id),
-                        item.pinned,
+                        ShelfHoverIcon::Pin(item_pinned),
+                        UiAction::ClipTogglePin(item_id),
+                        item_pinned,
                         (acc_r, acc_g, acc_b),
                         tray_a,
                         allow_hits && hov > 0.30,
@@ -1482,15 +1517,23 @@ pub(super) unsafe fn draw_page_shelf(
         }
     }
 
-    // Subtle frameless scrollbar when list overflows
+    // Unified draggable Pure-OLED scrollbar when list overflows
     if app.shelf_max_scroll > 1.0 && gh > 20.0 {
-        let track_top = list_r.top + 8.0;
-        let track_bot = list_r.bottom - 8.0;
-        let track_h = (track_bot - track_top).max(16.0);
-        let thumb_h = (track_h * (gh / (gh + app.shelf_max_scroll))).clamp(18.0, track_h);
-        let ratio = (app.shelf_scroll / app.shelf_max_scroll).clamp(0.0, 1.0);
-        let ty = track_top + ratio * (track_h - thumb_h);
-        fill_rounded(dc, rect(list_r.right - 3.5, ty, list_r.right - 1.0, ty + thumb_h), 1.25, rgba(255, 255, 255, 0.24 * fade));
+        draw_oled_scrollbar(
+            dc,
+            app,
+            cx,
+            sc,
+            OledScrollId::ShelfList,
+            list_r.right - 1.0,
+            list_r.top + 8.0,
+            list_r.bottom - 8.0,
+            app.shelf_scroll,
+            app.shelf_max_scroll,
+            gh,
+            fade,
+            None,
+        );
     }
     dc.SetTransform(&notch_base_tx(app, cx, sc));
     dc.PopAxisAlignedClip();
@@ -1577,19 +1620,19 @@ pub(super) unsafe fn draw_shelf_borderless_icon(
 
 pub(super) unsafe fn draw_vector_phone(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
     stroke_rounded(dc, rect(cx - 3.6, cy - 5.4, cx + 3.6, cy + 5.4), 1.4, color, 1.35);
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy + 3.4), radiusX: 0.9, radiusY: 0.9 }, &b);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy + 3.4), radiusX: 0.9, radiusY: 0.9 }, &*b);
     }
 }
 
 pub(super) unsafe fn draw_vector_win_share(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    if let Ok(b) = dc.CreateSolidColorBrush(&color, None) {
-        dc.DrawLine(Vector2::new(cx, cy + 1.0), Vector2::new(cx, cy - 5.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 2.6, cy - 2.4), Vector2::new(cx, cy - 5.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx + 2.6, cy - 2.4), Vector2::new(cx, cy - 5.0), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 4.4, cy + 1.5), Vector2::new(cx - 4.4, cy + 4.8), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 4.4, cy + 4.8), Vector2::new(cx + 4.4, cy + 4.8), &b, 1.35, None);
-        dc.DrawLine(Vector2::new(cx + 4.4, cy + 4.8), Vector2::new(cx + 4.4, cy + 1.5), &b, 1.35, None);
+    if let Some(b) = solid_brush(dc, color) {
+        dc.DrawLine(Vector2::new(cx, cy + 1.0), Vector2::new(cx, cy - 5.0), &*b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 2.6, cy - 2.4), Vector2::new(cx, cy - 5.0), &*b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 2.6, cy - 2.4), Vector2::new(cx, cy - 5.0), &*b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 4.4, cy + 1.5), Vector2::new(cx - 4.4, cy + 4.8), &*b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 4.4, cy + 4.8), Vector2::new(cx + 4.4, cy + 4.8), &*b, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 4.4, cy + 4.8), Vector2::new(cx + 4.4, cy + 1.5), &*b, 1.35, None);
     }
 }
 
@@ -1882,6 +1925,23 @@ unsafe fn draw_shelf_notes_view(
                 push_hit(app, cx, sc, del_r.left, ry, 22.0, row_h, del_act);
             }
         }
+    }
+    if app.shelf_max_scroll > 1.0 && list_h > 20.0 {
+        draw_oled_scrollbar(
+            dc,
+            app,
+            cx,
+            sc,
+            OledScrollId::ShelfList,
+            left_r.right - 2.0,
+            list_top + 4.0,
+            list_bot - 4.0,
+            app.shelf_scroll,
+            app.shelf_max_scroll,
+            list_h,
+            fade,
+            None,
+        );
     }
     dc.PopAxisAlignedClip();
 

@@ -15,7 +15,7 @@ use crate::util::spring::lerp;
 
 use super::primitives::{
     button_tactile_scale_bounce, draw_text_aligned, draw_text_tabular, fill_rounded,
-    notch_base_tx, push_hit, rect, scale_around_point, sf_round_stroke_style,
+    notch_base_tx, push_hit, rect, scale_around_point, sf_round_stroke_style, solid_brush,
 };
 use super::harmonized_accent;
 
@@ -195,12 +195,24 @@ pub(super) unsafe fn draw_page_widgets(
     }
 
     // -------------------------------------------------------------------------
-    // Tile 2 (Top-Right): Date & Day Progress / Tabular Clock
+    // Tile 2 (Top-Right): Date & Day/Night Progress / Tabular Clock (12h/24h)
     // -------------------------------------------------------------------------
     let r_clock = rect(col1_x, row0_y, col1_x + tile_w, row0_y + tile_h);
     fill_rounded(dc, r_clock, 16.0, rgba(18, 18, 20, 0.96 * fade));
     let lt = unsafe { GetLocalTime() };
-    let clock_str = format!("{:02}:{:02}:{:02}", lt.wHour, lt.wMinute, lt.wSecond);
+    let (clock_str, meridiem_opt) = if app.config.clock_12h_format {
+        let h12 = match lt.wHour {
+            0 => 12,
+            1..=11 => lt.wHour,
+            12 => 12,
+            _ => lt.wHour - 12,
+        };
+        let mer = if lt.wHour < 12 { "AM" } else { "PM" };
+        (format!("{:02}:{:02}:{:02}", h12, lt.wMinute, lt.wSecond), Some(mer))
+    } else {
+        (format!("{:02}:{:02}:{:02}", lt.wHour, lt.wMinute, lt.wSecond), None)
+    };
+    let is_daytime = (6..18).contains(&lt.wHour);
     let weekday = match lt.wDayOfWeek {
         0 => "Sun",
         1 => "Mon",
@@ -232,21 +244,58 @@ pub(super) unsafe fn draw_page_widgets(
         dc,
         &gpu.styles.caption,
         &date_str,
-        rect(r_clock.left + 14.0, r_clock.top + 10.0, r_clock.right - 14.0, r_clock.top + 26.0),
+        rect(r_clock.left + 14.0, r_clock.top + 10.0, r_clock.right - 46.0, r_clock.top + 26.0),
         rgba(255, 255, 255, 0.56 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
+    // Subtle vector Sun (06:00-17:59) / Crescent Moon (18:00-05:59) Day/Night indicator
+    let ind_cx = r_clock.right - 22.0;
+    let ind_cy = r_clock.top + 18.0;
+    if is_daytime {
+        let sun_col = rgba(251, 191, 36, 0.92 * fade);
+        if let Some(br) = solid_brush(dc, sun_col) {
+            dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ind_cx, ind_cy), radiusX: 3.4, radiusY: 3.4 }, &*br);
+            for k in 0..8 {
+                let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                let (s, c) = ang.sin_cos();
+                dc.DrawLine(
+                    Vector2::new(ind_cx + c * 4.9, ind_cy + s * 4.9),
+                    Vector2::new(ind_cx + c * 6.8, ind_cy + s * 6.8),
+                    &*br,
+                    1.15,
+                    None,
+                );
+            }
+        }
+    } else if let (Some(moon_br), Some(bg_br)) = (
+        solid_brush(dc, rgba(147, 197, 253, 0.92 * fade)),
+        solid_brush(dc, rgba(18, 18, 20, 0.98 * fade)),
+    ) {
+        dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ind_cx, ind_cy), radiusX: 5.0, radiusY: 5.0 }, &*moon_br);
+        dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ind_cx + 2.3, ind_cy - 1.4), radiusX: 4.1, radiusY: 4.1 }, &*bg_br);
+    }
     draw_text_tabular(
         gpu,
         dc,
         &gpu.styles.hero,
         &clock_str,
-        rect(r_clock.left + 14.0, r_clock.top + 26.0, r_clock.right - 14.0, r_clock.bottom - 22.0),
+        rect(r_clock.left + 14.0, r_clock.top + 26.0, r_clock.right - 44.0, r_clock.bottom - 22.0),
         rgba(255, 255, 255, 0.98 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
+    if let Some(mer) = meridiem_opt {
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            mer,
+            rect(r_clock.right - 46.0, r_clock.top + 32.0, r_clock.right - 14.0, r_clock.bottom - 22.0),
+            rgba(255, 255, 255, 0.62 * fade),
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            true,
+        );
+    }
     let bar_l = r_clock.left + 14.0;
     let bar_r = r_clock.right - 14.0;
     let bar_y = r_clock.bottom - 14.0;
@@ -285,9 +334,12 @@ pub(super) unsafe fn draw_page_widgets(
     ];
     let cell_w = (tile_w - 20.0) / 4.0;
     let ring_r = ((tile_h - 60.0) * 0.29).clamp(9.5, 13.0);
-    let ring_cy = r_vitals.top + 23.0 + ring_r;
-    let label_top = ring_cy + ring_r + 2.0;
+    let content_top = r_vitals.top + 24.0;
     let footer_top = r_vitals.bottom - 14.5;
+    let group_h = ring_r * 2.0 + 15.0;
+    let group_top = content_top + ((footer_top - content_top - group_h).max(4.0)) * 0.5;
+    let ring_cy = group_top + ring_r;
+    let label_top = ring_cy + ring_r + 2.5;
     for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
         let vcx = r_vitals.left + 10.0 + cell_w * (vi as f32 + 0.5);
         let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);

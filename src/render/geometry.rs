@@ -708,6 +708,25 @@ fn pt(x: f32, y: f32) -> windows_numerics::Vector2 {
     windows_numerics::Vector2::new(x, y)
 }
 
+thread_local! {
+    static WIC_FACTORY_TLS: std::cell::RefCell<Option<IWICImagingFactory>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_wic_factory<T>(f: impl FnOnce(&IWICImagingFactory) -> Option<T>) -> Option<T> {
+    WIC_FACTORY_TLS.with(|slot| {
+        if slot.borrow().is_none() {
+            let fac: IWICImagingFactory = unsafe {
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?
+            };
+            *slot.borrow_mut() = Some(fac);
+        }
+        let guard = slot.borrow();
+        let fac = guard.as_ref()?;
+        f(fac)
+    })
+}
+
 /// Decodes encoded PNG/JPG/BMP/WEBP image bytes via Windows Imaging Component (WIC) into a Direct2D bitmap.
 pub fn decode_bitmap_from_bytes(
     rt: &ID2D1RenderTarget,
@@ -716,9 +735,7 @@ pub fn decode_bitmap_from_bytes(
     if bytes.is_empty() {
         return None;
     }
-    unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    with_wic_factory(|wic| unsafe {
         let stream = wic.CreateStream().ok()?;
         stream.InitializeFromMemory(bytes).ok()?;
         let decoder = wic
@@ -735,9 +752,8 @@ pub fn decode_bitmap_from_bytes(
             WICBitmapPaletteTypeMedianCut,
         )
         .ok()?;
-        let bmp = rt.CreateBitmapFromWicBitmap(&conv, None).ok();
-        bmp
-    }
+        rt.CreateBitmapFromWicBitmap(&conv, None).ok()
+    })
 }
 
 /// Extracts a vibrant dominant ambient RGB accent color from encoded album artwork bytes.
@@ -746,9 +762,7 @@ pub fn extract_dominant_ambient_color(bytes: &[u8]) -> Option<(u8, u8, u8)> {
     if bytes.is_empty() {
         return None;
     }
-    unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    with_wic_factory(|wic| unsafe {
         let stream = wic.CreateStream().ok()?;
         stream.InitializeFromMemory(bytes).ok()?;
         let decoder = wic
@@ -835,7 +849,7 @@ pub fn extract_dominant_ambient_color(bytes: &[u8]) -> Option<(u8, u8, u8)> {
             b = (b * boost).min(255.0);
         }
         Some((r.round() as u8, g.round() as u8, b.round() as u8))
-    }
+    })
 }
 
 /// Extracts 4 spatial quadrant vibrant colors from album artwork bytes for a liquid color mesh.

@@ -328,6 +328,7 @@ impl ShelfStore {
     pub fn clear(&mut self) {
         let count = self.items.len();
         self.items.clear();
+        self.items.shrink_to_fit();
         crate::logger::event(&format!("[shelf] cleared shelf ({count} item(s))"));
         self.save();
     }

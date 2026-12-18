@@ -52,42 +52,86 @@ use crate::logger;
 
 use super::*;
 
-pub fn connect_phone_hybrid(device: &PairedPhoneDevice) -> Result<(TcpStream, &'static str, String), String> {
-    let mut attempts: Vec<(String, Duration, &'static str)> = Vec::new();
+struct PhoneCandidateRoute {
+    addr_str: String,
+    timeout: Duration,
+    route_label: &'static str,
+}
+
+fn phone_candidate_routes(device: &PairedPhoneDevice) -> (Vec<PhoneCandidateRoute>, Vec<String>) {
+    let mut routes = Vec::new();
+    let mut skipped_notes = Vec::new();
     let port = device.phone_port.max(1024);
-    if !device.phone_lan_ip.trim().is_empty() {
-        attempts.push((
-            format!("{}:{}", device.phone_lan_ip.trim(), port),
-            Duration::from_millis(400),
-            "Local Wi-Fi",
-        ));
+    let lan = device.phone_lan_ip.trim();
+    if !lan.is_empty() {
+        routes.push(PhoneCandidateRoute {
+            addr_str: format!("{lan}:{port}"),
+            timeout: Duration::from_millis(1200),
+            route_label: "Local Wi-Fi",
+        });
     }
-    if !device.phone_tailscale_ip.trim().is_empty() {
-        attempts.push((
-            format!("{}:{}", device.phone_tailscale_ip.trim(), port),
-            Duration::from_millis(7000),
-            "Tailscale",
-        ));
+    let ts = device.phone_tailscale_ip.trim();
+    if !ts.is_empty() {
+        // Keep loopback tests runnable without a real Tailscale adapter while avoiding 7s dead hangs.
+        if ts == "127.0.0.1" || detect_tailscale_ip().is_some() {
+            routes.push(PhoneCandidateRoute {
+                addr_str: format!("{ts}:{port}"),
+                timeout: Duration::from_millis(2200),
+                route_label: "Tailscale",
+            });
+        } else {
+            skipped_notes.push(format!("Tailscale ({ts}:{port}): PC Tailscale interface inactive"));
+        }
     }
-    if attempts.is_empty() {
+    (routes, skipped_notes)
+}
+
+pub fn connect_phone_hybrid(device: &PairedPhoneDevice) -> Result<(TcpStream, &'static str, String), String> {
+    let (attempts, mut errs) = phone_candidate_routes(device);
+    if attempts.is_empty() && errs.is_empty() {
         return Err("No phone LAN or Tailscale IP saved yet. Open Settings -> Phone Drop to pair.".into());
     }
 
-    let mut last_err = String::new();
-    for (addr_str, timeout, route_label) in attempts {
-        if let Ok(sock_addr) = addr_str.parse::<SocketAddr>() {
-            match TcpStream::connect_timeout(&sock_addr, timeout) {
-                Ok(stream) => return Ok((stream, route_label, addr_str)),
-                Err(e) => {
-                    last_err = format!("{route_label} ({addr_str}): {e}");
-                }
-            }
+    for r in attempts {
+        match r.addr_str.parse::<SocketAddr>() {
+            Ok(sock_addr) => match TcpStream::connect_timeout(&sock_addr, r.timeout) {
+                Ok(stream) => return Ok((stream, r.route_label, r.addr_str)),
+                Err(e) => errs.push(format!("{} ({}): {e}", r.route_label, r.addr_str)),
+            },
+            Err(e) => errs.push(format!("{} ({}): invalid addr {e}", r.route_label, r.addr_str)),
         }
     }
-    Err(if last_err.is_empty() {
+    Err(if errs.is_empty() {
         "Paired phone unreachable over Wi-Fi and Tailscale".into()
     } else {
-        last_err
+        errs.join(" | ")
+    })
+}
+
+fn connect_with_route_fallback<T, F>(device: &PairedPhoneDevice, mut op: F) -> Result<T, String>
+where
+    F: FnMut(TcpStream, &'static str, String) -> Result<T, String>,
+{
+    let (attempts, mut errs) = phone_candidate_routes(device);
+    if attempts.is_empty() && errs.is_empty() {
+        return Err("No phone LAN or Tailscale IP saved yet. Open Settings -> Phone Drop to pair.".into());
+    }
+    for r in attempts {
+        match r.addr_str.parse::<SocketAddr>() {
+            Ok(sock_addr) => match TcpStream::connect_timeout(&sock_addr, r.timeout) {
+                Ok(stream) => match op(stream, r.route_label, r.addr_str.clone()) {
+                    Ok(v) => return Ok(v),
+                    Err(e) => errs.push(e),
+                },
+                Err(e) => errs.push(format!("{} ({}): {e}", r.route_label, r.addr_str)),
+            },
+            Err(e) => errs.push(format!("{} ({}): invalid addr {e}", r.route_label, r.addr_str)),
+        }
+    }
+    Err(if errs.is_empty() {
+        "Paired phone unreachable over Wi-Fi and Tailscale".into()
+    } else {
+        errs.join(" | ")
     })
 }
 
@@ -133,7 +177,7 @@ fn send_file_to_phone_once<F>(
 where
     F: FnMut(u64, u64, &'static str),
 {
-    let (mut stream, route_label, host_hdr) = connect_phone_hybrid(device)?;
+    connect_with_route_fallback(device, |mut stream, route_label, host_hdr| {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
 
@@ -218,6 +262,7 @@ where
         return Err(format!("Phone rejected upload ({route_label}): {status_line}"));
     }
     Ok((sent, route_label))
+    })
 }
 
 pub fn spawn_send_files_to_phone(
@@ -460,7 +505,7 @@ fn send_http_binary_with_mode(
     path_and_query: &str,
     mode: Option<EncProtocolVersion>,
 ) -> Result<(u16, Vec<u8>, &'static str), String> {
-    let (mut stream, route_label, host_hdr) = connect_phone_hybrid(device)?;
+    connect_with_route_fallback(device, |mut stream, route_label, host_hdr| {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
     let key = derive_aes256_key_from_token(token);
@@ -518,6 +563,7 @@ fn send_http_binary_with_mode(
         return Err(format!("Phone HTTP {code} via {route_label}"));
     }
     Ok((code, body, route_label))
+    })
 }
 
 pub fn phone_gallery_cache_dir() -> PathBuf {
@@ -811,7 +857,7 @@ fn send_http_to_phone_with_mode(
     body: &[u8],
     mode: Option<EncProtocolVersion>,
 ) -> Result<(u16, String, &'static str), String> {
-    let (mut stream, route_label, host_hdr) = connect_phone_hybrid(device)?;
+    connect_with_route_fallback(device, |mut stream, route_label, host_hdr| {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
     let key = derive_aes256_key_from_token(token);
@@ -902,6 +948,7 @@ fn send_http_to_phone_with_mode(
         return Err(format!("Phone HTTP {code} via {route_label}"));
     }
     Ok((code, resp_body, route_label))
+    })
 }
 
 pub(super) fn spawn_phone_continuity_action(

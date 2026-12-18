@@ -120,10 +120,65 @@ impl AppState {
                 && self.main_notch_owner() == MainNotchOwner::Focus)
     }
 
+    pub fn side_split_active(&self) -> bool {
+        !self.fullscreen_hidden
+            && !matches!(self.lifecycle, NotchLifecycle::Hidden | NotchLifecycle::EyesPeek)
+            && self.expand_t.value < 0.20
+            && self.split_gap_t.value > 0.015
+            && self.live_activities(get_tick_ms()).len() >= 2
+    }
+
+    pub fn any_island_hovered(&self) -> bool {
+        self.mouse_inside_notch
+            || self.side_rec.hovered
+            || self.side_focus.hovered
+            || self.side_split.hovered
+    }
+
+    /// Returns `true` if cursor logical DIP `(lx, ly)` lies inside the main Notch bounds OR any
+    /// currently visible detached side island / split pill / sub-notch toast.
+    pub fn is_cursor_inside_any_island(&self, lx: f32, ly: f32, pad: f32) -> bool {
+        if self.fullscreen_hidden {
+            return false;
+        }
+        let (bx, _by, bw, bh) = self.last_pill_bounds;
+        let top_dip = self.notch_top_y_dip / self.effective_scale().max(0.5);
+        if bw > 4.0
+            && lx >= bx - pad
+            && lx <= bx + bw + pad
+            && ly >= top_dip - 2.0
+            && ly <= top_dip + bh + pad
+        {
+            return true;
+        }
+        if self.lifecycle != NotchLifecycle::EyesPeek {
+            let sc = self.effective_scale().max(0.5);
+            for (active_vis, bounds) in [
+                (self.side_rec.vis_t.value, self.side_rec.base_bounds_dip),
+                (self.side_focus.vis_t.value, self.side_focus.base_bounds_dip),
+                (self.split_gap_t.value, self.side_split.base_bounds_dip),
+            ] {
+                if active_vis > 0.05 {
+                    if let Some((l, t, r, b)) = bounds {
+                        let dl = l / sc;
+                        let dt = t / sc;
+                        let dr = r / sc;
+                        let db = b / sc;
+                        if lx >= dl - pad && lx <= dr + pad && ly >= dt - 2.0 && ly <= db + pad {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn update_side_island_targets(&mut self) {
         let base_y = self.notch_top_y_dip;
         let rec_on = self.side_rec_active();
         let foc_on = self.side_focus_active();
+        let split_on = self.side_split_active();
         self.side_rec.vis_t.set_target(if rec_on { 1.0 } else { 0.0 });
         if !rec_on {
             self.side_rec.hovered = false;
@@ -141,13 +196,24 @@ impl AppState {
             self.side_focus.edge_bulge_y.set_target(0.0);
         }
         self.side_focus.slot_y.set_target(base_y);
+
+        self.side_split.vis_t.set_target(if split_on { 1.0 } else { 0.0 });
+        if !split_on {
+            self.side_split.hovered = false;
+            self.side_split.expand_t.set_target(0.0);
+            self.side_split.edge_bulge_x.set_target(0.0);
+            self.side_split.edge_bulge_y.set_target(0.0);
+        }
+        self.side_split.slot_y.set_target(base_y);
     }
 
     pub fn update_side_islands_cursor(&mut self, cursor_x: f32, cursor_y: f32) {
         let strength = self.config.magnetic_edge_pull_strength.clamp(0.0, 2.50);
-        let reduced = self.config.motion_preset == MotionPreset::ReducedMotion;
-        fn update_one(isl: &mut SideIslandState, cx: f32, cy: f32, strength: f32, reduced: bool) {
-            if isl.vis_t.target < 0.5 && isl.vis_t.value < 0.05 {
+        let elastic_enabled = self.config.bouncy_animations_enabled
+            && self.config.motion_preset != MotionPreset::ReducedMotion
+            && strength > 0.01;
+        fn update_one(isl: &mut SideIslandState, cx: f32, cy: f32, strength: f32, elastic_enabled: bool, min_vis: f32) {
+            if isl.vis_t.target < 0.5 && isl.vis_t.value < min_vis {
                 isl.hovered = false;
                 isl.expand_t.set_target(0.0);
                 isl.edge_bulge_x.set_target(0.0);
@@ -164,7 +230,7 @@ impl AppState {
             let inside = cx >= l && cx <= r && cy >= t && cy <= b;
             isl.hovered = inside;
             isl.expand_t.set_target(if inside { 1.0 } else { 0.0 });
-            if reduced || strength <= 0.01 {
+            if !elastic_enabled {
                 isl.edge_bulge_x.set_target(0.0);
                 isl.edge_bulge_y.set_target(0.0);
                 return;
@@ -213,8 +279,9 @@ impl AppState {
                 }
             }
         }
-        update_one(&mut self.side_rec, cursor_x, cursor_y, strength, reduced);
-        update_one(&mut self.side_focus, cursor_x, cursor_y, strength, reduced);
+        update_one(&mut self.side_rec, cursor_x, cursor_y, strength, elastic_enabled, 0.05);
+        update_one(&mut self.side_focus, cursor_x, cursor_y, strength, elastic_enabled, 0.05);
+        update_one(&mut self.side_split, cursor_x, cursor_y, strength, elastic_enabled, 0.02);
     }
 
 }

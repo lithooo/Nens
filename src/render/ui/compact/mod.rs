@@ -1,0 +1,1008 @@
+#![allow(unused_imports, dead_code)]
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F,
+};
+use windows_core::Interface;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::app::{
+    action_control_id, get_tick_ms, AppState, CarouselPage, FocusTimerMode, FocusedField,
+    HitTarget, HudKind, LightboxTarget, LiveActivity, MainNotchOwner, MascotContextOverride,
+    NotchLifecycle, PhoneContinuityBanner, PillContentKey, ShelfMode, UiAction, CANVAS_LOGICAL_H,
+    CANVAS_LOGICAL_W,
+};
+use crate::config::{
+    AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
+    MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution, RecTarget,
+};
+use crate::widgets::phone_drop::{friendly_phone_display_name, PhoneConnectionRoute};
+use crate::logger;
+use crate::render::geometry::{create_squircle_rect_path, rgba, rgba_f, ElasticNotchDeform};
+use crate::render::gpu::GpuRenderer;
+use crate::render::markdown::{
+    contains_arabic_rtl, parse_inline_styles, parse_markdown_blocks, MdBlock,
+};
+use crate::util::spring::lerp;
+use crate::widgets::clipboard_history::{ClipboardPayload, SmartClipKind};
+use crate::widgets::gemini_live::LiveConnectionState;
+use crate::widgets::hud_monitors::DeviceKind;
+use crate::widgets::lyrics::LyricsState;
+use crate::widgets::media_preview::{classify_preview_path, format_time_secs, PreviewKind};
+use crate::widgets::prayer::{
+    format_gregorian_short, gregorian_to_hijri, localize_city_ar, qibla_bearing, qibla_dir_ar,
+    to_arabic_digits, PrayerEntry, PrayerKind,
+};
+use crate::win32::settings_window::SettingsSection;
+
+use super::*;
+
+// =================================================================================================
+// Compact Collapsed Pill & Smart HUD Popups
+// =================================================================================================
+
+/// Draws emerald Camera / amber Mic Privacy Guardian dots along the right edge of the closed pill
+/// and returns the reserved horizontal width so adjacent text/visualizers never overlap them.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_compact_privacy_dots(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    left: f32,
+    pw: f32,
+    ph: f32,
+    fade: f32,
+) -> f32 {
+    let show_cam = app.config.privacy_indicators_enabled && app.privacy.camera_active;
+    let show_mic = app.config.privacy_indicators_enabled && app.privacy.mic_active;
+    let mut priv_reserve = 0.0_f32;
+    if show_mic {
+        let px = left + pw - 14.0 - priv_reserve;
+        draw_mic_privacy_dot(dc, app, cx, sc, px, ph * 0.5, 3.0, app.privacy.mic_muted, fade);
+        priv_reserve += 11.0;
+    }
+    if show_cam {
+        let px = left + pw - 14.0 - priv_reserve;
+        paint_radial_glow(dc, px, ph * 0.5, 6.5, 6.5, rgba(48, 209, 88, 0.30 * fade));
+        fill_rounded(
+            dc,
+            rect(px - 3.0, ph * 0.5 - 3.0, px + 3.0, ph * 0.5 + 3.0),
+            3.0,
+            rgba(48, 209, 88, fade),
+        );
+        push_hit(app, cx, sc, px - 9.0, ph * 0.5 - 9.0, 18.0, 18.0, UiAction::TogglePrivacyTooltip);
+        priv_reserve += 11.0;
+    }
+    if (show_mic || show_cam) && app.privacy_tooltip_open {
+        let mut tip_parts: Vec<String> = Vec::new();
+        if show_mic {
+            tip_parts.push(app.privacy.mic_app.clone().unwrap_or_else(|| "Mic".to_string()));
+        }
+        if show_cam {
+            let cam_n = app.privacy.camera_app.clone().unwrap_or_else(|| "Cam".to_string());
+            if !tip_parts.iter().any(|p| p == &cam_n) {
+                tip_parts.push(cam_n);
+            }
+        }
+        let tip_txt = tip_parts.join(" · ");
+        let tip_w = (tip_txt.chars().count() as f32 * 5.8).clamp(32.0, (pw * 0.36).max(40.0)) + 12.0;
+        let tip_r = rect(
+            (left + pw - 12.0 - priv_reserve - tip_w).max(left + 44.0),
+            ph * 0.5 - 9.0,
+            left + pw - 12.0 - priv_reserve,
+            ph * 0.5 + 9.0,
+        );
+        if tip_r.right - tip_r.left >= 28.0 {
+            fill_rounded(dc, tip_r, 9.0, rgba(26, 26, 29, 0.96 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &tip_txt,
+                rect(tip_r.left + 5.0, tip_r.top, tip_r.right - 5.0, tip_r.bottom),
+                rgba(244, 244, 245, 0.94 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            push_hit(app, cx, sc, tip_r.left, tip_r.top, tip_r.right - tip_r.left, 18.0, UiAction::TogglePrivacyTooltip);
+            priv_reserve += (tip_r.right - tip_r.left) + 5.0;
+        }
+    }
+    priv_reserve
+}
+
+pub(super) unsafe fn draw_compact_content(
+    gpu: &mut GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    left: f32,
+    pw: f32,
+    ph: f32,
+    fade: f32,
+) {
+    let now = get_tick_ms();
+    let is_notif_pill = app.has_active_notification(now)
+        || (app.is_hud_active(now)
+            && app.hud_kind == Some(HudKind::PhoneContinuity)
+            && app.phone_notif_banner.is_some());
+    if is_notif_pill {
+        push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::OpenNotifInbox);
+    } else {
+        let expand_target = if app.has_prayer_reminder(now) {
+            CarouselPage::Prayer
+        } else if app.rec_banner_until_ms.is_some_and(|u| now < u) {
+            CarouselPage::Record
+        } else if app.ai_busy || app.voice_visual.active {
+            CarouselPage::Ai
+        } else {
+            app.default_open_page()
+        };
+        push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::ExpandTo(expand_target));
+    }
+
+    let is_eyes_isolated = app.lifecycle == NotchLifecycle::EyesPeek
+        || (app.lifecycle == NotchLifecycle::Hidden && app.eyes_peek_isolated);
+
+    // Standalone Eyes-Only Peek Pill: ONLY expressive cute mascot eyes across enter/dwell/exit
+    if is_eyes_isolated {
+        let eye_scale = 1.24 * app.config.mascot_eye_size.clamp(0.6, 1.6);
+        draw_mascot_eyes(gpu, dc, app, cx, ph * 0.5 + 0.5, fade, eye_scale);
+        return;
+    }
+
+    let (acc_r, acc_g, acc_b) = harmonized_accent(app);
+
+    if app.drag_hover {
+        draw_text_aligned(
+            dc,
+            &gpu.styles.bold,
+            "Drop onto Shelf or onto Ask AI",
+            rect(left + 14.0, 0.0, left + pw - 14.0, ph),
+            rgba(186, 230, 253, fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        return;
+    }
+
+    if let Some(snap) = &app.prayer.snapshot {
+        if let Some(kind) = snap.active_reminder.filter(|_| now < snap.reminder_expires_tick) {
+            fill_rounded(
+                dc,
+                rect(left + 14.0, ph * 0.5 - 4.0, left + 22.0, ph * 0.5 + 4.0),
+                4.0,
+                rgba(52, 211, 153, fade),
+            );
+            let msg = if snap.reminder_is_pre_10m {
+                format!("{} in 10m  ·  {}", kind.label(), app.config.prayer.city)
+            } else {
+                format!("{} Time  ·  {}", kind.label(), app.config.prayer.city)
+            };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.bold,
+                &msg,
+                rect(left + 28.0, 0.0, left + pw - 42.0, ph),
+                rgba(167, 243, 208, fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let bx = left + pw - 34.0;
+            let by = ph * 0.5 - 10.0;
+            fill_rounded(dc, rect(bx, by, bx + 22.0, by + 20.0), 10.0, rgba(255, 255, 255, 0.14 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "OK",
+                rect(bx, by, bx + 22.0, by + 20.0),
+                rgba(255, 255, 255, fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            push_hit(app, cx, sc, bx, by, 22.0, 20.0, UiAction::PrayerDismissAlert);
+            return;
+        }
+    }
+
+    // Live Windows Toast Notification Pill (Pure OLED + Crisp App Avatar + BiDi RTL/LTR + Inline Reply)
+    if app.has_active_notification(now) {
+        if let Some(notif) = app.active_notification.clone() {
+            let row_h = if app.notif_reply_open { 52.0 } else { ph };
+            let brand_rgb = notif_app_brand_rgb(&notif.app_name);
+            let av_sz = 28.0_f32;
+            let av_x = left + 14.0;
+            let av_y = (row_h - av_sz) * 0.5;
+            draw_notif_app_avatar(
+                gpu,
+                dc,
+                &notif.app_name,
+                false,
+                brand_rgb,
+                rect(av_x, av_y, av_x + av_sz, av_y + av_sz),
+                fade,
+            );
+
+            // Right-aligned action controls (Reply, Mute App, Dismiss) with generous breathing room
+            let btn_y = (row_h - 22.0) * 0.5;
+            let bx = left + pw - 32.0;
+            let dis_act = if notif.id != 0 {
+                UiAction::NotificationDismissOs(notif.id)
+            } else {
+                UiAction::NotificationDismiss
+            };
+            let (dh, _) = app.control_anim(action_control_id(&dis_act));
+            fill_rounded(
+                dc,
+                rect(bx, btn_y, bx + 22.0, btn_y + 22.0),
+                11.0,
+                rgba(26, 26, 29, lerp(0.85, 1.0, dh) * fade),
+            );
+            draw_vector_close_x(
+                dc,
+                bx + 11.0,
+                btn_y + 11.0,
+                rgba(226, 232, 240, lerp(0.76, 0.98, dh) * fade),
+            );
+            push_hit(app, cx, sc, bx, btn_y, 22.0, 22.0, dis_act);
+
+            let mut text_right = bx - 8.0;
+            if !app.notif_reply_open {
+                let mx = bx - 28.0;
+                let m_act = UiAction::NotificationMuteApp(notif.app_name.clone());
+                let (mh, _) = app.control_anim(action_control_id(&m_act));
+                fill_rounded(
+                    dc,
+                    rect(mx, btn_y, mx + 22.0, btn_y + 22.0),
+                    11.0,
+                    rgba(26, 26, 29, lerp(0.75, 1.0, mh) * fade),
+                );
+                let mb_cx = mx + 11.0;
+                let mb_cy = btn_y + 11.0;
+                draw_vector_bell(dc, mb_cx, mb_cy, rgba(203, 213, 225, lerp(0.70, 0.96, mh) * fade));
+                if let Ok(sb) = dc.CreateSolidColorBrush(&rgba(248, 113, 113, lerp(0.75, 0.96, mh) * fade), None) {
+                    dc.DrawLine(Vector2::new(mb_cx - 4.5, mb_cy + 4.5), Vector2::new(mb_cx + 4.5, mb_cy - 4.5), &sb, 1.35, None);
+                }
+                push_hit(app, cx, sc, mx, btn_y, 22.0, 22.0, m_act);
+
+                let rx = mx - 48.0;
+                let (rh, _) = app.control_anim(action_control_id(&UiAction::NotificationStartReply));
+                fill_rounded(
+                    dc,
+                    rect(rx, btn_y, rx + 42.0, btn_y + 22.0),
+                    11.0,
+                    rgba(26, 26, 29, lerp(0.88, 1.0, rh) * fade),
+                );
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    "Reply",
+                    rect(rx, btn_y, rx + 42.0, btn_y + 22.0),
+                    rgba(248, 250, 252, 0.96 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                push_hit(app, cx, sc, rx, btn_y, 42.0, 22.0, UiAction::NotificationStartReply);
+                text_right = rx - 10.0;
+            }
+
+            let text_left = av_x + av_sz + 10.0;
+            let hdr_str = if notif.title.is_empty() {
+                notif.app_name.clone()
+            } else if notif.app_name.is_empty() {
+                notif.title.clone()
+            } else {
+                format!("{} · {}", notif.title, notif.app_name)
+            };
+            if notif.body.is_empty() {
+                draw_text_content_bidi(
+                    dc,
+                    &gpu.styles.bold,
+                    &hdr_str,
+                    rect(text_left, 4.0, text_right, row_h - 4.0),
+                    rgba(248, 250, 252, 0.98 * fade),
+                    true,
+                );
+            } else {
+                draw_text_content_bidi(
+                    dc,
+                    &gpu.styles.bold,
+                    &hdr_str,
+                    rect(text_left, 5.0, text_right, row_h * 0.50),
+                    rgba(248, 250, 252, 0.98 * fade),
+                    true,
+                );
+                draw_text_content_bidi(
+                    dc,
+                    &gpu.styles.small,
+                    &notif.body,
+                    rect(text_left, row_h * 0.48, text_right, row_h - 5.0),
+                    rgba(226, 232, 240, 0.88 * fade),
+                    true,
+                );
+            }
+
+            // Row 2: Polished Inline Quick Reply Bar
+            if app.notif_reply_open && ph > 64.0 {
+                let bar_top = row_h + 4.0;
+                let bar_bot = ph - 8.0;
+                let send_r = rect(left + pw - 74.0, bar_top, left + pw - 12.0, bar_bot);
+                let ir = rect(left + 14.0, bar_top, send_r.left - 8.0, bar_bot);
+                fill_rounded(dc, ir, 11.0, rgba(18, 18, 20, 0.98 * fade));
+                let caret = if (now / 480) % 2 == 0 && app.focused_field == FocusedField::NotificationReply { "|" } else { "" };
+                let (txt, tcol) = if app.notif_reply_text.is_empty() {
+                    (format!("Reply to {}...{caret}", if notif.title.is_empty() { &notif.app_name } else { &notif.title }), rgba(161, 161, 175, 0.72 * fade))
+                } else {
+                    (format!("{}{}", app.notif_reply_text, caret), rgba(248, 250, 252, 0.98 * fade))
+                };
+                draw_text_content_bidi(
+                    dc,
+                    &gpu.styles.small,
+                    &txt,
+                    rect(ir.left + 10.0, ir.top, ir.right - 10.0, ir.bottom),
+                    tcol,
+                    true,
+                );
+                push_hit(app, cx, sc, ir.left, ir.top, (ir.right - ir.left).max(40.0), (ir.bottom - ir.top).max(22.0), UiAction::NotificationStartReply);
+                let (sh, _) = app.control_anim(action_control_id(&UiAction::NotificationSendReply));
+                let has_txt = !app.notif_reply_text.trim().is_empty();
+                fill_rounded(
+                    dc,
+                    send_r,
+                    11.0,
+                    if has_txt {
+                        rgba(248, 250, 252, lerp(0.90, 1.0, sh) * fade)
+                    } else {
+                        rgba(26, 26, 29, lerp(0.90, 1.0, sh) * fade)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.bold,
+                    "Send",
+                    send_r,
+                    if has_txt { rgba(10, 10, 12, fade) } else { rgba(226, 232, 240, 0.80 * fade) },
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                push_hit(app, cx, sc, send_r.left, send_r.top, send_r.right - send_r.left, send_r.bottom - send_r.top, UiAction::NotificationSendReply);
+            }
+            return;
+        }
+    }
+
+    // Zero-Flicker Dedicated Phone Transfer Pill (active progress + 1.2s emerald completion hold)
+    if app.is_phone_transfer_pill_active(now) {
+        let smooth_p = app.phone_progress_smooth.value.clamp(0.0, 1.0);
+        let snap = app.phone_progress_snap.clone();
+        let is_done_hold = !snap.active && snap.finished && snap.success;
+        let file_lbl = if !snap.file_name.is_empty() {
+            snap.file_name.as_str()
+        } else if !app.phone_transfer_last_filename.is_empty() {
+            app.phone_transfer_last_filename.as_str()
+        } else {
+            "File transfer"
+        };
+        let is_sending = if snap.active { snap.sending } else { app.phone_transfer_last_sending };
+        if is_done_hold {
+            let emerald = rgba(52, 211, 153, fade);
+            draw_circular_progress_ring(
+                dc,
+                left + 20.0,
+                ph * 0.5,
+                8.0,
+                1.0,
+                2.2,
+                emerald,
+                rgba(52, 211, 153, 0.22 * fade),
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.bold,
+                if is_sending { "Sent ✓" } else { "Received ✓" },
+                rect(left + 35.0, 0.0, left + 128.0, ph),
+                rgba(110, 231, 183, 0.98 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                file_lbl,
+                rect(left + 128.0, 0.0, left + pw - 16.0, ph),
+                rgba(244, 244, 248, 0.92 * fade),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                true,
+            );
+        } else {
+            let tint = rgba(56, 189, 248, fade);
+            draw_circular_progress_ring(
+                dc,
+                left + 20.0,
+                ph * 0.5,
+                7.5,
+                smooth_p.max(0.03),
+                2.0,
+                tint,
+                rgba(255, 255, 255, 0.16 * fade),
+            );
+            let action_txt = if snap.total_files > 1 {
+                format!(
+                    "{} ({}/{}) · {}",
+                    if is_sending { "Sending" } else { "Receiving" },
+                    snap.file_idx.max(1),
+                    snap.total_files,
+                    file_lbl
+                )
+            } else {
+                format!("{} {}", if is_sending { "Sending" } else { "Receiving" }, file_lbl)
+            };
+            draw_text_tabular(
+                gpu,
+                dc,
+                &gpu.styles.bold,
+                &action_txt,
+                rect(left + 35.0, 0.0, left + pw - 118.0, ph - 4.0),
+                rgba(248, 250, 252, 0.96 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let pct_num = (smooth_p * 100.0).round().clamp(0.0, 100.0) as u32;
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                118,
+                &gpu.styles.bold,
+                &format!("{pct_num}%"),
+                rect(left + pw - 116.0, 0.0, left + pw - 74.0, ph - 4.0),
+                tint,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            );
+            let route_lbl = if snap.via_route.is_empty() { "Phone Drop" } else { snap.via_route.as_str() };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                route_lbl,
+                rect(left + pw - 72.0, 0.0, left + pw - 14.0, ph - 4.0),
+                tint,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                true,
+            );
+            let track = rect(left + 26.0, ph - 5.5, left + pw - 16.0, ph - 3.0);
+            fill_rounded(dc, track, 1.5, rgba(255, 255, 255, 0.12 * fade));
+            let fill_w = ((track.right - track.left) * smooth_p).max(4.0);
+            fill_rounded(dc, rect(track.left, track.top, track.left + fill_w, track.bottom), 1.5, tint);
+        }
+        return;
+    }
+
+    if let Some(hud) = app.hud_kind.filter(|_| now < app.hud_until_tick) {
+        draw_compact_hud(gpu, dc, app, cx, sc, left, pw, ph, fade, hud);
+        return;
+    }
+
+    // Floating Collapsed Lyrics Pill (animated vertical lyric cross-glide + dynamic pill width)
+    app.float_lyrics_bounds_dip = None;
+    if app.is_floating_lyrics_pill(now) {
+        app.float_lyrics_bounds_dip = Some(scale_bounds_dip(
+            app.notch_top_y_dip,
+            cx,
+            sc,
+            left,
+            0.0,
+            left + pw,
+            ph,
+        ));
+        let art_size = (ph - 12.0).clamp(18.0, 24.0);
+        let art_x = left + 12.0;
+        let art_y = (ph - art_size) * 0.5;
+        app.last_compact_art_rect = Some((art_x, art_y, art_size, art_size, 5.0));
+        let morphing_music_art = app.expand_t.value > 0.02
+            && app.expand_t.value < 0.98
+            && app.active_page == CarouselPage::Music
+            && gpu.media_art_bmp.is_some();
+        if !morphing_music_art {
+            if let Some(bmp) = &gpu.media_art_bmp {
+                draw_rounded_bitmap(dc, bmp, rect(art_x, art_y, art_x + art_size, art_y + art_size), 5.0, fade);
+            } else {
+                draw_vector_note(dc, rect(art_x, art_y, art_x + art_size, art_y + art_size), rgba_f(acc_r, acc_g, acc_b, fade));
+            }
+        }
+
+        let eq_x = left + pw - 32.0;
+        if app.config.visualizer_enabled {
+            draw_mini_spectrum(dc, &app.spectrum, eq_x, ph * 0.5 + 5.5, true, rgba_f(acc_r, acc_g, acc_b, fade), fade);
+        }
+
+        let fallback: String;
+        let cur_line = if app.float_lyric_cur.is_empty() {
+            if let Some(line) = app.current_lyric_line() {
+                line
+            } else {
+                fallback = format!("{} — {}", app.media.title, app.media.artist);
+                &fallback
+            }
+        } else {
+            app.float_lyric_cur.as_str()
+        };
+
+        let tx_rect = rect(art_x + art_size + 8.0, 0.0, eq_x - 8.0, ph);
+        dc.PushAxisAlignedClip(&rect(tx_rect.left, 2.0, tx_rect.right, ph - 2.0), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let lt = app.float_lyric_t.value.clamp(0.0, 1.0);
+        let line_prog = if app.current_lyrics.state == LyricsState::Synced {
+            if let Some(ci) = app.lyric_active_idx {
+                let lines = &app.current_lyrics.lines;
+                let t0 = lines.get(ci).map(|l| l.time_ms).unwrap_or(0);
+                let t1 = lines
+                    .get(ci + 1)
+                    .map(|l| l.time_ms)
+                    .unwrap_or_else(|| t0 + 3_200);
+                let span = (t1 - t0).max(800) as f32;
+                ((app.media.live_position_ms() - t0) as f32 / span).clamp(0.0, 1.0)
+            } else {
+                lt
+            }
+        } else {
+            ((now % 3_200) as f32 / 3_200.0).clamp(0.0, 1.0)
+        };
+        draw_floating_lyrics_styled(
+            &gpu.dwrite,
+            dc,
+            &gpu.styles.bold,
+            &gpu.styles.pixel,
+            tx_rect,
+            cur_line,
+            &app.float_lyric_prev,
+            app.config.floating_lyrics_style,
+            lt,
+            line_prog,
+            app.float_lyric_anim_s,
+            fade,
+            (acc_r, acc_g, acc_b),
+        );
+        dc.PopAxisAlignedClip();
+        let _ = draw_compact_privacy_dots(gpu, dc, app, cx, sc, left, pw, ph, fade);
+        return;
+    }
+
+    // Standard Compact Pill
+    let art_size = (ph - 12.0).clamp(16.0, 22.0);
+    let art_x = left + 14.0;
+    let art_y = (ph - art_size) * 0.5;
+
+    if app.voice_visual.active {
+        fill_rounded(
+            dc,
+            rect(art_x, ph * 0.5 - 4.0, art_x + 8.0, ph * 0.5 + 4.0),
+            4.0,
+            rgba(244, 63, 94, fade),
+        );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            &format!("Listening {:.1}s", app.voice_visual.duration_secs),
+            rect(art_x + 14.0, 0.0, left + pw - 34.0, ph),
+            rgba(254, 205, 211, fade),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        let _ = draw_compact_privacy_dots(gpu, dc, app, cx, sc, left, pw, ph, fade);
+        return;
+    }
+
+    let priv_reserve = draw_compact_privacy_dots(gpu, dc, app, cx, sc, left, pw, ph, fade);
+
+    // Main Central Closed Notch Ownership: Media > Focus > Recording > Idle
+    let owner = app.main_notch_owner();
+
+    // Recorder 3-second Countdown inside compact pill (only when Recording owns main Notch)
+    if owner == MainNotchOwner::Recording {
+        if let Some(until) = app.rec_countdown_until_ms {
+            let rem_ms = until.saturating_sub(now);
+            let digit = ((rem_ms + 999) / 1000).clamp(1, 3);
+            let sub_frac = ((rem_ms % 1000) as f32 / 1000.0).clamp(0.0, 1.0);
+            let pulse = 0.75 + 0.35 * sub_frac;
+            paint_radial_glow(dc, art_x + 6.0, ph * 0.5, 10.0, 10.0, rgba(244, 63, 94, 0.45 * fade));
+            fill_rounded(dc, rect(art_x + 2.0, ph * 0.5 - 4.0, art_x + 10.0, ph * 0.5 + 4.0), 4.0, rgba(244, 63, 94, fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                &format!("Starting {} in", app.config.recorder.format.short_label()),
+                rect(art_x + 16.0, 0.0, left + pw - 96.0, ph),
+                rgba(255, 255, 255, 0.90 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let num_r = rect(left + pw - 96.0, 0.0, left + pw - 62.0, ph);
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                105,
+                &gpu.styles.title,
+                &format!("{digit}"),
+                num_r,
+                rgba(251, 113, 133, (0.80 + 0.20 * pulse).min(1.0) * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            let cancel_r = rect(left + pw - 58.0, ph * 0.5 - 10.0, left + pw - 10.0, ph * 0.5 + 10.0);
+            fill_rounded(dc, cancel_r, 10.0, rgba(255, 255, 255, 0.14 * fade));
+            draw_text_aligned(dc, &gpu.styles.caption, "Cancel", cancel_r, rgba(255, 255, 255, 0.92 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            push_hit(app, cx, sc, cancel_r.left, cancel_r.top, 48.0, 20.0, UiAction::RecorderCancelCountdown);
+            return;
+        }
+        if app.rec_state.active {
+            let is_paused = app.rec_state.paused;
+            let pulse = if is_paused { 0.85 } else { 0.55 + 0.45 * (app.spinner_radians * 1.1).sin() };
+            let dot_col = if is_paused { rgba(251, 191, 36, fade) } else { rgba(244, 63, 94, fade) };
+            paint_radial_glow(dc, art_x + 5.0, ph * 0.5, 10.0, 10.0, rgba_f(dot_col.r, dot_col.g, dot_col.b, 0.38 * pulse * fade));
+            fill_rounded(dc, rect(art_x + 1.0, ph * 0.5 - 4.0, art_x + 9.0, ph * 0.5 + 4.0), 4.0, dot_col);
+            let secs = app.rec_state.elapsed_secs as u64;
+            let prefix = if is_paused { "PAUSED" } else { app.rec_state.format_label.as_str() };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                prefix,
+                rect(art_x + 15.0, 0.0, art_x + 68.0, ph),
+                rgba(254, 205, 211, fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                106,
+                &gpu.styles.small,
+                &format!("{:02}:{:02}", secs / 60, secs % 60),
+                rect(art_x + 66.0, 0.0, left + pw - 90.0 - priv_reserve, ph),
+                rgba(254, 205, 211, fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+            let pause_r = rect(left + pw - 86.0 - priv_reserve, ph * 0.5 - 10.0, left + pw - 56.0 - priv_reserve, ph * 0.5 + 10.0);
+            fill_rounded(dc, pause_r, 10.0, rgba(255, 255, 255, 0.16 * fade));
+            if is_paused {
+                draw_vector_play(dc, (pause_r.left + pause_r.right) * 0.5, ph * 0.5, rgba(255, 255, 255, fade));
+            } else {
+                draw_vector_pause(dc, (pause_r.left + pause_r.right) * 0.5, ph * 0.5, rgba(255, 255, 255, fade));
+            }
+            push_hit(app, cx, sc, pause_r.left, pause_r.top, 30.0, 20.0, UiAction::RecorderTogglePause);
+
+            let stop_r = rect(left + pw - 52.0 - priv_reserve, ph * 0.5 - 10.0, left + pw - 12.0 - priv_reserve, ph * 0.5 + 10.0);
+            fill_rounded(dc, stop_r, 10.0, rgba(244, 63, 94, 0.88 * fade));
+            draw_text_aligned(dc, &gpu.styles.caption, "Stop", stop_r, rgba(255, 255, 255, fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            push_hit(app, cx, sc, stop_r.left, stop_r.top, 40.0, 20.0, UiAction::RecorderStop);
+            return;
+        }
+    }
+
+    if owner == MainNotchOwner::Focus {
+        if let Some((t_mode, time_str, is_running, is_break)) = app.left_island_timer_snapshot() {
+            push_hit(app, cx, sc, left, 0.0, pw, ph, UiAction::ExpandTo(CarouselPage::Focus));
+            let dot_cy = ph * 0.5;
+            let dot_cx = art_x + 5.0;
+            let accent = if !is_running {
+                rgba(148, 163, 184, 0.88 * fade)
+            } else if is_break {
+                rgba(251, 191, 36, 0.96 * fade)
+            } else if t_mode == FocusTimerMode::Timer {
+                rgba(56, 189, 248, 0.96 * fade)
+            } else {
+                rgba(52, 211, 153, 0.96 * fade)
+            };
+            stroke_rounded(
+                dc,
+                rect(dot_cx - 4.5, dot_cy - 4.5, dot_cx + 4.5, dot_cy + 4.5),
+                4.5,
+                accent,
+                1.6,
+            );
+            if is_running {
+                fill_rounded(
+                    dc,
+                    rect(dot_cx - 2.0, dot_cy - 2.0, dot_cx + 2.0, dot_cy + 2.0),
+                    2.0,
+                    accent,
+                );
+            }
+            let lbl = if is_break { "Break" } else { t_mode.label() };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                lbl,
+                rect(art_x + 15.0, 0.0, left + pw - 96.0 - priv_reserve, ph),
+                rgba(244, 244, 248, 0.92 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let text_col = if !is_running {
+                rgba(203, 213, 225, 0.92 * fade)
+            } else if is_break {
+                rgba(253, 230, 138, 0.98 * fade)
+            } else if t_mode == FocusTimerMode::Timer {
+                rgba(186, 230, 253, 0.98 * fade)
+            } else {
+                rgba(209, 250, 229, 0.98 * fade)
+            };
+            draw_per_digit_odometer(
+                gpu,
+                dc,
+                app,
+                117,
+                &gpu.styles.bold,
+                &time_str,
+                rect(left + pw - 92.0 - priv_reserve, 0.0, left + pw - 14.0 - priv_reserve, ph),
+                text_col,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            );
+            return;
+        }
+    }
+
+    if app.live_state.active {
+        let speaking = app.live_state.conn_state == LiveConnectionState::Speaking;
+        let dot_col = match app.live_state.conn_state {
+            LiveConnectionState::Speaking => rgba(56, 189, 248, fade),
+            LiveConnectionState::Listening => rgba(52, 211, 153, fade),
+            _ => rgba(251, 191, 36, fade),
+        };
+        let amp = app.live_state.voice_amp.clamp(0.0, 1.0);
+        paint_radial_glow(
+            dc,
+            art_x + 5.0,
+            ph * 0.5,
+            9.0 + amp * 5.0,
+            9.0 + amp * 5.0,
+            rgba_f(dot_col.r, dot_col.g, dot_col.b, 0.42 * fade),
+        );
+        fill_rounded(
+            dc,
+            rect(art_x + 1.0, ph * 0.5 - 4.0, art_x + 9.0, ph * 0.5 + 4.0),
+            4.0,
+            dot_col,
+        );
+        let status_txt = if speaking {
+            "Live · Speaking"
+        } else if app.live_state.mic_muted {
+            "Live · Muted"
+        } else {
+            app.live_state.conn_state.label()
+        };
+        let end_r = rect(
+            left + pw - 52.0 - priv_reserve,
+            ph * 0.5 - 10.0,
+            left + pw - 10.0 - priv_reserve,
+            ph * 0.5 + 10.0,
+        );
+        let mute_r = rect(end_r.left - 44.0, ph * 0.5 - 10.0, end_r.left - 4.0, ph * 0.5 + 10.0);
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            status_txt,
+            rect(art_x + 15.0, 0.0, mute_r.left - 6.0, ph),
+            rgba(240, 253, 250, 0.95 * fade),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        fill_rounded(
+            dc,
+            mute_r,
+            10.0,
+            if app.live_state.mic_muted {
+                rgba(251, 191, 36, 0.28 * fade)
+            } else {
+                rgba(255, 255, 255, 0.14 * fade)
+            },
+        );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            if app.live_state.mic_muted { "Unmute" } else { "Mute" },
+            mute_r,
+            rgba(255, 255, 255, 0.94 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        push_hit(app, cx, sc, mute_r.left, mute_r.top, 40.0, 20.0, UiAction::AiLiveToggleMicMute);
+
+        fill_rounded(dc, end_r, 10.0, rgba(244, 63, 94, 0.80 * fade));
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            "End",
+            end_r,
+            rgba(255, 255, 255, fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        push_hit(app, cx, sc, end_r.left, end_r.top, 42.0, 20.0, UiAction::AiLiveStop);
+        return;
+    }
+
+    if app.media.has_session {
+        app.last_compact_art_rect = Some((art_x, art_y, art_size, art_size, 5.0));
+        let morphing_music_art = app.expand_t.value > 0.02
+            && app.expand_t.value < 0.98
+            && app.active_page == CarouselPage::Music
+            && gpu.media_art_bmp.is_some();
+        if !morphing_music_art {
+            if let Some(bmp) = &gpu.media_art_bmp {
+                draw_rounded_bitmap(dc, bmp, rect(art_x, art_y, art_x + art_size, art_y + art_size), 5.0, fade);
+            } else {
+                draw_vector_note(dc, rect(art_x, art_y, art_x + art_size, art_y + art_size), rgba_f(acc_r, acc_g, acc_b, fade));
+            }
+        }
+        let eq_x = left + pw - 34.0 - priv_reserve;
+        if app.config.visualizer_enabled {
+            draw_mini_spectrum(
+                dc,
+                &app.spectrum,
+                eq_x,
+                ph * 0.5 + 5.5,
+                app.media.is_playing,
+                rgba_f(acc_r, acc_g, acc_b, fade),
+                fade,
+            );
+        }
+
+        let title = if app.media.title.is_empty() { "Media" } else { &app.media.title };
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            title,
+            rect(art_x + art_size + 8.0, 0.0, eq_x - 8.0, ph),
+            rgba(244, 244, 245, 0.94 * fade),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+    } else if app.config.process_monitor_enabled
+        && (app.process_monitor.active.is_some()
+            || app
+                .process_monitor
+                .finished_banner
+                .is_some_and(|(_, _, exp)| now < exp))
+    {
+        if let Some((kind, started)) = app.process_monitor.active {
+            let el = now.saturating_sub(started) / 1000;
+            draw_mini_spinner(dc, art_x + 6.0, ph * 0.5, 5.5, app.spinner_radians, rgba(129, 140, 248, fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                &format!("{} running", kind.label()),
+                rect(art_x + 17.0, 0.0, left + pw - 60.0 - priv_reserve, ph),
+                rgba(224, 231, 255, 0.94 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &format!("{}:{:02}", el / 60, el % 60),
+                rect(left + pw - 58.0 - priv_reserve, 0.0, left + pw - 14.0 - priv_reserve, ph),
+                rgba(165, 180, 252, 0.90 * fade),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                true,
+            );
+        } else if let Some((kind, elapsed, _)) = app.process_monitor.finished_banner {
+            fill_rounded(dc, rect(art_x + 2.0, ph * 0.5 - 3.5, art_x + 9.0, ph * 0.5 + 3.5), 3.5, rgba(52, 211, 153, fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                &format!("{} done · {}s", kind.label(), elapsed),
+                rect(art_x + 15.0, 0.0, left + pw - 14.0 - priv_reserve, ph),
+                rgba(167, 243, 208, fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+        }
+    } else {
+        // Idle Compact Pill: Optional Cute Living Mascot Eyes + MyNotch / System Stats / Prayer
+        let mut text_start = art_x + 14.0;
+        if app.config.mascot_eyes_enabled {
+            let eye_scale = 0.88 * app.config.mascot_eye_size.clamp(0.6, 1.6);
+            draw_mascot_eyes(gpu, dc, app, art_x + 17.0, ph * 0.5, fade, eye_scale);
+            text_start = art_x + 38.0;
+        } else {
+            fill_rounded(
+                dc,
+                rect(art_x + 2.0, ph * 0.5 - 3.5, art_x + 9.0, ph * 0.5 + 3.5),
+                3.5,
+                if app.ai_busy { rgba(165, 180, 252, fade) } else { rgba(52, 211, 153, 0.88 * fade) },
+            );
+        }
+        let right_lim = left + pw - 14.0 - priv_reserve;
+        if (app.config.show_system_monitor || app.config.show_telemetry_pill) && app.system_stats.is_some() {
+            if let Some(st) = app.system_stats {
+                let ram_disp = (if app.tele_ram_anim > 0.5 { app.tele_ram_anim.round() as u32 } else { st.ram_mb }).max(1);
+                let cpu_disp = format!("{:.1}%", (st.cpu_tenths as f32 / 10.0).max(0.0));
+                let gpu_disp = format!("{:.1}%", (st.proc_gpu_tenths as f32 / 10.0).max(0.0));
+                let cy_mid = ph * 0.5;
+                if app.config.show_telemetry_pill {
+                    let rx0 = text_start;
+                    draw_text_aligned(dc, &gpu.styles.small, "RAM", rect(rx0, 0.0, rx0 + 28.0, ph), rgba(244, 244, 248, 0.58 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                    draw_per_digit_odometer(gpu, dc, app, 110, &gpu.styles.small, &format!("{ram_disp}M"), rect(rx0 + 28.0, cy_mid - 9.0, rx0 + 72.0, cy_mid + 9.0), rgba(167, 243, 208, 0.96 * fade), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    let cx0 = rx0 + 74.0;
+                    draw_text_aligned(dc, &gpu.styles.small, "CPU", rect(cx0, 0.0, cx0 + 26.0, ph), rgba(244, 244, 248, 0.58 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                    draw_per_digit_odometer(gpu, dc, app, 111, &gpu.styles.small, &cpu_disp, rect(cx0 + 26.0, cy_mid - 9.0, cx0 + 66.0, cy_mid + 9.0), rgba(125, 211, 252, 0.96 * fade), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    let gx0 = cx0 + 68.0;
+                    draw_text_aligned(dc, &gpu.styles.small, "GPU", rect(gx0, 0.0, gx0 + 26.0, ph), rgba(244, 244, 248, 0.58 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                    draw_per_digit_odometer(gpu, dc, app, 112, &gpu.styles.small, &gpu_disp, rect(gx0 + 26.0, cy_mid - 9.0, right_lim, cy_mid + 9.0), rgba(251, 191, 36, 0.96 * fade), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    return;
+                }
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.small,
+                    if app.ai_busy { "Gemini" } else { "Nens" },
+                    rect(text_start, 0.0, text_start + 52.0, ph),
+                    rgba(244, 244, 248, 0.88 * fade),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                draw_per_digit_odometer(
+                    gpu,
+                    dc,
+                    app,
+                    110,
+                    &gpu.styles.small,
+                    &format!("{ram_disp} MB · {cpu_disp} CPU · {gpu_disp} GPU"),
+                    rect(text_start + 46.0, cy_mid - 9.0, right_lim, cy_mid + 9.0),
+                    rgba(186, 214, 248, 0.92 * fade),
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                );
+                return;
+            }
+        }
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            if app.ai_busy { "Gemini..." } else { "Nens" },
+            rect(text_start, 0.0, left + pw * 0.54, ph),
+            rgba(238, 238, 244, 0.90 * fade),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        if app.config.show_prayer_in_idle_pill {
+            if let Some(snap) = &app.prayer.snapshot {
+                let mins = (snap.seconds_remaining.max(0)) / 60;
+                let label = format!("{} in {}h{:02}m", snap.next_prayer.label(), mins / 60, mins % 60);
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.small,
+                    &label,
+                    rect(left + pw * 0.46, 0.0, right_lim, ph),
+                    rgba(167, 243, 208, 0.90 * fade),
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+
+mod eyes;
+mod hud;
+mod lyrics_pill;
+pub use eyes::*;
+pub(in crate::render::ui) use hud::*;
+pub use lyrics_pill::*;

@@ -299,6 +299,23 @@ impl AppState {
         moved |= self.seg_focus_tab_t.step(dt);
         moved |= self.focus_sub_trans_t.step(dt);
         moved |= self.shelf_filter_trans_t.step(dt);
+        self.calendar_editor_t
+            .set_target(if self.calendar_form_open { 1.0 } else { 0.0 });
+        moved |= self.calendar_editor_t.step(dt);
+        moved |= self.calendar_month_t.step(dt);
+        if self.calendar_month_t.is_settled() && self.calendar_month_t.value >= 0.995 {
+            self.calendar_prev_ym = None;
+        }
+        moved |= self.calendar_sel_col.step(dt);
+        moved |= self.calendar_sel_row.step(dt);
+        moved |= self.calendar_sel_vis.step(dt);
+        moved |= self.calendar_agenda_t.step(dt);
+        moved |= self.widgets_edit_t.step(dt);
+        moved |= self.widgets_float_mode_t.step(dt);
+        moved |= self.widget_dock_hover_t.step(dt);
+        for anim in self.widget_card_anims.values_mut() {
+            moved |= anim.step(dt);
+        }
         moved |= self.toast_pill_t.step(dt);
         moved |= self.phone_send_anim_t.step(dt);
         if self.phone_send_anim_t.target > 0.5 && self.phone_send_anim_t.is_settled() {
@@ -491,7 +508,9 @@ impl AppState {
             self.trigger_app_audio_poll_async();
         }
         if self.audio_output_popover_open && music_visible && now.saturating_sub(self.last_audio_outputs_poll_ms) >= 2500 {
-            self.audio_output_devices = enumerate_audio_outputs();
+            crate::win32::window::spawn_warm_audio_devices(windows::Win32::Foundation::HWND(
+                self.notch_hwnd_raw as _,
+            ));
             self.last_audio_outputs_poll_ms = now;
         }
 

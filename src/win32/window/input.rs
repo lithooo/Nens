@@ -147,7 +147,14 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.sync_click_through_logical(x, y);
                     c.app.cursor_pos = (x, y);
                     c.app.update_side_islands_cursor(x, y);
-                    let new_hov = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).map(|t| t.control_id);
+                    let new_hov = c
+                        .app
+                        .hit_targets
+                        .iter()
+                        .rev()
+                        .find(|t| t.contains(x, y))
+                        .filter(|t| !matches!(t.action, UiAction::NoOp))
+                        .map(|t| t.control_id);
                     if new_hov != c.app.hovered_control_id {
                         c.app.hovered_control_id = new_hov;
                         c.app.dirty = true;
@@ -202,7 +209,14 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.app.dirty = true;
                 }
 
-                let new_hov = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).map(|t| t.control_id);
+                let new_hov = c
+                    .app
+                    .hit_targets
+                    .iter()
+                    .rev()
+                    .find(|t| t.contains(x, y))
+                    .filter(|t| !matches!(t.action, UiAction::NoOp))
+                    .map(|t| t.control_id);
                 if new_hov != c.app.hovered_control_id {
                     c.app.hovered_control_id = new_hov;
                     let gear_id = crate::app::action_control_id(&UiAction::OpenSettingsSection(
@@ -242,36 +256,102 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.app.hovered_widget_id = new_widget_hov;
                     c.app.dirty = true;
                 }
+                if let Some(mut rz) = c.app.widget_resize {
+                    rz.cur_x = x;
+                    rz.cur_y = y;
+                    let sc = c.app.effective_scale().max(0.5);
+                    let (_, _, cell_w, cell_h, _gap, cols) = c
+                        .app
+                        .widgets_grid_metrics
+                        .unwrap_or((0.0, 0.0, 140.0, 96.0, 8.0, 2));
+                    let orig_w = (rz.orig_rect_dip.2 - rz.orig_rect_dip.0).max(cell_w * sc);
+                    let orig_h = (rz.orig_rect_dip.3 - rz.orig_rect_dip.1).max(cell_h * sc);
+                    let target_w = if matches!(
+                        rz.axis,
+                        crate::app::WidgetResizeAxis::Right | crate::app::WidgetResizeAxis::Corner
+                    ) {
+                        (orig_w + (x - rz.start_x)).max(cell_w * sc * 0.45)
+                    } else {
+                        orig_w
+                    };
+                    let target_h = if matches!(
+                        rz.axis,
+                        crate::app::WidgetResizeAxis::Bottom | crate::app::WidgetResizeAxis::Corner
+                    ) {
+                        (orig_h + (y - rz.start_y)).max(cell_h * sc * 0.45)
+                    } else {
+                        orig_h
+                    };
+                    let want_cols = if target_w > cell_w * sc * 1.42 && cols >= 2 { 2 } else { 1 };
+                    let want_rows = if target_h > cell_h * sc * 1.42 { 2 } else { 1 };
+                    let snapped =
+                        crate::config::WidgetSpan::nearest_supported(rz.id, want_cols, want_rows);
+                    if snapped != rz.preview_span {
+                        rz.preview_span = snapped;
+                        rz.changed = true;
+                        c.app.config.widget_slot_mut(rz.id).span = Some(snapped);
+                    }
+                    c.app.widget_resize = Some(rz);
+                    c.app.dirty = true;
+                    return None;
+                }
                 if let Some(mut wdrag) = c.app.widget_drag {
                     wdrag.cur_x = x;
                     wdrag.cur_y = y;
                     if !wdrag.dragging && (x - wdrag.start_x).hypot(y - wdrag.start_y) >= 7.0 {
                         wdrag.dragging = true;
+                        wdrag.last_swap_pos = (x, y);
                         c.app.pressed_control_id = None;
                         unsafe {
                             SetCapture(hwnd);
                         }
                     }
                     if wdrag.dragging {
-                        let visible = crate::render::ui::widgets_page::visible_docked_widgets(
-                            &c.app.config.widgets,
-                            c.app.bt_battery_devices.len(),
-                        );
-                        wdrag.hover_slot_idx = c
-                            .app
-                            .widget_slot_bounds_dip
-                            .iter()
-                            .enumerate()
-                            .find(|&(_, &(sid, l, t, r, b))| {
-                                sid != wdrag.id && x >= l && x <= r && y >= t && y <= b
-                            })
-                            .and_then(|(_, &(sid, ..))| visible.iter().position(|&v| v == sid));
-                        let (pl, pt, pw, ph) = c.app.last_pill_bounds;
-                        let notch_top = c.app.notch_top_y_dip / c.app.effective_scale().max(0.5);
-                        wdrag.outside_notch = x < pl - 18.0
-                            || x > pl + pw + 18.0
-                            || y < notch_top - 12.0
-                            || y > notch_top + pt + ph + 16.0;
+                        if c.app.widgets_customize_mode {
+                            wdrag.outside_notch = false;
+                            let target_id = c
+                                .app
+                                .widget_target_slot_bounds_dip
+                                .iter()
+                                .rev()
+                                .find(|&&(sid, l, t, r, b)| {
+                                    sid != wdrag.id && x >= l && x <= r && y >= t && y <= b
+                                })
+                                .map(|&(sid, ..)| sid);
+                            if let Some(sid) = target_id {
+                                if (x - wdrag.last_swap_pos.0).hypot(y - wdrag.last_swap_pos.1)
+                                    >= 10.0
+                                    && c.app.config.move_widget_slot_before(wdrag.id, sid)
+                                {
+                                    wdrag.last_swap_pos = (x, y);
+                                    wdrag.reordered = true;
+                                }
+                            }
+                        } else {
+                            let visible =
+                                crate::render::ui::widgets_page::visible_docked_widgets(
+                                    &c.app.config.widgets,
+                                    c.app.bt_battery_devices.len(),
+                                );
+                            wdrag.hover_slot_idx = c
+                                .app
+                                .widget_slot_bounds_dip
+                                .iter()
+                                .enumerate()
+                                .find(|&(_, &(sid, l, t, r, b))| {
+                                    sid != wdrag.id && x >= l && x <= r && y >= t && y <= b
+                                })
+                                .and_then(|(_, &(sid, ..))| {
+                                    visible.iter().position(|&v| v == sid)
+                                });
+                            let (pl, pt, pw, ph) = c.app.last_pill_bounds;
+                            let notch_top =
+                                c.app.notch_top_y_dip / c.app.effective_scale().max(0.5);
+                            wdrag.outside_notch = x < pl - 18.0
+                                || x > pl + pw + 18.0
+                                || y < notch_top - 12.0
+                                || y > notch_top + pt + ph + 16.0;
+                        }
                     }
                     c.app.widget_drag = Some(wdrag);
                     c.app.dirty = true;
@@ -625,43 +705,20 @@ pub(super) unsafe fn try_handle_input_msg(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let cursor_kind = with_ctx(|c| {
-                let (x, y) = c.app.cursor_pos;
-                if c.app.notch_resizing
-                    || (c.app.lifecycle == NotchLifecycle::Expanded
-                        && c.app.resize_grip_bounds_dip.is_some_and(|(l, t, r, b)| {
-                            x >= l && x <= r && y >= t && y <= b
-                        }))
-                {
-                    return 3;
-                }
-                for t in c.app.hit_targets.iter().rev() {
-                    if t.contains(x, y) {
-                        return match t.action {
-                            UiAction::AiFocusPrompt
-                            | UiAction::ClipFocusSearch
-                            | UiAction::NotifInboxFocusReply(_)
-                            | UiAction::NotifInboxOpenReply(_)
-                            | UiAction::NotificationStartReply
-                            | UiAction::PhoneNotifStartReply
-                            | UiAction::FocusCustomDurationFocus
-                            | UiAction::NotesFocusTodoInput
-                            | UiAction::NotesFocusQuickNote
-                            | UiAction::CalendarFocusField(_)
-                            | UiAction::CalendarOpenNewForm
-                            | UiAction::CalendarEditLocal(_) => 2,
-                            _ => 1,
-                        };
-                    }
-                }
-                0
-            })
-            .unwrap_or(0);
-            if cursor_kind > 0 {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let cursor_kind = with_ctx(|c| {
+                    let (x, y) = c.app.cursor_pos;
+                    resolve_cursor_for_point(&c.app, x, y)
+                })
+                .unwrap_or(NotchCursorKind::Arrow);
                 let id = match cursor_kind {
-                    3 => IDC_SIZENS,
-                    2 => IDC_IBEAM,
-                    _ => IDC_HAND,
+                    NotchCursorKind::SizeWE => IDC_SIZEWE,
+                    NotchCursorKind::SizeNS => IDC_SIZENS,
+                    NotchCursorKind::SizeNWSE => IDC_SIZENWSE,
+                    NotchCursorKind::SizeAll => IDC_SIZEALL,
+                    NotchCursorKind::IBeam => IDC_IBEAM,
+                    NotchCursorKind::Hand => IDC_HAND,
+                    NotchCursorKind::Arrow => IDC_ARROW,
                 };
                 if let Ok(hcur) = LoadCursorW(None, id) {
                     SetCursor(Some(hcur));
@@ -729,6 +786,74 @@ pub(super) unsafe fn try_handle_input_msg(
                     return;
                 }
 
+                if c.app.lifecycle == NotchLifecycle::Expanded
+                    && c.app.active_page == CarouselPage::Widgets
+                    && c.app.widgets_customize_mode
+                {
+                    if let Some((wid, axis, ..)) = c
+                        .app
+                        .widget_resize_handles_dip
+                        .iter()
+                        .rev()
+                        .find(|&&(_, _, l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+                        .copied()
+                    {
+                        let orig_span = c.app.config.widget_slot(wid).effective_span();
+                        let orig_rect_dip = c
+                            .app
+                            .widget_target_slot_bounds_dip
+                            .iter()
+                            .find(|&&(sid, ..)| sid == wid)
+                            .or_else(|| {
+                                c.app
+                                    .widget_slot_bounds_dip
+                                    .iter()
+                                    .find(|&&(sid, ..)| sid == wid)
+                            })
+                            .map(|&(_, l, t, r, b)| (l, t, r, b))
+                            .unwrap_or((x - 70.0, y - 48.0, x + 70.0, y + 48.0));
+                        c.app.widget_resize = Some(crate::app::WidgetResizeState {
+                            id: wid,
+                            axis,
+                            start_x: x,
+                            start_y: y,
+                            cur_x: x,
+                            cur_y: y,
+                            orig_span,
+                            preview_span: orig_span,
+                            orig_rect_dip,
+                            changed: false,
+                        });
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                        c.app.dirty = true;
+                        return;
+                    }
+                    if let Some((wid, ..)) = c
+                        .app
+                        .widget_slot_bounds_dip
+                        .iter()
+                        .rev()
+                        .find(|&&(_, l, t2, r, b)| x >= l && x <= r && y >= t2 && y <= b)
+                        .copied()
+                    {
+                        c.app.widget_drag = Some(crate::app::WidgetDragState {
+                            id: wid,
+                            start_x: x,
+                            start_y: y,
+                            cur_x: x,
+                            cur_y: y,
+                            last_swap_pos: (x, y),
+                            dragging: false,
+                            reordered: false,
+                            hover_slot_idx: None,
+                            outside_notch: false,
+                        });
+                        return;
+                    }
+                }
+
                 if let Some(t) = c.app.hit_targets.iter().rev().find(|t| t.contains(x, y)).cloned()
                 {
                     if c.app.lifecycle == NotchLifecycle::Expanded
@@ -749,14 +874,18 @@ pub(super) unsafe fn try_handle_input_msg(
                                 start_y: y,
                                 cur_x: x,
                                 cur_y: y,
+                                last_swap_pos: (x, y),
                                 dragging: false,
+                                reordered: false,
                                 hover_slot_idx: None,
                                 outside_notch: false,
                             });
                         }
                     }
-                    c.app.pressed_control_id = Some(t.control_id);
-                    c.app.dirty = true;
+                    if !matches!(t.action, UiAction::NoOp) {
+                        c.app.pressed_control_id = Some(t.control_id);
+                        c.app.dirty = true;
+                    }
                     if matches!(t.action, UiAction::AiFocusPrompt) {
                         let shift = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
                         c.app.focused_field = FocusedField::AiPrompt;
@@ -941,7 +1070,9 @@ pub(super) unsafe fn try_handle_input_msg(
                                 start_y: y,
                                 cur_x: x,
                                 cur_y: y,
+                                last_swap_pos: (x, y),
                                 dragging: false,
+                                reordered: false,
                                 hover_slot_idx: None,
                                 outside_notch: false,
                             });
@@ -1056,12 +1187,32 @@ pub(super) unsafe fn try_handle_input_msg(
                 if c.app.dragging_voice_scrub_id.take().is_some() {
                     return;
                 }
+                if let Some(rz) = c.app.widget_resize.take() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if rz.changed {
+                        crate::config::request_debounced_config_save(&c.app.config, 350);
+                        c.app.set_status(&format!(
+                            "{} resized to {}",
+                            rz.id.label(),
+                            rz.preview_span.label()
+                        ));
+                    }
+                    c.app.dirty = true;
+                    return;
+                }
                 if let Some(wdrag) = c.app.widget_drag.take() {
                     if wdrag.dragging {
                         unsafe {
                             let _ = ReleaseCapture();
                         }
-                        if wdrag.outside_notch {
+                        if c.app.widgets_customize_mode {
+                            if wdrag.reordered {
+                                crate::config::request_debounced_config_save(&c.app.config, 350);
+                                c.app.set_status("Widget grid updated");
+                            }
+                        } else if wdrag.outside_notch {
                             let mut pt = POINT::default();
                             unsafe {
                                 let _ = GetCursorPos(&mut pt);
@@ -1077,7 +1228,10 @@ pub(super) unsafe fn try_handle_input_msg(
                             );
                             if let Some(&target_id) = visible.get(target_idx) {
                                 if c.app.config.swap_widget_slots(wdrag.id, target_id) {
-                                    let _ = crate::config::save_config(&c.app.config);
+                                    crate::config::request_debounced_config_save(
+                                        &c.app.config,
+                                        350,
+                                    );
                                     c.app.set_status("Widget grid updated");
                                 }
                             }
@@ -1138,6 +1292,19 @@ pub(super) unsafe fn try_handle_input_msg(
                                 return;
                             }
                         }
+                    }
+                    if matches!(t.action, UiAction::NoOp) {
+                        if c.app.vol_popover_open {
+                            c.app.vol_popover_open = false;
+                            c.app.recompute_targets();
+                            c.app.dirty = true;
+                        }
+                        if c.app.focused_field != FocusedField::None {
+                            c.app.focused_field = FocusedField::None;
+                            c.focus_for_typing(false);
+                            c.app.dirty = true;
+                        }
+                        return;
                     }
                     logger::event(&format!(
                         "Mouse click LBUTTONUP at ({x:.1}, {y:.1}) -> {:?}",
@@ -1201,6 +1368,12 @@ pub(super) unsafe fn try_handle_input_msg(
         WM_CAPTURECHANGED => {
             with_ctx(|c| {
                 if c.app.dragging_scrollbar.take().is_some() || c.app.widget_drag.take().is_some() {
+                    c.app.dirty = true;
+                }
+                if let Some(rz) = c.app.widget_resize.take() {
+                    if rz.changed {
+                        c.app.config.widget_slot_mut(rz.id).span = Some(rz.orig_span);
+                    }
                     c.app.dirty = true;
                 }
                 if c.app.notch_resizing {
@@ -2418,6 +2591,97 @@ pub(crate) fn should_be_click_through(
     active_drag: bool,
 ) -> bool {
     !active_drag && !is_point_inside_base_notch(app, lx, ly, lbtn_down)
+}
+
+/// Semantic cursor shape resolved for Notch hit-targets and interactive affordances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotchCursorKind {
+    Arrow,
+    Hand,
+    IBeam,
+    SizeNS,
+    SizeWE,
+    SizeNWSE,
+    SizeAll,
+}
+
+/// Maps a `UiAction` to its Win32 cursor semantics.
+/// `UiAction::NoOp` (non-interactive backdrops/containers) MUST always return `Arrow`.
+#[must_use]
+pub(crate) fn resolve_cursor_for_action(action: &UiAction) -> NotchCursorKind {
+    match action {
+        UiAction::NoOp => NotchCursorKind::Arrow,
+        UiAction::AiFocusPrompt
+        | UiAction::ClipFocusSearch
+        | UiAction::NotifInboxFocusReply(_)
+        | UiAction::NotifInboxOpenReply(_)
+        | UiAction::NotificationStartReply
+        | UiAction::PhoneNotifStartReply
+        | UiAction::FocusCustomDurationFocus
+        | UiAction::NotesFocusTodoInput
+        | UiAction::NotesFocusQuickNote
+        | UiAction::CalendarFocusField(_) => NotchCursorKind::IBeam,
+        _ => NotchCursorKind::Hand,
+    }
+}
+
+/// Resolves the active cursor kind for logical DIP coordinates `(x, y)` on the Notch window.
+#[must_use]
+pub(crate) fn resolve_cursor_for_point(app: &AppState, x: f32, y: f32) -> NotchCursorKind {
+    if let Some(rz) = app.widget_resize {
+        return match rz.axis {
+            crate::app::WidgetResizeAxis::Right => NotchCursorKind::SizeWE,
+            crate::app::WidgetResizeAxis::Bottom => NotchCursorKind::SizeNS,
+            crate::app::WidgetResizeAxis::Corner => NotchCursorKind::SizeNWSE,
+        };
+    }
+    if app.widget_drag.is_some_and(|d| d.dragging) {
+        return NotchCursorKind::SizeAll;
+    }
+    if app.notch_resizing
+        || (app.lifecycle == NotchLifecycle::Expanded
+            && app
+                .resize_grip_bounds_dip
+                .is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b))
+    {
+        return NotchCursorKind::SizeNS;
+    }
+    if app.dragging_scrollbar.is_some()
+        || app.scrollbar_tracks.iter().any(|sb| sb.hit_contains(x, y))
+    {
+        return NotchCursorKind::Hand;
+    }
+    if app.lifecycle == NotchLifecycle::Expanded
+        && app.active_page == CarouselPage::Widgets
+        && app.widgets_customize_mode
+    {
+        if let Some((_, axis, ..)) = app
+            .widget_resize_handles_dip
+            .iter()
+            .rev()
+            .find(|&&(_, _, l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+        {
+            return match axis {
+                crate::app::WidgetResizeAxis::Right => NotchCursorKind::SizeWE,
+                crate::app::WidgetResizeAxis::Bottom => NotchCursorKind::SizeNS,
+                crate::app::WidgetResizeAxis::Corner => NotchCursorKind::SizeNWSE,
+            };
+        }
+        if app
+            .widget_slot_bounds_dip
+            .iter()
+            .rev()
+            .any(|&(_, l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+        {
+            return NotchCursorKind::SizeAll;
+        }
+    }
+    for t in app.hit_targets.iter().rev() {
+        if t.contains(x, y) {
+            return resolve_cursor_for_action(&t.action);
+        }
+    }
+    NotchCursorKind::Arrow
 }
 
 #[inline]

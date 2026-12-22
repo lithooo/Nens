@@ -29,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, CS_DBLCLKS, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, LWA_ALPHA, SWP_FRAMECHANGED,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, LWA_ALPHA, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
     WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CREATE,
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
@@ -88,6 +89,40 @@ static WARMED_AUDIO_CACHE: std::sync::Mutex<
         Vec<crate::widgets::audio_power::AudioOutputDevice>,
     )>,
 > = std::sync::Mutex::new(None);
+
+static AUDIO_WARM_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn spawn_warm_audio_devices(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    if AUDIO_WARM_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let raw_hwnd = hwnd.0 as usize;
+    let res = std::thread::Builder::new()
+        .name("NensAudioWarm".into())
+        .spawn(move || {
+            let outs = crate::widgets::audio_power::enumerate_audio_outputs();
+            let ins = crate::widgets::audio_power::enumerate_audio_inputs();
+            if let Ok(mut g) = WARMED_AUDIO_CACHE.lock() {
+                *g = Some((outs, ins));
+            }
+            AUDIO_WARM_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
+                    WM_APP_AUDIO_WARM_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    if res.is_err() {
+        AUDIO_WARM_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 pub(super) fn take_warmed_audio_devices() -> Option<(
     Vec<crate::widgets::audio_power::AudioOutputDevice>,
@@ -232,7 +267,10 @@ pub(crate) use context::{compute_hidden_trigger_center_x, should_bypass_hover_op
 
 use input::*;
 #[cfg(test)]
-pub(crate) use input::{is_point_inside_base_notch, should_be_click_through};
+pub(crate) use input::{
+    is_point_inside_base_notch, resolve_cursor_for_action, resolve_cursor_for_point,
+    should_be_click_through, NotchCursorKind,
+};
 
 type SharedCtx = Rc<RefCell<WindowContext>>;
 
@@ -301,7 +339,8 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
         // Clear any legacy GDI clip region so DirectComposition / Direct2D keeps crisp anti-aliased edges.
         let _ = SetWindowRgn(hwnd, None, true);
         apply_capture_exclusion(hwnd, app.config.exclude_from_capture);
-        let gpu = GpuRenderer::new(hwnd, CANVAS_LOGICAL_W, CANVAS_LOGICAL_H, actual_scale)?;
+        let mut gpu = GpuRenderer::new(hwnd, CANVAS_LOGICAL_W, CANVAS_LOGICAL_H, actual_scale)?;
+        gpu.prewarm_shelf_items(&app.shelf.items);
         let drop_mb = app.drop_mailbox.clone();
 
         let drop_target: Option<IDropTarget> = {
@@ -365,11 +404,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             app.config.effective_local_ai_base_url(),
             app.config.local_ai_model.clone(),
         );
-        if app.config.daily_glance_enabled && app.config.smart_greeting_on_wake {
-            app.trigger_smart_greeting(hwnd);
-        } else {
-            app.maybe_trigger_daily_glance(false);
-        }
+        let _ = app.trigger_startup_welcome(hwnd);
         if app.lifecycle == NotchLifecycle::Hidden {
             app.wake_collapsed();
         }
@@ -405,24 +440,7 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
             );
         }
         // Warm COM audio endpoint device cache off the UI thread so first expand to Record/Media is instant.
-        {
-            let raw_hwnd = hwnd.0 as usize;
-            let _ = std::thread::Builder::new()
-                .name("NensAudioWarm".into())
-                .spawn(move || {
-                    let outs = crate::widgets::audio_power::enumerate_audio_outputs();
-                    let ins = crate::widgets::audio_power::enumerate_audio_inputs();
-                    if let Ok(mut g) = WARMED_AUDIO_CACHE.lock() {
-                        *g = Some((outs, ins));
-                    }
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
-                        WM_APP_AUDIO_WARM_DONE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                });
-        }
+        spawn_warm_audio_devices(hwnd);
         let _ = SetTimer(Some(hwnd), TIMER_PRAYER_TICK, 1000, None);
         let _ = SetTimer(Some(hwnd), TIMER_INTERACT_POLL, 25, None);
 

@@ -388,6 +388,7 @@ pub enum PillContentKey {
     MediaTrack(u64),
     ProcessMonitor,
     CalendarUpcoming,
+    WidgetDockHover,
     Idle,
 }
 
@@ -933,6 +934,27 @@ impl OledScrollId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetResizeAxis {
+    Right,
+    Bottom,
+    Corner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WidgetResizeState {
+    pub id: crate::config::WidgetId,
+    pub axis: WidgetResizeAxis,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub orig_span: crate::config::WidgetSpan,
+    pub preview_span: crate::config::WidgetSpan,
+    pub orig_rect_dip: (f32, f32, f32, f32),
+    pub changed: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WidgetDragState {
     pub id: crate::config::WidgetId,
@@ -940,9 +962,96 @@ pub struct WidgetDragState {
     pub start_y: f32,
     pub cur_x: f32,
     pub cur_y: f32,
+    pub last_swap_pos: (f32, f32),
     pub dragging: bool,
+    pub reordered: bool,
     pub hover_slot_idx: Option<usize>,
     pub outside_notch: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WidgetCardAnim {
+    pub x: Spring,
+    pub y: Spring,
+    pub w: Spring,
+    pub h: Spring,
+    pub pop_t: Spring,
+    pub initialized: bool,
+}
+
+impl WidgetCardAnim {
+    pub fn new_at(x: f32, y: f32, w: f32, h: f32, pop_start: f32) -> Self {
+        let mut pop_t = Spring::from_freq_damping(pop_start, 26.0, 0.86);
+        pop_t.set_target(1.0);
+        Self {
+            x: Spring::from_freq_damping(x, 26.0, 0.86),
+            y: Spring::from_freq_damping(y, 26.0, 0.86),
+            w: Spring::from_freq_damping(w, 26.0, 0.86),
+            h: Spring::from_freq_damping(h, 26.0, 0.86),
+            pop_t,
+            initialized: true,
+        }
+    }
+
+    pub fn tune(&mut self, omega: f32, zeta: f32) {
+        self.x.tune_freq_damping(omega, zeta);
+        self.y.tune_freq_damping(omega, zeta);
+        self.w.tune_freq_damping(omega, zeta);
+        self.h.tune_freq_damping(omega, zeta);
+        self.pop_t.tune_freq_damping(omega, zeta.max(0.88));
+    }
+
+    pub fn set_target(&mut self, x: f32, y: f32, w: f32, h: f32, instant: bool) {
+        if !self.initialized || instant {
+            self.x.snap(x);
+            self.y.snap(y);
+            self.w.snap(w);
+            self.h.snap(h);
+            self.pop_t.snap(1.0);
+            self.initialized = true;
+        } else {
+            self.x.set_target(x);
+            self.y.set_target(y);
+            self.w.set_target(w);
+            self.h.set_target(h);
+            self.pop_t.set_target(1.0);
+        }
+    }
+
+    pub fn snap_to_targets(&mut self) -> bool {
+        let mut snapped = false;
+        for sp in [
+            &mut self.x,
+            &mut self.y,
+            &mut self.w,
+            &mut self.h,
+            &mut self.pop_t,
+        ] {
+            if !sp.is_settled() || (sp.value - sp.target).abs() > 1e-5 || sp.velocity != 0.0 {
+                sp.snap(sp.target);
+                snapped = true;
+            }
+        }
+        snapped
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        let mut moved = false;
+        moved |= self.x.step(dt);
+        moved |= self.y.step(dt);
+        moved |= self.w.step(dt);
+        moved |= self.h.step(dt);
+        moved |= self.pop_t.step(dt);
+        moved
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.x.is_settled()
+            && self.y.is_settled()
+            && self.w.is_settled()
+            && self.h.is_settled()
+            && self.pop_t.is_settled()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1519,13 +1628,25 @@ pub struct AppState {
     pub dev_agent_status: crate::widgets::process_monitor::DevAgentStatusSnapshot,
     pub app_session_start_ms: u64,
     pub widget_slot_bounds_dip: Vec<(crate::config::WidgetId, f32, f32, f32, f32)>,
+    pub widget_target_slot_bounds_dip: Vec<(crate::config::WidgetId, f32, f32, f32, f32)>,
+    pub widget_resize_handles_dip: Vec<(crate::config::WidgetId, WidgetResizeAxis, f32, f32, f32, f32)>,
     pub widgets_grid_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub widgets_grid_metrics: Option<(f32, f32, f32, f32, f32, usize)>,
     pub widget_drag: Option<WidgetDragState>,
+    pub widget_resize: Option<WidgetResizeState>,
     pub hovered_widget_id: Option<crate::config::WidgetId>,
     pub widgets_scroll: f32,
     pub widgets_max_scroll: f32,
     pub widgets_scroll_bounds_dip: Option<(f32, f32, f32, f32)>,
     pub widgets_customize_mode: bool,
+    pub widgets_edit_t: Spring,
+    pub widgets_float_mode: bool,
+    pub widgets_float_mode_t: Spring,
+    pub widget_card_anims: HashMap<crate::config::WidgetId, WidgetCardAnim>,
+    pub widget_dock_hover: Option<crate::config::WidgetId>,
+    pub widget_dock_hover_t: Spring,
+    pub widget_dock_woke_notch: bool,
+    pub widget_pop_in_id: Option<crate::config::WidgetId>,
 
     // Wave 12.3 Smart Marquee Trackers
     pub compact_marquee: crate::render::ui::MarqueeTracker,
@@ -1554,4 +1675,17 @@ pub struct AppState {
     pub calendar_form_color: crate::widgets::calendar::CalendarColorTag,
     pub calendar_form_reminder_mins: Option<u32>,
     pub calendar_form_error: Option<String>,
+
+    // Wave 13.1 Startup Welcome Deduplication & Calendar Smooth Springs
+    pub startup_welcome_shown: bool,
+    pub last_daily_glance_trigger_ms: u64,
+    pub calendar_editor_t: Spring,
+    pub calendar_month_t: Spring,
+    pub calendar_month_dir: f32,
+    pub calendar_prev_ym: Option<(i32, u8)>,
+    pub calendar_sel_col: Spring,
+    pub calendar_sel_row: Spring,
+    pub calendar_sel_vis: Spring,
+    pub calendar_sel_initialized: bool,
+    pub calendar_agenda_t: Spring,
 }

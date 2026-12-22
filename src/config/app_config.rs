@@ -822,7 +822,13 @@ impl AppConfig {
         let mut out: Vec<WidgetSlotConfig> = Vec::with_capacity(WidgetId::ALL.len());
         for w in &self.widgets {
             if !out.iter().any(|e| e.id == w.id) {
-                out.push(*w);
+                let mut clean = *w;
+                if let Some(sp) = clean.span {
+                    if !supported_spans(clean.id).contains(&sp) {
+                        clean.span = None;
+                    }
+                }
+                out.push(clean);
             }
         }
         for id in WidgetId::ALL {
@@ -865,6 +871,39 @@ impl AppConfig {
         };
         self.widgets.swap(ia, ib);
         true
+    }
+
+    /// Moves `dragged` into the slot index currently occupied by `target`, shifting intervening items cleanly.
+    pub fn move_widget_slot_before(&mut self, dragged: WidgetId, target: WidgetId) -> bool {
+        if dragged == target {
+            return false;
+        }
+        self.normalize_widgets();
+        let Some(from_idx) = self.widgets.iter().position(|w| w.id == dragged) else {
+            return false;
+        };
+        let Some(to_idx) = self.widgets.iter().position(|w| w.id == target) else {
+            return false;
+        };
+        if from_idx == to_idx {
+            return false;
+        }
+        let item = self.widgets.remove(from_idx);
+        let insert_idx = to_idx.min(self.widgets.len());
+        self.widgets.insert(insert_idx, item);
+        true
+    }
+
+    /// Restores default Bento widget order and default spans while preserving enabled/detached/pin flags.
+    pub fn reset_widgets_layout(&mut self) {
+        self.normalize_widgets();
+        let mut by_id: Vec<WidgetSlotConfig> = Vec::with_capacity(WidgetId::ALL.len());
+        for id in WidgetId::ALL {
+            let mut slot = self.widget_slot(id);
+            slot.span = None;
+            by_id.push(slot);
+        }
+        self.widgets = by_id;
     }
 }
 

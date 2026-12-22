@@ -688,34 +688,90 @@ pub(super) unsafe fn draw_page_shelf(
                 let (is_multi_sel, select_path_opt) = {
                     let item = &app.active_shelf_items()[idx];
                     let preview_kind = classify_preview_path(&item.path);
-                    if let Some((anim_bmp, is_multi)) = gpu.get_or_load_animated_frame(&item.path, now_ms) {
-                        draw_rounded_bitmap(dc, &anim_bmp, thumb_r, 8.0, card_fade);
-                        if is_multi {
-                            animated_multi = true;
+                    match gpu.request_or_get_shelf_visual(&item.path, &item.ext, now_ms) {
+                        crate::render::gpu::ShelfVisual::Animated(anim_bmp, is_multi) => {
+                            draw_rounded_bitmap(dc, &anim_bmp, thumb_r, 8.0, card_fade);
+                            if is_multi {
+                                animated_multi = true;
+                            }
                         }
-                    } else if let Some(thumb) = gpu.get_or_load_shelf_thumb(&item.path, &item.ext) {
-                        draw_rounded_bitmap(dc, &thumb, thumb_r, 8.0, card_fade);
-                        if preview_kind == PreviewKind::Video {
-                            let play_r = rect(thumb_r.right - 15.0, thumb_r.bottom - 15.0, thumb_r.right - 2.0, thumb_r.bottom - 2.0);
-                            fill_rounded(dc, play_r, 6.5, rgba(0, 0, 0, 0.72 * card_fade));
-                            draw_vector_play(dc, (play_r.left + play_r.right) * 0.5, (play_r.top + play_r.bottom) * 0.5, rgba(255, 255, 255, 0.96 * card_fade));
+                        crate::render::gpu::ShelfVisual::Thumb(thumb) => {
+                            draw_rounded_bitmap(dc, &thumb, thumb_r, 8.0, card_fade);
+                            if preview_kind == PreviewKind::Video {
+                                let play_r = rect(
+                                    thumb_r.right - 15.0,
+                                    thumb_r.bottom - 15.0,
+                                    thumb_r.right - 2.0,
+                                    thumb_r.bottom - 2.0,
+                                );
+                                fill_rounded(dc, play_r, 6.5, rgba(0, 0, 0, 0.72 * card_fade));
+                                draw_vector_play(
+                                    dc,
+                                    (play_r.left + play_r.right) * 0.5,
+                                    (play_r.top + play_r.bottom) * 0.5,
+                                    rgba(255, 255, 255, 0.96 * card_fade),
+                                );
+                            }
                         }
-                    } else if preview_kind == PreviewKind::Video {
-                        fill_rounded(dc, thumb_r, 8.0, rgba(26, 26, 29, card_fade));
-                        draw_vector_play(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5 - 3.0, rgba(248, 250, 252, 0.94 * card_fade));
-                        draw_text_aligned(
-                            dc,
-                            &gpu.styles.caption,
-                            "VID",
-                            rect(thumb_r.left, thumb_r.bottom - 13.0, thumb_r.right, thumb_r.bottom - 1.0),
-                            rgba(161, 161, 175, 0.88 * card_fade),
-                            DWRITE_TEXT_ALIGNMENT_CENTER,
-                            true,
-                        );
-                    } else if let Some(bmp) = gpu.get_or_load_file_icon(&item.path) {
-                        draw_fitted_bitmap(dc, &bmp, thumb_r, 4.0, card_fade, false);
-                    } else {
-                        draw_vector_folder(dc, icon_x + icon_sz * 0.5, icon_y + icon_sz * 0.5, rgba(255, 255, 255, 0.72 * card_fade));
+                        crate::render::gpu::ShelfVisual::Icon(bmp) => {
+                            if preview_kind == PreviewKind::Video {
+                                fill_rounded(dc, thumb_r, 8.0, rgba(26, 26, 29, card_fade));
+                                draw_vector_play(
+                                    dc,
+                                    icon_x + icon_sz * 0.5,
+                                    icon_y + icon_sz * 0.5 - 3.0,
+                                    rgba(248, 250, 252, 0.94 * card_fade),
+                                );
+                                draw_text_aligned(
+                                    dc,
+                                    &gpu.styles.caption,
+                                    "VID",
+                                    rect(
+                                        thumb_r.left,
+                                        thumb_r.bottom - 13.0,
+                                        thumb_r.right,
+                                        thumb_r.bottom - 1.0,
+                                    ),
+                                    rgba(161, 161, 175, 0.88 * card_fade),
+                                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                                    true,
+                                );
+                            } else {
+                                draw_fitted_bitmap(dc, &bmp, thumb_r, 4.0, card_fade, false);
+                            }
+                        }
+                        crate::render::gpu::ShelfVisual::None => {
+                            if preview_kind == PreviewKind::Video {
+                                fill_rounded(dc, thumb_r, 8.0, rgba(26, 26, 29, card_fade));
+                                draw_vector_play(
+                                    dc,
+                                    icon_x + icon_sz * 0.5,
+                                    icon_y + icon_sz * 0.5 - 3.0,
+                                    rgba(248, 250, 252, 0.94 * card_fade),
+                                );
+                                draw_text_aligned(
+                                    dc,
+                                    &gpu.styles.caption,
+                                    "VID",
+                                    rect(
+                                        thumb_r.left,
+                                        thumb_r.bottom - 13.0,
+                                        thumb_r.right,
+                                        thumb_r.bottom - 1.0,
+                                    ),
+                                    rgba(161, 161, 175, 0.88 * card_fade),
+                                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                                    true,
+                                );
+                            } else {
+                                draw_vector_folder(
+                                    dc,
+                                    icon_x + icon_sz * 0.5,
+                                    icon_y + icon_sz * 0.5,
+                                    rgba(255, 255, 255, 0.72 * card_fade),
+                                );
+                            }
+                        }
                     }
 
                     // Neat 2-line centered filename below the large icon

@@ -91,7 +91,10 @@ use oled_controls::*;
 use overlays::*;
 use primitives::*;
 pub use primitives::{compute_marquee_offset, MarqueeTracker};
-pub use calendar_page::compute_calendar_grid_layout;
+pub use calendar_page::{
+    compute_calendar_editor_transition, compute_calendar_grid_layout,
+    compute_calendar_month_transition,
+};
 pub use widgets_page::format_weather_card_texts;
 use record::*;
 use shelf::*;
@@ -175,7 +178,10 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     app.scrollbar_tracks.clear();
     app.shelf_card_bounds_dip.clear();
     app.widget_slot_bounds_dip.clear();
+    app.widget_target_slot_bounds_dip.clear();
+    app.widget_resize_handles_dip.clear();
     app.widgets_grid_bounds_dip = None;
+    app.widgets_grid_metrics = None;
     app.widgets_scroll_bounds_dip = None;
     app.ai_scroll_bounds_dip = None;
     app.shelf_scroll_bounds_dip = None;
@@ -540,6 +546,17 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
             );
         } else if app.drag_hover {
             paint_radial_glow(&dc, center_x, island_y + ph * 0.5, pw * 0.5, ph, rgba(56, 189, 248, 0.20));
+        } else if app.widget_dock_hover.is_some() {
+            let dh = app.widget_dock_hover_t.value.clamp(0.0, 1.0);
+            let (ar, ag, ab) = harmonized_accent(app);
+            paint_radial_glow(
+                &dc,
+                center_x,
+                island_y + ph * 0.5,
+                pw * 0.52,
+                ph,
+                rgba_f(ar, ag, ab, 0.24 * dh),
+            );
         }
 
         // Logical interior transform anchored around top-center (x = center_x, y = island_y)
@@ -1761,6 +1778,35 @@ unsafe fn draw_expanded_content(
     // 4b. Persistent Notification Inbox Drawer Overlay (spring animated)
     if app.notif_inbox_t.value > 0.015 {
         draw_notif_inbox_drawer(gpu, dc, app, cx, sc, left, pw, ph, fade, acc_r, acc_g, acc_b);
+    }
+
+    // 4c. Magnetic "Drop to Dock Widget" Pill Overlay when dragging a Floating Widget into expanded Notch
+    let dock_ht = app.widget_dock_hover_t.value.clamp(0.0, 1.0);
+    if dock_ht > 0.02 {
+        if let Some(wid) = app.widget_dock_hover {
+            let pw_pill = 224.0_f32;
+            let ph_pill = 30.0_f32;
+            let px = cx - pw_pill * 0.5;
+            let py = lerp(-12.0, 8.0, dock_ht);
+            let pr = rect(px, py, px + pw_pill, py + ph_pill);
+            fill_rounded(dc, pr, 15.0, rgba(16, 16, 20, 0.96 * dock_ht * fade));
+            stroke_rounded(dc, pr, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.85 * dock_ht * fade), 1.4);
+            widgets_page::draw_dock_in_glyph(
+                dc,
+                px + 18.0,
+                py + ph_pill * 0.5,
+                rgba_f(acc_r, acc_g, acc_b, 0.98 * dock_ht * fade),
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.bold,
+                &format!("Drop to Dock {}", wid.short_label()),
+                rect(px + 30.0, py, pr.right - 10.0, pr.bottom),
+                rgba(244, 246, 252, 0.98 * dock_ht * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        }
     }
 
     // 5. Floating Clipboard Image Quick-View Lightbox Overlay

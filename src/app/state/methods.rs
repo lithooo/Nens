@@ -478,7 +478,7 @@ impl AppState {
         let now_ms = get_tick_ms();
         let is_new_distinct_hud = self.hud_kind != Some(kind)
             || now_ms >= self.hud_until_tick
-            || !matches!(kind, HudKind::Volume | HudKind::Brightness);
+            || !matches!(kind, HudKind::Volume | HudKind::Brightness | HudKind::DailyGlance);
         self.hud_kind = Some(kind);
         self.hud_until_tick = now_ms + duration_ms;
         if is_new_distinct_hud {
@@ -516,6 +516,9 @@ impl AppState {
             || (self.lifecycle == NotchLifecycle::Hidden && self.eyes_peek_isolated);
         if is_eyes_isolated {
             return PillContentKey::EyesPeek;
+        }
+        if self.widget_dock_hover.is_some() {
+            return PillContentKey::WidgetDockHover;
         }
         if self.drag_hover {
             return PillContentKey::DragHover;
@@ -580,23 +583,88 @@ impl AppState {
         if !force && !self.config.daily_glance_enabled {
             return false;
         }
-        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let today = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
-        if !force && self.config.daily_glance_last_date == today {
-            return false;
+        let now = get_tick_ms();
+        let today = Self::today_date_string();
+        if !force {
+            if self.config.daily_glance_last_date == today {
+                return false;
+            }
+            if self.hud_kind == Some(HudKind::DailyGlance) && now < self.hud_until_tick {
+                self.config.daily_glance_last_date = today;
+                crate::config::request_debounced_config_save(&self.config, 1500);
+                return false;
+            }
+            if self.last_daily_glance_trigger_ms > 0
+                && now.saturating_sub(self.last_daily_glance_trigger_ms) < 6_000
+            {
+                self.config.daily_glance_last_date = today;
+                crate::config::request_debounced_config_save(&self.config, 1500);
+                return false;
+            }
         }
         self.config.daily_glance_last_date = today.clone();
-        let _ = crate::config::save_config(&self.config);
+        self.last_daily_glance_trigger_ms = now;
+        crate::config::request_debounced_config_save(&self.config, 1500);
         logger::event(&format!("[daily-glance] showing welcome pill (date={today}, force={force})"));
         self.show_hud(HudKind::DailyGlance, 3500);
         true
     }
 
+    /// Triggers the cold-launch startup Welcome pill strictly once per application launch.
+    /// Synchronizes `active_pill_key` and `daily_glance_last_date` so follow-up timers or
+    /// weather updates never flip or replay the welcome pill back-to-back.
+    pub fn trigger_startup_welcome(&mut self, hwnd: windows::Win32::Foundation::HWND) -> bool {
+        if self.startup_welcome_shown {
+            return false;
+        }
+        self.startup_welcome_shown = true;
+        if !self.config.daily_glance_enabled {
+            return false;
+        }
+        let shown = if self.config.smart_greeting_on_wake {
+            self.trigger_smart_greeting_with_force(hwnd, true)
+        } else {
+            self.maybe_trigger_daily_glance(false)
+        };
+        if shown {
+            let now = get_tick_ms();
+            self.active_pill_key = self.current_pill_content_key(now);
+            self.pill_trans_active = false;
+            self.pill_trans_t.snap(1.0);
+            self.pill_snapshot_valid = false;
+        }
+        shown
+    }
+
     pub fn trigger_smart_greeting(&mut self, hwnd: windows::Win32::Foundation::HWND) {
+        let _ = self.trigger_smart_greeting_with_force(hwnd, false);
+    }
+
+    pub fn trigger_smart_greeting_with_force(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        force: bool,
+    ) -> bool {
         let now = get_tick_ms();
+        if !force {
+            if self.hud_kind == Some(HudKind::DailyGlance) && now < self.hud_until_tick {
+                return false;
+            }
+            if self.last_daily_glance_trigger_ms > 0
+                && now.saturating_sub(self.last_daily_glance_trigger_ms) < 6_000
+            {
+                return false;
+            }
+        }
+        let today = Self::today_date_string();
+        if self.config.daily_glance_last_date != today {
+            self.config.daily_glance_last_date = today;
+            crate::config::request_debounced_config_save(&self.config, 1500);
+        }
+        self.last_daily_glance_trigger_ms = now;
         let should_fetch = self.local_weather.is_none()
             || now.saturating_sub(self.weather_last_fetch_ms) >= 20 * 60 * 1000;
-        if should_fetch {
+        if should_fetch && !hwnd.0.is_null() {
             self.weather_last_fetch_ms = now;
             spawn_fetch_local_weather(
                 hwnd,
@@ -607,6 +675,7 @@ impl AppState {
         }
         self.show_hud(HudKind::DailyGlance, 3500);
         self.dirty = true;
+        true
     }
 
     pub fn check_track_change_toast(&mut self) {
@@ -870,6 +939,31 @@ impl AppState {
         snap_one(&mut self.focus_sub_trans_t, &mut snapped);
         self.shelf_filter_trans_t.set_target(1.0);
         snap_one(&mut self.shelf_filter_trans_t, &mut snapped);
+        self.calendar_editor_t
+            .set_target(if self.calendar_form_open { 1.0 } else { 0.0 });
+        snap_one(&mut self.calendar_editor_t, &mut snapped);
+        self.calendar_month_t.set_target(1.0);
+        snap_one(&mut self.calendar_month_t, &mut snapped);
+        if self.calendar_prev_ym.take().is_some() {
+            snapped = true;
+        }
+        self.calendar_agenda_t.set_target(1.0);
+        snap_one(&mut self.calendar_agenda_t, &mut snapped);
+        snap_one(&mut self.calendar_sel_col, &mut snapped);
+        snap_one(&mut self.calendar_sel_row, &mut snapped);
+        snap_one(&mut self.calendar_sel_vis, &mut snapped);
+        self.widgets_edit_t
+            .set_target(if self.widgets_customize_mode { 1.0 } else { 0.0 });
+        snap_one(&mut self.widgets_edit_t, &mut snapped);
+        self.widgets_float_mode_t
+            .set_target(if self.widgets_float_mode { 1.0 } else { 0.0 });
+        snap_one(&mut self.widgets_float_mode_t, &mut snapped);
+        self.widget_dock_hover_t
+            .set_target(if self.widget_dock_hover.is_some() { 1.0 } else { 0.0 });
+        snap_one(&mut self.widget_dock_hover_t, &mut snapped);
+        for anim in self.widget_card_anims.values_mut() {
+            snapped |= anim.snap_to_targets();
+        }
         self.pill_trans_t.set_target(1.0);
         snap_one(&mut self.pill_trans_t, &mut snapped);
         if self.pill_trans_active {
@@ -1885,6 +1979,18 @@ impl AppState {
         self.expanded_sub_trans_t.tune_freq_damping(page_w * 1.04, 1.0);
         self.focus_sub_trans_t.tune_freq_damping(page_w * 1.04, 1.0);
         self.shelf_filter_trans_t.tune_freq_damping(page_w * 1.04, 1.0);
+        self.calendar_editor_t.tune_freq_damping(pop_w, pop_z.max(0.90));
+        self.calendar_month_t.tune_freq_damping(page_w, 1.0);
+        self.calendar_agenda_t.tune_freq_damping(page_w * 1.04, 1.0);
+        self.calendar_sel_col.tune_freq_damping(seg_w, seg_z);
+        self.calendar_sel_row.tune_freq_damping(seg_w, seg_z);
+        self.calendar_sel_vis.tune_freq_damping(pop_w, 1.0);
+        self.widgets_edit_t.tune_freq_damping(pop_w, pop_z.max(0.90));
+        self.widgets_float_mode_t.tune_freq_damping(pop_w, pop_z.max(0.90));
+        self.widget_dock_hover_t.tune_freq_damping(pop_w, pop_z.max(0.88));
+        for anim in self.widget_card_anims.values_mut() {
+            anim.tune(seg_w, seg_z.max(0.86));
+        }
         self.onboarding_step_t.tune_freq_damping(page_w, 1.0);
         self.pill_trans_t.tune_freq_damping(page_w, 1.0);
         tune(&mut self.art_crossfade_t, 132.0, 20.6);
@@ -2009,5 +2115,209 @@ impl AppState {
             hwnd_raw,
             self.config.calendar_subscriptions.clone(),
         );
+    }
+
+    /// Starts a smooth horizontal glide + crossfade transition between calendar months.
+    pub fn begin_calendar_month_transition(
+        &mut self,
+        prev_ym: (i32, u8),
+        next_ym: (i32, u8),
+        explicit_dir: Option<f32>,
+    ) {
+        if prev_ym == next_ym {
+            return;
+        }
+        let dir = explicit_dir.unwrap_or_else(|| {
+            if next_ym > prev_ym {
+                1.0
+            } else {
+                -1.0
+            }
+        });
+        self.calendar_month_dir = dir;
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+        {
+            self.calendar_prev_ym = None;
+            self.calendar_month_t.snap(1.0);
+        } else {
+            self.calendar_prev_ym = Some(prev_ym);
+            self.calendar_month_t.snap(0.0);
+            self.calendar_month_t.set_target(1.0);
+        }
+        self.sync_calendar_selection_spring(false);
+    }
+
+    /// Sets the inline Calendar editor open/closed state and drives its spring (`calendar_editor_t`).
+    pub fn set_calendar_form_open(&mut self, open: bool) {
+        self.calendar_form_open = open;
+        let target = if open { 1.0 } else { 0.0 };
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+        {
+            self.calendar_editor_t.snap(target);
+        } else {
+            self.calendar_editor_t.set_target(target);
+        }
+    }
+
+    /// Triggers a crisp subtle transition when switching the selected day's agenda.
+    pub fn trigger_calendar_agenda_transition(&mut self) {
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+        {
+            self.calendar_agenda_t.snap(1.0);
+        } else {
+            self.calendar_agenda_t.snap(0.0);
+            self.calendar_agenda_t.set_target(1.0);
+        }
+    }
+
+    /// Updates the smooth selected-day highlight spring `(col, row, vis)` on the month grid.
+    pub fn sync_calendar_selection_spring(&mut self, force_snap: bool) {
+        let (vy, vm) = self.calendar_view_ym;
+        let (sy, sm, sd) = self.calendar_selected_ymd;
+        let in_view = sy == vy && sm == vm;
+        let instant = force_snap
+            || self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver();
+        if in_view {
+            let first_wd = crate::widgets::calendar::weekday_of_ymd(vy, vm, 1) as usize;
+            let slot = first_wd + (sd.saturating_sub(1) as usize);
+            let col = (slot % 7) as f32;
+            let row = (slot / 7) as f32;
+            let was_hidden = !self.calendar_sel_initialized || self.calendar_sel_vis.value < 0.05;
+            if instant || was_hidden {
+                self.calendar_sel_col.snap(col);
+                self.calendar_sel_row.snap(row);
+            } else {
+                self.calendar_sel_col.set_target(col);
+                self.calendar_sel_row.set_target(row);
+            }
+            self.calendar_sel_initialized = true;
+            if instant {
+                self.calendar_sel_vis.snap(1.0);
+            } else {
+                self.calendar_sel_vis.set_target(1.0);
+            }
+        } else if instant {
+            self.calendar_sel_vis.snap(0.0);
+        } else {
+            self.calendar_sel_vis.set_target(0.0);
+        }
+    }
+
+    /// Toggles Bento Edit Mode (drag-to-resize & drag-to-reorder), mutually exclusive with Float Mode.
+    pub fn set_widgets_edit_mode(&mut self, on: bool) {
+        self.widgets_customize_mode = on;
+        if on {
+            self.set_widgets_float_mode(false);
+        }
+        self.widget_drag = None;
+        self.widget_resize = None;
+        let target = if on { 1.0 } else { 0.0 };
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+        {
+            self.widgets_edit_t.snap(target);
+        } else {
+            self.widgets_edit_t.set_target(target);
+        }
+        self.dirty = true;
+    }
+
+    /// Toggles header Float Mode (shows/hides pop-out triggers on Bento widget cards).
+    pub fn set_widgets_float_mode(&mut self, on: bool) {
+        self.widgets_float_mode = on;
+        if on && self.widgets_customize_mode {
+            self.widgets_customize_mode = false;
+            self.widget_drag = None;
+            self.widget_resize = None;
+            if self.config.motion_preset == MotionPreset::ReducedMotion
+                || self.is_ultra_battery_saver()
+            {
+                self.widgets_edit_t.snap(0.0);
+            } else {
+                self.widgets_edit_t.set_target(0.0);
+            }
+        }
+        let target = if on { 1.0 } else { 0.0 };
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+        {
+            self.widgets_float_mode_t.snap(target);
+        } else {
+            self.widgets_float_mode_t.set_target(target);
+        }
+        self.dirty = true;
+    }
+
+    /// Called when a dragged Floating Desktop Widget enters the top-edge Notch dock zone.
+    pub fn on_floating_widget_drag_hover(&mut self, id: crate::config::WidgetId) {
+        let was_hidden = matches!(
+            self.lifecycle,
+            NotchLifecycle::Hidden | NotchLifecycle::EyesPeek
+        );
+        if was_hidden {
+            self.widget_dock_woke_notch = true;
+        }
+        self.fullscreen_hidden = false;
+        self.widget_dock_hover = Some(id);
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+        {
+            self.widget_dock_hover_t.snap(1.0);
+        } else {
+            self.widget_dock_hover_t.set_target(1.0);
+        }
+        if was_hidden {
+            self.wake_collapsed();
+        } else {
+            self.recompute_targets();
+        }
+        self.dirty = true;
+    }
+
+    /// Called when a dragged Floating Desktop Widget leaves the top-edge Notch dock zone without dropping.
+    pub fn on_floating_widget_drag_leave(&mut self, id: crate::config::WidgetId) {
+        if self.widget_dock_hover == Some(id) {
+            self.widget_dock_hover = None;
+        }
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+        {
+            self.widget_dock_hover_t.snap(0.0);
+        } else {
+            self.widget_dock_hover_t.set_target(0.0);
+        }
+        let woke = std::mem::take(&mut self.widget_dock_woke_notch);
+        if woke && self.lifecycle == NotchLifecycle::Collapsed {
+            self.hide_offscreen_at(get_tick_ms());
+        } else {
+            self.recompute_targets();
+        }
+        self.dirty = true;
+    }
+
+    /// Called when a Floating Desktop Widget is released inside the Notch dock zone.
+    pub fn on_floating_widget_drag_drop(&mut self, id: crate::config::WidgetId) {
+        self.widget_dock_hover = None;
+        self.widget_dock_woke_notch = false;
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+        {
+            self.widget_dock_hover_t.snap(0.0);
+        } else {
+            self.widget_dock_hover_t.set_target(0.0);
+        }
+        let slot = self.config.widget_slot_mut(id);
+        slot.detached = false;
+        crate::config::request_debounced_config_save(&self.config, 350);
+        self.widget_pop_in_id = Some(id);
+        self.play_ui_sound_kind(UiSoundKind::TabSwitch);
+        self.expand_page(CarouselPage::Widgets);
+        self.set_status(format!("{} docked to Notch", id.short_label()));
+        self.recompute_targets();
+        self.dirty = true;
     }
 }

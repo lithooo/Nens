@@ -1042,6 +1042,140 @@ impl WidgetId {
     }
 }
 
+/// Grid span presets for Bento widget cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum WidgetSpan {
+    #[default]
+    Small1x1,
+    Wide2x1,
+    Tall1x2,
+    Large2x2,
+}
+
+impl WidgetSpan {
+    #[allow(dead_code)]
+    pub const ALL: [WidgetSpan; 4] = [
+        WidgetSpan::Small1x1,
+        WidgetSpan::Wide2x1,
+        WidgetSpan::Tall1x2,
+        WidgetSpan::Large2x2,
+    ];
+
+    #[inline]
+    pub const fn cols(self) -> usize {
+        match self {
+            Self::Small1x1 | Self::Tall1x2 => 1,
+            Self::Wide2x1 | Self::Large2x2 => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn rows(self) -> usize {
+        match self {
+            Self::Small1x1 | Self::Wide2x1 => 1,
+            Self::Tall1x2 | Self::Large2x2 => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small1x1 => "1×1",
+            Self::Wide2x1 => "2×1",
+            Self::Tall1x2 => "1×2",
+            Self::Large2x2 => "2×2",
+        }
+    }
+
+    #[inline]
+    pub const fn default_for(id: WidgetId) -> Self {
+        match id {
+            WidgetId::Weather
+            | WidgetId::Clock
+            | WidgetId::QuickActions
+            | WidgetId::ConnectedDevicesBattery => Self::Small1x1,
+            WidgetId::SystemVitals
+            | WidgetId::PowerPerformance
+            | WidgetId::CodingAgentsDevStatus => Self::Wide2x1,
+            WidgetId::QuickNotesScratchpad => Self::Tall1x2,
+        }
+    }
+
+    #[inline]
+    pub const fn supported_spans(id: WidgetId) -> &'static [WidgetSpan] {
+        match id {
+            WidgetId::Weather => &[
+                Self::Small1x1,
+                Self::Wide2x1,
+                Self::Tall1x2,
+                Self::Large2x2,
+            ],
+            WidgetId::Clock => &[Self::Small1x1, Self::Wide2x1, Self::Large2x2],
+            WidgetId::SystemVitals => &[
+                Self::Small1x1,
+                Self::Wide2x1,
+                Self::Tall1x2,
+                Self::Large2x2,
+            ],
+            WidgetId::QuickActions => &[Self::Small1x1, Self::Wide2x1, Self::Tall1x2],
+            WidgetId::PowerPerformance => &[Self::Small1x1, Self::Wide2x1, Self::Tall1x2],
+            WidgetId::ConnectedDevicesBattery => &[Self::Small1x1, Self::Wide2x1, Self::Tall1x2],
+            WidgetId::CodingAgentsDevStatus => &[
+                Self::Small1x1,
+                Self::Wide2x1,
+                Self::Tall1x2,
+                Self::Large2x2,
+            ],
+            WidgetId::QuickNotesScratchpad => &[
+                Self::Small1x1,
+                Self::Wide2x1,
+                Self::Tall1x2,
+                Self::Large2x2,
+            ],
+        }
+    }
+
+    #[must_use]
+    pub fn nearest_supported(id: WidgetId, want_cols: usize, want_rows: usize) -> Self {
+        let supported = Self::supported_spans(id);
+        let def = Self::default_for(id);
+        let wc = want_cols.clamp(1, 2) as isize;
+        let wr = want_rows.clamp(1, 2) as isize;
+        let mut best = supported[0];
+        let mut best_score = (isize::MAX, true);
+        for &sp in supported {
+            let dc = sp.cols() as isize - wc;
+            let dr = sp.rows() as isize - wr;
+            let dist = dc * dc + dr * dr;
+            let not_def = sp != def;
+            let score = (dist, not_def);
+            if score < best_score {
+                best_score = score;
+                best = sp;
+            }
+        }
+        best
+    }
+
+    #[inline]
+    pub fn supports_horizontal_resize(id: WidgetId) -> bool {
+        let sup = Self::supported_spans(id);
+        sup.iter().any(|s| s.cols() == 1) && sup.iter().any(|s| s.cols() == 2)
+    }
+
+    #[inline]
+    pub fn supports_vertical_resize(id: WidgetId) -> bool {
+        let sup = Self::supported_spans(id);
+        sup.iter().any(|s| s.rows() == 1) && sup.iter().any(|s| s.rows() == 2)
+    }
+}
+
+/// Returns the supported Bento `WidgetSpan` sizes for `widget_kind`.
+#[inline]
+pub const fn supported_spans(widget_kind: WidgetId) -> &'static [WidgetSpan] {
+    WidgetSpan::supported_spans(widget_kind)
+}
+
 /// Persistent Snap-Grid & Floating Desktop state for an individual widget card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WidgetSlotConfig {
@@ -1056,6 +1190,8 @@ pub struct WidgetSlotConfig {
     pub floating_y: Option<i32>,
     #[serde(default = "default_true_widget")]
     pub always_on_top: bool,
+    #[serde(default)]
+    pub span: Option<WidgetSpan>,
 }
 
 impl WidgetSlotConfig {
@@ -1067,7 +1203,15 @@ impl WidgetSlotConfig {
             floating_x: None,
             floating_y: None,
             always_on_top: true,
+            span: None,
         }
+    }
+
+    #[inline]
+    pub fn effective_span(&self) -> WidgetSpan {
+        self.span
+            .filter(|sp| WidgetSpan::supported_spans(self.id).contains(sp))
+            .unwrap_or_else(|| WidgetSpan::default_for(self.id))
     }
 }
 

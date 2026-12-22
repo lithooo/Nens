@@ -283,6 +283,10 @@ impl AppState {
                 if page == CarouselPage::Music {
                     self.maybe_fetch_lyrics(hwnd.0 as usize);
                 }
+                if page != CarouselPage::Widgets {
+                    self.set_widgets_edit_mode(false);
+                    self.set_widgets_float_mode(false);
+                }
                 self.begin_page_transition(prev_active, page, None);
                 self.set_carousel_target_shortest(page);
                 self.sync_webcam_activation(hwnd);
@@ -323,6 +327,10 @@ impl AppState {
                     && !self.is_light_power_mode()
                 {
                     self.dock_icon_kicks[page as usize].impulse(8.5);
+                }
+                if page != CarouselPage::Widgets {
+                    self.set_widgets_edit_mode(false);
+                    self.set_widgets_float_mode(false);
                 }
                 self.begin_page_transition(prev_active, page, Some(-1.0));
                 let next_target = self.page_pos.target.round() - 1.0;
@@ -365,6 +373,10 @@ impl AppState {
                     && !self.is_light_power_mode()
                 {
                     self.dock_icon_kicks[page as usize].impulse(8.5);
+                }
+                if page != CarouselPage::Widgets {
+                    self.set_widgets_edit_mode(false);
+                    self.set_widgets_float_mode(false);
                 }
                 self.begin_page_transition(prev_active, page, Some(1.0));
                 let next_target = self.page_pos.target.round() + 1.0;
@@ -1559,14 +1571,15 @@ impl AppState {
                 let slot = self.config.widget_slot_mut(id);
                 slot.enabled = true;
                 slot.detached = true;
-                let _ = crate::config::save_config(&self.config);
+                crate::config::request_debounced_config_save(&self.config, 350);
                 self.set_status(format!("{} popped out to desktop", id.short_label()));
                 self.dirty = true;
             }
             UiAction::WidgetDock(id) => {
                 let slot = self.config.widget_slot_mut(id);
                 slot.detached = false;
-                let _ = crate::config::save_config(&self.config);
+                crate::config::request_debounced_config_save(&self.config, 350);
+                self.widget_pop_in_id = Some(id);
                 self.set_status(format!("{} docked back to Notch", id.short_label()));
                 self.dirty = true;
             }
@@ -1575,7 +1588,7 @@ impl AppState {
                 for w in &mut self.config.widgets {
                     w.detached = false;
                 }
-                let _ = crate::config::save_config(&self.config);
+                crate::config::request_debounced_config_save(&self.config, 350);
                 self.set_status("All floating widgets docked to Notch");
                 self.dirty = true;
             }
@@ -1584,7 +1597,7 @@ impl AppState {
                 let slot = self.config.widget_slot_mut(id);
                 slot.always_on_top = !slot.always_on_top;
                 let on = slot.always_on_top;
-                let _ = crate::config::save_config(&self.config);
+                crate::config::request_debounced_config_save(&self.config, 350);
                 self.set_status(if on {
                     "Widget Always on Top: On"
                 } else {
@@ -1593,9 +1606,28 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::WidgetsToggleCustomize => {
-                self.widgets_customize_mode = !self.widgets_customize_mode;
-                self.widgets_scroll = 0.0;
-                self.widget_drag = None;
+                let next = !self.widgets_customize_mode;
+                self.set_widgets_edit_mode(next);
+            }
+            UiAction::WidgetsToggleFloatMode => {
+                let next = !self.widgets_float_mode;
+                self.set_widgets_float_mode(next);
+            }
+            UiAction::WidgetsResetLayout => {
+                self.config.reset_widgets_layout();
+                crate::config::request_debounced_config_save(&self.config, 350);
+                self.set_status("Widget layout reset to defaults");
+                self.dirty = true;
+            }
+            UiAction::WidgetSetSpan(id, span) => {
+                let resolved = if crate::config::supported_spans(id).contains(&span) {
+                    span
+                } else {
+                    crate::config::WidgetSpan::nearest_supported(id, span.cols(), span.rows())
+                };
+                let slot = self.config.widget_slot_mut(id);
+                slot.span = Some(resolved);
+                crate::config::request_debounced_config_save(&self.config, 350);
                 self.dirty = true;
             }
             UiAction::WidgetToggleEnabled(id) => {
@@ -1760,25 +1792,33 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::CalendarPrevMonth => {
-                self.calendar_view_ym = crate::widgets::calendar::step_month_ym(
-                    self.calendar_view_ym.0,
-                    self.calendar_view_ym.1,
-                    -1,
-                );
+                let prev_ym = self.calendar_view_ym;
+                let next_ym = crate::widgets::calendar::step_month_ym(prev_ym.0, prev_ym.1, -1);
+                self.calendar_view_ym = next_ym;
+                self.begin_calendar_month_transition(prev_ym, next_ym, Some(-1.0));
                 self.dirty = true;
             }
             UiAction::CalendarNextMonth => {
-                self.calendar_view_ym = crate::widgets::calendar::step_month_ym(
-                    self.calendar_view_ym.0,
-                    self.calendar_view_ym.1,
-                    1,
-                );
+                let prev_ym = self.calendar_view_ym;
+                let next_ym = crate::widgets::calendar::step_month_ym(prev_ym.0, prev_ym.1, 1);
+                self.calendar_view_ym = next_ym;
+                self.begin_calendar_month_transition(prev_ym, next_ym, Some(1.0));
                 self.dirty = true;
             }
             UiAction::CalendarSelectDay(y, m, d) => {
+                let prev_ym = self.calendar_view_ym;
+                let prev_ymd = self.calendar_selected_ymd;
                 self.calendar_selected_ymd = (y, m, d);
                 self.calendar_view_ym = (y, m);
                 self.calendar_agenda_scroll = 0.0;
+                if prev_ym != (y, m) {
+                    self.begin_calendar_month_transition(prev_ym, (y, m), None);
+                } else {
+                    self.sync_calendar_selection_spring(false);
+                }
+                if prev_ymd != (y, m, d) {
+                    self.trigger_calendar_agenda_transition();
+                }
                 if self.calendar_form_open && self.calendar_editing_id.is_none() {
                     self.calendar_form_date = crate::widgets::calendar::format_ymd((y, m, d));
                 }
@@ -1786,9 +1826,19 @@ impl AppState {
             }
             UiAction::CalendarJumpToday => {
                 let (today, _, _) = crate::widgets::calendar::local_today_and_tz();
+                let prev_ym = self.calendar_view_ym;
+                let prev_ymd = self.calendar_selected_ymd;
                 self.calendar_selected_ymd = today;
                 self.calendar_view_ym = (today.0, today.1);
                 self.calendar_agenda_scroll = 0.0;
+                if prev_ym != (today.0, today.1) {
+                    self.begin_calendar_month_transition(prev_ym, (today.0, today.1), None);
+                } else {
+                    self.sync_calendar_selection_spring(false);
+                }
+                if prev_ymd != today {
+                    self.trigger_calendar_agenda_transition();
+                }
                 self.dirty = true;
             }
             UiAction::CalendarJumpToUpcoming => {
@@ -1800,12 +1850,13 @@ impl AppState {
                     self.calendar_selected_ymd = today;
                     self.calendar_view_ym = (today.0, today.1);
                 }
-                self.calendar_form_open = false;
+                self.set_calendar_form_open(false);
+                self.sync_calendar_selection_spring(true);
                 self.calendar_agenda_scroll = 0.0;
                 self.expand_page(CarouselPage::Calendar);
             }
             UiAction::CalendarOpenNewForm => {
-                self.calendar_form_open = true;
+                self.set_calendar_form_open(true);
                 self.calendar_editing_id = None;
                 self.calendar_form_title.clear();
                 self.calendar_form_date =
@@ -1828,7 +1879,7 @@ impl AppState {
                     .find(|e| e.id == id && e.is_local())
                     .cloned()
                 {
-                    self.calendar_form_open = true;
+                    self.set_calendar_form_open(true);
                     self.calendar_editing_id = Some(ev.id);
                     self.calendar_form_title = ev.title;
                     self.calendar_form_date =
@@ -1911,9 +1962,16 @@ impl AppState {
                                 self.set_status("Event added");
                             }
                             self.calendar_store.save();
+                            let prev_ym = self.calendar_view_ym;
                             self.calendar_selected_ymd = ymd;
                             self.calendar_view_ym = (ymd.0, ymd.1);
-                            self.calendar_form_open = false;
+                            if prev_ym != (ymd.0, ymd.1) {
+                                self.begin_calendar_month_transition(prev_ym, (ymd.0, ymd.1), None);
+                            } else {
+                                self.sync_calendar_selection_spring(false);
+                            }
+                            self.set_calendar_form_open(false);
+                            self.trigger_calendar_agenda_transition();
                             self.calendar_editing_id = None;
                             self.calendar_form_error = None;
                             self.focused_field = FocusedField::None;
@@ -1930,7 +1988,7 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::CalendarCancelForm => {
-                self.calendar_form_open = false;
+                self.set_calendar_form_open(false);
                 self.calendar_editing_id = None;
                 self.calendar_form_error = None;
                 if self.focused_field.is_calendar_form() {

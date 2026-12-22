@@ -509,7 +509,7 @@ impl WindowContext {
             }
             30 => {
                 // Smart Daily Greeting + Live Weather Pill
-                self.app.trigger_smart_greeting(self.hwnd);
+                let _ = self.app.trigger_smart_greeting_with_force(self.hwnd, true);
             }
             31 => {
                 // Per-Digit Rolling Odometer Volume sweep demo
@@ -802,6 +802,7 @@ impl WindowContext {
             || self.app.dragging_focus_vol
             || self.app.dragging_scrollbar.is_some()
             || self.app.widget_drag.as_ref().is_some_and(|d| d.dragging)
+            || self.app.widget_resize.is_some()
             || self.dragging_focus_mix_sound.is_some()
             || self.dragging_app_vol_pid.is_some()
             || self.app.ai_selecting

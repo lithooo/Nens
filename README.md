@@ -11,7 +11,7 @@
 
 **A native OLED Dynamic Island & desktop productivity hub for Windows 10/11.**
 
-[![Release](https://img.shields.io/badge/Download-v1.4.0-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases/tag/v1.4.0)
+[![Release](https://img.shields.io/badge/Download-v1.5.0-38BDF8?style=for-the-badge)](https://github.com/lithooo/Nens/releases/tag/v1.5.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/lithooo/Nens/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/lithooo/Nens/actions/workflows/ci.yml)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows)](https://github.com/lithooo/Nens/releases/latest)
 [![Companion](https://img.shields.io/badge/Android-Nens%20Companion%20v5.3.0-34D399?style=for-the-badge&logo=android)](https://github.com/lithooo/Nens-Companion)
@@ -19,8 +19,8 @@
 
 <br />
 
-<a href="https://github.com/lithooo/Nens/releases/download/v1.4.0/Nens-v1.4.0-Setup.exe"><img src="https://img.shields.io/badge/Download_Installer-Nens_v1.4.0_Setup-0EA5E9?style=for-the-badge&logo=windows" alt="Download Windows Installer" /></a>&nbsp;
-<a href="https://github.com/lithooo/Nens/releases/download/v1.4.0/Nens-v1.4.0-Windows-Portable.zip"><img src="https://img.shields.io/badge/Portable_ZIP-Standalone_EXE-1E293B?style=for-the-badge" alt="Download Portable ZIP" /></a>&nbsp;
+<a href="https://github.com/lithooo/Nens/releases/download/v1.5.0/Nens-v1.5.0-Setup.exe"><img src="https://img.shields.io/badge/Download_Installer-Nens_v1.5.0_Setup-0EA5E9?style=for-the-badge&logo=windows" alt="Download Windows Installer" /></a>&nbsp;
+<a href="https://github.com/lithooo/Nens/releases/download/v1.5.0/Nens-v1.5.0-Windows-Portable.zip"><img src="https://img.shields.io/badge/Portable_ZIP-Standalone_EXE-1E293B?style=for-the-badge" alt="Download Portable ZIP" /></a>&nbsp;
 <a href="https://github.com/lithooo/Nens-Companion/releases/latest"><img src="https://img.shields.io/badge/Android_Companion-v5.3.0_APK-10B981?style=for-the-badge&logo=android" alt="Get Android Companion" /></a>
 
 </div>
@@ -65,7 +65,7 @@
 | **Media & System Audio** | Multi-player media switching, synced lyrics (split view or floating capsule), per-app volume sliders with live peak meters, instant output switching, and 48 kHz PC-to-phone audio streaming. |
 | **Smart Shelf & Basket** | Unified `Files`, `Clipboard`, and `Phone` views with category filters, real image/video/PDF thumbnails, drag-out previews, mouse-jiggle drop basket, and built-in media/PDF Transform tools. |
 | **Ask AI & Annotation** | Streaming chat & full-duplex Live screen share with Google Gemini or local Ollama / LM Studio, Lightshot-style region snipping, and offline English / Arabic OCR. |
-| **Focus, Widgets & Prayer** | Pomodoro/Timer/Stopwatch with DND sync, 9 embedded ambient soundscapes, live weather & system vitals, screen/GIF recorder with Quick Trim, and offline Prayer times with celestial arc. |
+| **Focus, Widgets & Prayer** | Pomodoro/Timer/Stopwatch with DND sync, 9 embedded ambient soundscapes, interactive resizable Bento widget grid (`1×1`/`2×1`/`1×2`/`2×2`) with drag-to-float & drag-to-Notch docking, live weather & system vitals, screen/GIF recorder with Quick Trim, and offline Prayer times with celestial arc. |
 | **Encrypted Continuity** | Zero-trust authenticated sync (`AES-256-GCM`) with Android notifications + inline reply, bidirectional clipboard, PC file browsing, and automatic failover across 4 network routes. |
 
 ---
@@ -74,7 +74,7 @@
 
 ```mermaid
 flowchart LR
-    PC["Windows PC (Nens v1.4.0)"]
+    PC["Windows PC (Nens v1.5.0)"]
     R1["USB ADB · Wired"]
     R2["Local Wi-Fi · LAN"]
     R3["Tailscale · Mesh"]
@@ -96,8 +96,8 @@ flowchart LR
 <summary><strong>Quick Start & 4-Route Pairing Guide</strong></summary>
 
 ### Install on Windows
-1. **Installer (Recommended):** Download **`Nens-v1.4.0-Setup.exe`** from **[GitHub Releases](https://github.com/lithooo/Nens/releases/tag/v1.4.0)** and run it (includes optional Windows startup and Port `47821` firewall rules).
-2. **Portable ZIP:** Download **`Nens-v1.4.0-Windows-Portable.zip`**, extract, and launch **`Nens.exe`**.
+1. **Installer (Recommended):** Download **`Nens-v1.5.0-Setup.exe`** from **[GitHub Releases](https://github.com/lithooo/Nens/releases/tag/v1.5.0)** and run it (includes optional Windows startup and Port `47821` firewall rules).
+2. **Portable ZIP:** Download **`Nens-v1.5.0-Windows-Portable.zip`**, extract, and launch **`Nens.exe`**.
 3. Complete the 3-step onboarding to choose Notch or Dynamic Island style and optionally connect a **[Google Gemini API key](https://aistudio.google.com/apikey)** (stored encrypted via Windows DPAPI) or a local Ollama / LM Studio endpoint.
 
 ### Pair Android Companion

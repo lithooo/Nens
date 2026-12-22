@@ -3,9 +3,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
-    D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1DeviceContext, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
+    D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, IDWriteTypography, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -15,16 +15,19 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::app::{
-    action_control_id, get_tick_ms, AppState, NotchLifecycle, OledScrollId, UiAction,
-    WidgetDragState,
+    action_control_id, get_tick_ms, AppState, OledScrollId, UiAction, WidgetCardAnim,
+    WidgetResizeAxis,
 };
-use crate::config::{NotchPowerMode, WidgetId, WidgetSlotConfig};
+use crate::config::{supported_spans, NotchPowerMode, WidgetId, WidgetSlotConfig, WidgetSpan};
 use crate::render::geometry::{rgba, rgba_f};
 use crate::render::gpu::GpuRenderer;
 use crate::util::spring::lerp;
 use crate::widgets::audio_power::WindowsPowerPlan;
 
 use super::*;
+
+pub const WIDGET_MIN_META_FONT_PX: f32 = 10.5;
+pub const WIDGET_MIN_LABEL_FONT_PX: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WidgetGridSlot {
@@ -34,6 +37,81 @@ pub struct WidgetGridSlot {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BentoGridSlot {
+    pub index: usize,
+    pub id: WidgetId,
+    pub span: WidgetSpan,
+    pub col: usize,
+    pub row: usize,
+    pub x: f32,
+    pub y_unscrolled: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BentoGridMetrics {
+    pub cols: usize,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub gap: f32,
+    pub total_rows: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetLayoutTier {
+    Compact1x1,
+    Wide2x1,
+    Tall1x2,
+    Large2x2,
+}
+
+/// Resolves the responsive layout tier for a widget card from its explicit `WidgetSpan`
+/// or, for detached floating rects, from its actual logical `(w, h)` dimensions.
+#[must_use]
+pub fn resolve_widget_layout_tier(span: Option<WidgetSpan>, w: f32, h: f32) -> WidgetLayoutTier {
+    if let Some(sp) = span {
+        return match sp {
+            WidgetSpan::Small1x1 => WidgetLayoutTier::Compact1x1,
+            WidgetSpan::Wide2x1 => WidgetLayoutTier::Wide2x1,
+            WidgetSpan::Tall1x2 => WidgetLayoutTier::Tall1x2,
+            WidgetSpan::Large2x2 => WidgetLayoutTier::Large2x2,
+        };
+    }
+    let wide = w >= 250.0;
+    let tall = h >= 175.0;
+    match (wide, tall) {
+        (true, true) => WidgetLayoutTier::Large2x2,
+        (true, false) => WidgetLayoutTier::Wide2x1,
+        (false, true) => WidgetLayoutTier::Tall1x2,
+        (false, false) => WidgetLayoutTier::Compact1x1,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct WidgetFonts<'a> {
+    pub meta: &'a IDWriteTextFormat,  // >= 10.5px
+    pub label: &'a IDWriteTextFormat, // >= 12.0px
+    pub bold: &'a IDWriteTextFormat,  // >= 12.0px semi-bold
+    pub title: &'a IDWriteTextFormat, // >= 14.5px semi-bold/bold
+    pub hero: &'a IDWriteTextFormat,  // >= 22.0px bold
+}
+
+impl<'a> WidgetFonts<'a> {
+    #[inline]
+    pub fn from_gpu(gpu: &'a GpuRenderer) -> Self {
+        Self {
+            meta: &gpu.styles.small,
+            label: &gpu.styles.body,
+            bold: &gpu.styles.bold,
+            title: &gpu.styles.title,
+            hero: &gpu.styles.hero,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +194,20 @@ pub fn visible_docked_widgets(
         .collect()
 }
 
+/// Returns enabled, non-detached `(WidgetId, WidgetSpan)` pairs in user grid order.
+#[must_use]
+pub fn visible_docked_widget_items(
+    widgets: &[WidgetSlotConfig],
+    bt_battery_count: usize,
+) -> Vec<(WidgetId, WidgetSpan)> {
+    widgets
+        .iter()
+        .filter(|w| w.enabled && !w.detached)
+        .filter(|w| w.id != WidgetId::ConnectedDevicesBattery || bt_battery_count > 0)
+        .map(|w| (w.id, w.effective_span()))
+        .collect()
+}
+
 /// Structured Bento column count matching visible card count with zero mid-row gaps.
 #[must_use]
 pub const fn snap_grid_columns_for_count(count: usize) -> usize {
@@ -150,9 +242,7 @@ pub fn format_weather_card_texts(
     (primary, unit, condition)
 }
 
-/// Computes aligned Snap-Grid Bento rectangles inside `(gx, gy, gw, view_h)` for `visible`.
-/// Automatically balances partial final rows (e.g. 3 -> 2+1 full, 5 -> 3+2 half, 7 -> 3+3+1 full)
-/// so the Bento layout never leaves awkward blank holes.
+/// Legacy uniform Snap-Grid helper retained for backward-compatible layout checks.
 #[must_use]
 pub fn compute_widget_grid_slots(
     visible: &[WidgetId],
@@ -195,6 +285,126 @@ pub fn compute_widget_grid_slots(
         });
     }
     (slots, max_scroll)
+}
+
+/// Computes span-aware Bento grid slots inside `(gx, gy, gw, view_h)` for `items`.
+/// Strictly preserves each widget's configured `WidgetSpan` (zero arbitrary stretching
+/// across empty columns when a sibling widget is detached or hidden).
+#[must_use]
+pub fn compute_bento_grid_layout(
+    items: &[(WidgetId, WidgetSpan)],
+    gx: f32,
+    gy: f32,
+    gw: f32,
+    view_h: f32,
+    scroll: f32,
+) -> (Vec<BentoGridSlot>, f32, BentoGridMetrics) {
+    let cols: usize = if gw >= 360.0 { 3 } else { 2 };
+    let gap = 8.0_f32;
+    let cell_w = ((gw - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(110.0);
+    let cell_h = ((view_h - gap) * 0.5).clamp(90.0, 146.0);
+
+    if items.is_empty() {
+        return (
+            Vec::new(),
+            0.0,
+            BentoGridMetrics {
+                cols,
+                cell_w,
+                cell_h,
+                gap,
+                total_rows: 0,
+            },
+        );
+    }
+
+    let mut grid: Vec<Vec<bool>> = Vec::with_capacity(8);
+    let ensure_rows = |g: &mut Vec<Vec<bool>>, needed: usize, c: usize| {
+        while g.len() < needed {
+            g.push(vec![false; c]);
+        }
+    };
+
+    let mut placed: Vec<(usize, WidgetId, WidgetSpan, usize, usize, usize, usize)> =
+        Vec::with_capacity(items.len());
+    let mut max_row_used: usize = 0;
+
+    for (idx, &(id, span)) in items.iter().enumerate() {
+        let c_span = span.cols().min(cols).max(1);
+        let r_span = span.rows().max(1);
+        let mut found = None;
+        let mut r = 0_usize;
+        while found.is_none() {
+            ensure_rows(&mut grid, r + r_span, cols);
+            for c in 0..=cols - c_span {
+                let mut free = true;
+                for rr in r..r + r_span {
+                    for cc in c..c + c_span {
+                        if grid[rr][cc] {
+                            free = false;
+                            break;
+                        }
+                    }
+                    if !free {
+                        break;
+                    }
+                }
+                if free {
+                    found = Some((r, c));
+                    break;
+                }
+            }
+            if found.is_none() {
+                r += 1;
+            }
+        }
+        let (pr, pc) = found.unwrap();
+        for rr in pr..pr + r_span {
+            for cc in pc..pc + c_span {
+                grid[rr][cc] = true;
+            }
+        }
+        max_row_used = max_row_used.max(pr + r_span);
+        placed.push((idx, id, span, pc, pr, c_span, r_span));
+    }
+
+    let total_h =
+        max_row_used as f32 * cell_h + (max_row_used.saturating_sub(1) as f32) * gap;
+    let max_scroll = (total_h - view_h).max(0.0);
+    let clamped_scroll = scroll.clamp(0.0, max_scroll);
+
+    let mut slots = Vec::with_capacity(placed.len());
+    for (index, id, span, col, row, c_span, r_span) in placed {
+        let sx = gx + col as f32 * (cell_w + gap);
+        let sy_unscrolled = gy + row as f32 * (cell_h + gap);
+        let sy = sy_unscrolled - clamped_scroll;
+        let sw = c_span as f32 * cell_w + (c_span.saturating_sub(1) as f32) * gap;
+        let sh = r_span as f32 * cell_h + (r_span.saturating_sub(1) as f32) * gap;
+        slots.push(BentoGridSlot {
+            index,
+            id,
+            span,
+            col,
+            row,
+            x: sx,
+            y_unscrolled: sy_unscrolled,
+            y: sy,
+            w: sw,
+            h: sh,
+        });
+    }
+
+    (
+        slots,
+        max_scroll,
+        BentoGridMetrics {
+            cols,
+            cell_w,
+            cell_h,
+            gap,
+            total_rows: max_row_used,
+        },
+    )
 }
 
 pub(in crate::render::ui) unsafe fn draw_vital_ring(
@@ -267,7 +477,6 @@ pub(in crate::render::ui) unsafe fn draw_vital_ring(
 
 unsafe fn draw_popout_glyph(dc: &ID2D1DeviceContext, cx: f32, cy: f32, col: D2D1_COLOR_F) {
     if let Some(br) = solid_brush(dc, col) {
-        // Open box + outward NE arrow
         dc.DrawLine(Vector2::new(cx - 4.0, cy - 3.5), Vector2::new(cx - 1.0, cy - 3.5), &*br, 1.25, None);
         dc.DrawLine(Vector2::new(cx - 4.0, cy - 3.5), Vector2::new(cx - 4.0, cy + 4.0), &*br, 1.25, None);
         dc.DrawLine(Vector2::new(cx - 4.0, cy + 4.0), Vector2::new(cx + 3.5, cy + 4.0), &*br, 1.25, None);
@@ -281,7 +490,6 @@ unsafe fn draw_popout_glyph(dc: &ID2D1DeviceContext, cx: f32, cy: f32, col: D2D1
 
 pub(crate) unsafe fn draw_dock_in_glyph(dc: &ID2D1DeviceContext, cx: f32, cy: f32, col: D2D1_COLOR_F) {
     if let Some(br) = solid_brush(dc, col) {
-        // Top notch silhouette bar + upward dock arrow
         fill_rounded(dc, rect(cx - 5.0, cy - 4.2, cx + 5.0, cy - 2.2), 1.0, col);
         dc.DrawLine(Vector2::new(cx, cy + 4.2), Vector2::new(cx, cy - 0.2), &*br, 1.35, None);
         dc.DrawLine(Vector2::new(cx - 2.8, cy + 1.8), Vector2::new(cx, cy - 0.8), &*br, 1.35, None);
@@ -289,7 +497,13 @@ pub(crate) unsafe fn draw_dock_in_glyph(dc: &ID2D1DeviceContext, cx: f32, cy: f3
     }
 }
 
-pub(crate) unsafe fn draw_pin_tiny_glyph(dc: &ID2D1DeviceContext, cx: f32, cy: f32, active: bool, col: D2D1_COLOR_F) {
+pub(crate) unsafe fn draw_pin_tiny_glyph(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    active: bool,
+    col: D2D1_COLOR_F,
+) {
     if active {
         fill_rounded(dc, rect(cx - 3.2, cy - 3.2, cx + 3.2, cy + 3.2), 3.2, col);
     } else if let Some(br) = solid_brush(dc, col) {
@@ -306,54 +520,247 @@ pub(crate) unsafe fn draw_pin_tiny_glyph(dc: &ID2D1DeviceContext, cx: f32, cy: f
     }
 }
 
-fn push_widget_hit_notch(
-    app: &mut AppState,
-    cx: f32,
-    sc: f32,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    action: UiAction,
-    hits: Option<&mut Vec<FloatingWidgetHit>>,
-) {
-    if let Some(hlist) = hits {
-        hlist.push(FloatingWidgetHit { x, y, w, h, action });
-    } else {
-        push_hit(app, cx, sc, x, y, w, h, action);
+unsafe fn draw_pencil_tiny_glyph(dc: &ID2D1DeviceContext, cx: f32, cy: f32, col: D2D1_COLOR_F) {
+    if let Some(br) = solid_brush(dc, col) {
+        dc.DrawLine(Vector2::new(cx - 3.6, cy + 3.6), Vector2::new(cx + 2.8, cy - 2.8), &*br, 1.35, None);
+        dc.DrawLine(Vector2::new(cx + 1.4, cy - 4.0), Vector2::new(cx + 4.0, cy - 1.4), &*br, 1.35, None);
+        dc.DrawLine(Vector2::new(cx - 4.0, cy + 4.0), Vector2::new(cx - 1.6, cy + 3.8), &*br, 1.2, None);
     }
 }
 
+unsafe fn draw_weather_glyph(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    label: &str,
+    fade: f32,
+) {
+    let low = label.to_ascii_lowercase();
+    let is_rain = low.contains("rain") || low.contains("drizzle") || low.contains("shower") || low.contains("storm");
+    let is_cloud = low.contains("cloud") || low.contains("overcast") || low.contains("fog") || is_rain;
+    let is_clear = low.contains("clear") || low.contains("sun");
+
+    if is_clear || low.contains("partly") {
+        let sx = if low.contains("partly") { cx - 3.0 } else { cx };
+        let sy = if low.contains("partly") { cy - 2.2 } else { cy };
+        let sun_col = rgba(251, 191, 36, 0.96 * fade);
+        if let Some(br) = solid_brush(dc, sun_col) {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(sx, sy),
+                    radiusX: if low.contains("partly") { 4.2 } else { 5.0 },
+                    radiusY: if low.contains("partly") { 4.2 } else { 5.0 },
+                },
+                &*br,
+            );
+            if is_clear && !low.contains("partly") {
+                for i in 0..8 {
+                    let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                    let x0 = sx + ang.cos() * 6.8;
+                    let y0 = sy + ang.sin() * 6.8;
+                    let x1 = sx + ang.cos() * 8.6;
+                    let y1 = sy + ang.sin() * 8.6;
+                    dc.DrawLine(Vector2::new(x0, y0), Vector2::new(x1, y1), &*br, 1.3, None);
+                }
+            }
+        }
+    }
+    if is_cloud {
+        let cloud_col = rgba(226, 232, 240, 0.94 * fade);
+        fill_rounded(dc, rect(cx - 7.5, cy - 1.0, cx + 7.5, cy + 5.0), 3.0, cloud_col);
+        if let Some(br) = solid_brush(dc, cloud_col) {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx - 2.0, cy - 1.5),
+                    radiusX: 4.2,
+                    radiusY: 4.2,
+                },
+                &*br,
+            );
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx + 3.0, cy - 0.3),
+                    radiusX: 3.3,
+                    radiusY: 3.3,
+                },
+                &*br,
+            );
+        }
+    }
+    if is_rain {
+        if let Some(br) = solid_brush(dc, rgba(96, 165, 250, 0.95 * fade)) {
+            for dx in [-3.5_f32, 0.5, 4.5] {
+                dc.DrawLine(
+                    Vector2::new(cx + dx, cy + 6.4),
+                    Vector2::new(cx + dx - 1.2, cy + 9.2),
+                    &*br,
+                    1.35,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+unsafe fn draw_day_night_glyph(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    is_daytime: bool,
+    fade: f32,
+) {
+    if is_daytime {
+        if let Some(br) = solid_brush(dc, rgba(251, 191, 36, 0.94 * fade)) {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx, cy),
+                    radiusX: 3.8,
+                    radiusY: 3.8,
+                },
+                &*br,
+            );
+        }
+    } else if let (Some(mbr), Some(bbr)) = (
+        solid_brush(dc, rgba(147, 197, 253, 0.94 * fade)),
+        solid_brush(dc, rgba(18, 18, 20, 0.98 * fade)),
+    ) {
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: 4.8,
+                radiusY: 4.8,
+            },
+            &*mbr,
+        );
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2::new(cx + 2.1, cy - 1.2),
+                radiusX: 3.9,
+                radiusY: 3.9,
+            },
+            &*bbr,
+        );
+    }
+}
+
+unsafe fn draw_quick_action_glyph(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    kind: usize,
+    active: bool,
+    col: D2D1_COLOR_F,
+    fade: f32,
+) {
+    let Some(br) = solid_brush(dc, col) else { return };
+    match kind {
+        0 => {
+            // Mic
+            fill_rounded(dc, rect(cx - 2.3, cy - 5.8, cx + 2.3, cy + 0.8), 2.3, col);
+            dc.DrawLine(Vector2::new(cx - 4.2, cy - 0.5), Vector2::new(cx - 4.2, cy + 1.8), &*br, 1.35, None);
+            dc.DrawLine(Vector2::new(cx - 4.2, cy + 1.8), Vector2::new(cx + 4.2, cy + 1.8), &*br, 1.35, None);
+            dc.DrawLine(Vector2::new(cx + 4.2, cy - 0.5), Vector2::new(cx + 4.2, cy + 1.8), &*br, 1.35, None);
+            dc.DrawLine(Vector2::new(cx, cy + 1.8), Vector2::new(cx, cy + 5.2), &*br, 1.35, None);
+            if active {
+                if let Some(sbr) = solid_brush(dc, rgba(245, 158, 11, 0.96 * fade)) {
+                    dc.DrawLine(Vector2::new(cx - 5.2, cy + 5.2), Vector2::new(cx + 5.2, cy - 5.2), &*sbr, 1.6, None);
+                }
+            }
+        }
+        1 => {
+            // Lock PC
+            let body = rect(cx - 4.8, cy - 1.0, cx + 4.8, cy + 5.4);
+            fill_rounded(dc, body, 2.2, col);
+            dc.DrawLine(Vector2::new(cx - 2.8, cy - 1.0), Vector2::new(cx - 2.8, cy - 4.4), &*br, 1.4, None);
+            dc.DrawLine(Vector2::new(cx - 2.8, cy - 4.4), Vector2::new(cx + 2.8, cy - 4.4), &*br, 1.4, None);
+            dc.DrawLine(Vector2::new(cx + 2.8, cy - 4.4), Vector2::new(cx + 2.8, cy - 1.0), &*br, 1.4, None);
+        }
+        2 => {
+            // DND Crescent Moon
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx, cy),
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                &*br,
+            );
+            let cut_col = if active {
+                rgba(48, 38, 72, 0.98 * fade)
+            } else {
+                rgba(26, 26, 29, 0.98 * fade)
+            };
+            if let Some(cbr) = solid_brush(dc, cut_col) {
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(cx + 2.4, cy - 1.6),
+                        radiusX: 4.1,
+                        radiusY: 4.1,
+                    },
+                    &*cbr,
+                );
+            }
+        }
+        _ => {
+            // Bluetooth rune
+            dc.DrawLine(Vector2::new(cx, cy - 5.6), Vector2::new(cx, cy + 5.6), &*br, 1.35, None);
+            dc.DrawLine(Vector2::new(cx, cy - 5.6), Vector2::new(cx + 3.8, cy - 2.2), &*br, 1.35, None);
+            dc.DrawLine(Vector2::new(cx + 3.8, cy - 2.2), Vector2::new(cx - 3.6, cy + 2.6), &*br, 1.35, None);
+            dc.DrawLine(Vector2::new(cx, cy + 5.6), Vector2::new(cx + 3.8, cy + 2.2), &*br, 1.35, None);
+            dc.DrawLine(Vector2::new(cx + 3.8, cy + 2.2), Vector2::new(cx - 3.6, cy - 2.6), &*br, 1.35, None);
+        }
+    }
+}
+
+#[inline]
+unsafe fn draw_tnum_or_aligned(
+    dc: &ID2D1DeviceContext,
+    tnum_ctx: Option<(&IDWriteFactory, Option<&IDWriteTypography>)>,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    col: D2D1_COLOR_F,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+) {
+    if let Some((dw, tn)) = tnum_ctx {
+        draw_text_tabular_raw(dw, tn, dc, fmt, text, dst, col, align, true);
+    } else {
+        draw_text_aligned(dc, fmt, text, dst, col, align, true);
+    }
+}
+
+/// Core pure-OLED Bento widget renderer shared by the Notch Widgets tab and Floating Desktop Widgets.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_widget_card_core(
     dc: &ID2D1DeviceContext,
-    caption_fmt: &IDWriteTextFormat,
-    small_fmt: &IDWriteTextFormat,
-    title_fmt: &IDWriteTextFormat,
-    hero_fmt: &IDWriteTextFormat,
+    fonts: WidgetFonts<'_>,
     snap: &WidgetCardSnapshot,
     id: WidgetId,
+    span_opt: Option<WidgetSpan>,
     card_r: D2D_RECT_F,
     fade: f32,
     is_hovered: bool,
     floating_mode: bool,
-    _always_on_top: bool,
+    float_mode_t: f32,
+    edit_mode_t: f32,
     tnum_ctx: Option<(&IDWriteFactory, Option<&IDWriteTypography>)>,
 ) -> Vec<FloatingWidgetHit> {
     let mut hits = Vec::new();
-    let tw = (card_r.right - card_r.left).max(120.0);
+    let tw = (card_r.right - card_r.left).max(110.0);
     let th = (card_r.bottom - card_r.top).max(74.0);
-    let compact = tw < 210.0;
+    let tier = resolve_widget_layout_tier(span_opt, tw, th);
+    let is_editing = edit_mode_t > 0.45;
+    let show_popout_badge = !floating_mode && float_mode_t > 0.03;
     let (acc_r, acc_g, acc_b) = snap.accent_rgb;
 
-    let card_bg = if is_hovered {
+    let card_bg = if is_hovered && !is_editing {
         rgba(22, 22, 25, 0.98 * fade)
     } else {
         rgba(18, 18, 20, 0.96 * fade)
     };
     fill_rounded(dc, card_r, 15.0, card_bg);
 
-    let title_right_pad = if is_hovered && !floating_mode { 36.0 } else if id == WidgetId::Clock { 28.0 } else { 12.0 };
-    // Register card-body fallback hit target so clicks inside non-control card areas never emit missing-hit misses
+    // Fallback card-body NoOp hit target so clicking blank areas shows Arrow and never logs misses.
     hits.push(FloatingWidgetHit {
         x: card_r.left,
         y: card_r.top,
@@ -361,18 +768,30 @@ pub(crate) unsafe fn draw_widget_card_core(
         h: th,
         action: UiAction::NoOp,
     });
+
+    let pad_x = 12.0_f32;
+    let hdr_top = card_r.top + 7.0;
+    let hdr_bot = card_r.top + 22.0;
+    let body_top = card_r.top + 24.0;
+    let body_bot = card_r.bottom - 8.0;
+    let header_right_reserve = if show_popout_badge || edit_mode_t > 0.15 {
+        36.0
+    } else if id == WidgetId::Clock {
+        28.0
+    } else {
+        12.0
+    };
+    let header_title = match tier {
+        WidgetLayoutTier::Compact1x1 | WidgetLayoutTier::Tall1x2 => id.short_label(),
+        WidgetLayoutTier::Wide2x1 | WidgetLayoutTier::Large2x2 => id.label(),
+    };
     if !floating_mode || id != WidgetId::Clock {
         draw_text_aligned(
             dc,
-            caption_fmt,
-            if compact { id.short_label() } else { id.label() },
-            rect(
-                card_r.left + 12.0,
-                card_r.top + 7.0,
-                card_r.right - title_right_pad,
-                card_r.top + 21.0,
-            ),
-            rgba(255, 255, 255, 0.56 * fade),
+            fonts.meta,
+            header_title,
+            rect(card_r.left + pad_x, hdr_top, card_r.right - header_right_reserve, hdr_bot),
+            rgba(255, 255, 255, 0.58 * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
@@ -380,88 +799,199 @@ pub(crate) unsafe fn draw_widget_card_core(
 
     match id {
         WidgetId::Weather => {
-            if let Some(w_snap) = &snap.local_weather {
-                let (w_disp, w_unit, w_cond) =
-                    format_weather_card_texts(w_snap.temp_c, &w_snap.label, false);
-                let left_split = card_r.left + (tw * 0.48).max(74.0);
-                let w_rect = rect(
-                    card_r.left + 12.0,
-                    card_r.top + 21.0,
-                    left_split - 18.0,
-                    card_r.bottom - 20.0,
-                );
-                let w_fmt = if compact { title_fmt } else { hero_fmt };
-                if let Some((dw, tn)) = tnum_ctx {
-                    draw_text_tabular_raw(dw, tn, dc, w_fmt, &w_disp, w_rect, rgba(255, 255, 255, 0.98 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                } else {
-                    draw_text_aligned(dc, w_fmt, &w_disp, w_rect, rgba(255, 255, 255, 0.98 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                }
-                let unit_x = (card_r.left + 12.0 + (w_disp.len() as f32 * if compact { 10.0 } else { 13.0 })).min(left_split - 18.0);
-                draw_text_aligned(
-                    dc,
-                    caption_fmt,
-                    &w_unit,
-                    rect(unit_x, card_r.top + 25.0, unit_x + 22.0, card_r.top + 40.0),
-                    rgba(147, 197, 253, 0.78 * fade),
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    true,
-                );
-                draw_text_aligned(
-                    dc,
-                    small_fmt,
-                    &w_cond,
-                    rect(
-                        card_r.left + (tw * 0.46).max(74.0),
-                        card_r.top + 24.0,
-                        card_r.right - 12.0,
-                        card_r.bottom - 20.0,
-                    ),
-                    rgba(147, 197, 253, 0.95 * fade),
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    true,
-                );
-            } else {
-                draw_text_aligned(
-                    dc,
-                    small_fmt,
-                    "Tap to fetch weather",
-                    rect(
-                        card_r.left + 12.0,
-                        card_r.top + 24.0,
-                        card_r.right - 12.0,
-                        card_r.bottom - 20.0,
-                    ),
-                    rgba(255, 255, 255, 0.68 * fade),
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    true,
-                );
-            }
             let city_lbl = if snap.prayer_city.trim().is_empty() {
                 "Auto Location".to_string()
             } else {
                 snap.prayer_city.clone()
             };
-            draw_text_aligned(
-                dc,
-                caption_fmt,
-                &format!("{city_lbl} · Refresh"),
-                rect(card_r.left + 12.0, card_r.bottom - 20.0, card_r.right - 12.0, card_r.bottom - 6.0),
-                rgba(255, 255, 255, 0.46 * fade),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
-            );
-            hits.push(FloatingWidgetHit {
-                x: card_r.left + 6.0,
-                y: card_r.top + 20.0,
-                w: (tw - 12.0).max(40.0),
-                h: (th - 24.0).max(24.0),
-                action: UiAction::WidgetRefreshWeather,
-            });
+            if let Some(w_snap) = &snap.local_weather {
+                let (w_disp, w_unit, w_cond) =
+                    format_weather_card_texts(w_snap.temp_c, &w_snap.label, false);
+                match tier {
+                    WidgetLayoutTier::Compact1x1 => {
+                        draw_weather_glyph(dc, card_r.right - 22.0, body_top + 13.0, &w_cond, fade);
+                        let temp_r = rect(card_r.left + pad_x, body_top - 2.0, card_r.right - 40.0, body_top + 28.0);
+                        draw_tnum_or_aligned(dc, tnum_ctx, fonts.hero, &w_disp, temp_r, rgba(255, 255, 255, 0.98 * fade), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        draw_text_aligned(
+                            dc,
+                            fonts.label,
+                            &w_cond,
+                            rect(card_r.left + pad_x, body_top + 28.0, card_r.right - pad_x, body_bot - 16.0),
+                            rgba(147, 197, 253, 0.94 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            &format!("{city_lbl} · {w_unit}"),
+                            rect(card_r.left + pad_x, body_bot - 14.0, card_r.right - pad_x, card_r.bottom - 5.0),
+                            rgba(255, 255, 255, 0.48 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                    }
+                    WidgetLayoutTier::Wide2x1 => {
+                        let split_x = card_r.left + tw * 0.48;
+                        draw_weather_glyph(dc, card_r.left + pad_x + 12.0, body_top + 16.0, &w_cond, fade);
+                        draw_tnum_or_aligned(
+                            dc,
+                            tnum_ctx,
+                            fonts.hero,
+                            &w_disp,
+                            rect(card_r.left + pad_x + 30.0, body_top, split_x - 16.0, body_top + 30.0),
+                            rgba(255, 255, 255, 0.98 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            &w_unit,
+                            rect(split_x - 26.0, body_top + 5.0, split_x, body_top + 21.0),
+                            rgba(147, 197, 253, 0.80 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.bold,
+                            &w_cond,
+                            rect(split_x + 6.0, body_top + 3.0, card_r.right - pad_x, body_top + 22.0),
+                            rgba(147, 197, 253, 0.95 * fade),
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            true,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            &format!("{city_lbl} · Tap to refresh"),
+                            rect(card_r.left + pad_x, body_bot - 14.0, card_r.right - pad_x, card_r.bottom - 5.0),
+                            rgba(255, 255, 255, 0.48 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                    }
+                    WidgetLayoutTier::Tall1x2 => {
+                        let mid_x = card_r.left + tw * 0.5;
+                        draw_weather_glyph(dc, mid_x, body_top + 22.0, &w_cond, fade);
+                        draw_tnum_or_aligned(
+                            dc,
+                            tnum_ctx,
+                            fonts.hero,
+                            &format!("{w_disp} {w_unit}"),
+                            rect(card_r.left + pad_x, body_top + 42.0, card_r.right - pad_x, body_top + 74.0),
+                            rgba(255, 255, 255, 0.98 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.bold,
+                            &w_cond,
+                            rect(card_r.left + pad_x, body_top + 78.0, card_r.right - pad_x, body_top + 98.0),
+                            rgba(147, 197, 253, 0.95 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                        let foot_r = rect(card_r.left + pad_x, body_bot - 28.0, card_r.right - pad_x, body_bot);
+                        fill_rounded(dc, foot_r, 9.0, rgba(26, 26, 29, 0.94 * fade));
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            &format!("{city_lbl} · Refresh"),
+                            foot_r,
+                            rgba(226, 232, 240, 0.86 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                    }
+                    WidgetLayoutTier::Large2x2 => {
+                        draw_weather_glyph(dc, card_r.left + pad_x + 18.0, body_top + 22.0, &w_cond, fade);
+                        draw_tnum_or_aligned(
+                            dc,
+                            tnum_ctx,
+                            fonts.hero,
+                            &format!("{w_disp}{w_unit}"),
+                            rect(card_r.left + pad_x + 42.0, body_top + 4.0, card_r.right - 130.0, body_top + 38.0),
+                            rgba(255, 255, 255, 0.98 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.title,
+                            &w_cond,
+                            rect(card_r.right - 140.0, body_top + 8.0, card_r.right - pad_x, body_top + 32.0),
+                            rgba(147, 197, 253, 0.96 * fade),
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            true,
+                        );
+                        let info_r = rect(card_r.left + pad_x, body_top + 52.0, card_r.right - pad_x, body_bot - 34.0);
+                        fill_rounded(dc, info_r, 11.0, rgba(24, 24, 28, 0.94 * fade));
+                        draw_text_aligned(
+                            dc,
+                            fonts.label,
+                            &format!("Location: {city_lbl}"),
+                            rect(info_r.left + 12.0, info_r.top + 8.0, info_r.right - 12.0, info_r.top + 26.0),
+                            rgba(244, 244, 248, 0.92 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            &format!("Sky: {w_cond} · Open-Meteo Live"),
+                            rect(info_r.left + 12.0, info_r.top + 28.0, info_r.right - 12.0, info_r.bottom - 6.0),
+                            rgba(148, 163, 184, 0.84 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                        let foot_r = rect(card_r.left + pad_x, body_bot - 26.0, card_r.right - pad_x, body_bot);
+                        fill_rounded(dc, foot_r, 9.0, rgba(26, 26, 29, 0.96 * fade));
+                        draw_text_aligned(
+                            dc,
+                            fonts.label,
+                            "Refresh Weather",
+                            foot_r,
+                            rgba(147, 197, 253, 0.95 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                    }
+                }
+            } else {
+                draw_text_aligned(
+                    dc,
+                    fonts.label,
+                    "Tap to fetch weather",
+                    rect(card_r.left + pad_x, body_top + 6.0, card_r.right - pad_x, body_bot - 18.0),
+                    rgba(255, 255, 255, 0.72 * fade),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                draw_text_aligned(
+                    dc,
+                    fonts.meta,
+                    &format!("{city_lbl} · Refresh"),
+                    rect(card_r.left + pad_x, body_bot - 14.0, card_r.right - pad_x, card_r.bottom - 5.0),
+                    rgba(255, 255, 255, 0.48 * fade),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+            }
+            if !is_editing {
+                hits.push(FloatingWidgetHit {
+                    x: card_r.left + 6.0,
+                    y: card_r.top + 20.0,
+                    w: (tw - 12.0).max(40.0),
+                    h: (th - 24.0).max(24.0),
+                    action: UiAction::WidgetRefreshWeather,
+                });
+            }
         }
         WidgetId::Clock => {
             let st = unsafe { GetLocalTime() };
             let min = st.wMinute;
             let day_frac = ((st.wHour as f32 * 60.0 + min as f32) / 1440.0).clamp(0.0, 1.0);
+            let day_pct = (day_frac * 100.0).round() as u32;
             let is_daytime = st.wHour >= 6 && st.wHour < 18;
             let (clock_str, meridiem_opt) = if snap.clock_12h_format {
                 let h12 = match st.wHour % 12 {
@@ -482,6 +1012,15 @@ pub(crate) unsafe fn draw_widget_card_core(
                 5 => "Fri",
                 _ => "Sat",
             };
+            let weekday_full = match st.wDayOfWeek {
+                0 => "Sunday",
+                1 => "Monday",
+                2 => "Tuesday",
+                3 => "Wednesday",
+                4 => "Thursday",
+                5 => "Friday",
+                _ => "Saturday",
+            };
             let month = match st.wMonth {
                 1 => "Jan",
                 2 => "Feb",
@@ -496,65 +1035,128 @@ pub(crate) unsafe fn draw_widget_card_core(
                 11 => "Nov",
                 _ => "Dec",
             };
-            let date_str = format!("{weekday}, {month} {}", st.wDay);
-            let ind_cx = card_r.right - (if is_hovered && !floating_mode { 36.0 } else { 16.0 });
+            let short_date = format!("{weekday}, {month} {}", st.wDay);
+            let full_date = format!("{weekday_full}, {month} {}, {}", st.wDay, st.wYear);
+
+            let ind_cx = card_r.right - (if show_popout_badge || edit_mode_t > 0.15 { 42.0 } else { 16.0 });
             let ind_cy = card_r.top + 14.0;
             if floating_mode {
                 draw_text_aligned(
                     dc,
-                    caption_fmt,
+                    fonts.meta,
                     "Clock",
-                    rect(card_r.left + 12.0, card_r.top + 7.0, ind_cx - 12.0, card_r.top + 21.0),
-                    rgba(255, 255, 255, 0.56 * fade),
+                    rect(card_r.left + pad_x, hdr_top, ind_cx - 10.0, hdr_bot),
+                    rgba(255, 255, 255, 0.58 * fade),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     true,
                 );
             }
-            if is_daytime {
-                if let Some(br) = solid_brush(dc, rgba(251, 191, 36, 0.92 * fade)) {
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ind_cx, ind_cy), radiusX: 3.1, radiusY: 3.1 }, &*br);
-                }
-            } else if let (Some(mbr), Some(bbr)) = (
-                solid_brush(dc, rgba(147, 197, 253, 0.92 * fade)),
-                solid_brush(dc, rgba(18, 18, 20, 0.98 * fade)),
-            ) {
-                dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ind_cx, ind_cy), radiusX: 4.5, radiusY: 4.5 }, &*mbr);
-                dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ind_cx + 2.0, ind_cy - 1.2), radiusX: 3.7, radiusY: 3.7 }, &*bbr);
-            }
+            draw_day_night_glyph(dc, ind_cx, ind_cy, is_daytime, fade);
 
-            let clk_top = card_r.top + 20.0;
-            let meta_top = card_r.bottom - 29.0;
-            let clk_r = rect(card_r.left + 12.0, clk_top, card_r.right - 38.0, (meta_top - 1.0).max(clk_top + 22.0));
-            let clk_fmt = if compact { title_fmt } else { hero_fmt };
-            if let Some((dw, tn)) = tnum_ctx {
-                draw_text_tabular_raw(dw, tn, dc, clk_fmt, &clock_str, clk_r, rgba(255, 255, 255, 0.98 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            } else {
-                draw_text_aligned(dc, clk_fmt, &clock_str, clk_r, rgba(255, 255, 255, 0.98 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            }
-            if let Some(mer) = meridiem_opt {
-                draw_text_aligned(
-                    dc,
-                    small_fmt,
-                    mer,
-                    rect(card_r.right - 40.0, clk_top + 2.0, card_r.right - 12.0, (meta_top - 1.0).max(clk_top + 22.0)),
-                    rgba(255, 255, 255, 0.62 * fade),
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    true,
-                );
-            }
-            // Dedicated date metadata line safely below hero clock & above day progress bar (zero header overlap)
-            draw_text_aligned(
-                dc,
-                caption_fmt,
-                &date_str,
-                rect(card_r.left + 12.0, meta_top, card_r.right - 12.0, meta_top + 14.0),
-                rgba(226, 232, 240, 0.78 * fade),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
-            );
-            let bar_l = card_r.left + 12.0;
-            let bar_r = card_r.right - 12.0;
+            let bar_l = card_r.left + pad_x;
+            let bar_r = card_r.right - pad_x;
             let bar_y = card_r.bottom - 10.0;
+            match tier {
+                WidgetLayoutTier::Compact1x1 => {
+                    let meta_top = card_r.bottom - 29.0;
+                    let clk_r = rect(bar_l, body_top - 2.0, card_r.right - 36.0, (meta_top - 1.0).max(body_top + 22.0));
+                    draw_tnum_or_aligned(dc, tnum_ctx, fonts.hero, &clock_str, clk_r, rgba(255, 255, 255, 0.98 * fade), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    if let Some(mer) = meridiem_opt {
+                        draw_text_aligned(
+                            dc,
+                            fonts.label,
+                            mer,
+                            rect(card_r.right - 38.0, body_top + 2.0, card_r.right - pad_x, body_top + 22.0),
+                            rgba(255, 255, 255, 0.65 * fade),
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            true,
+                        );
+                    }
+                    draw_text_aligned(
+                        dc,
+                        fonts.meta,
+                        &short_date,
+                        rect(bar_l, meta_top, bar_r, meta_top + 15.0),
+                        rgba(226, 232, 240, 0.80 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
+                }
+                WidgetLayoutTier::Wide2x1 => {
+                    let split_x = card_r.left + tw * 0.50;
+                    let time_full = if let Some(mer) = meridiem_opt {
+                        format!("{clock_str} {mer}")
+                    } else {
+                        clock_str.clone()
+                    };
+                    draw_tnum_or_aligned(
+                        dc,
+                        tnum_ctx,
+                        fonts.hero,
+                        &time_full,
+                        rect(bar_l, body_top + 2.0, split_x + 12.0, body_bot - 14.0),
+                        rgba(255, 255, 255, 0.98 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    draw_text_aligned(
+                        dc,
+                        fonts.bold,
+                        &full_date,
+                        rect(split_x + 8.0, body_top + 3.0, bar_r, body_top + 21.0),
+                        rgba(226, 232, 240, 0.88 * fade),
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        true,
+                    );
+                    draw_tnum_or_aligned(
+                        dc,
+                        tnum_ctx,
+                        fonts.meta,
+                        &format!("Day {day_pct}%"),
+                        rect(split_x + 8.0, body_top + 23.0, bar_r, body_bot - 12.0),
+                        rgba(148, 163, 184, 0.82 * fade),
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    );
+                }
+                WidgetLayoutTier::Tall1x2 | WidgetLayoutTier::Large2x2 => {
+                    let time_full = if let Some(mer) = meridiem_opt {
+                        format!("{clock_str} {mer}")
+                    } else {
+                        clock_str.clone()
+                    };
+                    draw_tnum_or_aligned(
+                        dc,
+                        tnum_ctx,
+                        fonts.hero,
+                        &time_full,
+                        rect(bar_l, body_top + 8.0, bar_r, body_top + 42.0),
+                        rgba(255, 255, 255, 0.98 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    draw_text_aligned(
+                        dc,
+                        fonts.title,
+                        &full_date,
+                        rect(bar_l, body_top + 48.0, bar_r, body_top + 70.0),
+                        rgba(226, 232, 240, 0.90 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
+                    let day_card = rect(bar_l, body_top + 84.0, bar_r, body_bot - 18.0);
+                    fill_rounded(dc, day_card, 10.0, rgba(24, 24, 28, 0.92 * fade));
+                    draw_tnum_or_aligned(
+                        dc,
+                        tnum_ctx,
+                        fonts.label,
+                        &format!(
+                            "{} · {day_pct}% of day elapsed",
+                            if is_daytime { "Daytime" } else { "Night" }
+                        ),
+                        rect(day_card.left + 10.0, day_card.top, day_card.right - 10.0, day_card.bottom),
+                        rgba(203, 213, 225, 0.86 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                }
+            }
             fill_rounded(dc, rect(bar_l, bar_y, bar_r, bar_y + 3.5), 1.8, rgba(255, 255, 255, 0.12 * fade));
             fill_rounded(
                 dc,
@@ -575,39 +1177,158 @@ pub(crate) unsafe fn draw_widget_card_core(
                     rgba(52, 211, 153, fade),
                 ),
             ];
-            let cell_w = (tw - 14.0) / 4.0;
-            let ring_r = ((th - 58.0) * 0.27).clamp(9.0, 13.5);
-            let content_top = card_r.top + 22.0;
-            let footer_top = card_r.bottom - 16.0;
-            let group_h = ring_r * 2.0 + 14.0;
-            let group_top = content_top + ((footer_top - content_top - group_h).max(1.0)) * 0.5;
-            let ring_cy = group_top + ring_r;
-            let label_top = ring_cy + ring_r + 2.0;
-            for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
-                let vcx = card_r.left + 7.0 + cell_w * (vi as f32 + 0.5);
-                let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);
-                draw_vital_ring(dc, vcx, ring_cy, ring_r, frac, rgba(255, 255, 255, 0.11 * fade), col);
-                let val_str = pct_opt.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into());
-                let half_vw = (cell_w * 0.48).max(18.0);
-                let vr = rect(vcx - half_vw, ring_cy - 6.5, vcx + half_vw, ring_cy + 6.5);
-                if let Some((dw, tn)) = tnum_ctx {
-                    draw_text_tabular_raw(dw, tn, dc, caption_fmt, &val_str, vr, rgba(255, 255, 255, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-                } else {
-                    draw_text_aligned(dc, caption_fmt, &val_str, vr, rgba(255, 255, 255, 0.94 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            let footer_top = card_r.bottom - 18.0;
+            match tier {
+                WidgetLayoutTier::Compact1x1 => {
+                    // Compact 1x1 uses clean labeled progress bars so digits are never compressed inside tiny rings
+                    let row_h = ((footer_top - 2.0 - body_top) / 4.0).clamp(11.0, 15.0);
+                    for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
+                        let ry = body_top + vi as f32 * row_h;
+                        let val_str = pct_opt.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into());
+                        let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            lbl,
+                            rect(card_r.left + pad_x, ry, card_r.left + pad_x + 28.0, ry + row_h),
+                            rgba(226, 232, 240, 0.80 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                        let bar_l = card_r.left + pad_x + 30.0;
+                        let bar_r = card_r.right - pad_x - 32.0;
+                        let bar_cy = ry + row_h * 0.5;
+                        fill_rounded(dc, rect(bar_l, bar_cy - 2.0, bar_r, bar_cy + 2.0), 2.0, rgba(255, 255, 255, 0.10 * fade));
+                        if frac > 0.01 {
+                            fill_rounded(
+                                dc,
+                                rect(bar_l, bar_cy - 2.0, bar_l + ((bar_r - bar_l) * frac).max(3.0), bar_cy + 2.0),
+                                2.0,
+                                col,
+                            );
+                        }
+                        draw_tnum_or_aligned(
+                            dc,
+                            tnum_ctx,
+                            fonts.meta,
+                            &val_str,
+                            rect(bar_r + 4.0, ry, card_r.right - pad_x, ry + row_h),
+                            rgba(244, 244, 248, 0.94 * fade),
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        );
+                    }
                 }
-                draw_text_aligned(
-                    dc,
-                    caption_fmt,
-                    lbl,
-                    rect(vcx - half_vw, label_top, vcx + half_vw, (label_top + 12.0).min(footer_top - 1.0)),
-                    rgba(255, 255, 255, 0.54 * fade),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
-                );
+                WidgetLayoutTier::Wide2x1 => {
+                    let cell_w = (tw - 14.0) / 4.0;
+                    let ring_r = ((th - 58.0) * 0.27).clamp(11.0, 14.5);
+                    let group_h = ring_r * 2.0 + 15.0;
+                    let group_top = body_top + ((footer_top - body_top - group_h).max(1.0)) * 0.5;
+                    let ring_cy = group_top + ring_r;
+                    let label_top = ring_cy + ring_r + 2.0;
+                    for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
+                        let vcx = card_r.left + 7.0 + cell_w * (vi as f32 + 0.5);
+                        let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);
+                        draw_vital_ring(dc, vcx, ring_cy, ring_r, frac, rgba(255, 255, 255, 0.11 * fade), col);
+                        let val_str = pct_opt.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into());
+                        let half_vw = (cell_w * 0.48).max(20.0);
+                        let vr = rect(vcx - half_vw, ring_cy - 7.5, vcx + half_vw, ring_cy + 7.5);
+                        draw_tnum_or_aligned(dc, tnum_ctx, fonts.meta, &val_str, vr, rgba(255, 255, 255, 0.95 * fade), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            lbl,
+                            rect(vcx - half_vw, label_top, vcx + half_vw, (label_top + 13.0).min(footer_top - 1.0)),
+                            rgba(255, 255, 255, 0.56 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                    }
+                }
+                WidgetLayoutTier::Tall1x2 => {
+                    let cell_w = (tw - 16.0) * 0.5;
+                    let row_h = ((footer_top - body_top - 6.0) * 0.5).max(52.0);
+                    let ring_r = (row_h * 0.30).clamp(13.0, 19.0);
+                    for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
+                        let col_i = vi % 2;
+                        let row_i = vi / 2;
+                        let vcx = card_r.left + 8.0 + cell_w * (col_i as f32 + 0.5);
+                        let ring_cy = body_top + row_i as f32 * row_h + ring_r + 6.0;
+                        let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);
+                        draw_vital_ring(dc, vcx, ring_cy, ring_r, frac, rgba(255, 255, 255, 0.11 * fade), col);
+                        let val_str = pct_opt.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into());
+                        let half_vw = (cell_w * 0.46).max(22.0);
+                        draw_tnum_or_aligned(
+                            dc,
+                            tnum_ctx,
+                            fonts.label,
+                            &val_str,
+                            rect(vcx - half_vw, ring_cy - 8.5, vcx + half_vw, ring_cy + 8.5),
+                            rgba(255, 255, 255, 0.96 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            lbl,
+                            rect(vcx - half_vw, ring_cy + ring_r + 3.0, vcx + half_vw, ring_cy + ring_r + 17.0),
+                            rgba(255, 255, 255, 0.58 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                    }
+                }
+                WidgetLayoutTier::Large2x2 => {
+                    let cell_w = (tw - 16.0) / 4.0;
+                    let ring_r = 22.0_f32;
+                    let ring_cy = body_top + 36.0;
+                    for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
+                        let vcx = card_r.left + 8.0 + cell_w * (vi as f32 + 0.5);
+                        let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);
+                        draw_vital_ring(dc, vcx, ring_cy, ring_r, frac, rgba(255, 255, 255, 0.11 * fade), col);
+                        let val_str = pct_opt.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into());
+                        let half_vw = (cell_w * 0.46).max(24.0);
+                        draw_tnum_or_aligned(
+                            dc,
+                            tnum_ctx,
+                            fonts.label,
+                            &val_str,
+                            rect(vcx - half_vw, ring_cy - 8.5, vcx + half_vw, ring_cy + 8.5),
+                            rgba(255, 255, 255, 0.96 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.label,
+                            lbl,
+                            rect(vcx - half_vw, ring_cy + ring_r + 5.0, vcx + half_vw, ring_cy + ring_r + 22.0),
+                            rgba(255, 255, 255, 0.62 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                    }
+                    let panel_r = rect(card_r.left + pad_x, ring_cy + ring_r + 30.0, card_r.right - pad_x, footer_top - 6.0);
+                    fill_rounded(dc, panel_r, 10.0, rgba(24, 24, 28, 0.94 * fade));
+                    let summary = if sv.charging {
+                        "System Telemetry Active · AC Charging"
+                    } else if sv.battery_pct.is_some() {
+                        "System Telemetry Active · On Battery"
+                    } else {
+                        "System Telemetry Active · Desktop Power"
+                    };
+                    draw_text_aligned(
+                        dc,
+                        fonts.label,
+                        summary,
+                        rect(panel_r.left + 10.0, panel_r.top, panel_r.right - 10.0, panel_r.bottom),
+                        rgba(203, 213, 225, 0.86 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
+                }
             }
             let nens_usage_str = if let Some((ram_mb, cpu_t, gpu_t)) = snap.system_stats {
                 let cpu_pct = (cpu_t as f32 / 10.0).max(0.0);
-                if compact {
+                if matches!(tier, WidgetLayoutTier::Compact1x1 | WidgetLayoutTier::Tall1x2) {
                     format!("Nens: {ram_mb} MB · {cpu_pct:.1}% CPU")
                 } else {
                     let gpu_pct = (gpu_t as f32 / 10.0).max(0.0);
@@ -616,18 +1337,10 @@ pub(crate) unsafe fn draw_widget_card_core(
             } else {
                 "Nens: sampling usage...".to_string()
             };
-            let usage_r = rect(card_r.left + 10.0, footer_top, card_r.right - 10.0, card_r.bottom - 4.0);
-            if let Some((dw, tn)) = tnum_ctx {
-                draw_text_tabular_raw(dw, tn, dc, caption_fmt, &nens_usage_str, usage_r, rgba(161, 161, 170, 0.88 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            } else {
-                draw_text_aligned(dc, caption_fmt, &nens_usage_str, usage_r, rgba(161, 161, 170, 0.88 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            }
+            let usage_r = rect(card_r.left + pad_x, footer_top, card_r.right - pad_x, card_r.bottom - 4.0);
+            draw_tnum_or_aligned(dc, tnum_ctx, fonts.meta, &nens_usage_str, usage_r, rgba(161, 161, 170, 0.88 * fade), DWRITE_TEXT_ALIGNMENT_LEADING);
         }
         WidgetId::QuickActions => {
-            let qa_pad = 9.0;
-            let qa_gap = 6.0;
-            let btn_w = (tw - qa_pad * 2.0 - qa_gap) * 0.5;
-            let btn_h = ((th - 31.0 - qa_gap) * 0.5).clamp(21.0, 34.0);
             let q_items: [(&str, bool, D2D1_COLOR_F, UiAction); 4] = [
                 (
                     if snap.mic_muted { "Mic Muted" } else { "Mute Mic" },
@@ -648,132 +1361,346 @@ pub(crate) unsafe fn draw_widget_card_core(
                     UiAction::WidgetToggleDnd,
                 ),
                 (
-                    if btn_w < 74.0 { "BT" } else { "Bluetooth" },
+                    "Bluetooth",
                     false,
                     rgba(96, 165, 250, fade),
                     UiAction::WidgetOpenBluetooth,
                 ),
             ];
-            for (qi, (qlbl, qon, qcol, qact)) in q_items.into_iter().enumerate() {
-                let col = qi % 2;
-                let row = qi / 2;
-                let bx = card_r.left + qa_pad + col as f32 * (btn_w + qa_gap);
-                let by = card_r.top + 23.0 + row as f32 * (btn_h + qa_gap);
-                let br = rect(bx, by, bx + btn_w, by + btn_h);
-                fill_rounded(
-                    dc,
-                    br,
-                    9.0,
-                    if qon {
-                        rgba_f(qcol.r, qcol.g, qcol.b, 0.28 * fade)
-                    } else {
-                        rgba(26, 26, 29, 0.96 * fade)
-                    },
-                );
-                draw_text_aligned(
-                    dc,
-                    if btn_w < 92.0 { caption_fmt } else { small_fmt },
-                    qlbl,
-                    rect(br.left + 4.0, br.top, br.right - 4.0, br.bottom),
-                    if qon {
-                        rgba(255, 255, 255, 0.98 * fade)
-                    } else {
-                        rgba(226, 232, 240, 0.86 * fade)
-                    },
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
-                );
-                hits.push(FloatingWidgetHit {
-                    x: bx,
-                    y: by,
-                    w: btn_w,
-                    h: btn_h,
-                    action: qact,
-                });
+            let qa_pad = 10.0_f32;
+            let qa_gap = 6.0_f32;
+            match tier {
+                WidgetLayoutTier::Compact1x1 => {
+                    // Compact 1x1 renders a crisp 2x2 icon grid with zero squished labels
+                    let btn_w = (tw - qa_pad * 2.0 - qa_gap) * 0.5;
+                    let btn_h = ((th - 31.0 - qa_gap) * 0.5).clamp(22.0, 38.0);
+                    for (qi, (_qlbl, qon, qcol, qact)) in q_items.into_iter().enumerate() {
+                        let col = qi % 2;
+                        let row = qi / 2;
+                        let bx = card_r.left + qa_pad + col as f32 * (btn_w + qa_gap);
+                        let by = card_r.top + 23.0 + row as f32 * (btn_h + qa_gap);
+                        let br = rect(bx, by, bx + btn_w, by + btn_h);
+                        fill_rounded(
+                            dc,
+                            br,
+                            9.0,
+                            if qon {
+                                rgba_f(qcol.r, qcol.g, qcol.b, 0.28 * fade)
+                            } else {
+                                rgba(26, 26, 29, 0.96 * fade)
+                            },
+                        );
+                        draw_quick_action_glyph(
+                            dc,
+                            bx + btn_w * 0.5,
+                            by + btn_h * 0.5,
+                            qi,
+                            qon,
+                            if qon { rgba(255, 255, 255, 0.98 * fade) } else { rgba(226, 232, 240, 0.90 * fade) },
+                            fade,
+                        );
+                        if !is_editing {
+                            hits.push(FloatingWidgetHit {
+                                x: bx,
+                                y: by,
+                                w: btn_w,
+                                h: btn_h,
+                                action: qact,
+                            });
+                        }
+                    }
+                }
+                WidgetLayoutTier::Tall1x2 => {
+                    let btn_w = (tw - qa_pad * 2.0).max(60.0);
+                    let btn_h = ((body_bot - body_top - qa_gap * 3.0) / 4.0).clamp(24.0, 42.0);
+                    for (qi, (qlbl, qon, qcol, qact)) in q_items.into_iter().enumerate() {
+                        let bx = card_r.left + qa_pad;
+                        let by = body_top + qi as f32 * (btn_h + qa_gap);
+                        let br = rect(bx, by, bx + btn_w, by + btn_h);
+                        fill_rounded(
+                            dc,
+                            br,
+                            9.0,
+                            if qon {
+                                rgba_f(qcol.r, qcol.g, qcol.b, 0.28 * fade)
+                            } else {
+                                rgba(26, 26, 29, 0.96 * fade)
+                            },
+                        );
+                        draw_quick_action_glyph(
+                            dc,
+                            bx + 15.0,
+                            by + btn_h * 0.5,
+                            qi,
+                            qon,
+                            if qon { rgba(255, 255, 255, 0.98 * fade) } else { rgba(226, 232, 240, 0.90 * fade) },
+                            fade,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.label,
+                            qlbl,
+                            rect(bx + 28.0, by, br.right - 8.0, br.bottom),
+                            if qon { rgba(255, 255, 255, 0.98 * fade) } else { rgba(226, 232, 240, 0.88 * fade) },
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                        if !is_editing {
+                            hits.push(FloatingWidgetHit {
+                                x: bx,
+                                y: by,
+                                w: btn_w,
+                                h: btn_h,
+                                action: qact,
+                            });
+                        }
+                    }
+                }
+                WidgetLayoutTier::Wide2x1 | WidgetLayoutTier::Large2x2 => {
+                    let btn_w = (tw - qa_pad * 2.0 - qa_gap) * 0.5;
+                    let btn_h = ((body_bot - body_top - qa_gap) * 0.5).clamp(24.0, 56.0);
+                    for (qi, (qlbl, qon, qcol, qact)) in q_items.into_iter().enumerate() {
+                        let col = qi % 2;
+                        let row = qi / 2;
+                        let bx = card_r.left + qa_pad + col as f32 * (btn_w + qa_gap);
+                        let by = body_top + row as f32 * (btn_h + qa_gap);
+                        let br = rect(bx, by, bx + btn_w, by + btn_h);
+                        fill_rounded(
+                            dc,
+                            br,
+                            9.0,
+                            if qon {
+                                rgba_f(qcol.r, qcol.g, qcol.b, 0.28 * fade)
+                            } else {
+                                rgba(26, 26, 29, 0.96 * fade)
+                            },
+                        );
+                        draw_quick_action_glyph(
+                            dc,
+                            bx + 15.0,
+                            by + btn_h * 0.5,
+                            qi,
+                            qon,
+                            if qon { rgba(255, 255, 255, 0.98 * fade) } else { rgba(226, 232, 240, 0.90 * fade) },
+                            fade,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.label,
+                            qlbl,
+                            rect(bx + 28.0, br.top, br.right - 6.0, br.bottom),
+                            if qon {
+                                rgba(255, 255, 255, 0.98 * fade)
+                            } else {
+                                rgba(226, 232, 240, 0.88 * fade)
+                            },
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                        if !is_editing {
+                            hits.push(FloatingWidgetHit {
+                                x: bx,
+                                y: by,
+                                w: btn_w,
+                                h: btn_h,
+                                action: qact,
+                            });
+                        }
+                    }
+                }
             }
         }
         WidgetId::PowerPerformance => {
-            let pad_x = if tw < 200.0 { 7.0 } else { 10.0 };
-            let gap = if tw < 200.0 { 3.5 } else { 5.0 };
-            let seg_w = ((tw - pad_x * 2.0 - gap * 2.0) / 3.0).max(40.0);
-            let seg_y = card_r.top + 24.0;
-            let seg_h = ((th - 62.0) * 0.54).clamp(22.0, 28.0);
-            for (pi, plan) in WindowsPowerPlan::SELECTABLE.into_iter().enumerate() {
-                let bx = card_r.left + pad_x + pi as f32 * (seg_w + gap);
-                let br = rect(bx, seg_y, bx + seg_w, seg_y + seg_h);
-                let active = snap.windows_power_plan == plan;
-                let bg = if active {
-                    rgba_f(acc_r, acc_g, acc_b, 0.28 * fade)
-                } else {
-                    rgba(26, 26, 29, 0.96 * fade)
-                };
-                fill_rounded(dc, br, 8.5, bg);
-                let short = match plan {
-                    WindowsPowerPlan::PowerSaver => "Saver",
-                    WindowsPowerPlan::Balanced => "Balanced",
-                    WindowsPowerPlan::HighPerformance => "High Perf",
-                    WindowsPowerPlan::Custom => "Custom",
-                };
-                draw_text_aligned(
-                    dc,
-                    caption_fmt,
-                    short,
-                    rect(br.left + 2.0, br.top, br.right - 2.0, br.bottom),
-                    if active {
-                        rgba(255, 255, 255, 0.98 * fade)
-                    } else {
-                        rgba(220, 224, 232, 0.84 * fade)
-                    },
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
-                );
-                hits.push(FloatingWidgetHit {
-                    x: bx,
-                    y: seg_y,
-                    w: seg_w,
-                    h: seg_h,
-                    action: UiAction::WidgetSetPowerPlan(plan),
-                });
-            }
-
             let eff_mode = snap.effective_power_mode;
-            let cycle_top = (seg_y + seg_h + 7.0).min(card_r.bottom - 29.0);
-            let cycle_r = rect(card_r.left + pad_x, cycle_top, card_r.right - pad_x, card_r.bottom - 8.0);
             let mode_col = match eff_mode {
                 NotchPowerMode::Normal => rgba(96, 165, 250, 0.95 * fade),
                 NotchPowerMode::Light => rgba(52, 211, 153, 0.95 * fade),
                 NotchPowerMode::UltraBatterySaver => rgba(251, 191, 36, 0.95 * fade),
             };
-            let cycle_lbl = match eff_mode {
-                NotchPowerMode::Normal => "Normal Power (tap to cycle)",
-                NotchPowerMode::Light => "Light Power (tap to cycle)",
-                NotchPowerMode::UltraBatterySaver => "Ultra Saver (tap to cycle)",
+            let plan_label = |p: WindowsPowerPlan| match p {
+                WindowsPowerPlan::PowerSaver => "Saver",
+                WindowsPowerPlan::Balanced => "Balanced",
+                WindowsPowerPlan::HighPerformance => "High Perf",
+                WindowsPowerPlan::Custom => "Custom",
             };
-            fill_rounded(dc, cycle_r, 8.5, rgba(24, 24, 28, 0.96 * fade));
-            stroke_rounded(dc, cycle_r, 8.5, rgba(255, 255, 255, 0.08 * fade), 0.9);
-            draw_text_aligned(
-                dc,
-                caption_fmt,
-                cycle_lbl,
-                rect(cycle_r.left + 6.0, cycle_r.top, cycle_r.right - 6.0, cycle_r.bottom),
-                mode_col,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
-            hits.push(FloatingWidgetHit {
-                x: cycle_r.left,
-                y: cycle_r.top,
-                w: cycle_r.right - cycle_r.left,
-                h: cycle_r.bottom - cycle_r.top,
-                action: UiAction::WidgetCycleNotchPowerMode,
-            });
+            match tier {
+                WidgetLayoutTier::Compact1x1 => {
+                    let next_plan = match snap.windows_power_plan {
+                        WindowsPowerPlan::PowerSaver => WindowsPowerPlan::Balanced,
+                        WindowsPowerPlan::Balanced => WindowsPowerPlan::HighPerformance,
+                        WindowsPowerPlan::HighPerformance | WindowsPowerPlan::Custom => WindowsPowerPlan::PowerSaver,
+                    };
+                    let top_r = rect(card_r.left + pad_x, body_top, card_r.right - pad_x, body_top + 28.0);
+                    fill_rounded(dc, top_r, 9.0, rgba_f(acc_r, acc_g, acc_b, 0.24 * fade));
+                    draw_text_aligned(
+                        dc,
+                        fonts.bold,
+                        plan_label(snap.windows_power_plan),
+                        top_r,
+                        rgba(255, 255, 255, 0.98 * fade),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        true,
+                    );
+                    if !is_editing {
+                        hits.push(FloatingWidgetHit {
+                            x: top_r.left,
+                            y: top_r.top,
+                            w: top_r.right - top_r.left,
+                            h: 28.0,
+                            action: UiAction::WidgetSetPowerPlan(next_plan),
+                        });
+                    }
+                    let bot_r = rect(card_r.left + pad_x, body_bot - 26.0, card_r.right - pad_x, body_bot);
+                    fill_rounded(dc, bot_r, 9.0, rgba(26, 26, 29, 0.96 * fade));
+                    let short_mode = match eff_mode {
+                        NotchPowerMode::Normal => "Nens: Normal",
+                        NotchPowerMode::Light => "Nens: Light",
+                        NotchPowerMode::UltraBatterySaver => "Nens: Ultra",
+                    };
+                    draw_text_aligned(dc, fonts.meta, short_mode, bot_r, mode_col, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    if !is_editing {
+                        hits.push(FloatingWidgetHit {
+                            x: bot_r.left,
+                            y: bot_r.top,
+                            w: bot_r.right - bot_r.left,
+                            h: 26.0,
+                            action: UiAction::WidgetCycleNotchPowerMode,
+                        });
+                    }
+                }
+                WidgetLayoutTier::Tall1x2 => {
+                    let row_gap = 6.0_f32;
+                    let row_h = ((body_bot - body_top - 36.0 - row_gap * 2.0) / 3.0).clamp(24.0, 38.0);
+                    for (pi, plan) in WindowsPowerPlan::SELECTABLE.into_iter().enumerate() {
+                        let ry = body_top + pi as f32 * (row_h + row_gap);
+                        let br = rect(card_r.left + pad_x, ry, card_r.right - pad_x, ry + row_h);
+                        let active = snap.windows_power_plan == plan;
+                        fill_rounded(
+                            dc,
+                            br,
+                            9.0,
+                            if active {
+                                rgba_f(acc_r, acc_g, acc_b, 0.28 * fade)
+                            } else {
+                                rgba(26, 26, 29, 0.96 * fade)
+                            },
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.label,
+                            plan.label(),
+                            rect(br.left + 8.0, br.top, br.right - 8.0, br.bottom),
+                            if active { rgba(255, 255, 255, 0.98 * fade) } else { rgba(220, 224, 232, 0.86 * fade) },
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                        if !is_editing {
+                            hits.push(FloatingWidgetHit {
+                                x: br.left,
+                                y: br.top,
+                                w: br.right - br.left,
+                                h: row_h,
+                                action: UiAction::WidgetSetPowerPlan(plan),
+                            });
+                        }
+                    }
+                    let cycle_r = rect(card_r.left + pad_x, body_bot - 28.0, card_r.right - pad_x, body_bot);
+                    fill_rounded(dc, cycle_r, 9.0, rgba(24, 24, 28, 0.96 * fade));
+                    stroke_rounded(dc, cycle_r, 9.0, rgba(255, 255, 255, 0.08 * fade), 0.9);
+                    let lbl = match eff_mode {
+                        NotchPowerMode::Normal => "Normal Mode",
+                        NotchPowerMode::Light => "Light Mode",
+                        NotchPowerMode::UltraBatterySaver => "Ultra Saver",
+                    };
+                    draw_text_aligned(dc, fonts.meta, lbl, cycle_r, mode_col, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    if !is_editing {
+                        hits.push(FloatingWidgetHit {
+                            x: cycle_r.left,
+                            y: cycle_r.top,
+                            w: cycle_r.right - cycle_r.left,
+                            h: 28.0,
+                            action: UiAction::WidgetCycleNotchPowerMode,
+                        });
+                    }
+                }
+                WidgetLayoutTier::Wide2x1 | WidgetLayoutTier::Large2x2 => {
+                    let gap = 6.0_f32;
+                    let seg_w = ((tw - pad_x * 2.0 - gap * 2.0) / 3.0).max(52.0);
+                    let seg_y = body_top + 2.0;
+                    let seg_h = 28.0_f32;
+                    for (pi, plan) in WindowsPowerPlan::SELECTABLE.into_iter().enumerate() {
+                        let bx = card_r.left + pad_x + pi as f32 * (seg_w + gap);
+                        let br = rect(bx, seg_y, bx + seg_w, seg_y + seg_h);
+                        let active = snap.windows_power_plan == plan;
+                        fill_rounded(
+                            dc,
+                            br,
+                            9.0,
+                            if active {
+                                rgba_f(acc_r, acc_g, acc_b, 0.28 * fade)
+                            } else {
+                                rgba(26, 26, 29, 0.96 * fade)
+                            },
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.label,
+                            plan_label(plan),
+                            rect(br.left + 4.0, br.top, br.right - 4.0, br.bottom),
+                            if active { rgba(255, 255, 255, 0.98 * fade) } else { rgba(220, 224, 232, 0.86 * fade) },
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                        if !is_editing {
+                            hits.push(FloatingWidgetHit {
+                                x: bx,
+                                y: seg_y,
+                                w: seg_w,
+                                h: seg_h,
+                                action: UiAction::WidgetSetPowerPlan(plan),
+                            });
+                        }
+                    }
+                    let cycle_top = (seg_y + seg_h + 8.0).min(body_bot - 28.0);
+                    let cycle_r = rect(card_r.left + pad_x, cycle_top, card_r.right - pad_x, body_bot);
+                    fill_rounded(dc, cycle_r, 9.0, rgba(24, 24, 28, 0.96 * fade));
+                    stroke_rounded(dc, cycle_r, 9.0, rgba(255, 255, 255, 0.08 * fade), 0.9);
+                    let cycle_lbl = match eff_mode {
+                        NotchPowerMode::Normal => "Normal Power (tap to cycle)",
+                        NotchPowerMode::Light => "Light Power (tap to cycle)",
+                        NotchPowerMode::UltraBatterySaver => "Ultra Saver (tap to cycle)",
+                    };
+                    draw_text_aligned(
+                        dc,
+                        fonts.label,
+                        cycle_lbl,
+                        rect(cycle_r.left + 8.0, cycle_r.top, cycle_r.right - 8.0, cycle_r.bottom),
+                        mode_col,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        true,
+                    );
+                    if !is_editing {
+                        hits.push(FloatingWidgetHit {
+                            x: cycle_r.left,
+                            y: cycle_r.top,
+                            w: cycle_r.right - cycle_r.left,
+                            h: cycle_r.bottom - cycle_r.top,
+                            action: UiAction::WidgetCycleNotchPowerMode,
+                        });
+                    }
+                }
+            }
         }
         WidgetId::ConnectedDevicesBattery => {
-            let max_rows = if th >= 110.0 { 3 } else { 2 };
-            let list_top = card_r.top + 24.0;
-            let row_h = ((card_r.bottom - 8.0 - list_top) / max_rows as f32).clamp(16.0, 24.0);
+            let max_rows = match tier {
+                WidgetLayoutTier::Compact1x1 => 1,
+                WidgetLayoutTier::Wide2x1 => 2,
+                WidgetLayoutTier::Tall1x2 | WidgetLayoutTier::Large2x2 => 4,
+            };
+            let avail_h = (body_bot - body_top).max(24.0);
+            let row_h = (avail_h / max_rows.max(1) as f32).clamp(22.0, 34.0);
             for (di, dev) in snap.bt_battery_devices.iter().take(max_rows).enumerate() {
-                let ry = list_top + di as f32 * row_h;
+                let ry = body_top + di as f32 * row_h;
                 let pct = dev.percent.min(100);
                 let col = if pct <= 20 {
                     rgba(244, 63, 94, 0.95 * fade)
@@ -784,32 +1711,41 @@ pub(crate) unsafe fn draw_widget_card_core(
                 };
                 draw_text_aligned(
                     dc,
-                    caption_fmt,
+                    fonts.label,
                     &dev.name,
-                    rect(card_r.left + 12.0, ry, card_r.right - 52.0, ry + row_h - 4.0),
-                    rgba(244, 244, 248, 0.92 * fade),
+                    rect(card_r.left + pad_x, ry, card_r.right - 54.0, ry + row_h - 6.0),
+                    rgba(244, 244, 248, 0.94 * fade),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     true,
                 );
-                let pct_r = rect(card_r.right - 48.0, ry, card_r.right - 12.0, ry + row_h - 4.0);
-                if let Some((dw, tn)) = tnum_ctx {
-                    draw_text_tabular_raw(dw, tn, dc, caption_fmt, &format!("{pct}%"), pct_r, col, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
-                } else {
-                    draw_text_aligned(dc, caption_fmt, &format!("{pct}%"), pct_r, col, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
-                }
-                let bar_y = ry + row_h - 5.0;
-                let bar_w = (tw - 24.0).max(20.0);
-                fill_rounded(
+                draw_tnum_or_aligned(
                     dc,
-                    rect(card_r.left + 12.0, bar_y, card_r.right - 12.0, bar_y + 2.5),
-                    1.2,
-                    rgba(255, 255, 255, 0.10 * fade),
-                );
-                fill_rounded(
-                    dc,
-                    rect(card_r.left + 12.0, bar_y, card_r.left + 12.0 + bar_w * (pct as f32 / 100.0), bar_y + 2.5),
-                    1.2,
+                    tnum_ctx,
+                    fonts.bold,
+                    &format!("{pct}%"),
+                    rect(card_r.right - 50.0, ry, card_r.right - pad_x, ry + row_h - 6.0),
                     col,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                );
+                let bar_y = ry + row_h - 6.0;
+                let bar_w = (tw - pad_x * 2.0).max(24.0);
+                fill_rounded(dc, rect(card_r.left + pad_x, bar_y, card_r.right - pad_x, bar_y + 3.0), 1.5, rgba(255, 255, 255, 0.10 * fade));
+                fill_rounded(
+                    dc,
+                    rect(card_r.left + pad_x, bar_y, card_r.left + pad_x + (bar_w * (pct as f32 / 100.0)).max(3.0), bar_y + 3.0),
+                    1.5,
+                    col,
+                );
+            }
+            if tier == WidgetLayoutTier::Compact1x1 && snap.bt_battery_devices.len() > 1 {
+                draw_text_aligned(
+                    dc,
+                    fonts.meta,
+                    &format!("+{} more device(s)", snap.bt_battery_devices.len() - 1),
+                    rect(card_r.left + pad_x, body_bot - 15.0, card_r.right - pad_x, card_r.bottom - 5.0),
+                    rgba(148, 163, 184, 0.78 * fade),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
                 );
             }
         }
@@ -819,49 +1755,6 @@ pub(crate) unsafe fn draw_widget_card_core(
             let sess_secs = now_tick.saturating_sub(snap.app_session_start_ms) / 1000;
             let sess_mins = sess_secs / 60;
             let sess_rem = sess_secs % 60;
-            let pad_x = 12.0;
-            let pill_y = card_r.top + 25.0;
-            let chip_w = ((tw - pad_x * 2.0 - 6.0) * 0.5).max(52.0);
-            let agy_r = rect(card_r.left + pad_x, pill_y, card_r.left + pad_x + chip_w, pill_y + 20.0);
-            let cargo_r = rect(agy_r.right + 6.0, pill_y, card_r.right - pad_x, pill_y + 20.0);
-            fill_rounded(
-                dc,
-                agy_r,
-                8.0,
-                if ds.agy_running {
-                    rgba(52, 211, 153, 0.24 * fade)
-                } else {
-                    rgba(26, 26, 29, 0.94 * fade)
-                },
-            );
-            fill_rounded(
-                dc,
-                cargo_r,
-                8.0,
-                if ds.cargo_running {
-                    rgba(96, 165, 250, 0.24 * fade)
-                } else {
-                    rgba(26, 26, 29, 0.94 * fade)
-                },
-            );
-            draw_text_aligned(
-                dc,
-                caption_fmt,
-                if ds.agy_running { "agy ● Live" } else { "agy Idle" },
-                agy_r,
-                if ds.agy_running { rgba(167, 243, 208, 0.98 * fade) } else { rgba(255, 255, 255, 0.58 * fade) },
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
-            draw_text_aligned(
-                dc,
-                caption_fmt,
-                if ds.cargo_running { "cargo ● Run" } else { "cargo Idle" },
-                cargo_r,
-                if ds.cargo_running { rgba(147, 197, 253, 0.98 * fade) } else { rgba(255, 255, 255, 0.58 * fade) },
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
             let live_note = if !ds.custom_note.is_empty() {
                 ds.custom_note.clone()
             } else {
@@ -875,32 +1768,108 @@ pub(crate) unsafe fn draw_widget_card_core(
             } else {
                 live_note
             };
-            draw_text_aligned(
-                dc,
-                caption_fmt,
-                &note_lbl,
-                rect(card_r.left + pad_x, pill_y + 24.0, card_r.right - pad_x, card_r.bottom - 18.0),
-                rgba(228, 228, 236, 0.84 * fade),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
-            );
             let timer_str = if ds.active_elapsed_secs > 0 {
-                format!("Active {}s · Session {:02}:{:02}", ds.active_elapsed_secs, sess_mins, sess_rem)
+                format!("Active {}s · {:02}:{:02}", ds.active_elapsed_secs, sess_mins, sess_rem)
             } else {
-                format!("Session timer {:02}:{:02}", sess_mins, sess_rem)
+                format!("Session {:02}:{:02}", sess_mins, sess_rem)
             };
-            let t_r = rect(card_r.left + pad_x, card_r.bottom - 18.0, card_r.right - pad_x, card_r.bottom - 5.0);
-            if let Some((dw, tn)) = tnum_ctx {
-                draw_text_tabular_raw(dw, tn, dc, caption_fmt, &timer_str, t_r, rgba(161, 161, 175, 0.82 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            } else {
-                draw_text_aligned(dc, caption_fmt, &timer_str, t_r, rgba(161, 161, 175, 0.82 * fade), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+
+            match tier {
+                WidgetLayoutTier::Compact1x1 => {
+                    let chip_w = ((tw - pad_x * 2.0 - 6.0) * 0.5).max(46.0);
+                    let agy_r = rect(card_r.left + pad_x, body_top + 2.0, card_r.left + pad_x + chip_w, body_top + 26.0);
+                    let cargo_r = rect(agy_r.right + 6.0, body_top + 2.0, card_r.right - pad_x, body_top + 26.0);
+                    fill_rounded(dc, agy_r, 8.0, if ds.agy_running { rgba(52, 211, 153, 0.24 * fade) } else { rgba(26, 26, 29, 0.94 * fade) });
+                    fill_rounded(dc, cargo_r, 8.0, if ds.cargo_running { rgba(96, 165, 250, 0.24 * fade) } else { rgba(26, 26, 29, 0.94 * fade) });
+                    draw_text_aligned(dc, fonts.meta, if ds.agy_running { "agy ●" } else { "agy" }, agy_r, if ds.agy_running { rgba(167, 243, 208, 0.98 * fade) } else { rgba(255, 255, 255, 0.62 * fade) }, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    draw_text_aligned(dc, fonts.meta, if ds.cargo_running { "cargo ●" } else { "cargo" }, cargo_r, if ds.cargo_running { rgba(147, 197, 253, 0.98 * fade) } else { rgba(255, 255, 255, 0.62 * fade) }, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    draw_tnum_or_aligned(
+                        dc,
+                        tnum_ctx,
+                        fonts.label,
+                        &timer_str,
+                        rect(card_r.left + pad_x, body_bot - 20.0, card_r.right - pad_x, card_r.bottom - 5.0),
+                        rgba(226, 232, 240, 0.86 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                }
+                WidgetLayoutTier::Wide2x1 => {
+                    let chip_w = ((tw - pad_x * 2.0 - 8.0) * 0.5).max(60.0);
+                    let agy_r = rect(card_r.left + pad_x, body_top + 1.0, card_r.left + pad_x + chip_w, body_top + 24.0);
+                    let cargo_r = rect(agy_r.right + 8.0, body_top + 1.0, card_r.right - pad_x, body_top + 24.0);
+                    fill_rounded(dc, agy_r, 8.0, if ds.agy_running { rgba(52, 211, 153, 0.24 * fade) } else { rgba(26, 26, 29, 0.94 * fade) });
+                    fill_rounded(dc, cargo_r, 8.0, if ds.cargo_running { rgba(96, 165, 250, 0.24 * fade) } else { rgba(26, 26, 29, 0.94 * fade) });
+                    draw_text_aligned(dc, fonts.meta, if ds.agy_running { "agy ● Live" } else { "agy Idle" }, agy_r, if ds.agy_running { rgba(167, 243, 208, 0.98 * fade) } else { rgba(255, 255, 255, 0.62 * fade) }, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    draw_text_aligned(dc, fonts.meta, if ds.cargo_running { "cargo ● Run" } else { "cargo Idle" }, cargo_r, if ds.cargo_running { rgba(147, 197, 253, 0.98 * fade) } else { rgba(255, 255, 255, 0.62 * fade) }, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    draw_text_aligned(
+                        dc,
+                        fonts.meta,
+                        &note_lbl,
+                        rect(card_r.left + pad_x, body_top + 27.0, card_r.right - pad_x, body_bot - 14.0),
+                        rgba(228, 228, 236, 0.86 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
+                    draw_tnum_or_aligned(
+                        dc,
+                        tnum_ctx,
+                        fonts.meta,
+                        &timer_str,
+                        rect(card_r.left + pad_x, body_bot - 14.0, card_r.right - pad_x, card_r.bottom - 5.0),
+                        rgba(161, 161, 175, 0.84 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                }
+                WidgetLayoutTier::Tall1x2 | WidgetLayoutTier::Large2x2 => {
+                    let chip_w = if tier == WidgetLayoutTier::Large2x2 {
+                        ((tw - pad_x * 2.0 - 8.0) * 0.5).max(80.0)
+                    } else {
+                        tw - pad_x * 2.0
+                    };
+                    let agy_r = rect(card_r.left + pad_x, body_top + 2.0, card_r.left + pad_x + chip_w, body_top + 28.0);
+                    let cargo_r = if tier == WidgetLayoutTier::Large2x2 {
+                        rect(agy_r.right + 8.0, body_top + 2.0, card_r.right - pad_x, body_top + 28.0)
+                    } else {
+                        rect(card_r.left + pad_x, body_top + 34.0, card_r.right - pad_x, body_top + 60.0)
+                    };
+                    fill_rounded(dc, agy_r, 8.0, if ds.agy_running { rgba(52, 211, 153, 0.24 * fade) } else { rgba(26, 26, 29, 0.94 * fade) });
+                    fill_rounded(dc, cargo_r, 8.0, if ds.cargo_running { rgba(96, 165, 250, 0.24 * fade) } else { rgba(26, 26, 29, 0.94 * fade) });
+                    draw_text_aligned(dc, fonts.label, if ds.agy_running { "agy ● Live" } else { "agy Idle" }, agy_r, if ds.agy_running { rgba(167, 243, 208, 0.98 * fade) } else { rgba(255, 255, 255, 0.68 * fade) }, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    draw_text_aligned(dc, fonts.label, if ds.cargo_running { "cargo ● Run" } else { "cargo Idle" }, cargo_r, if ds.cargo_running { rgba(147, 197, 253, 0.98 * fade) } else { rgba(255, 255, 255, 0.68 * fade) }, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    let note_y = cargo_r.bottom + 8.0;
+                    draw_text_aligned(
+                        dc,
+                        fonts.label,
+                        &note_lbl,
+                        rect(card_r.left + pad_x, note_y, card_r.right - pad_x, body_bot - 20.0),
+                        rgba(228, 228, 236, 0.88 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    );
+                    draw_tnum_or_aligned(
+                        dc,
+                        tnum_ctx,
+                        fonts.meta,
+                        &timer_str,
+                        rect(card_r.left + pad_x, body_bot - 16.0, card_r.right - pad_x, card_r.bottom - 5.0),
+                        rgba(161, 161, 175, 0.86 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                }
             }
         }
         WidgetId::QuickNotesScratchpad => {
+            let max_lines = match tier {
+                WidgetLayoutTier::Compact1x1 | WidgetLayoutTier::Wide2x1 => 2,
+                WidgetLayoutTier::Tall1x2 | WidgetLayoutTier::Large2x2 => 6,
+            };
             let mut lines: Vec<String> = Vec::new();
             let qn = snap.notes_doc.quick_note.trim();
             if !qn.is_empty() {
-                for l in qn.lines().take(2) {
+                for l in qn.lines() {
+                    if lines.len() >= max_lines {
+                        break;
+                    }
                     let t = l.trim();
                     if !t.is_empty() {
                         lines.push(t.to_string());
@@ -908,66 +1877,84 @@ pub(crate) unsafe fn draw_widget_card_core(
                 }
             }
             for item in snap.notes_doc.items.iter().filter(|i| !i.deleted && !i.checked) {
-                if lines.len() >= 3 {
+                if lines.len() >= max_lines {
                     break;
                 }
                 lines.push(format!("• {}", item.text.trim()));
             }
             let preview_body = if lines.is_empty() {
-                "No quick notes yet.\nClick to open Scratchpad in Shelf.".to_string()
+                if tier == WidgetLayoutTier::Compact1x1 {
+                    "No quick notes yet.\nTap to open Notes.".to_string()
+                } else {
+                    "No quick notes yet.\nClick to open Scratchpad in Shelf.".to_string()
+                }
             } else {
                 lines.join("\n")
             };
             draw_text_aligned(
                 dc,
-                caption_fmt,
+                if matches!(tier, WidgetLayoutTier::Tall1x2 | WidgetLayoutTier::Large2x2) {
+                    fonts.label
+                } else {
+                    fonts.meta
+                },
                 &preview_body,
-                rect(card_r.left + 12.0, card_r.top + 24.0, card_r.right - 12.0, card_r.bottom - 18.0),
-                rgba(244, 244, 248, 0.88 * fade),
+                rect(card_r.left + pad_x, body_top + 2.0, card_r.right - pad_x, body_bot - 18.0),
+                rgba(244, 244, 248, 0.90 * fade),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
             );
             draw_text_aligned(
                 dc,
-                caption_fmt,
-                "Open in Shelf -> Notes",
-                rect(card_r.left + 12.0, card_r.bottom - 18.0, card_r.right - 12.0, card_r.bottom - 5.0),
-                rgba_f(acc_r, acc_g, acc_b, 0.88 * fade),
+                fonts.meta,
+                if tier == WidgetLayoutTier::Compact1x1 { "Open Notes ->" } else { "Open in Shelf -> Notes" },
+                rect(card_r.left + pad_x, body_bot - 16.0, card_r.right - pad_x, card_r.bottom - 5.0),
+                rgba_f(acc_r, acc_g, acc_b, 0.90 * fade),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             );
-            hits.push(FloatingWidgetHit {
-                x: card_r.left + 6.0,
-                y: card_r.top + 22.0,
-                w: (tw - 12.0).max(40.0),
-                h: (th - 26.0).max(20.0),
-                action: UiAction::WidgetOpenQuickNotes,
-            });
+            if !is_editing {
+                hits.push(FloatingWidgetHit {
+                    x: card_r.left + 6.0,
+                    y: card_r.top + 22.0,
+                    w: (tw - 12.0).max(40.0),
+                    h: (th - 26.0).max(20.0),
+                    action: UiAction::WidgetOpenQuickNotes,
+                });
+            }
         }
     }
 
-    if !floating_mode && is_hovered {
-        let bx = card_r.right - 22.0;
+    // Header Float Mode animated pop-out badge (hidden by default in normal mode!)
+    if show_popout_badge {
+        let fm = float_mode_t.clamp(0.0, 1.0);
+        let bw = 20.0 * lerp(0.75, 1.0, fm);
+        let bx = card_r.right - 6.0 - bw;
         let by = card_r.top + 5.0;
-        let br = rect(bx, by, bx + 17.0, by + 17.0);
-        fill_rounded(dc, br, 6.0, rgba(26, 26, 29, 0.94 * fade));
-        draw_popout_glyph(dc, bx + 8.5, by + 8.5, rgba(244, 244, 248, 0.92 * fade));
-        hits.push(FloatingWidgetHit {
-            x: bx - 2.0,
-            y: by - 2.0,
-            w: 21.0,
-            h: 21.0,
-            action: UiAction::WidgetDetach(id),
-        });
+        let br = rect(bx, by, bx + bw, by + bw);
+        fill_rounded(dc, br, 6.5, rgba(28, 28, 34, 0.96 * fm * fade));
+        stroke_rounded(dc, br, 6.5, rgba_f(acc_r, acc_g, acc_b, 0.55 * fm * fade), 0.9);
+        draw_popout_glyph(dc, bx + bw * 0.5, by + bw * 0.5, rgba(244, 244, 248, 0.96 * fm * fade));
+        if fm > 0.35 {
+            hits.push(FloatingWidgetHit {
+                x: bx - 2.0,
+                y: by - 2.0,
+                w: bw + 4.0,
+                h: bw + 4.0,
+                action: UiAction::WidgetDetach(id),
+            });
+        }
     }
     hits
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_single_widget_card(
     gpu: &mut GpuRenderer,
     dc: &ID2D1DeviceContext,
     app: &mut AppState,
     id: WidgetId,
+    span_opt: Option<WidgetSpan>,
     cx: f32,
     sc: f32,
     card_r: D2D_RECT_F,
@@ -976,7 +1963,8 @@ pub(crate) unsafe fn draw_single_widget_card(
     interactive: bool,
     floating_mode: bool,
     floating_hovered: bool,
-    always_on_top: bool,
+    float_mode_t: f32,
+    edit_mode_t: f32,
     floating_hits: Option<&mut Vec<FloatingWidgetHit>>,
 ) {
     let snap = WidgetCardSnapshot::from_app(app);
@@ -985,20 +1973,20 @@ pub(crate) unsafe fn draw_single_widget_card(
     } else {
         app.hovered_widget_id == Some(id) && app.widget_drag.as_ref().is_none_or(|d| !d.dragging)
     };
+    let fonts = WidgetFonts::from_gpu(gpu);
     dc.SetTransform(&base_tx);
     let hits = draw_widget_card_core(
         dc,
-        &gpu.styles.caption,
-        &gpu.styles.small,
-        &gpu.styles.title,
-        &gpu.styles.hero,
+        fonts,
         &snap,
         id,
+        span_opt,
         card_r,
         fade,
         is_hovered,
         floating_mode,
-        always_on_top,
+        float_mode_t,
+        edit_mode_t,
         Some((&gpu.dwrite, gpu.tnum_typography.as_ref())),
     );
     if interactive {
@@ -1012,192 +2000,128 @@ pub(crate) unsafe fn draw_single_widget_card(
     }
 }
 
-unsafe fn draw_pencil_tiny_glyph(dc: &ID2D1DeviceContext, cx: f32, cy: f32, col: D2D1_COLOR_F) {
+unsafe fn stroke_dashed_rounded(
+    dc: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    radius: f32,
+    col: D2D1_COLOR_F,
+    width: f32,
+    dashed_stroke: Option<&ID2D1StrokeStyle>,
+) {
     if let Some(br) = solid_brush(dc, col) {
-        dc.DrawLine(Vector2::new(cx - 3.6, cy + 3.6), Vector2::new(cx + 2.8, cy - 2.8), &*br, 1.35, None);
-        dc.DrawLine(Vector2::new(cx + 1.4, cy - 4.0), Vector2::new(cx + 4.0, cy - 1.4), &*br, 1.35, None);
-        dc.DrawLine(Vector2::new(cx - 4.0, cy + 4.0), Vector2::new(cx - 1.6, cy + 3.8), &*br, 1.2, None);
+        let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        dc.DrawRoundedRectangle(&rr, &*br, width, dashed_stroke);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_widgets_customize_grid(
+unsafe fn draw_edit_mode_card_overlay(
     gpu: &GpuRenderer,
     dc: &ID2D1DeviceContext,
     app: &mut AppState,
+    id: WidgetId,
+    span: WidgetSpan,
     cx: f32,
     sc: f32,
-    grid_x: f32,
-    grid_y: f32,
-    grid_w: f32,
-    view_h: f32,
+    card_r: D2D_RECT_F,
+    edit_t: f32,
     fade: f32,
     interactive: bool,
     acc: (f32, f32, f32),
 ) {
-    let mut cfg_widgets = app.config.widgets.clone();
-    if cfg_widgets.is_empty() {
-        cfg_widgets = WidgetId::ALL.iter().copied().map(WidgetSlotConfig::new).collect();
+    if edit_t <= 0.02 {
+        return;
     }
-    let gap = 8.0_f32;
-    let cols: usize = if grid_w >= 410.0 { 2 } else { 1 };
-    let card_w = ((grid_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
-    let card_h = 54.0_f32;
-    let rows_total = cfg_widgets.len().div_ceil(cols);
-    let total_h = rows_total as f32 * card_h + rows_total.saturating_sub(1) as f32 * gap;
-    let max_scroll = (total_h - view_h).max(0.0);
-    app.widgets_max_scroll = max_scroll;
-    app.widgets_scroll = app.widgets_scroll.clamp(0.0, max_scroll);
-    let scroll_y = app.widgets_scroll;
+    let a = edit_t.clamp(0.0, 1.0) * fade;
+    stroke_dashed_rounded(
+        dc,
+        rect(card_r.left + 0.8, card_r.top + 0.8, card_r.right - 0.8, card_r.bottom - 0.8),
+        14.5,
+        rgba_f(acc.0, acc.1, acc.2, 0.56 * a),
+        1.15,
+        gpu.dashed_stroke.as_ref(),
+    );
 
-    let clip_r = rect(grid_x - 2.0, grid_y - 2.0, grid_x + grid_w + 4.0, grid_y + view_h + 2.0);
-    dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    // Compact span pill badge in top-right corner
+    let badge_w = 32.0_f32;
+    let badge_r = rect(card_r.right - 6.0 - badge_w, card_r.top + 5.0, card_r.right - 6.0, card_r.top + 20.0);
+    fill_rounded(dc, badge_r, 6.0, rgba(24, 24, 30, 0.94 * a));
+    draw_text_aligned(
+        dc,
+        &gpu.styles.small,
+        span.label(),
+        badge_r,
+        rgba_f(acc.0, acc.1, acc.2, 0.96 * a),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
 
-    let count = cfg_widgets.len();
-    for (idx, wc) in cfg_widgets.iter().enumerate() {
-        let row = idx / cols;
-        let col = idx % cols;
-        let rx = grid_x + col as f32 * (card_w + gap);
-        let ry = grid_y + row as f32 * (card_h + gap) - scroll_y;
-        if ry + card_h < grid_y || ry > grid_y + view_h {
-            continue;
-        }
-        let cr = rect(rx, ry, rx + card_w, ry + card_h);
-        fill_rounded(
-            dc,
-            cr,
-            12.0,
-            if wc.enabled {
-                rgba(20, 20, 24, 0.96 * fade)
-            } else {
-                rgba(14, 14, 16, 0.88 * fade)
-            },
-        );
-        stroke_rounded(
-            dc,
-            cr,
-            12.0,
-            if wc.enabled {
-                rgba(255, 255, 255, 0.08 * fade)
-            } else {
-                rgba(255, 255, 255, 0.04 * fade)
-            },
-            0.9,
-        );
-        if interactive {
-            push_hit(app, cx, sc, rx, ry, card_w, card_h, UiAction::NoOp);
-        }
+    let can_h = WidgetSpan::supports_horizontal_resize(id);
+    let can_v = WidgetSpan::supports_vertical_resize(id);
+    let handle_col = rgba_f(acc.0, acc.1, acc.2, 0.88 * a);
 
-        let tog_w = 34.0_f32;
-        let tog_h = 18.0_f32;
-        let tog_x = cr.right - 10.0 - tog_w;
-        let tog_y = cr.top + (card_h - tog_h) * 0.5;
-        let btn_sz = 20.0_f32;
-        let down_x = tog_x - 8.0 - btn_sz;
-        let up_x = down_x - 4.0 - btn_sz;
-        let btn_y = cr.top + (card_h - btn_sz) * 0.5;
-
-        let sub = match (wc.id, wc.detached) {
-            (WidgetId::ConnectedDevicesBattery, true) => "Floating · Auto-hides without BT battery",
-            (WidgetId::ConnectedDevicesBattery, false) => "Auto-hides without Bluetooth battery",
-            (_, true) => "Currently floating on desktop",
-            (_, false) if wc.enabled => "Visible in Bento grid",
-            _ => "Hidden from Bento grid",
-        };
-        let text_r = up_x - 8.0;
-        draw_text_aligned(
-            dc,
-            &gpu.styles.small,
-            wc.id.label(),
-            rect(cr.left + 12.0, cr.top + 8.0, text_r, cr.top + 26.0),
-            if wc.enabled {
-                rgba(244, 246, 252, 0.96 * fade)
-            } else {
-                rgba(161, 161, 170, 0.72 * fade)
-            },
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
-        );
-        draw_text_aligned(
-            dc,
-            &gpu.styles.caption,
-            sub,
-            rect(cr.left + 12.0, cr.top + 28.0, text_r, cr.bottom - 8.0),
-            rgba(148, 163, 184, 0.74 * fade),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
-        );
-
-        let can_up = idx > 0;
-        let can_dn = idx + 1 < count;
-        let up_r = rect(up_x, btn_y, up_x + btn_sz, btn_y + btn_sz);
-        let dn_r = rect(down_x, btn_y, down_x + btn_sz, btn_y + btn_sz);
-        fill_rounded(dc, up_r, 6.0, rgba(28, 28, 34, if can_up { 0.92 * fade } else { 0.40 * fade }));
-        fill_rounded(dc, dn_r, 6.0, rgba(28, 28, 34, if can_dn { 0.92 * fade } else { 0.40 * fade }));
-        draw_text_aligned(
-            dc,
-            &gpu.styles.caption,
-            "<",
-            up_r,
-            rgba(226, 232, 240, if can_up { 0.92 * fade } else { 0.28 * fade }),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
-        );
-        draw_text_aligned(
-            dc,
-            &gpu.styles.caption,
-            ">",
-            dn_r,
-            rgba(226, 232, 240, if can_dn { 0.92 * fade } else { 0.28 * fade }),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
-        );
-
-        let tr = rect(tog_x, tog_y, tog_x + tog_w, tog_y + tog_h);
-        fill_rounded(
-            dc,
-            tr,
-            9.0,
-            if wc.enabled {
-                rgba_f(acc.0, acc.1, acc.2, 0.88 * fade)
-            } else {
-                rgba(44, 44, 52, 0.92 * fade)
-            },
-        );
-        let knob_x = if wc.enabled { tr.right - 15.0 } else { tr.left + 3.0 };
-        fill_rounded(dc, rect(knob_x, tr.top + 3.0, knob_x + 12.0, tr.top + 15.0), 6.0, rgba(255, 255, 255, 0.98 * fade));
-
-        if interactive {
-            if can_up && ry >= grid_y - 4.0 && ry + card_h <= grid_y + view_h + 4.0 {
-                push_hit(app, cx, sc, up_x, btn_y, btn_sz, btn_sz, UiAction::WidgetMoveOrder(wc.id, -1));
-            }
-            if can_dn && ry >= grid_y - 4.0 && ry + card_h <= grid_y + view_h + 4.0 {
-                push_hit(app, cx, sc, down_x, btn_y, btn_sz, btn_sz, UiAction::WidgetMoveOrder(wc.id, 1));
-            }
-            if ry >= grid_y - 4.0 && ry + card_h <= grid_y + view_h + 4.0 {
-                push_hit(app, cx, sc, tog_x - 2.0, tog_y - 2.0, tog_w + 4.0, tog_h + 4.0, UiAction::WidgetToggleEnabled(wc.id));
-            }
+    if can_h {
+        let rx = card_r.right - 4.0;
+        let ry0 = card_r.top + (card_r.bottom - card_r.top) * 0.5 - 12.0;
+        let ry1 = ry0 + 24.0;
+        fill_rounded(dc, rect(rx - 1.5, ry0, rx + 1.5, ry1), 1.5, handle_col);
+        if interactive && edit_t > 0.5 {
+            let (l, t, r, b) = scale_bounds_dip(
+                app.notch_top_y_dip,
+                cx,
+                sc,
+                card_r.right - 12.0,
+                card_r.top + 22.0,
+                card_r.right + 4.0,
+                card_r.bottom - 14.0,
+            );
+            app.widget_resize_handles_dip
+                .push((id, WidgetResizeAxis::Right, l, t, r, b));
         }
     }
-
-    dc.PopAxisAlignedClip();
-
-    if max_scroll > 1.0 {
-        draw_oled_scrollbar(
-            dc,
-            app,
-            cx,
-            sc,
-            OledScrollId::Widgets,
-            grid_x + grid_w + 2.0,
-            grid_y + 4.0,
-            grid_y + view_h - 4.0,
-            app.widgets_scroll,
-            max_scroll,
-            view_h,
-            fade,
-            Some(acc),
-        );
+    if can_v {
+        let bx0 = card_r.left + (card_r.right - card_r.left) * 0.5 - 14.0;
+        let bx1 = bx0 + 28.0;
+        let by = card_r.bottom - 4.0;
+        fill_rounded(dc, rect(bx0, by - 1.5, bx1, by + 1.5), 1.5, handle_col);
+        if interactive && edit_t > 0.5 {
+            let (l, t, r, b) = scale_bounds_dip(
+                app.notch_top_y_dip,
+                cx,
+                sc,
+                card_r.left + 12.0,
+                card_r.bottom - 12.0,
+                card_r.right - 14.0,
+                card_r.bottom + 4.0,
+            );
+            app.widget_resize_handles_dip
+                .push((id, WidgetResizeAxis::Bottom, l, t, r, b));
+        }
+    }
+    if can_h && can_v {
+        if let Some(br) = solid_brush(dc, handle_col) {
+            let cx0 = card_r.right - 9.0;
+            let cy0 = card_r.bottom - 9.0;
+            dc.DrawLine(Vector2::new(cx0 + 4.0, cy0 + 4.0), Vector2::new(cx0 + 4.0, cy0 - 2.0), &*br, 1.8, None);
+            dc.DrawLine(Vector2::new(cx0 + 4.0, cy0 + 4.0), Vector2::new(cx0 - 2.0, cy0 + 4.0), &*br, 1.8, None);
+        }
+        if interactive && edit_t > 0.5 {
+            let (l, t, r, b) = scale_bounds_dip(
+                app.notch_top_y_dip,
+                cx,
+                sc,
+                card_r.right - 16.0,
+                card_r.bottom - 16.0,
+                card_r.right + 4.0,
+                card_r.bottom + 4.0,
+            );
+            app.widget_resize_handles_dip
+                .push((id, WidgetResizeAxis::Corner, l, t, r, b));
+        }
     }
 }
 
@@ -1226,44 +2150,58 @@ pub(super) unsafe fn draw_page_widgets(
     }
 
     let detached_count = app.config.widgets.iter().filter(|wc| wc.enabled && wc.detached).count();
-    let customize_mode = app.widgets_customize_mode;
+    let edit_mode = app.widgets_customize_mode;
+    let edit_t = app.widgets_edit_t.value.clamp(0.0, 1.0);
+    let float_mode_t = app.widgets_float_mode_t.value.clamp(0.0, 1.0);
 
-    // Slim Widgets Tab Header Strip (Title + optional Dock All + Edit/Done pill)
+    // Header Strip:
+    // - Normal / Float Mode: "Widgets" + [Dock All] + [Float] + [Edit]
+    // - Edit Mode: "Edit Widgets" + hint + [Reset] + [Done]
     let hdr_h = 24.0_f32;
     let hdr_y = y + 2.0;
-    let edit_w = if customize_mode { 62.0 } else { 64.0 };
+    let edit_w = if edit_mode { 58.0 } else { 60.0 };
     let edit_r = rect(x + w - 8.0 - edit_w, hdr_y, x + w - 8.0, hdr_y + 22.0);
-    let dock_w = 72.0_f32;
-    let show_dock_all = detached_count > 0 && !customize_mode;
-    let dock_r = rect(edit_r.left - 6.0 - dock_w, hdr_y, edit_r.left - 6.0, hdr_y + 22.0);
-    let title_right = if show_dock_all { dock_r.left - 8.0 } else { edit_r.left - 8.0 };
+    let float_w = 64.0_f32;
+    let reset_w = 56.0_f32;
+    let dock_w = 68.0_f32;
+    let show_dock_all = detached_count > 0 && !edit_mode;
 
-    if customize_mode {
+    let second_r = if edit_mode {
+        rect(edit_r.left - 6.0 - reset_w, hdr_y, edit_r.left - 6.0, hdr_y + 22.0)
+    } else {
+        rect(edit_r.left - 6.0 - float_w, hdr_y, edit_r.left - 6.0, hdr_y + 22.0)
+    };
+    let dock_r = rect(second_r.left - 6.0 - dock_w, hdr_y, second_r.left - 6.0, hdr_y + 22.0);
+    let title_right = if show_dock_all { dock_r.left - 8.0 } else { second_r.left - 8.0 };
+
+    if edit_mode {
         draw_text_aligned(
             dc,
             &gpu.styles.bold,
-            "Customize Widgets",
-            rect(x + 8.0, hdr_y, x + 150.0, hdr_y + 22.0),
+            "Edit Widgets",
+            rect(x + 8.0, hdr_y, (x + 110.0).min(title_right), hdr_y + 22.0),
             rgba(244, 246, 252, 0.96 * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
-        draw_text_aligned(
-            dc,
-            &gpu.styles.caption,
-            "Toggle cards & reorder layout",
-            rect(x + 152.0, hdr_y + 1.0, title_right, hdr_y + 22.0),
-            rgba(148, 163, 184, 0.78 * fade),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
-        );
+        if title_right > x + 126.0 {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                "Drag cards to reorder · Drag edges to resize",
+                rect(x + 106.0, hdr_y + 1.0, title_right, hdr_y + 22.0),
+                rgba(148, 163, 184, 0.80 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+        }
     } else {
         draw_text_aligned(
             dc,
             &gpu.styles.bold,
             "Widgets",
             rect(x + 8.0, hdr_y, title_right, hdr_y + 22.0),
-            rgba(244, 246, 252, 0.92 * fade),
+            rgba(244, 246, 252, 0.94 * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
@@ -1274,10 +2212,10 @@ pub(super) unsafe fn draw_page_widgets(
         stroke_rounded(dc, dock_r, 8.0, rgba(255, 255, 255, 0.08 * fade), 0.85);
         draw_text_aligned(
             dc,
-            &gpu.styles.caption,
+            &gpu.styles.small,
             "Dock All",
             dock_r,
-            rgba(226, 232, 240, 0.90 * fade),
+            rgba(226, 232, 240, 0.92 * fade),
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
@@ -1286,12 +2224,80 @@ pub(super) unsafe fn draw_page_widgets(
         }
     }
 
+    if edit_mode {
+        let (rh, _) = app.control_anim(action_control_id(&UiAction::WidgetsResetLayout));
+        fill_rounded(dc, second_r, 8.0, rgba(24, 24, 29, (0.86 + 0.12 * rh) * fade));
+        stroke_rounded(dc, second_r, 8.0, rgba(255, 255, 255, 0.10 * fade), 0.9);
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            "Reset",
+            second_r,
+            rgba(226, 232, 240, 0.90 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if interactive {
+            push_hit(app, cx, sc, second_r.left, second_r.top, reset_w, 22.0, UiAction::WidgetsResetLayout);
+        }
+    } else {
+        let (fh, _) = app.control_anim(action_control_id(&UiAction::WidgetsToggleFloatMode));
+        let float_on = app.widgets_float_mode;
+        fill_rounded(
+            dc,
+            second_r,
+            8.0,
+            if float_on {
+                rgba_f(acc_r, acc_g, acc_b, (0.24 + 0.12 * fh) * fade)
+            } else {
+                rgba(24, 24, 29, (0.86 + 0.12 * fh) * fade)
+            },
+        );
+        stroke_rounded(
+            dc,
+            second_r,
+            8.0,
+            if float_on {
+                rgba_f(acc_r, acc_g, acc_b, 0.72 * fade)
+            } else {
+                rgba(255, 255, 255, 0.10 * fade)
+            },
+            0.9,
+        );
+        draw_popout_glyph(
+            dc,
+            second_r.left + 13.0,
+            hdr_y + 11.0,
+            if float_on {
+                rgba_f(acc_r, acc_g, acc_b, 0.98 * fade)
+            } else {
+                rgba(226, 232, 240, 0.88 * fade)
+            },
+        );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            "Float",
+            rect(second_r.left + 20.0, second_r.top, second_r.right - 4.0, second_r.bottom),
+            if float_on {
+                rgba_f(acc_r, acc_g, acc_b, 0.98 * fade)
+            } else {
+                rgba(226, 232, 240, 0.90 * fade)
+            },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        if interactive {
+            push_hit(app, cx, sc, second_r.left, second_r.top, float_w, 22.0, UiAction::WidgetsToggleFloatMode);
+        }
+    }
+
     let (eh, _) = app.control_anim(action_control_id(&UiAction::WidgetsToggleCustomize));
     fill_rounded(
         dc,
         edit_r,
         8.0,
-        if customize_mode {
+        if edit_mode {
             rgba_f(acc_r, acc_g, acc_b, (0.24 + 0.14 * eh) * fade)
         } else {
             rgba(24, 24, 29, (0.86 + 0.12 * eh) * fade)
@@ -1301,17 +2307,17 @@ pub(super) unsafe fn draw_page_widgets(
         dc,
         edit_r,
         8.0,
-        if customize_mode {
+        if edit_mode {
             rgba_f(acc_r, acc_g, acc_b, 0.72 * fade)
         } else {
             rgba(255, 255, 255, 0.10 * fade)
         },
         0.9,
     );
-    if customize_mode {
+    if edit_mode {
         draw_text_aligned(
             dc,
-            &gpu.styles.caption,
+            &gpu.styles.small,
             "Done",
             edit_r,
             rgba_f(acc_r, acc_g, acc_b, 0.98 * fade),
@@ -1322,7 +2328,7 @@ pub(super) unsafe fn draw_page_widgets(
         draw_pencil_tiny_glyph(dc, edit_r.left + 13.0, hdr_y + 11.0, rgba(226, 232, 240, 0.88 * fade));
         draw_text_aligned(
             dc,
-            &gpu.styles.caption,
+            &gpu.styles.small,
             "Edit",
             rect(edit_r.left + 18.0, edit_r.top, edit_r.right - 4.0, edit_r.bottom),
             rgba(226, 232, 240, 0.90 * fade),
@@ -1352,31 +2358,14 @@ pub(super) unsafe fn draw_page_widgets(
         app.widgets_scroll_bounds_dip = app.widgets_grid_bounds_dip;
     }
 
-    if customize_mode {
-        draw_widgets_customize_grid(
-            gpu,
-            dc,
-            app,
-            cx,
-            sc,
-            grid_x,
-            grid_y,
-            grid_w,
-            view_h,
-            fade,
-            interactive,
-            (acc_r, acc_g, acc_b),
-        );
-        return;
-    }
-
-    let visible = visible_docked_widgets(&app.config.widgets, app.bt_battery_devices.len());
-    if visible.is_empty() {
+    let items = visible_docked_widget_items(&app.config.widgets, app.bt_battery_devices.len());
+    if items.is_empty() {
         app.widgets_max_scroll = 0.0;
+        app.widgets_grid_metrics = None;
         let (title_s, hint_s) = if detached_count > 0 {
-            ("All Active Widgets Floating", "Dock individual cards or click Dock All to return desktop widgets.")
+            ("All Active Widgets Floating", "Click Dock All above or drag a desktop widget back into the Notch.")
         } else {
-            ("No Widgets Enabled", "Click Edit above to enable Weather, Clock, Vitals, or Quick Actions.")
+            ("No Widgets Enabled", "Enable widgets in Settings -> Widgets & Calendar.")
         };
         draw_empty_state(
             gpu,
@@ -1388,47 +2377,85 @@ pub(super) unsafe fn draw_page_widgets(
             (acc_r, acc_g, acc_b),
             fade,
         );
-        let btn_w = 166.0_f32;
-        let bx = x + (w - btn_w) * 0.5;
-        let by = grid_y + view_h * 0.62;
-        let br = rect(bx, by, bx + btn_w, by + 28.0);
-        fill_rounded(dc, br, 12.0, rgba(26, 26, 29, 0.96 * fade));
-        let (btn_lbl, btn_act) = if detached_count > 0 {
-            ("Dock All Widgets", UiAction::WidgetDockAll)
-        } else {
-            ("Customize Widgets", UiAction::WidgetsToggleCustomize)
-        };
-        draw_text_aligned(
-            dc,
-            &gpu.styles.small,
-            btn_lbl,
-            br,
-            rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
-        );
-        if interactive {
-            push_hit(app, cx, sc, bx, by, btn_w, 28.0, btn_act);
+        if detached_count > 0 {
+            let btn_w = 166.0_f32;
+            let bx = x + (w - btn_w) * 0.5;
+            let by = grid_y + view_h * 0.62;
+            let br = rect(bx, by, bx + btn_w, by + 28.0);
+            fill_rounded(dc, br, 12.0, rgba(26, 26, 29, 0.96 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.body,
+                "Dock All Widgets",
+                br,
+                rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if interactive {
+                push_hit(app, cx, sc, bx, by, btn_w, 28.0, UiAction::WidgetDockAll);
+            }
         }
         return;
     }
 
-    let (slots, max_scroll) =
-        compute_widget_grid_slots(&visible, grid_x, grid_y, grid_w, view_h, app.widgets_scroll);
+    let (slots, max_scroll, metrics) =
+        compute_bento_grid_layout(&items, grid_x, grid_y, grid_w, view_h, app.widgets_scroll);
     app.widgets_max_scroll = max_scroll;
     app.widgets_scroll = app.widgets_scroll.clamp(0.0, max_scroll);
+    let scroll_y = app.widgets_scroll;
+    if interactive {
+        app.widgets_grid_metrics = Some((
+            grid_x,
+            grid_y,
+            metrics.cell_w,
+            metrics.cell_h,
+            metrics.gap,
+            metrics.cols,
+        ));
+    }
+
+    // Update per-widget reflow springs
+    let instant_reflow = app.is_ultra_battery_saver()
+        || app.config.motion_preset == crate::config::MotionPreset::ReducedMotion;
+    let pop_id = app.widget_pop_in_id.take();
+    for slot in &slots {
+        let anim = app.widget_card_anims.entry(slot.id).or_insert_with(|| {
+            let pop_start = if pop_id == Some(slot.id) && !instant_reflow {
+                0.84
+            } else {
+                1.0
+            };
+            WidgetCardAnim::new_at(slot.x, slot.y_unscrolled, slot.w, slot.h, pop_start)
+        });
+        if pop_id == Some(slot.id) && !instant_reflow {
+            anim.pop_t.snap(0.84);
+            anim.pop_t.set_target(1.0);
+        }
+        anim.set_target(slot.x, slot.y_unscrolled, slot.w, slot.h, instant_reflow);
+    }
 
     let drag_opt = app.widget_drag;
+    let resize_opt = app.widget_resize;
     let clip_r = rect(grid_x - 2.0, grid_y - 2.0, grid_x + grid_w + 4.0, grid_y + view_h + 2.0);
     dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-    let mut dragged_slot: Option<WidgetGridSlot> = None;
+    let mut dragged_slot: Option<(BentoGridSlot, f32, f32, f32, f32)> = None;
+    let mut resized_slot: Option<(BentoGridSlot, f32, f32, f32, f32)> = None;
+    let allow_card_controls = interactive
+        && drag_opt.is_none_or(|d| !d.dragging)
+        && resize_opt.is_none();
+
     for slot in &slots {
-        if slot.y + slot.h < grid_y || slot.y > grid_y + view_h {
-            continue;
-        }
+        let (ax, ay_un, aw, ah, pop_sc) = app
+            .widget_card_anims
+            .get(&slot.id)
+            .map(|a| (a.x.value, a.y.value, a.w.value.max(80.0), a.h.value.max(60.0), a.pop_t.value.clamp(0.75, 1.04)))
+            .unwrap_or((slot.x, slot.y_unscrolled, slot.w, slot.h, 1.0));
+        let ay = ay_un - scroll_y;
+
         if interactive {
-            let (dl, dt, dr, db) = scale_bounds_dip(
+            let (tl, tt, tr, tb) = scale_bounds_dip(
                 app.notch_top_y_dip,
                 cx,
                 sc,
@@ -1437,72 +2464,139 @@ pub(super) unsafe fn draw_page_widgets(
                 slot.x + slot.w,
                 slot.y + slot.h,
             );
+            app.widget_target_slot_bounds_dip.push((slot.id, tl, tt, tr, tb));
+        }
+
+        if ay + ah < grid_y || ay > grid_y + view_h {
+            continue;
+        }
+        if interactive {
+            let (dl, dt, dr, db) = scale_bounds_dip(
+                app.notch_top_y_dip,
+                cx,
+                sc,
+                ax,
+                ay,
+                ax + aw,
+                ay + ah,
+            );
             app.widget_slot_bounds_dip.push((slot.id, dl, dt, dr, db));
         }
+
         if let Some(drag) = drag_opt {
             if drag.dragging && drag.id == slot.id {
-                dragged_slot = Some(*slot);
-                // Show empty snap slot outline in grid while dragging
+                dragged_slot = Some((*slot, ax, ay, aw, ah));
                 let empty_r = rect(slot.x, slot.y, slot.x + slot.w, slot.y + slot.h);
                 fill_rounded(dc, empty_r, 15.0, rgba(12, 12, 14, 0.72 * fade));
-                stroke_rounded(dc, empty_r, 15.0, rgba(255, 255, 255, 0.14 * fade), 1.2);
+                stroke_dashed_rounded(
+                    dc,
+                    empty_r,
+                    15.0,
+                    rgba_f(acc_r, acc_g, acc_b, 0.45 * fade),
+                    1.2,
+                    gpu.dashed_stroke.as_ref(),
+                );
                 continue;
             }
         }
+        if let Some(rz) = resize_opt {
+            if rz.id == slot.id {
+                resized_slot = Some((*slot, ax, ay, aw, ah));
+            }
+        }
 
-        let card_r = rect(slot.x, slot.y, slot.x + slot.w, slot.y + slot.h);
+        let card_r = rect(ax, ay, ax + aw, ay + ah);
+        let card_tx = if (pop_sc - 1.0).abs() > 0.002 {
+            scale_around_point(ax + aw * 0.5, ay + ah * 0.5, pop_sc) * base_tx
+        } else {
+            base_tx
+        };
         draw_single_widget_card(
             gpu,
             dc,
             app,
             slot.id,
+            Some(slot.span),
             cx,
             sc,
             card_r,
-            base_tx,
+            card_tx,
             fade,
-            interactive && drag_opt.is_none_or(|d| !d.dragging),
+            allow_card_controls,
             false,
             false,
-            false,
+            if edit_mode { 0.0 } else { float_mode_t },
+            edit_t,
             None,
         );
-        if let Some(drag) = drag_opt {
-            if drag.dragging && drag.hover_slot_idx == Some(slot.index) {
-                stroke_rounded(
-                    dc,
-                    card_r,
-                    15.0,
-                    rgba_f(acc_r, acc_g, acc_b, 0.85 * fade),
-                    1.6,
-                );
-            }
-        }
+        dc.SetTransform(&card_tx);
+        draw_edit_mode_card_overlay(
+            gpu,
+            dc,
+            app,
+            slot.id,
+            slot.span,
+            cx,
+            sc,
+            card_r,
+            edit_t,
+            fade,
+            allow_card_controls,
+            (acc_r, acc_g, acc_b),
+        );
+        dc.SetTransform(&base_tx);
     }
 
-    if let (Some(drag), Some(dslot)) = (drag_opt.filter(|d| d.dragging), dragged_slot) {
+    // Crisp translucent Ghost Preview Rectangle while resizing a widget card
+    if let (Some(rz), Some((rslot, ax, ay, _, _))) = (resize_opt, resized_slot) {
+        let c_span = rz.preview_span.cols().min(metrics.cols).max(1);
+        let r_span = rz.preview_span.rows().max(1);
+        let gw_ghost = c_span as f32 * metrics.cell_w + (c_span.saturating_sub(1) as f32) * metrics.gap;
+        let gh_ghost = r_span as f32 * metrics.cell_h + (r_span.saturating_sub(1) as f32) * metrics.gap;
+        let gx_ghost = ax.min(grid_x + grid_w - gw_ghost).max(grid_x);
+        let ghost_r = rect(gx_ghost, ay, gx_ghost + gw_ghost, ay + gh_ghost);
+        fill_rounded(dc, ghost_r, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.16 * fade));
+        stroke_rounded(dc, ghost_r, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.90 * fade), 1.6);
+        let pill_r = rect(ghost_r.right - 46.0, ghost_r.top + 6.0, ghost_r.right - 8.0, ghost_r.top + 22.0);
+        fill_rounded(dc, pill_r, 6.5, rgba(16, 16, 20, 0.96 * fade));
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            rz.preview_span.label(),
+            pill_r,
+            rgba_f(acc_r, acc_g, acc_b, 0.98 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        let _ = rslot;
+    }
+
+    // Elevated dragged card following cursor
+    if let (Some(drag), Some((dslot, ax, ay, aw, ah))) = (drag_opt.filter(|d| d.dragging), dragged_slot) {
         let dx = (drag.cur_x - drag.start_x) / sc.max(0.5);
         let dy = (drag.cur_y - drag.start_y) / sc.max(0.5);
-        let d_cx = dslot.x + dslot.w * 0.5 + dx;
-        let d_cy = dslot.y + dslot.h * 0.5 + dy;
+        let d_cx = ax + aw * 0.5 + dx;
+        let d_cy = ay + ah * 0.5 + dy;
         let drag_tx = Matrix3x2::translation(dx, dy)
             * scale_around_point(d_cx, d_cy, 1.03)
             * base_tx;
-        let card_r = rect(dslot.x, dslot.y, dslot.x + dslot.w, dslot.y + dslot.h);
+        let card_r = rect(ax, ay, ax + aw, ay + ah);
         draw_single_widget_card(
             gpu,
             dc,
             app,
             dslot.id,
+            Some(dslot.span),
             cx,
             sc,
             card_r,
             drag_tx,
-            fade * 0.94,
+            fade * 0.95,
             false,
             false,
             false,
-            false,
+            0.0,
+            edit_t,
             None,
         );
         dc.SetTransform(&drag_tx);
@@ -1510,7 +2604,7 @@ pub(super) unsafe fn draw_page_widgets(
             dc,
             card_r,
             15.0,
-            rgba_f(acc_r, acc_g, acc_b, 0.72 * fade),
+            rgba_f(acc_r, acc_g, acc_b, 0.78 * fade),
             1.4,
         );
         dc.SetTransform(&base_tx);
@@ -1521,7 +2615,7 @@ pub(super) unsafe fn draw_page_widgets(
             fill_rounded(dc, br, 10.0, rgba(26, 26, 29, 0.96 * fade));
             draw_text_aligned(
                 dc,
-                &gpu.styles.caption,
+                &gpu.styles.small,
                 "Release outside to float on desktop",
                 br,
                 rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),

@@ -59,8 +59,7 @@ impl AppState {
             shutdown_target_epoch_ms: crate::widgets::phone_drop::current_shutdown_target_epoch_ms(),
             album_art_bytes: art_bytes,
             album_art_mime: art_mime,
-            brightness_pct: crate::widgets::hud_monitors::query_display_brightness()
-                .or(Some(self.brightness_level)),
+            brightness_pct: Some(self.brightness_level),
         };
         if let Ok(mut g) = self.phone_remote_status.lock() {
             *g = snap;
@@ -131,6 +130,10 @@ impl AppState {
         self.eyes_peek_isolated = false;
         self.droplet_dir_opening = true;
         self.active_page = resolved;
+        if resolved != CarouselPage::Widgets {
+            self.set_widgets_edit_mode(false);
+            self.set_widgets_float_mode(false);
+        }
         if !was_expanded {
             self.prev_page = None;
             self.page_transition_t.snap(1.0);
@@ -192,8 +195,9 @@ impl AppState {
             self.refresh_phone_received_files();
         }
         if resolved == CarouselPage::Record && self.rec_output_devices.is_empty() {
-            self.rec_output_devices = crate::widgets::audio_power::enumerate_audio_outputs();
-            self.rec_input_devices = crate::widgets::audio_power::enumerate_audio_inputs();
+            crate::win32::window::spawn_warm_audio_devices(windows::Win32::Foundation::HWND(
+                self.notch_hwnd_raw as _,
+            ));
         }
         if resolved != CarouselPage::Shelf {
             self.close_lightbox();
@@ -280,6 +284,10 @@ impl AppState {
                 self.dock_icon_kicks[target_page as usize].impulse(11.5);
             }
         }
+        if target_page != CarouselPage::Widgets {
+            self.set_widgets_edit_mode(false);
+            self.set_widgets_float_mode(false);
+        }
         self.begin_page_transition(
             prev_active,
             target_page,
@@ -325,6 +333,8 @@ impl AppState {
         self.notch_resizing = false;
         self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
+        self.set_widgets_edit_mode(false);
+        self.set_widgets_float_mode(false);
         if let Some(mut srv) = self.phone_drop_server.take() {
             srv.stop_now();
         }
@@ -386,6 +396,8 @@ impl AppState {
         self.notch_resizing = false;
         self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
+        self.set_widgets_edit_mode(false);
+        self.set_widgets_float_mode(false);
         if let Some(mut srv) = self.phone_drop_server.take() {
             srv.stop_now();
         }
@@ -447,6 +459,8 @@ impl AppState {
         self.notch_resizing = false;
         self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
+        self.set_widgets_edit_mode(false);
+        self.set_widgets_float_mode(false);
         self.mascot_eyes.sleep_t.set_target(0.0);
         self.mascot_eyes.gaze_x.set_target(0.0);
         self.mascot_eyes.gaze_y.set_target(0.0);
@@ -505,6 +519,8 @@ impl AppState {
 
         if include_mouse_inside && self.any_island_hovered() {
             Some("mouse_inside_notch")
+        } else if self.widget_dock_hover.is_some() {
+            Some("widget_dock_hover")
         } else if self.drag_hover {
             Some("drag_hover")
         } else if self.notif_reply_open
@@ -539,6 +555,10 @@ impl AppState {
     pub fn evaluate_auto_hide(&mut self, now: u64) -> bool {
         let expanded_blocker: Option<&'static str> = if self.any_island_hovered() {
             Some("mouse_inside_notch")
+        } else if self.widget_dock_hover.is_some() {
+            Some("widget_dock_hover")
+        } else if self.widget_resize.is_some() || self.widget_drag.as_ref().is_some_and(|d| d.dragging) {
+            Some("widget_editing")
         } else if self.drag_hover || self.drag_overlay_t.value > 0.08 {
             Some("drag_hover")
         } else if self.pinned {
@@ -786,7 +806,9 @@ impl AppState {
                         0
                     };
                     let priv_extra_w = (priv_dot_count as f32) * 14.0;
-                    if self.drag_hover {
+                    if self.widget_dock_hover.is_some() {
+                        (1.0, 348.0 * s * ws, 52.0 * s, 12.0 * s, 20.0 * s * cr, 0.0)
+                    } else if self.drag_hover {
                         (1.0, 340.0 * s * ws, 52.0 * s, 12.0 * s, 20.0 * s * cr, 0.0)
                     } else if has_prayer_banner {
                         (1.0, (348.0 + priv_extra_w) * s * ws, 44.0 * s, 11.0 * s, 18.0 * s * cr, 0.0)
@@ -1140,6 +1162,18 @@ impl AppState {
             || !self.expanded_sub_trans_t.is_settled()
             || !self.focus_sub_trans_t.is_settled()
             || !self.shelf_filter_trans_t.is_settled()
+            || !self.calendar_editor_t.is_settled()
+            || !self.calendar_month_t.is_settled()
+            || !self.calendar_sel_col.is_settled()
+            || !self.calendar_sel_row.is_settled()
+            || !self.calendar_sel_vis.is_settled()
+            || !self.calendar_agenda_t.is_settled()
+            || !self.widgets_edit_t.is_settled()
+            || !self.widgets_float_mode_t.is_settled()
+            || !self.widget_dock_hover_t.is_settled()
+            || self.widget_resize.is_some()
+            || self.widget_drag.as_ref().is_some_and(|d| d.dragging)
+            || self.widget_card_anims.values().any(|a| !a.is_settled())
             || !self.content_sharpness_t.is_settled()
             || self.page_worm_vel.abs() > 0.004
             || self.page_worm_stretch > 0.004
@@ -1412,6 +1446,18 @@ impl AppState {
             || !self.expanded_sub_trans_t.is_settled()
             || !self.focus_sub_trans_t.is_settled()
             || !self.shelf_filter_trans_t.is_settled()
+            || !self.calendar_editor_t.is_settled()
+            || !self.calendar_month_t.is_settled()
+            || !self.calendar_sel_col.is_settled()
+            || !self.calendar_sel_row.is_settled()
+            || !self.calendar_sel_vis.is_settled()
+            || !self.calendar_agenda_t.is_settled()
+            || !self.widgets_edit_t.is_settled()
+            || !self.widgets_float_mode_t.is_settled()
+            || !self.widget_dock_hover_t.is_settled()
+            || self.widget_resize.is_some()
+            || self.widget_drag.as_ref().is_some_and(|d| d.dragging)
+            || self.widget_card_anims.values().any(|a| !a.is_settled())
             || !self.content_sharpness_t.is_settled()
             || self.page_worm_vel.abs() > 0.004
             || self.page_worm_stretch > 0.004

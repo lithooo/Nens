@@ -1,9 +1,134 @@
 //! GPU-accelerated Direct3D 11 + DXGI SwapChain1 + Direct2D + DirectWrite + Windows.UI.Composition
 //! visual tree (clean swapchain surface with zero desktop backdrop capture).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+
+pub const WM_APP_SHELF_THUMB_READY: u32 = 0x8000 + 89;
+
+struct ShelfThumbJob {
+    path: PathBuf,
+    ext_upper: String,
+    hwnd_raw: usize,
+}
+
+enum ShelfThumbDecoded {
+    Animated(Vec<crate::render::geometry::DecodedAnimFrame>),
+    Thumb(crate::render::geometry::DecodedBgraImage),
+    Icon(crate::render::geometry::DecodedBgraImage),
+    Empty,
+}
+
+pub enum ShelfVisual {
+    Animated(ID2D1Bitmap, bool),
+    Thumb(ID2D1Bitmap),
+    Icon(ID2D1Bitmap),
+    None,
+}
+
+struct ShelfThumbWorkerHandle {
+    tx: mpsc::SyncSender<ShelfThumbJob>,
+    results: Arc<Mutex<VecDeque<(PathBuf, ShelfThumbDecoded)>>>,
+}
+
+static SHELF_THUMB_WORKER: OnceLock<ShelfThumbWorkerHandle> = OnceLock::new();
+
+fn shelf_thumb_worker() -> &'static ShelfThumbWorkerHandle {
+    SHELF_THUMB_WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<ShelfThumbJob>(64);
+        let results: Arc<Mutex<VecDeque<(PathBuf, ShelfThumbDecoded)>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(16)));
+        let res_clone = Arc::clone(&results);
+        let _ = std::thread::Builder::new()
+            .name("NensShelfThumbs".into())
+            .spawn(move || {
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                    );
+                }
+                while let Ok(job) = rx.recv() {
+                    let decoded = decode_shelf_visual_off_thread(&job.path, &job.ext_upper);
+                    if let Ok(mut q) = res_clone.lock() {
+                        if q.len() >= 64 {
+                            q.pop_front();
+                        }
+                        q.push_back((job.path, decoded));
+                    }
+                    if job.hwnd_raw != 0 {
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                Some(HWND(job.hwnd_raw as *mut std::ffi::c_void)),
+                                WM_APP_SHELF_THUMB_READY,
+                                windows::Win32::Foundation::WPARAM(0),
+                                windows::Win32::Foundation::LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            });
+        ShelfThumbWorkerHandle { tx, results }
+    })
+}
+
+fn decode_shelf_visual_off_thread(path: &std::path::Path, ext_upper: &str) -> ShelfThumbDecoded {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or(ext_upper);
+    let mut maybe_anim = is_animated_image_extension(ext);
+    if !maybe_anim && ext.is_empty() {
+        if let Ok(mut f) = std::fs::File::open(path) {
+            use std::io::Read;
+            let mut hdr = [0u8; 12];
+            if f.read_exact(&mut hdr).is_ok() {
+                maybe_anim = hdr.starts_with(b"GIF8")
+                    || (&hdr[..4] == b"RIFF" && &hdr[8..12] == b"WEBP");
+            }
+        }
+    }
+    if maybe_anim {
+        if let Some(frames) = decode_animated_image_file(path, 160, 48) {
+            if frames.len() > 1 {
+                return ShelfThumbDecoded::Animated(frames);
+            } else if let Some(first) = frames.into_iter().next() {
+                return ShelfThumbDecoded::Thumb(crate::render::geometry::DecodedBgraImage {
+                    width: first.width,
+                    height: first.height,
+                    bgra: first.bgra,
+                });
+            }
+        }
+    }
+    if is_image_extension(ext_upper) {
+        if let Some(img) = crate::render::geometry::decode_scaled_thumbnail_bgra(path, 96) {
+            return ShelfThumbDecoded::Thumb(img);
+        }
+    } else {
+        let ext_low = ext_upper.trim().trim_start_matches('.').to_ascii_lowercase();
+        let is_vid_or_pdf = ext_low == "pdf"
+            || matches!(
+                ext_low.as_str(),
+                "mp4" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "m4v" | "3gp" | "flv"
+            );
+        if is_vid_or_pdf {
+            if let Ok(bytes) = crate::widgets::phone_drop::extract_file_thumbnail_jpeg(path, 128) {
+                if let Some(img) = crate::render::geometry::decode_bytes_to_bgra(&bytes) {
+                    return ShelfThumbDecoded::Thumb(img);
+                }
+            }
+        }
+    }
+    if let Some(icon) = crate::render::geometry::decode_shell_icon_bgra(path) {
+        return ShelfThumbDecoded::Icon(icon);
+    }
+    ShelfThumbDecoded::Empty
+}
 
 static GPU_ADAPTER_DESC: OnceLock<String> = OnceLock::new();
 
@@ -128,6 +253,8 @@ pub struct GpuRenderer {
     pub ai_img_bmp: Option<ID2D1Bitmap>,
     shelf_icons: HashMap<PathBuf, Option<ID2D1Bitmap>>,
     shelf_thumbs: HashMap<PathBuf, Option<ID2D1Bitmap>>,
+    shelf_thumb_pending: HashSet<PathBuf>,
+    shelf_thumb_hwnd: usize,
     clipboard_thumbs: HashMap<u64, Option<ID2D1Bitmap>>,
     phone_gallery_thumbs: HashMap<u64, Option<ID2D1Bitmap>>,
     phone_clip_thumbs: HashMap<u64, Option<ID2D1Bitmap>>,
@@ -371,6 +498,8 @@ impl GpuRenderer {
             ai_img_bmp: None,
             shelf_icons: HashMap::new(),
             shelf_thumbs: HashMap::new(),
+            shelf_thumb_pending: HashSet::new(),
+            shelf_thumb_hwnd: hwnd.0 as usize,
             clipboard_thumbs: HashMap::new(),
             phone_gallery_thumbs: HashMap::new(),
             phone_clip_thumbs: HashMap::new(),
@@ -388,29 +517,294 @@ impl GpuRenderer {
         Ok(gpu)
     }
 
-    /// Lightweight DirectWrite layout warmup so first tab expand/switch compiles zero cold glyph runs on UI interaction.
+    /// Full DirectWrite + Direct2D GPU glyph atlas & shader warmup during startup so the
+    /// very first tab expand/switch incurs zero cold shader compilation or glyph raster stalls.
     pub fn prewarm_text_caches(&self) {
-        let sample_w: Vec<u16> = "Nens 0123456789 AM PM % Ask Gemini Media Focus Shelf Widgets\u{2600}\u{263E}"
+        let latin_w: Vec<u16> =
+            "Nens 0123456789:.-+ AM PM % °C Ask Gemini Media Focus Shelf Widgets Calendar Record"
+                .encode_utf16()
+                .collect();
+        let arabic_w: Vec<u16> = "الفجر الشروق الظهر العصر المغرب العشاء ٠١٢٣٤٥٦٧٨٩ ص م"
             .encode_utf16()
             .collect();
-        let formats = [
+        let latin_formats = [
             &self.styles.title,
             &self.styles.body,
             &self.styles.bold,
             &self.styles.small,
             &self.styles.caption,
             &self.styles.mono,
+            &self.styles.pixel,
             &self.styles.hero,
             &self.styles.display,
+            &self.styles.lyric_active,
+        ];
+        let arabic_formats = [
+            &self.styles.ar_hero,
+            &self.styles.ar_title,
+            &self.styles.ar_body,
+            &self.styles.ar_caption,
         ];
         unsafe {
-            for fmt in formats {
-                if let Ok(layout) = self.dwrite.CreateTextLayout(&sample_w, fmt, 420.0, 64.0) {
+            for fmt in latin_formats {
+                if let Ok(layout) = self.dwrite.CreateTextLayout(&latin_w, fmt, 420.0, 64.0) {
+                    if let Some(ref typo) = self.tnum_typography {
+                        let range = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: latin_w.len() as u32,
+                        };
+                        let _ = layout.SetTypography(typo, range);
+                    }
                     let mut m = DWRITE_TEXT_METRICS::default();
                     let _ = layout.GetMetrics(&mut m);
                 }
             }
+            for fmt in arabic_formats {
+                if let Ok(layout) = self.dwrite.CreateTextLayout(&arabic_w, fmt, 420.0, 64.0) {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let _ = layout.GetMetrics(&mut m);
+                }
+            }
+
+            // One-shot tiny 64x64 offscreen D2D pass to warm GPU glyph atlas + rounded/path/gradient shaders.
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                width: 64,
+                height: 64,
+            };
+            if let (Ok(scratch), Some(main_target)) = (
+                self.dc.CreateBitmap(sz, None, 0, &props),
+                self.target_bitmap.as_ref(),
+            ) {
+                self.dc.SetTarget(&scratch);
+                self.dc.BeginDraw();
+                let col = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                };
+                if let Ok(br) = self.dc.CreateSolidColorBrush(&col, None) {
+                    let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                        rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                            left: 2.0,
+                            top: 2.0,
+                            right: 60.0,
+                            bottom: 60.0,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    self.dc.FillRoundedRectangle(&rr, &br);
+                    self.dc.DrawRoundedRectangle(&rr, &br, 1.0, self.round_stroke.as_ref());
+                    for fmt in [&self.styles.body, &self.styles.bold, &self.styles.small, &self.styles.mono] {
+                        if let Ok(layout) = self.dwrite.CreateTextLayout(&latin_w[..24], fmt, 60.0, 24.0) {
+                            self.dc.DrawTextLayout(
+                                Vector2::new(2.0, 2.0),
+                                &layout,
+                                &br,
+                                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                        }
+                    }
+                    if let Ok(ar_layout) =
+                        self.dwrite.CreateTextLayout(&arabic_w[..18], &self.styles.ar_body, 60.0, 28.0)
+                    {
+                        self.dc.DrawTextLayout(
+                            Vector2::new(2.0, 20.0),
+                            &ar_layout,
+                            &br,
+                            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    }
+                }
+                let _ = self.dc.EndDraw(None, None);
+                self.dc.SetTarget(main_target);
+            }
         }
+    }
+
+    /// Pre-queues the first several Shelf items on the background thumbnail worker at startup
+    /// so switching to the Shelf tab for the first time never stalls on disk/WIC/COM decoding.
+    pub fn prewarm_shelf_items(&mut self, items: &[crate::widgets::shelf::ShelfEntry]) {
+        for item in items.iter().take(8) {
+            self.enqueue_shelf_thumb(&item.path, &item.ext);
+        }
+    }
+
+    fn enqueue_shelf_thumb(&mut self, path: &PathBuf, ext_upper: &str) {
+        if self.shelf_thumb_pending.contains(path)
+            || self.animated_images.contains_key(path)
+            || self.shelf_thumbs.contains_key(path)
+            || self.shelf_icons.contains_key(path)
+        {
+            return;
+        }
+        let worker = shelf_thumb_worker();
+        if worker
+            .tx
+            .try_send(ShelfThumbJob {
+                path: path.clone(),
+                ext_upper: ext_upper.to_string(),
+                hwnd_raw: self.shelf_thumb_hwnd,
+            })
+            .is_ok()
+        {
+            self.shelf_thumb_pending.insert(path.clone());
+        }
+    }
+
+    /// Non-blocking UI-thread lookup for Shelf card visuals (animated GIF/WebP, static thumbnail,
+    /// or Windows shell icon). Never performs disk I/O, WIC decode, or COM shell calls on the UI
+    /// thread; uncached paths are queued onto `NensShelfThumbs` and uploaded when ready.
+    pub fn request_or_get_shelf_visual(
+        &mut self,
+        path: &PathBuf,
+        ext_upper: &str,
+        now_ms: u64,
+    ) -> ShelfVisual {
+        if let Some(Some(cached)) = self.animated_images.get(path) {
+            let elapsed = now_ms.saturating_sub(cached.started_ms);
+            let idx = select_animated_frame_index(&cached.delays_ms, elapsed);
+            let is_multi = cached.frames.len() > 1;
+            if let Some(bmp) = cached.frames.get(idx).cloned() {
+                return ShelfVisual::Animated(bmp, is_multi);
+            }
+        }
+        if let Some(Some(bmp)) = self.shelf_thumbs.get(path) {
+            return ShelfVisual::Thumb(bmp.clone());
+        }
+        if let Some(Some(bmp)) = self.shelf_icons.get(path) {
+            return ShelfVisual::Icon(bmp.clone());
+        }
+        if !self.animated_images.contains_key(path)
+            && !self.shelf_thumbs.contains_key(path)
+            && !self.shelf_icons.contains_key(path)
+        {
+            self.enqueue_shelf_thumb(path, ext_upper);
+        }
+        ShelfVisual::None
+    }
+
+    /// Drains decoded BGRA thumbnails/icons from the background worker and uploads them to GPU
+    /// `ID2D1Bitmap`s (sub-millisecond pure memory upload). Returns `true` if any item arrived.
+    pub fn drain_shelf_thumb_results(&mut self) -> bool {
+        let Some(worker) = SHELF_THUMB_WORKER.get() else {
+            return false;
+        };
+        let batch: Vec<(PathBuf, ShelfThumbDecoded)> = worker
+            .results
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        if batch.is_empty() {
+            return false;
+        }
+        let rt: ID2D1RenderTarget = self.dc.cast().unwrap();
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let now_ms = crate::app::get_tick_ms();
+        for (path, decoded) in batch {
+            self.shelf_thumb_pending.remove(&path);
+            match decoded {
+                ShelfThumbDecoded::Animated(frames) => {
+                    if self.animated_images.len() >= 12 {
+                        self.animated_images.clear();
+                    }
+                    let mut bitmaps = Vec::with_capacity(frames.len());
+                    let mut delays_ms = Vec::with_capacity(frames.len());
+                    for fr in frames {
+                        let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: fr.width,
+                            height: fr.height,
+                        };
+                        let bmp = unsafe {
+                            ID2D1RenderTarget::CreateBitmap(
+                                &rt,
+                                sz,
+                                Some(fr.bgra.as_ptr() as *const _),
+                                fr.width * 4,
+                                &props,
+                            )
+                            .ok()
+                        };
+                        if let Some(b) = bmp {
+                            bitmaps.push(b);
+                            delays_ms.push(fr.delay_ms);
+                        }
+                    }
+                    let entry = if bitmaps.is_empty() {
+                        None
+                    } else {
+                        Some(CachedAnimatedImage {
+                            frames: bitmaps,
+                            delays_ms,
+                            started_ms: now_ms,
+                        })
+                    };
+                    self.animated_images.insert(path, entry);
+                }
+                ShelfThumbDecoded::Thumb(img) => {
+                    if self.shelf_thumbs.len() > 48 {
+                        self.shelf_thumbs.clear();
+                    }
+                    let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                        width: img.width,
+                        height: img.height,
+                    };
+                    let bmp = unsafe {
+                        ID2D1RenderTarget::CreateBitmap(
+                            &rt,
+                            sz,
+                            Some(img.bgra.as_ptr() as *const _),
+                            img.width * 4,
+                            &props,
+                        )
+                        .ok()
+                    };
+                    self.shelf_thumbs.insert(path, bmp);
+                }
+                ShelfThumbDecoded::Icon(img) => {
+                    if self.shelf_icons.len() > 64 {
+                        self.shelf_icons.clear();
+                    }
+                    let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                        width: img.width,
+                        height: img.height,
+                    };
+                    let bmp = unsafe {
+                        ID2D1RenderTarget::CreateBitmap(
+                            &rt,
+                            sz,
+                            Some(img.bgra.as_ptr() as *const _),
+                            img.width * 4,
+                            &props,
+                        )
+                        .ok()
+                    };
+                    self.shelf_icons.insert(path, bmp);
+                }
+                ShelfThumbDecoded::Empty => {
+                    self.shelf_icons.insert(path, None);
+                }
+            }
+        }
+        true
     }
 
     pub fn set_font_scale(&mut self, new_scale: f32) {
@@ -772,6 +1166,8 @@ impl GpuRenderer {
         self.shelf_icons.shrink_to_fit();
         self.shelf_thumbs.clear();
         self.shelf_thumbs.shrink_to_fit();
+        self.shelf_thumb_pending.clear();
+        self.shelf_thumb_pending.shrink_to_fit();
         self.clipboard_thumbs.clear();
         self.clipboard_thumbs.shrink_to_fit();
         self.phone_gallery_thumbs.clear();

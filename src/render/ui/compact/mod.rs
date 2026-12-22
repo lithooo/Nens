@@ -213,6 +213,34 @@ pub(super) unsafe fn draw_compact_content(
 
     let (acc_r, acc_g, acc_b) = harmonized_accent(app);
 
+    if let Some(wid) = app.widget_dock_hover {
+        let dh = app.widget_dock_hover_t.value.clamp(0.15, 1.0);
+        let pill_r = rect(left + 6.0, 6.0, left + pw - 6.0, ph - 6.0);
+        stroke_rounded(
+            dc,
+            pill_r,
+            (ph - 12.0).max(8.0) * 0.5,
+            rgba_f(acc_r, acc_g, acc_b, 0.85 * dh * fade),
+            1.35,
+        );
+        widgets_page::draw_dock_in_glyph(
+            dc,
+            left + 26.0,
+            ph * 0.5,
+            rgba_f(acc_r, acc_g, acc_b, 0.98 * fade),
+        );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.bold,
+            &format!("Drop to Dock {}", wid.short_label()),
+            rect(left + 38.0, 0.0, left + pw - 14.0, ph),
+            rgba(244, 246, 252, 0.98 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        return;
+    }
+
     if app.drag_hover {
         draw_text_aligned(
             dc,

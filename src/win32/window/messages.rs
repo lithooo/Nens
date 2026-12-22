@@ -976,7 +976,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                             let slot = c.app.config.widget_slot_mut(id);
                             slot.floating_x = Some(nx);
                             slot.floating_y = Some(ny);
-                            let _ = crate::config::save_config(&c.app.config);
+                            crate::config::request_debounced_config_save(&c.app.config, 350);
                         }
                         crate::win32::floating_widget::FloatingWidgetEvent::Action(act) => {
                             c.handle_action(act);
@@ -988,6 +988,43 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                 c.sync_interact_timer();
                 c.app.dirty = true;
             });
+            LRESULT(0)
+        }
+        x if x == crate::win32::floating_widget::WM_APP_WIDGET_DRAG_HOVER => {
+            if let Some(id) = crate::config::WidgetId::ALL.get(wparam.0).copied() {
+                with_ctx(|c| {
+                    c.app.on_floating_widget_drag_hover(id);
+                    let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                    c.sync_window_geometry();
+                    c.sync_interact_timer();
+                    c.app.dirty = true;
+                });
+            }
+            LRESULT(0)
+        }
+        x if x == crate::win32::floating_widget::WM_APP_WIDGET_DRAG_LEAVE => {
+            if let Some(id) = crate::config::WidgetId::ALL.get(wparam.0).copied() {
+                with_ctx(|c| {
+                    c.app.on_floating_widget_drag_leave(id);
+                    c.sync_window_geometry();
+                    c.sync_interact_timer();
+                    c.app.dirty = true;
+                });
+            }
+            LRESULT(0)
+        }
+        x if x == crate::win32::floating_widget::WM_APP_WIDGET_DRAG_DROP => {
+            if let Some(id) = crate::config::WidgetId::ALL.get(wparam.0).copied() {
+                with_ctx(|c| {
+                    c.app.on_floating_widget_drag_drop(id);
+                    let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                    c.sync_window_geometry();
+                    crate::win32::floating_widget::sync_floating_widgets(c.hwnd, &c.app);
+                    c.push_telemetry_demand();
+                    c.sync_interact_timer();
+                    c.app.dirty = true;
+                });
+            }
             LRESULT(0)
         }
         WM_APP_OCR_DONE => {
@@ -1860,7 +1897,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
             with_ctx(|c| {
                 c.app.fullscreen_hidden = false;
                 let _ = ShowWindow(c.hwnd, SW_SHOWNA);
-                c.app.trigger_smart_greeting(c.hwnd);
+                let _ = c.app.trigger_smart_greeting_with_force(c.hwnd, true);
                 c.sync_window_geometry();
             });
             LRESULT(0)
@@ -2283,15 +2320,27 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
         WM_APP_AUDIO_WARM_DONE => {
             with_ctx(|c| {
                 if let Some((outs, ins)) = super::take_warmed_audio_devices() {
-                    if c.app.audio_output_devices.is_empty() {
+                    if !outs.is_empty() || c.app.audio_output_devices.is_empty() {
                         c.app.audio_output_devices = outs.clone();
-                    }
-                    if c.app.rec_output_devices.is_empty() {
                         c.app.rec_output_devices = outs;
                     }
-                    if c.app.rec_input_devices.is_empty() {
+                    if !ins.is_empty() || c.app.rec_input_devices.is_empty() {
                         c.app.rec_input_devices = ins;
                     }
+                    if c.app.lifecycle == NotchLifecycle::Expanded
+                        && (c.app.active_page == CarouselPage::Record
+                            || c.app.audio_output_popover_open)
+                    {
+                        c.app.dirty = true;
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        x if x == crate::render::gpu::WM_APP_SHELF_THUMB_READY => {
+            with_ctx(|c| {
+                if c.gpu.drain_shelf_thumb_results() {
+                    c.app.dirty = true;
                 }
             });
             LRESULT(0)

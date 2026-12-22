@@ -857,9 +857,7 @@ pub fn extract_album_palette(bytes: &[u8]) -> Option<[(u8, u8, u8); 4]> {
     if bytes.is_empty() {
         return None;
     }
-    unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    with_wic_factory(|wic| unsafe {
         let stream = wic.CreateStream().ok()?;
         stream.InitializeFromMemory(bytes).ok()?;
         let decoder = wic
@@ -943,7 +941,7 @@ pub fn extract_album_palette(bytes: &[u8]) -> Option<[(u8, u8, u8); 4]> {
             }
         }
         Some(out)
-    }
+    })
 }
 
 /// Samples a 4-color adaptive palette from the user's current Windows desktop wallpaper.
@@ -1118,6 +1116,175 @@ pub fn decode_scaled_thumbnail_file(
         )
         .ok()?;
         rt.CreateBitmapFromWicBitmap(&conv, None).ok()
+    }
+}
+
+/// Raw premultiplied 32bpp BGRA pixel buffer decoded off the UI thread for instant D2D upload.
+#[derive(Debug, Clone)]
+pub struct DecodedBgraImage {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// Decodes encoded PNG/JPG/BMP/WEBP bytes via WIC into CPU-side premultiplied 32bpp BGRA pixels
+/// (safe to call on background worker threads with COM initialized).
+pub fn decode_bytes_to_bgra(bytes: &[u8]) -> Option<DecodedBgraImage> {
+    if bytes.is_empty() {
+        return None;
+    }
+    with_wic_factory(|wic| unsafe {
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )
+        .ok()?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        conv.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 2048 || h > 2048 {
+            return None;
+        }
+        let stride = w.saturating_mul(4);
+        let mut bgra = vec![0u8; (stride as usize).saturating_mul(h as usize)];
+        conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+        Some(DecodedBgraImage {
+            width: w,
+            height: h,
+            bgra,
+        })
+    })
+}
+
+/// Decodes and downscales an image file on disk into premultiplied 32bpp BGRA pixels off-thread.
+pub fn decode_scaled_thumbnail_bgra(
+    path: &std::path::Path,
+    max_dim: u32,
+) -> Option<DecodedBgraImage> {
+    if max_dim == 0 {
+        return None;
+    }
+    let wpath: Vec<u16> = format!("{}\0", path.display()).encode_utf16().collect();
+    with_wic_factory(|wic| unsafe {
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wpath.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut orig_w = 0u32;
+        let mut orig_h = 0u32;
+        frame.GetSize(&mut orig_w, &mut orig_h).ok()?;
+        if orig_w == 0 || orig_h == 0 {
+            return None;
+        }
+        let scale = (max_dim as f32 / orig_w.max(orig_h) as f32).min(1.0);
+        let dst_w = ((orig_w as f32 * scale).round() as u32).max(16);
+        let dst_h = ((orig_h as f32 * scale).round() as u32).max(16);
+
+        let scaler = wic.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
+            .ok()?;
+
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )
+        .ok()?;
+        let stride = dst_w.saturating_mul(4);
+        let mut bgra = vec![0u8; (stride as usize).saturating_mul(dst_h as usize)];
+        conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+        Some(DecodedBgraImage {
+            width: dst_w,
+            height: dst_h,
+            bgra,
+        })
+    })
+}
+
+/// Loads a file/folder's Windows shell icon into CPU-side premultiplied 32bpp BGRA pixels off-thread.
+pub fn decode_shell_icon_bgra(path: &std::path::Path) -> Option<DecodedBgraImage> {
+    let wpath: Vec<u16> = format!("{}\0", path.display()).encode_utf16().collect();
+    unsafe {
+        let mut sfi = SHFILEINFOW::default();
+        let mut ok = if path.exists() {
+            SHGetFileInfoW(
+                PCWSTR(wpath.as_ptr()),
+                Default::default(),
+                Some(&mut sfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        } else {
+            0
+        };
+        if ok == 0 || sfi.hIcon.is_invalid() {
+            sfi = SHFILEINFOW::default();
+            let attrs = if path.is_dir() {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_NORMAL
+            };
+            ok = SHGetFileInfoW(
+                PCWSTR(wpath.as_ptr()),
+                attrs,
+                Some(&mut sfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+            );
+        }
+        if ok == 0 || sfi.hIcon.is_invalid() {
+            return None;
+        }
+        let img = with_wic_factory(|wic| {
+            let wic_bmp = wic.CreateBitmapFromHICON(sfi.hIcon).ok()?;
+            let conv = wic.CreateFormatConverter().ok()?;
+            conv.Initialize(
+                &wic_bmp,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )
+            .ok()?;
+            let mut w = 0u32;
+            let mut h = 0u32;
+            conv.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 || w > 512 || h > 512 {
+                return None;
+            }
+            let stride = w.saturating_mul(4);
+            let mut bgra = vec![0u8; (stride as usize).saturating_mul(h as usize)];
+            conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+            Some(DecodedBgraImage {
+                width: w,
+                height: h,
+                bgra,
+            })
+        });
+        let _ = DestroyIcon(sfi.hIcon);
+        img
     }
 }
 

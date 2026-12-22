@@ -936,9 +936,14 @@ impl OledScrollId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidgetResizeAxis {
-    Right,
+    Top,
     Bottom,
-    Corner,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -949,8 +954,13 @@ pub struct WidgetResizeState {
     pub start_y: f32,
     pub cur_x: f32,
     pub cur_y: f32,
+    pub orig_col: usize,
+    pub orig_row: usize,
     pub orig_span: crate::config::WidgetSpan,
+    pub preview_col: usize,
+    pub preview_row: usize,
     pub preview_span: crate::config::WidgetSpan,
+    pub orig_order: [crate::config::WidgetId; 8],
     pub orig_rect_dip: (f32, f32, f32, f32),
     pub changed: bool,
 }
@@ -1629,6 +1639,7 @@ pub struct AppState {
     pub app_session_start_ms: u64,
     pub widget_slot_bounds_dip: Vec<(crate::config::WidgetId, f32, f32, f32, f32)>,
     pub widget_target_slot_bounds_dip: Vec<(crate::config::WidgetId, f32, f32, f32, f32)>,
+    pub widget_slot_grid_coords: Vec<(crate::config::WidgetId, usize, usize)>,
     pub widget_resize_handles_dip: Vec<(crate::config::WidgetId, WidgetResizeAxis, f32, f32, f32, f32)>,
     pub widgets_grid_bounds_dip: Option<(f32, f32, f32, f32)>,
     pub widgets_grid_metrics: Option<(f32, f32, f32, f32, f32, usize)>,

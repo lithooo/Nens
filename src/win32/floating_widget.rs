@@ -47,7 +47,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
@@ -56,9 +57,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL,
     MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNA,
     WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Matrix3x2;
 
@@ -104,12 +105,17 @@ pub const fn floating_widget_dimensions(id: WidgetId) -> (f32, f32) {
 #[must_use]
 pub fn floating_widget_dimensions_for_span(id: WidgetId, span: WidgetSpan) -> (f32, f32) {
     let (base_w, base_h) = floating_widget_dimensions(id);
-    match span {
-        WidgetSpan::Small1x1 => (base_w.min(238.0), base_h.min(134.0)),
-        WidgetSpan::Wide2x1 => (base_w.max(296.0), base_h.max(134.0)),
-        WidgetSpan::Tall1x2 => (base_w.min(242.0), 216.0),
-        WidgetSpan::Large2x2 => (base_w.max(326.0), 226.0),
-    }
+    let w = match span.cols() {
+        1 => base_w.min(238.0),
+        2 => base_w.max(304.0),
+        _ => base_w.max(418.0),
+    };
+    let h = match span.rows() {
+        1 => base_h.min(138.0),
+        2 => 224.0,
+        _ => 300.0,
+    };
+    (w, h)
 }
 
 fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), pad: i32) -> bool {
@@ -240,6 +246,29 @@ pub fn is_in_notch_dock_zone(
         && widget_rect.1 <= mt + (42.0 * d).round() as i32
         && widget_rect.3 >= mt;
     cursor_in || widget_top_in
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatDragEndAction {
+    DockToNotch,
+    SavePosition,
+    IgnoreClick,
+}
+
+/// Pure state-machine decision when a floating widget mouse drag ends.
+#[must_use]
+pub fn resolve_float_drag_end(
+    drag_moved: bool,
+    was_dock_hover: bool,
+    in_dock_zone_now: bool,
+) -> FloatDragEndAction {
+    if !drag_moved {
+        FloatDragEndAction::IgnoreClick
+    } else if was_dock_hover || in_dock_zone_now {
+        FloatDragEndAction::DockToNotch
+    } else {
+        FloatDragEndAction::SavePosition
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1192,7 +1221,7 @@ unsafe extern "system" fn float_wnd_proc(
                     if let Ok(mut g) = mgr().lock() {
                         if let Some(host) = g.hosts.get_mut(&id) {
                             let (still_anim, finished_close) = host.anim.step(1.0 / 60.0);
-                            if finished_close && host.docking_out {
+                            if host.docking_out && (finished_close || !still_anim) {
                                 finish_destroy = true;
                                 stop_anim = true;
                             } else if !still_anim {
@@ -1428,18 +1457,30 @@ unsafe extern "system" fn float_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             if let Some(id) = widget_id_from_hwnd(hwnd) {
                 let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let mon = monitor_bounds_at_point(pt);
+
                 let mut emit: Option<(usize, FloatingWidgetEvent)> = None;
                 let mut dock_drop_owner: Option<(usize, bool)> = None;
                 if let Ok(mut g) = mgr().lock() {
                     if let Some(host) = g.hosts.get_mut(&id) {
                         let drag_info = host.drag.take();
                         let was_dock_hover = std::mem::take(&mut host.dock_zone_hover);
-                        if let Some((_, _, _, _, true)) = drag_info {
-                            if was_dock_hover {
+                        let moved = drag_info.is_some_and(|d| d.4);
+                        let in_zone_now = is_in_notch_dock_zone(
+                            mon,
+                            host.dpi_scale.max(1.0),
+                            (pt.x, pt.y),
+                            (wr.left, wr.top, wr.right, wr.bottom),
+                        );
+                        match resolve_float_drag_end(moved, was_dock_hover, in_zone_now) {
+                            FloatDragEndAction::DockToNotch => {
                                 host.docking_out = true;
                                 if host.ultra_mode {
                                     dock_drop_owner = Some((host.owner_hwnd, true));
@@ -1448,28 +1489,32 @@ unsafe extern "system" fn float_wnd_proc(
                                     host.anim_timer_active = true;
                                     dock_drop_owner = Some((host.owner_hwnd, false));
                                 }
-                            } else {
-                                let mut wr = RECT::default();
-                                let _ = GetWindowRect(hwnd, &mut wr);
+                            }
+                            FloatDragEndAction::SavePosition => {
                                 emit = Some((
                                     host.owner_hwnd,
                                     FloatingWidgetEvent::Moved(id, wr.left, wr.top),
                                 ));
                             }
-                        } else {
-                            let lx = x_px / host.dpi_scale.max(1.0);
-                            let ly = y_px / host.dpi_scale.max(1.0);
-                            if let Some(h) = host.hits.iter().rev().find(|h| {
-                                lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h
-                            }) {
-                                emit = Some((
-                                    host.owner_hwnd,
-                                    FloatingWidgetEvent::Action(h.action.clone()),
-                                ));
+                            FloatDragEndAction::IgnoreClick => {
+                                let lx = x_px / host.dpi_scale.max(1.0);
+                                let ly = y_px / host.dpi_scale.max(1.0);
+                                if let Some(h) = host.hits.iter().rev().find(|h| {
+                                    lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h
+                                }) {
+                                    emit = Some((
+                                        host.owner_hwnd,
+                                        FloatingWidgetEvent::Action(h.action.clone()),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
+                // Release capture AFTER taking `host.drag` & `dock_zone_hover` so the synchronous
+                // `WM_CAPTURECHANGED` inside `ReleaseCapture()` never clears hover or emits `DRAG_LEAVE`.
+                let _ = ReleaseCapture();
+
                 if let Some((owner_raw, ultra)) = dock_drop_owner {
                     if !ultra {
                         let _ = SetTimer(Some(hwnd), TIMER_FLOAT_ANIM, 16, None);
@@ -1485,32 +1530,90 @@ unsafe extern "system" fn float_wnd_proc(
                 } else if let Some((owner, ev)) = emit {
                     push_event_and_notify(owner, ev);
                 }
+            } else {
+                let _ = ReleaseCapture();
             }
             let _ = get_tick_ms();
             LRESULT(0)
         }
-        WM_CAPTURECHANGED => {
+        WM_CAPTURECHANGED | WM_EXITSIZEMOVE => {
             if let Some(id) = widget_id_from_hwnd(hwnd) {
+                let lbtn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let mon = monitor_bounds_at_point(pt);
+
+                let mut dock_drop_owner: Option<(usize, bool)> = None;
                 let mut notify_leave: Option<usize> = None;
+                let mut emit: Option<(usize, FloatingWidgetEvent)> = None;
                 if let Ok(mut g) = mgr().lock() {
                     if let Some(host) = g.hosts.get_mut(&id) {
-                        host.drag = None;
-                        if host.dock_zone_hover {
+                        if let Some((_, _, _, _, moved)) = host.drag.take() {
+                            let was_dock_hover = std::mem::take(&mut host.dock_zone_hover);
+                            let in_zone_now = is_in_notch_dock_zone(
+                                mon,
+                                host.dpi_scale.max(1.0),
+                                (pt.x, pt.y),
+                                (wr.left, wr.top, wr.right, wr.bottom),
+                            );
+                            if !lbtn_down
+                                && resolve_float_drag_end(moved, was_dock_hover, in_zone_now)
+                                    == FloatDragEndAction::DockToNotch
+                            {
+                                host.docking_out = true;
+                                if host.ultra_mode {
+                                    dock_drop_owner = Some((host.owner_hwnd, true));
+                                } else {
+                                    host.anim.begin_close();
+                                    host.anim_timer_active = true;
+                                    dock_drop_owner = Some((host.owner_hwnd, false));
+                                }
+                            } else {
+                                if !lbtn_down && moved {
+                                    emit = Some((
+                                        host.owner_hwnd,
+                                        FloatingWidgetEvent::Moved(id, wr.left, wr.top),
+                                    ));
+                                }
+                                if was_dock_hover {
+                                    notify_leave = Some(host.owner_hwnd);
+                                }
+                            }
+                        } else if host.dock_zone_hover {
                             host.dock_zone_hover = false;
                             notify_leave = Some(host.owner_hwnd);
                         }
                     }
                 }
-                if let Some(owner_raw) = notify_leave {
+                if let Some((owner_raw, ultra)) = dock_drop_owner {
+                    if !ultra {
+                        let _ = SetTimer(Some(hwnd), TIMER_FLOAT_ANIM, 16, None);
+                    }
                     if owner_raw != 0 {
                         let _ = PostMessageW(
                             Some(HWND(owner_raw as _)),
-                            WM_APP_WIDGET_DRAG_LEAVE,
+                            WM_APP_WIDGET_DRAG_DROP,
                             WPARAM(id as usize),
                             LPARAM(0),
                         );
                     }
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    if let Some((owner, ev)) = emit {
+                        push_event_and_notify(owner, ev);
+                    }
+                    if let Some(owner_raw) = notify_leave {
+                        if owner_raw != 0 {
+                            let _ = PostMessageW(
+                                Some(HWND(owner_raw as _)),
+                                WM_APP_WIDGET_DRAG_LEAVE,
+                                WPARAM(id as usize),
+                                LPARAM(0),
+                            );
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
             }
             LRESULT(0)

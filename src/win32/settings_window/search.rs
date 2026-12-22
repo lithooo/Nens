@@ -1620,9 +1620,9 @@ pub const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         id: "sd_about",
         category: SettingsSection::ShortcutsDiagnostics,
         section_title: "Version & About",
-        label: "About Nens (v1.5.0)",
+        label: "About Nens (v1.5.1)",
         subtitle: "Native Rust Win32 / Direct2D / DirectComposition OLED Dynamic Island.",
-        keywords: &["about", "version", "nens", "credits", "1.5.0"],
+        keywords: &["about", "version", "nens", "credits", "1.5.1"],
         in_advanced_drawer: None,
     },
     SettingSearchEntry {

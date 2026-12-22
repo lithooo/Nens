@@ -619,7 +619,7 @@ pub fn action_control_id(act: &UiAction) -> u32 {
         UiAction::WidgetsToggleCustomize => 5239,
         UiAction::WidgetsToggleFloatMode => 5238,
         UiAction::WidgetsResetLayout => 5237,
-        UiAction::WidgetSetSpan(id, span) => 5460 + (*id as u32) * 4 + (*span as u32),
+        UiAction::WidgetSetSpan(id, span) => 5460 + (*id as u32) * 9 + (*span as u32),
         UiAction::WidgetToggleEnabled(id) => 5430 + (*id as u32),
         UiAction::WidgetMoveOrder(id, dir) => 5440 + (*id as u32) * 2 + u32::from(*dir > 0),
         UiAction::CalendarPrevMonth => 5240,

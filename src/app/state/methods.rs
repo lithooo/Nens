@@ -2312,6 +2312,8 @@ impl AppState {
         }
         let slot = self.config.widget_slot_mut(id);
         slot.detached = false;
+        slot.floating_x = None;
+        slot.floating_y = None;
         crate::config::request_debounced_config_save(&self.config, 350);
         self.widget_pop_in_id = Some(id);
         self.play_ui_sound_kind(UiSoundKind::TabSwitch);

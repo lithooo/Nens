@@ -1042,38 +1042,64 @@ impl WidgetId {
     }
 }
 
-/// Grid span presets for Bento widget cards.
+/// Grid span presets for Bento widget cards (`1×1` up to full `3×3` grid).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum WidgetSpan {
     #[default]
     Small1x1,
     Wide2x1,
+    FullWidth3x1,
     Tall1x2,
     Large2x2,
+    WideTall3x2,
+    Tall1x3,
+    Wide2x3,
+    FullGrid3x3,
 }
 
 impl WidgetSpan {
-    #[allow(dead_code)]
-    pub const ALL: [WidgetSpan; 4] = [
+    pub const ALL: [WidgetSpan; 9] = [
         WidgetSpan::Small1x1,
         WidgetSpan::Wide2x1,
+        WidgetSpan::FullWidth3x1,
         WidgetSpan::Tall1x2,
         WidgetSpan::Large2x2,
+        WidgetSpan::WideTall3x2,
+        WidgetSpan::Tall1x3,
+        WidgetSpan::Wide2x3,
+        WidgetSpan::FullGrid3x3,
     ];
 
     #[inline]
     pub const fn cols(self) -> usize {
         match self {
-            Self::Small1x1 | Self::Tall1x2 => 1,
-            Self::Wide2x1 | Self::Large2x2 => 2,
+            Self::Small1x1 | Self::Tall1x2 | Self::Tall1x3 => 1,
+            Self::Wide2x1 | Self::Large2x2 | Self::Wide2x3 => 2,
+            Self::FullWidth3x1 | Self::WideTall3x2 | Self::FullGrid3x3 => 3,
         }
     }
 
     #[inline]
     pub const fn rows(self) -> usize {
         match self {
-            Self::Small1x1 | Self::Wide2x1 => 1,
-            Self::Tall1x2 | Self::Large2x2 => 2,
+            Self::Small1x1 | Self::Wide2x1 | Self::FullWidth3x1 => 1,
+            Self::Tall1x2 | Self::Large2x2 | Self::WideTall3x2 => 2,
+            Self::Tall1x3 | Self::Wide2x3 | Self::FullGrid3x3 => 3,
+        }
+    }
+
+    #[inline]
+    pub const fn from_cols_rows(cols: usize, rows: usize) -> Self {
+        match (cols, rows) {
+            (0..=1, 0..=1) => Self::Small1x1,
+            (2, 0..=1) => Self::Wide2x1,
+            (3.., 0..=1) => Self::FullWidth3x1,
+            (0..=1, 2) => Self::Tall1x2,
+            (2, 2) => Self::Large2x2,
+            (3.., 2) => Self::WideTall3x2,
+            (0..=1, 3..) => Self::Tall1x3,
+            (2, 3..) => Self::Wide2x3,
+            (3.., 3..) => Self::FullGrid3x3,
         }
     }
 
@@ -1082,8 +1108,13 @@ impl WidgetSpan {
         match self {
             Self::Small1x1 => "1×1",
             Self::Wide2x1 => "2×1",
+            Self::FullWidth3x1 => "3×1",
             Self::Tall1x2 => "1×2",
             Self::Large2x2 => "2×2",
+            Self::WideTall3x2 => "3×2",
+            Self::Tall1x3 => "1×3",
+            Self::Wide2x3 => "2×3",
+            Self::FullGrid3x3 => "3×3",
         }
     }
 
@@ -1102,71 +1133,13 @@ impl WidgetSpan {
     }
 
     #[inline]
-    pub const fn supported_spans(id: WidgetId) -> &'static [WidgetSpan] {
-        match id {
-            WidgetId::Weather => &[
-                Self::Small1x1,
-                Self::Wide2x1,
-                Self::Tall1x2,
-                Self::Large2x2,
-            ],
-            WidgetId::Clock => &[Self::Small1x1, Self::Wide2x1, Self::Large2x2],
-            WidgetId::SystemVitals => &[
-                Self::Small1x1,
-                Self::Wide2x1,
-                Self::Tall1x2,
-                Self::Large2x2,
-            ],
-            WidgetId::QuickActions => &[Self::Small1x1, Self::Wide2x1, Self::Tall1x2],
-            WidgetId::PowerPerformance => &[Self::Small1x1, Self::Wide2x1, Self::Tall1x2],
-            WidgetId::ConnectedDevicesBattery => &[Self::Small1x1, Self::Wide2x1, Self::Tall1x2],
-            WidgetId::CodingAgentsDevStatus => &[
-                Self::Small1x1,
-                Self::Wide2x1,
-                Self::Tall1x2,
-                Self::Large2x2,
-            ],
-            WidgetId::QuickNotesScratchpad => &[
-                Self::Small1x1,
-                Self::Wide2x1,
-                Self::Tall1x2,
-                Self::Large2x2,
-            ],
-        }
+    pub const fn supported_spans(_id: WidgetId) -> &'static [WidgetSpan] {
+        &Self::ALL
     }
 
     #[must_use]
-    pub fn nearest_supported(id: WidgetId, want_cols: usize, want_rows: usize) -> Self {
-        let supported = Self::supported_spans(id);
-        let def = Self::default_for(id);
-        let wc = want_cols.clamp(1, 2) as isize;
-        let wr = want_rows.clamp(1, 2) as isize;
-        let mut best = supported[0];
-        let mut best_score = (isize::MAX, true);
-        for &sp in supported {
-            let dc = sp.cols() as isize - wc;
-            let dr = sp.rows() as isize - wr;
-            let dist = dc * dc + dr * dr;
-            let not_def = sp != def;
-            let score = (dist, not_def);
-            if score < best_score {
-                best_score = score;
-                best = sp;
-            }
-        }
-        best
-    }
-
-    #[inline]
-    pub fn supports_horizontal_resize(id: WidgetId) -> bool {
-        let sup = Self::supported_spans(id);
-        sup.iter().any(|s| s.cols() == 1) && sup.iter().any(|s| s.cols() == 2)
-    }
-
-    #[inline]
-    pub fn supports_vertical_resize(id: WidgetId) -> bool {
-        let sup = Self::supported_spans(id);
-        sup.iter().any(|s| s.rows() == 1) && sup.iter().any(|s| s.rows() == 2)
+    pub fn nearest_supported(_id: WidgetId, want_cols: usize, want_rows: usize) -> Self {
+        Self::from_cols_rows(want_cols.clamp(1, 3), want_rows.clamp(1, 3))
     }
 }
 

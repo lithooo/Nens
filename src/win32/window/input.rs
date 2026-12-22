@@ -260,36 +260,42 @@ pub(super) unsafe fn try_handle_input_msg(
                     rz.cur_x = x;
                     rz.cur_y = y;
                     let sc = c.app.effective_scale().max(0.5);
-                    let (_, _, cell_w, cell_h, _gap, cols) = c
+                    let (_, _, cell_w, cell_h, gap, cols) = c
                         .app
                         .widgets_grid_metrics
-                        .unwrap_or((0.0, 0.0, 140.0, 96.0, 8.0, 2));
-                    let orig_w = (rz.orig_rect_dip.2 - rz.orig_rect_dip.0).max(cell_w * sc);
-                    let orig_h = (rz.orig_rect_dip.3 - rz.orig_rect_dip.1).max(cell_h * sc);
-                    let target_w = if matches!(
+                        .unwrap_or((0.0, 0.0, 140.0, 96.0, 8.0, 3));
+                    let dx_unscaled = (x - rz.start_x) / sc;
+                    let dy_unscaled = (y - rz.start_y) / sc;
+                    let target = crate::render::ui::widgets_page::compute_8dir_resize_target(
                         rz.axis,
-                        crate::app::WidgetResizeAxis::Right | crate::app::WidgetResizeAxis::Corner
-                    ) {
-                        (orig_w + (x - rz.start_x)).max(cell_w * sc * 0.45)
-                    } else {
-                        orig_w
-                    };
-                    let target_h = if matches!(
-                        rz.axis,
-                        crate::app::WidgetResizeAxis::Bottom | crate::app::WidgetResizeAxis::Corner
-                    ) {
-                        (orig_h + (y - rz.start_y)).max(cell_h * sc * 0.45)
-                    } else {
-                        orig_h
-                    };
-                    let want_cols = if target_w > cell_w * sc * 1.42 && cols >= 2 { 2 } else { 1 };
-                    let want_rows = if target_h > cell_h * sc * 1.42 { 2 } else { 1 };
-                    let snapped =
-                        crate::config::WidgetSpan::nearest_supported(rz.id, want_cols, want_rows);
-                    if snapped != rz.preview_span {
-                        rz.preview_span = snapped;
+                        rz.orig_col,
+                        rz.orig_row,
+                        rz.orig_span,
+                        dx_unscaled,
+                        dy_unscaled,
+                        cell_w,
+                        cell_h,
+                        gap,
+                        cols,
+                        3,
+                    );
+                    if target.span != rz.preview_span
+                        || target.col != rz.preview_col
+                        || target.row != rz.preview_row
+                    {
+                        rz.preview_span = target.span;
+                        rz.preview_col = target.col;
+                        rz.preview_row = target.row;
                         rz.changed = true;
-                        c.app.config.widget_slot_mut(rz.id).span = Some(snapped);
+                        let bt_cnt = c.app.bt_battery_devices.len();
+                        crate::render::ui::widgets_page::apply_widget_resize_anchor(
+                            &mut c.app.config,
+                            bt_cnt,
+                            &rz.orig_order,
+                            rz.id,
+                            target,
+                            cols,
+                        );
                     }
                     c.app.widget_resize = Some(rz);
                     c.app.dirty = true;
@@ -715,6 +721,7 @@ pub(super) unsafe fn try_handle_input_msg(
                     NotchCursorKind::SizeWE => IDC_SIZEWE,
                     NotchCursorKind::SizeNS => IDC_SIZENS,
                     NotchCursorKind::SizeNWSE => IDC_SIZENWSE,
+                    NotchCursorKind::SizeNESW => IDC_SIZENESW,
                     NotchCursorKind::SizeAll => IDC_SIZEALL,
                     NotchCursorKind::IBeam => IDC_IBEAM,
                     NotchCursorKind::Hand => IDC_HAND,
@@ -799,6 +806,18 @@ pub(super) unsafe fn try_handle_input_msg(
                         .copied()
                     {
                         let orig_span = c.app.config.widget_slot(wid).effective_span();
+                        let (orig_col, orig_row) = c
+                            .app
+                            .widget_slot_grid_coords
+                            .iter()
+                            .find(|&&(sid, ..)| sid == wid)
+                            .map(|&(_, col, row)| (col, row))
+                            .unwrap_or((0, 0));
+                        c.app.config.normalize_widgets();
+                        let mut orig_order = crate::config::WidgetId::ALL;
+                        for (idx, w) in c.app.config.widgets.iter().take(8).enumerate() {
+                            orig_order[idx] = w.id;
+                        }
                         let orig_rect_dip = c
                             .app
                             .widget_target_slot_bounds_dip
@@ -819,8 +838,13 @@ pub(super) unsafe fn try_handle_input_msg(
                             start_y: y,
                             cur_x: x,
                             cur_y: y,
+                            orig_col,
+                            orig_row,
                             orig_span,
+                            preview_col: orig_col,
+                            preview_row: orig_row,
                             preview_span: orig_span,
+                            orig_order,
                             orig_rect_dip,
                             changed: false,
                         });
@@ -1372,6 +1396,11 @@ pub(super) unsafe fn try_handle_input_msg(
                 }
                 if let Some(rz) = c.app.widget_resize.take() {
                     if rz.changed {
+                        let mut restored = Vec::with_capacity(8);
+                        for &oid in &rz.orig_order {
+                            restored.push(c.app.config.widget_slot(oid));
+                        }
+                        c.app.config.widgets = restored;
                         c.app.config.widget_slot_mut(rz.id).span = Some(rz.orig_span);
                     }
                     c.app.dirty = true;
@@ -2602,7 +2631,26 @@ pub(crate) enum NotchCursorKind {
     SizeNS,
     SizeWE,
     SizeNWSE,
+    SizeNESW,
     SizeAll,
+}
+
+#[inline]
+fn cursor_for_resize_axis(axis: crate::app::WidgetResizeAxis) -> NotchCursorKind {
+    match axis {
+        crate::app::WidgetResizeAxis::Top | crate::app::WidgetResizeAxis::Bottom => {
+            NotchCursorKind::SizeNS
+        }
+        crate::app::WidgetResizeAxis::Left | crate::app::WidgetResizeAxis::Right => {
+            NotchCursorKind::SizeWE
+        }
+        crate::app::WidgetResizeAxis::TopLeft | crate::app::WidgetResizeAxis::BottomRight => {
+            NotchCursorKind::SizeNWSE
+        }
+        crate::app::WidgetResizeAxis::TopRight | crate::app::WidgetResizeAxis::BottomLeft => {
+            NotchCursorKind::SizeNESW
+        }
+    }
 }
 
 /// Maps a `UiAction` to its Win32 cursor semantics.
@@ -2629,11 +2677,7 @@ pub(crate) fn resolve_cursor_for_action(action: &UiAction) -> NotchCursorKind {
 #[must_use]
 pub(crate) fn resolve_cursor_for_point(app: &AppState, x: f32, y: f32) -> NotchCursorKind {
     if let Some(rz) = app.widget_resize {
-        return match rz.axis {
-            crate::app::WidgetResizeAxis::Right => NotchCursorKind::SizeWE,
-            crate::app::WidgetResizeAxis::Bottom => NotchCursorKind::SizeNS,
-            crate::app::WidgetResizeAxis::Corner => NotchCursorKind::SizeNWSE,
-        };
+        return cursor_for_resize_axis(rz.axis);
     }
     if app.widget_drag.is_some_and(|d| d.dragging) {
         return NotchCursorKind::SizeAll;
@@ -2661,11 +2705,7 @@ pub(crate) fn resolve_cursor_for_point(app: &AppState, x: f32, y: f32) -> NotchC
             .rev()
             .find(|&&(_, _, l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
         {
-            return match axis {
-                crate::app::WidgetResizeAxis::Right => NotchCursorKind::SizeWE,
-                crate::app::WidgetResizeAxis::Bottom => NotchCursorKind::SizeNS,
-                crate::app::WidgetResizeAxis::Corner => NotchCursorKind::SizeNWSE,
-            };
+            return cursor_for_resize_axis(*axis);
         }
         if app
             .widget_slot_bounds_dip

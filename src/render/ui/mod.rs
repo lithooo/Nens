@@ -179,6 +179,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     app.shelf_card_bounds_dip.clear();
     app.widget_slot_bounds_dip.clear();
     app.widget_target_slot_bounds_dip.clear();
+    app.widget_slot_grid_coords.clear();
     app.widget_resize_handles_dip.clear();
     app.widgets_grid_bounds_dip = None;
     app.widgets_grid_metrics = None;

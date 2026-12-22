@@ -457,7 +457,11 @@ mod wave13_2_tests {
         app.widget_resize_handles_dip
             .push((WidgetId::Clock, WidgetResizeAxis::Bottom, 80.0, 166.0, 198.0, 178.0));
         app.widget_resize_handles_dip
-            .push((WidgetId::Clock, WidgetResizeAxis::Corner, 196.0, 164.0, 212.0, 178.0));
+            .push((WidgetId::Clock, WidgetResizeAxis::BottomRight, 196.0, 164.0, 212.0, 178.0));
+        app.widget_resize_handles_dip
+            .push((WidgetId::Clock, WidgetResizeAxis::TopRight, 196.0, 66.0, 212.0, 82.0));
+        app.widget_resize_handles_dip
+            .push((WidgetId::Clock, WidgetResizeAxis::BottomLeft, 66.0, 164.0, 82.0, 178.0));
         app.widget_slot_bounds_dip
             .push((WidgetId::Clock, 70.0, 70.0, 210.0, 176.0));
         app.hit_targets
@@ -473,8 +477,169 @@ mod wave13_2_tests {
         assert_eq!(resolve_cursor_for_point(&app, 206.0, 120.0), NotchCursorKind::SizeWE);
         assert_eq!(resolve_cursor_for_point(&app, 140.0, 172.0), NotchCursorKind::SizeNS);
         assert_eq!(resolve_cursor_for_point(&app, 204.0, 170.0), NotchCursorKind::SizeNWSE);
+        assert_eq!(resolve_cursor_for_point(&app, 204.0, 74.0), NotchCursorKind::SizeNESW);
+        assert_eq!(resolve_cursor_for_point(&app, 74.0, 170.0), NotchCursorKind::SizeNESW);
         assert_eq!(resolve_cursor_for_point(&app, 120.0, 120.0), NotchCursorKind::SizeAll);
         assert_eq!(resolve_cursor_for_point(&app, 40.0, 20.0), NotchCursorKind::Arrow);
         assert_eq!(resolve_cursor_for_point(&app, 280.0, 24.0), NotchCursorKind::Hand);
+    }
+}
+
+mod wave13_3_tests {
+    use super::*;
+    use crate::app::WidgetResizeAxis;
+    use crate::config::{supported_spans, AppConfig, WidgetId, WidgetSpan};
+    use crate::render::ui::widgets_page::{
+        apply_widget_resize_anchor, compute_8dir_resize_target, compute_bento_grid_layout,
+        compute_system_vitals_layout, SystemVitalsVisualMode, WidgetLayoutTier,
+    };
+    use crate::win32::floating_widget::{resolve_float_drag_end, FloatDragEndAction};
+
+    #[test]
+    fn drag_to_notch_dock_end_unconditionally_docks_pinned_floating_widgets() {
+        assert_eq!(resolve_float_drag_end(false, true, true), FloatDragEndAction::IgnoreClick);
+        assert_eq!(resolve_float_drag_end(true, false, false), FloatDragEndAction::SavePosition);
+        assert_eq!(resolve_float_drag_end(true, true, false), FloatDragEndAction::DockToNotch);
+        assert_eq!(resolve_float_drag_end(true, false, true), FloatDragEndAction::DockToNotch);
+
+        let mut app = make_test_app();
+        app.lifecycle = NotchLifecycle::Hidden;
+        {
+            let slot = app.config.widget_slot_mut(WidgetId::Weather);
+            slot.detached = true;
+            slot.always_on_top = true;
+            slot.floating_x = Some(420);
+            slot.floating_y = Some(18);
+        }
+
+        app.on_floating_widget_drag_hover(WidgetId::Weather);
+        app.on_floating_widget_drag_drop(WidgetId::Weather);
+        let slot_after = app.config.widget_slot(WidgetId::Weather);
+        assert!(!slot_after.detached);
+        assert!(slot_after.always_on_top);
+        assert_eq!(slot_after.floating_x, None);
+        assert_eq!(slot_after.floating_y, None);
+        assert_eq!(app.widget_pop_in_id, Some(WidgetId::Weather));
+        assert_eq!(app.active_page, CarouselPage::Widgets);
+    }
+
+    #[test]
+    fn all_widgets_support_full_3x3_spans_and_8dir_top_left_resize_shifts_anchors() {
+        for &id in &WidgetId::ALL {
+            let sups = supported_spans(id);
+            assert_eq!(sups.len(), 9, "{id:?} must support all 9 spans");
+            assert!(sups.contains(&WidgetSpan::FullWidth3x1));
+            assert!(sups.contains(&WidgetSpan::WideTall3x2));
+            assert!(sups.contains(&WidgetSpan::Tall1x3));
+            assert!(sups.contains(&WidgetSpan::Wide2x3));
+            assert!(sups.contains(&WidgetSpan::FullGrid3x3));
+        }
+
+        // Pulling Left edge from (col=1, row=0, 1x1) leftward shifts anchor col to 0 and expands to 2x1.
+        let left_t = compute_8dir_resize_target(
+            WidgetResizeAxis::Left,
+            1,
+            0,
+            WidgetSpan::Small1x1,
+            -120.0,
+            0.0,
+            150.0,
+            110.0,
+            8.0,
+            3,
+            3,
+        );
+        assert_eq!(left_t.col, 0);
+        assert_eq!(left_t.row, 0);
+        assert_eq!(left_t.span, WidgetSpan::Wide2x1);
+
+        // Pulling Top edge from (col=0, row=1, 2x1) upward shifts anchor row to 0 and expands to 2x2.
+        let top_t = compute_8dir_resize_target(
+            WidgetResizeAxis::Top,
+            0,
+            1,
+            WidgetSpan::Wide2x1,
+            0.0,
+            -105.0,
+            150.0,
+            110.0,
+            8.0,
+            3,
+            3,
+        );
+        assert_eq!(top_t.col, 0);
+        assert_eq!(top_t.row, 0);
+        assert_eq!(top_t.span, WidgetSpan::Large2x2);
+
+        // Pulling BottomRight edge from (col=0, row=0, 1x1) reaches full 3x3 grid span cleanly.
+        let full_t = compute_8dir_resize_target(
+            WidgetResizeAxis::BottomRight,
+            0,
+            0,
+            WidgetSpan::Small1x1,
+            340.0,
+            240.0,
+            150.0,
+            110.0,
+            8.0,
+            3,
+            3,
+        );
+        assert_eq!(full_t.col, 0);
+        assert_eq!(full_t.row, 0);
+        assert_eq!(full_t.span, WidgetSpan::FullGrid3x3);
+
+        // Anchor shifting places resized widget cleanly at row 0 without overlapping neighbors.
+        let mut cfg = AppConfig::default();
+        for &id in &WidgetId::ALL {
+            cfg.widget_slot_mut(id).span = Some(WidgetSpan::Small1x1);
+        }
+        let orig_order = WidgetId::ALL;
+        apply_widget_resize_anchor(&mut cfg, 0, &orig_order, WidgetId::PowerPerformance, top_t, 3);
+        let items: Vec<(WidgetId, WidgetSpan)> = cfg
+            .widgets
+            .iter()
+            .filter(|w| w.id != WidgetId::ConnectedDevicesBattery)
+            .map(|w| (w.id, w.effective_span()))
+            .collect();
+        let (slots, _, _) = compute_bento_grid_layout(&items, 0.0, 0.0, 480.0, 300.0, 0.0);
+        let p_slot = slots.iter().find(|s| s.id == WidgetId::PowerPerformance).unwrap();
+        assert_eq!(p_slot.row, 0);
+        assert_eq!(p_slot.span, WidgetSpan::Large2x2);
+    }
+
+    #[test]
+    fn system_vitals_layout_prevents_text_and_ring_overlap_across_all_sizes() {
+        let cases = [
+            (WidgetLayoutTier::Compact1x1, 132.0, 62.0),
+            (WidgetLayoutTier::Wide2x1, 290.0, 62.0),
+            (WidgetLayoutTier::FullWide3x1, 460.0, 62.0),
+            (WidgetLayoutTier::Tall1x2, 132.0, 180.0),
+            (WidgetLayoutTier::Large2x2, 290.0, 180.0),
+            (WidgetLayoutTier::FeatureFull, 460.0, 260.0),
+        ];
+        for (tier, bw, bh) in cases {
+            match compute_system_vitals_layout(tier, bw, bh) {
+                SystemVitalsVisualMode::HorizontalBars { cols, row_h } => {
+                    assert!(cols >= 1 && row_h >= 11.0, "invalid bar metrics at {tier:?}");
+                }
+                SystemVitalsVisualMode::CircularRings {
+                    ring_r,
+                    inner_clear_diameter,
+                    max_text_w,
+                    ..
+                } => {
+                    assert!(
+                        ring_r >= 22.0,
+                        "ring diameter ({:.1}px) < 44px at {tier:?}",
+                        ring_r * 2.0
+                    );
+                    assert!(
+                        inner_clear_diameter >= max_text_w + 8.0,
+                        "ring inner clear ({inner_clear_diameter:.1}) too tight for {max_text_w:.1} at {tier:?}"
+                    );
+                }
+            }
+        }
     }
 }

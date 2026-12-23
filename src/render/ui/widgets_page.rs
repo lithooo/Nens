@@ -444,6 +444,178 @@ pub fn format_weather_card_texts(
     (primary, unit, condition)
 }
 
+/// Formats primary temperature and unit badge snugly without duplicate degree symbols
+/// (e.g. `("17°", "°C") -> "17°C"`).
+#[must_use]
+pub fn format_weather_temp_with_unit(temp_disp: &str, unit_badge: &str) -> String {
+    let t = temp_disp.trim();
+    let u = unit_badge.trim().trim_start_matches('°');
+    if t.ends_with('°') {
+        format!("{t}{u}")
+    } else {
+        format!("{t}°{u}")
+    }
+}
+
+unsafe fn measure_weather_temp_width(
+    tnum_ctx: Option<(&IDWriteFactory, Option<&IDWriteTypography>)>,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_h: f32,
+) -> f32 {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    if let Some((dw, tn)) = tnum_ctx {
+        if let Ok(layout) = dw.CreateTextLayout(&utf16, fmt, 320.0, max_h.max(16.0)) {
+            if let Some(typo) = tn {
+                let range = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: utf16.len() as u32,
+                };
+                let _ = layout.SetTypography(typo, range);
+            }
+            let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                return metrics.widthIncludingTrailingWhitespace;
+            }
+        }
+    }
+    text.chars().count() as f32 * 13.0
+}
+
+/// Pure vertical hit-test clipper so scrolled cards never bleed into or above sticky headers.
+#[must_use]
+pub fn clip_hit_rect_y(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let top = y.max(min_y);
+    let bottom = (y + h).min(max_y);
+    if bottom - top > 1.0 && w > 1.0 {
+        Some((x, top, w, bottom - top))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetTraySide {
+    Right,
+    Left,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WidgetTrayPlacement {
+    pub side: WidgetTraySide,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub below_side_island: bool,
+}
+
+/// Returns all currently hidden/unplaced widgets in user grid order.
+#[must_use]
+pub fn hidden_tray_widgets(widgets: &[WidgetSlotConfig]) -> Vec<WidgetId> {
+    widgets.iter().filter(|w| !w.enabled).map(|w| w.id).collect()
+}
+
+/// Smart Side OLED Widget Tray placement avoiding any active left/right side island.
+/// Prefers the opposite free side; if both sides have active islands, places cleanly BELOW.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_widget_tray_placement(
+    canvas_w: f32,
+    canvas_h: f32,
+    main_left: f32,
+    main_right: f32,
+    main_top: f32,
+    main_bottom: f32,
+    sc: f32,
+    left_island: Option<(f32, f32, f32, f32)>,
+    right_island: Option<(f32, f32, f32, f32)>,
+    hidden_count: usize,
+) -> WidgetTrayPlacement {
+    let gap = 12.0 * sc;
+    let margin = 8.0_f32;
+    let tray_w = (176.0 * sc).clamp(142.0, 204.0);
+    let max_body_h = (main_bottom - main_top).clamp(160.0 * sc, 340.0 * sc);
+    let desired_h = if hidden_count == 0 {
+        132.0 * sc
+    } else {
+        (42.0 + hidden_count.min(5) as f32 * 44.0 + 10.0) * sc
+    }
+    .clamp(128.0 * sc, max_body_h);
+
+    let right_avail = (canvas_w - margin - (main_right + gap)).max(0.0);
+    let left_avail = (main_left - gap - margin).max(0.0);
+
+    if right_island.is_none() && right_avail >= 132.0 {
+        let w = tray_w.min(right_avail);
+        let h = desired_h.min((canvas_h - main_top - margin).max(96.0));
+        return WidgetTrayPlacement {
+            side: WidgetTraySide::Right,
+            x: main_right + gap,
+            y: main_top,
+            w,
+            h,
+            below_side_island: false,
+        };
+    }
+    if left_island.is_none() && left_avail >= 132.0 {
+        let w = tray_w.min(left_avail);
+        let h = desired_h.min((canvas_h - main_top - margin).max(96.0));
+        return WidgetTrayPlacement {
+            side: WidgetTraySide::Left,
+            x: main_left - gap - w,
+            y: main_top,
+            w,
+            h,
+            below_side_island: false,
+        };
+    }
+
+    // Both sides carry active side islands (or narrow viewport): pick side with more width
+    // (tie -> Right) and anchor strictly below the active side island so ZERO overlap occurs.
+    let choose_right = right_avail >= left_avail;
+    if choose_right {
+        let w = tray_w.min(right_avail.max(128.0));
+        let x = (main_right + gap).min((canvas_w - margin - w).max(margin));
+        let base_y = right_island
+            .map(|(_, _, _, ib)| ib + 10.0 * sc)
+            .unwrap_or(main_top);
+        let y = base_y.clamp(margin, (canvas_h - 96.0 - margin).max(margin));
+        let h = desired_h.min((canvas_h - y - margin).max(90.0));
+        WidgetTrayPlacement {
+            side: WidgetTraySide::Right,
+            x,
+            y,
+            w,
+            h,
+            below_side_island: right_island.is_some(),
+        }
+    } else {
+        let w = tray_w.min(left_avail.max(128.0));
+        let x = (main_left - gap - w).max(margin);
+        let base_y = left_island
+            .map(|(_, _, _, ib)| ib + 10.0 * sc)
+            .unwrap_or(main_top);
+        let y = base_y.clamp(margin, (canvas_h - 96.0 - margin).max(margin));
+        let h = desired_h.min((canvas_h - y - margin).max(90.0));
+        WidgetTrayPlacement {
+            side: WidgetTraySide::Left,
+            x,
+            y,
+            w,
+            h,
+            below_side_island: left_island.is_some(),
+        }
+    }
+}
+
 /// Legacy uniform Snap-Grid helper retained for backward-compatible layout checks.
 #[must_use]
 pub fn compute_widget_grid_slots(
@@ -769,153 +941,40 @@ pub enum SystemVitalsVisualMode {
         cols: usize,
         row_h: f32,
     },
-    CircularRings {
-        cols: usize,
-        rows: usize,
-        ring_r: f32,
-        inner_clear_diameter: f32,
-        max_text_w: f32,
-        use_label_font: bool,
-    },
 }
 
-/// Guarantees percentage text inside System Vitals rings NEVER collides with ring strokes
-/// by strictly requiring `ring_r >= 22.0` (`diameter >= 44px`) and
-/// `inner_clear_diameter >= max_text_w + 8.0`, falling back cleanly to `HorizontalBars`.
+/// Standardized flicker-free horizontal progress bars across every Bento span (`1×1`–`3×3`).
 #[must_use]
 pub fn compute_system_vitals_layout(
     tier: WidgetLayoutTier,
     body_w: f32,
     body_h: f32,
 ) -> SystemVitalsVisualMode {
-    let fits_rings = |cols: usize, rows: usize, use_label_font: bool| -> Option<SystemVitalsVisualMode> {
-        let max_text_w = if use_label_font { 32.0 } else { 26.5 };
-        let cell_w = body_w / cols as f32;
-        let cell_h = body_h / rows as f32;
-        let ring_r_w = (cell_w - 14.0) * 0.5;
-        let ring_r_h = (cell_h - 24.0) * 0.5;
-        let ring_r = ring_r_w.min(ring_r_h).clamp(0.0, 30.0);
-        let inner_clear = ring_r * 2.0 - 6.4;
-        if ring_r >= 22.0 && inner_clear >= max_text_w + 8.0 {
-            Some(SystemVitalsVisualMode::CircularRings {
-                cols,
-                rows,
-                ring_r,
-                inner_clear_diameter: inner_clear,
-                max_text_w,
-                use_label_font,
-            })
-        } else {
-            None
-        }
-    };
-
     match tier {
         WidgetLayoutTier::Compact1x1 => SystemVitalsVisualMode::HorizontalBars {
             cols: 1,
             row_h: ((body_h - 2.0) / 4.0).clamp(11.0, 22.0),
         },
+        WidgetLayoutTier::Tall1x2 => SystemVitalsVisualMode::HorizontalBars {
+            cols: 1,
+            row_h: ((body_h - 8.0) / 4.0).clamp(18.0, 36.0),
+        },
         WidgetLayoutTier::Wide2x1 | WidgetLayoutTier::FullWide3x1 => {
-            if let Some(m) = fits_rings(4, 1, false) {
-                m
-            } else {
-                SystemVitalsVisualMode::HorizontalBars {
-                    cols: 2,
-                    row_h: ((body_h - 6.0) * 0.5).clamp(20.0, 40.0),
-                }
-            }
-        }
-        WidgetLayoutTier::Tall1x2 => {
-            if let Some(m) = fits_rings(2, 2, true).or_else(|| fits_rings(2, 2, false)) {
-                m
-            } else {
-                SystemVitalsVisualMode::HorizontalBars {
-                    cols: 1,
-                    row_h: ((body_h - 8.0) / 4.0).clamp(18.0, 36.0),
-                }
+            SystemVitalsVisualMode::HorizontalBars {
+                cols: 2,
+                row_h: ((body_h - 6.0) * 0.5).clamp(20.0, 40.0),
             }
         }
         WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull => {
-            if let Some(m) = fits_rings(4, 1, true)
-                .or_else(|| fits_rings(2, 2, true))
-                .or_else(|| fits_rings(2, 2, false))
-            {
-                m
-            } else {
-                SystemVitalsVisualMode::HorizontalBars {
-                    cols: if body_w >= 230.0 { 2 } else { 1 },
-                    row_h: ((body_h - 8.0) * 0.25).clamp(18.0, 38.0),
-                }
+            SystemVitalsVisualMode::HorizontalBars {
+                cols: if body_w >= 230.0 { 2 } else { 1 },
+                row_h: if body_w >= 230.0 {
+                    ((body_h - 8.0) * 0.5).clamp(20.0, 38.0)
+                } else {
+                    ((body_h - 8.0) * 0.25).clamp(18.0, 38.0)
+                },
             }
         }
-    }
-}
-
-pub(in crate::render::ui) unsafe fn draw_vital_ring(
-    dc: &ID2D1DeviceContext,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    frac: f32,
-    track_col: D2D1_COLOR_F,
-    arc_col: D2D1_COLOR_F,
-) {
-    let factory = dc.GetFactory();
-    let track_ell = D2D1_ELLIPSE {
-        point: Vector2::new(cx, cy),
-        radiusX: r,
-        radiusY: r,
-    };
-    if let Some(br) = solid_brush(dc, track_col) {
-        dc.DrawEllipse(&track_ell, &*br, 3.0, None);
-    }
-    let f = frac.clamp(0.0, 1.0);
-    if f <= 0.01 {
-        return;
-    }
-    if f >= 0.995 {
-        if let Some(br) = solid_brush(dc, arc_col) {
-            dc.DrawEllipse(&track_ell, &*br, 3.0, None);
-        }
-        return;
-    }
-    let Ok(f_ok) = factory else { return };
-    let Ok(geo) = f_ok.CreatePathGeometry() else { return };
-    let Ok(sink) = geo.Open() else { return };
-    let start_ang = -std::f32::consts::FRAC_PI_2;
-    let sweep = std::f32::consts::TAU * f;
-    let end_ang = start_ang + sweep;
-    let p0 = Vector2::new(cx + start_ang.cos() * r, cy + start_ang.sin() * r);
-    let p1 = Vector2::new(cx + end_ang.cos() * r, cy + end_ang.sin() * r);
-    sink.BeginFigure(
-        p0,
-        windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
-    );
-    sink.AddArc(&D2D1_ARC_SEGMENT {
-        point: p1,
-        size: D2D_SIZE_F {
-            width: r,
-            height: r,
-        },
-        rotationAngle: 0.0,
-        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-        arcSize: if f > 0.5 {
-            D2D1_ARC_SIZE_LARGE
-        } else {
-            D2D1_ARC_SIZE_SMALL
-        },
-    });
-    sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
-    let _ = sink.Close();
-    let style_props = D2D1_STROKE_STYLE_PROPERTIES {
-        startCap: D2D1_CAP_STYLE_ROUND,
-        endCap: D2D1_CAP_STYLE_ROUND,
-        lineJoin: D2D1_LINE_JOIN_ROUND,
-        ..Default::default()
-    };
-    let stroke_style = f_ok.CreateStrokeStyle(&style_props, None).ok();
-    if let Some(br) = solid_brush(dc, arc_col) {
-        dc.DrawGeometry(&geo, &*br, 3.0, stroke_style.as_ref());
     }
 }
 
@@ -1281,11 +1340,13 @@ pub(crate) unsafe fn draw_widget_card_core(
             if let Some(w_snap) = &snap.local_weather {
                 let (w_disp, w_unit, w_cond) =
                     format_weather_card_texts(w_snap.temp_c, &w_snap.label, false);
+                let w_snug = format_weather_temp_with_unit(&w_disp, &w_unit);
+                let w_unit_letter = w_unit.trim_start_matches('°');
                 match tier {
                     WidgetLayoutTier::Compact1x1 => {
                         draw_weather_glyph(dc, card_r.right - 22.0, body_top + 13.0, &w_cond, fade);
-                        let temp_r = rect(card_r.left + pad_x, body_top - 2.0, card_r.right - 40.0, body_top + 28.0);
-                        draw_tnum_or_aligned(dc, tnum_ctx, fonts.hero, &w_disp, temp_r, rgba(255, 255, 255, 0.98 * fade), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        let temp_r = rect(card_r.left + pad_x, body_top - 2.0, card_r.right - 36.0, body_top + 28.0);
+                        draw_tnum_or_aligned(dc, tnum_ctx, fonts.hero, &w_snug, temp_r, rgba(255, 255, 255, 0.98 * fade), DWRITE_TEXT_ALIGNMENT_LEADING);
                         draw_text_aligned(
                             dc,
                             fonts.label,
@@ -1298,7 +1359,7 @@ pub(crate) unsafe fn draw_widget_card_core(
                         draw_text_aligned(
                             dc,
                             fonts.meta,
-                            &format!("{city_lbl} · {w_unit}"),
+                            &city_lbl,
                             rect(card_r.left + pad_x, body_bot - 14.0, card_r.right - pad_x, card_r.bottom - 5.0),
                             rgba(255, 255, 255, 0.56 * fade),
                             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1307,22 +1368,25 @@ pub(crate) unsafe fn draw_widget_card_core(
                     }
                     WidgetLayoutTier::Wide2x1 | WidgetLayoutTier::FullWide3x1 => {
                         let split_x = card_r.left + tw * if tier == WidgetLayoutTier::FullWide3x1 { 0.36 } else { 0.48 };
+                        let temp_x = card_r.left + pad_x + 30.0;
                         draw_weather_glyph(dc, card_r.left + pad_x + 12.0, body_top + 16.0, &w_cond, fade);
+                        let temp_w = measure_weather_temp_width(tnum_ctx, fonts.hero, &w_disp, 30.0);
                         draw_tnum_or_aligned(
                             dc,
                             tnum_ctx,
                             fonts.hero,
                             &w_disp,
-                            rect(card_r.left + pad_x + 30.0, body_top, split_x - 24.0, body_top + 30.0),
+                            rect(temp_x, body_top, (temp_x + temp_w + 4.0).min(split_x), body_top + 30.0),
                             rgba(255, 255, 255, 0.98 * fade),
                             DWRITE_TEXT_ALIGNMENT_LEADING,
                         );
+                        let unit_x = (temp_x + temp_w + 1.0).min(split_x - 14.0);
                         draw_text_aligned(
                             dc,
-                            fonts.meta,
-                            &w_unit,
-                            rect(split_x - 26.0, body_top + 5.0, split_x, body_top + 21.0),
-                            rgba(147, 197, 253, 0.80 * fade),
+                            fonts.bold,
+                            w_unit_letter,
+                            rect(unit_x, body_top + 3.0, unit_x + 16.0, body_top + 21.0),
+                            rgba(147, 197, 253, 0.88 * fade),
                             DWRITE_TEXT_ALIGNMENT_LEADING,
                             true,
                         );
@@ -1386,7 +1450,7 @@ pub(crate) unsafe fn draw_widget_card_core(
                             dc,
                             tnum_ctx,
                             fonts.hero,
-                            &format!("{w_disp} {w_unit}"),
+                            &w_snug,
                             rect(card_r.left + pad_x, body_top + 42.0, card_r.right - pad_x, body_top + 74.0),
                             rgba(255, 255, 255, 0.98 * fade),
                             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1418,7 +1482,7 @@ pub(crate) unsafe fn draw_widget_card_core(
                             dc,
                             tnum_ctx,
                             fonts.hero,
-                            &format!("{w_disp}{w_unit}"),
+                            &w_snug,
                             rect(card_r.left + pad_x + 42.0, body_top + 2.0, card_r.right - 140.0, body_top + 36.0),
                             rgba(255, 255, 255, 0.98 * fade),
                             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1995,72 +2059,6 @@ pub(crate) unsafe fn draw_widget_card_core(
                                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                             );
                         }
-                    }
-                }
-                SystemVitalsVisualMode::CircularRings {
-                    cols,
-                    rows,
-                    ring_r,
-                    inner_clear_diameter,
-                    use_label_font,
-                    ..
-                } => {
-                    let cell_w = vitals_body_w / cols.max(1) as f32;
-                    let show_panel = !show_top_procs
-                        && matches!(tier, WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull)
-                        && rows == 1
-                        && top_vitals_h >= ring_r * 2.0 + 62.0;
-                    let ring_zone_h = if show_panel { top_vitals_h - 38.0 } else { top_vitals_h };
-                    let row_h = ring_zone_h / rows.max(1) as f32;
-                    let pct_font = if use_label_font { fonts.label } else { fonts.meta };
-                    let half_vw = (inner_clear_diameter * 0.5).max(16.0);
-                    for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
-                        let ci = vi % cols.max(1);
-                        let ri = vi / cols.max(1);
-                        let vcx = card_r.left + pad_x + cell_w * (ci as f32 + 0.5);
-                        let ring_cy = body_top + ri as f32 * row_h + ring_r + 6.0;
-                        let frac = pct_opt.map(|p| p as f32 / 100.0).unwrap_or(0.0);
-                        draw_vital_ring(dc, vcx, ring_cy, ring_r, frac, rgba(255, 255, 255, 0.11 * fade), col);
-                        let val_str = pct_opt.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into());
-                        draw_tnum_or_aligned(
-                            dc,
-                            tnum_ctx,
-                            pct_font,
-                            &val_str,
-                            rect(vcx - half_vw, ring_cy - 8.5, vcx + half_vw, ring_cy + 8.5),
-                            rgba(255, 255, 255, 0.96 * fade),
-                            DWRITE_TEXT_ALIGNMENT_CENTER,
-                        );
-                        draw_text_aligned(
-                            dc,
-                            fonts.label,
-                            lbl,
-                            rect(vcx - (cell_w * 0.46), ring_cy + ring_r + 4.0, vcx + (cell_w * 0.46), ring_cy + ring_r + 20.0),
-                            rgba(255, 255, 255, 0.64 * fade),
-                            DWRITE_TEXT_ALIGNMENT_CENTER,
-                            true,
-                        );
-                    }
-                    if show_panel {
-                        let panel_y = (body_top + ring_r * 2.0 + 32.0).min(footer_top - 32.0);
-                        let panel_r = rect(card_r.left + pad_x, panel_y, card_r.right - pad_x, footer_top - 6.0);
-                        fill_rounded(dc, panel_r, 10.0, rgba(24, 24, 28, 0.94 * fade));
-                        let summary = if sv.charging {
-                            format!("Telemetry Active · AC Charging ({}%)", sv.battery_pct.unwrap_or(100))
-                        } else if let Some(bat) = sv.battery_pct {
-                            format!("Telemetry Active · On Battery ({bat}%)")
-                        } else {
-                            "Telemetry Active · Desktop Power".to_string()
-                        };
-                        draw_text_aligned(
-                            dc,
-                            fonts.label,
-                            &summary,
-                            rect(panel_r.left + 10.0, panel_r.top, panel_r.right - 10.0, panel_r.bottom),
-                            rgba(203, 213, 225, 0.86 * fade),
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
-                            true,
-                        );
                     }
                 }
             }
@@ -3023,6 +3021,24 @@ pub(crate) unsafe fn draw_widget_card_core(
                     WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull | WidgetLayoutTier::Tall1x2
                 );
                 let list_bot = if show_footer { body_bot - 18.0 } else { body_bot };
+                let is_sports_365 = mode == crate::config::LiveTickerMode::Sports
+                    && items.iter().any(|it| it.sports.is_some());
+                if is_sports_365 {
+                    draw_live_sports_scoreboard(
+                        dc,
+                        fonts,
+                        tnum_ctx,
+                        card_r,
+                        body_top,
+                        list_bot,
+                        pad_x,
+                        tier,
+                        items,
+                        snap.phase_secs,
+                        snap.effective_power_mode == NotchPowerMode::UltraBatterySaver,
+                        fade,
+                    );
+                } else {
                 match tier {
                     WidgetLayoutTier::Compact1x1 => {
                         let max_rows = 2;
@@ -3146,6 +3162,7 @@ pub(crate) unsafe fn draw_widget_card_core(
                         }
                     }
                 }
+                }
                 if show_footer {
                     let is_stale = matched_snap.is_some_and(|s| s.stale);
                     let foot_lbl = if is_stale {
@@ -3206,6 +3223,283 @@ pub(crate) unsafe fn draw_widget_card_core(
     hits
 }
 
+unsafe fn draw_sports_crest_badge(
+    dc: &ID2D1DeviceContext,
+    fonts: WidgetFonts<'_>,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    abbr: &str,
+    rgb: [u8; 3],
+    fade: f32,
+) {
+    let badge_r = rect(cx - r, cy - r, cx + r, cy + r);
+    fill_rounded(dc, badge_r, r, rgba(rgb[0], rgb[1], rgb[2], 0.96 * fade));
+    stroke_rounded(dc, badge_r, r, rgba(255, 255, 255, 0.24 * fade), 0.9);
+    let luma = (0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32) / 255.0;
+    let txt_col = if luma > 0.62 {
+        rgba(13, 13, 16, 0.96 * fade)
+    } else {
+        rgba(255, 255, 255, 0.98 * fade)
+    };
+    let mono: String = abbr.chars().take(if r >= 10.5 { 3 } else { 2 }).collect();
+    draw_text_aligned(dc, fonts.meta, &mono, badge_r, txt_col, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_live_sports_scoreboard(
+    dc: &ID2D1DeviceContext,
+    fonts: WidgetFonts<'_>,
+    tnum_ctx: Option<(&IDWriteFactory, Option<&IDWriteTypography>)>,
+    card_r: D2D_RECT_F,
+    body_top: f32,
+    list_bot: f32,
+    pad_x: f32,
+    tier: WidgetLayoutTier,
+    items: &[crate::widgets::live_ticker::TickerItem],
+    phase_secs: f32,
+    static_mode: bool,
+    fade: f32,
+) {
+    use crate::widgets::live_ticker::SportsMatchState;
+
+    let pulse = if static_mode {
+        0.95
+    } else {
+        0.55 + 0.45 * (phase_secs * 4.2).sin().abs()
+    };
+    let draw_status_pill = |dc: &ID2D1DeviceContext, sr: D2D_RECT_F, info: &crate::widgets::live_ticker::SportsMatchInfo| {
+        match info.state {
+            SportsMatchState::Live => {
+                fill_rounded(dc, sr, 6.0, rgba(16, 185, 129, 0.22 * fade));
+                let dot_x = sr.left + 6.5;
+                let dot_y = (sr.top + sr.bottom) * 0.5;
+                fill_rounded(
+                    dc,
+                    rect(dot_x - 2.3, dot_y - 2.3, dot_x + 2.3, dot_y + 2.3),
+                    2.3,
+                    rgba(52, 211, 153, pulse * fade),
+                );
+                draw_tnum_or_aligned(
+                    dc,
+                    tnum_ctx,
+                    fonts.meta,
+                    &info.status_label,
+                    rect(sr.left + 10.5, sr.top, sr.right - 3.0, sr.bottom),
+                    rgba(110, 231, 183, 0.98 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+            }
+            SportsMatchState::Finished => {
+                fill_rounded(dc, sr, 6.0, rgba(255, 255, 255, 0.08 * fade));
+                draw_text_aligned(
+                    dc,
+                    fonts.meta,
+                    &info.status_label,
+                    sr,
+                    rgba(161, 161, 170, 0.92 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+            }
+            SportsMatchState::Upcoming => {
+                fill_rounded(dc, sr, 6.0, rgba(56, 189, 248, 0.16 * fade));
+                draw_tnum_or_aligned(
+                    dc,
+                    tnum_ctx,
+                    fonts.meta,
+                    &info.kickoff_local,
+                    sr,
+                    rgba(147, 197, 253, 0.95 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+            }
+        }
+    };
+
+    let tw = (card_r.right - card_r.left).max(110.0);
+    match tier {
+        WidgetLayoutTier::Compact1x1 => {
+            let Some(it) = items.first() else { return };
+            let Some(sp) = it.sports.as_ref() else { return };
+            let mid_x = (card_r.left + card_r.right) * 0.5;
+            let row_cy = body_top + (list_bot - body_top) * 0.36;
+            let score_w = 48.0_f32;
+            let score_r = rect(mid_x - score_w * 0.5, row_cy - 12.0, mid_x + score_w * 0.5, row_cy + 12.0);
+            fill_rounded(dc, score_r, 8.0, rgba(14, 14, 18, 0.98 * fade));
+            let center_txt = match sp.state {
+                SportsMatchState::Upcoming => sp.kickoff_local.clone(),
+                _ => format!(
+                    "{} - {}",
+                    sp.home_score.as_deref().unwrap_or("0"),
+                    sp.away_score.as_deref().unwrap_or("0")
+                ),
+            };
+            draw_tnum_or_aligned(
+                dc,
+                tnum_ctx,
+                fonts.bold,
+                &center_txt,
+                score_r,
+                rgba(255, 255, 255, 0.98 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            draw_sports_crest_badge(dc, fonts, score_r.left - 14.0, row_cy, 10.0, &sp.home_abbr, sp.home_color, fade);
+            draw_sports_crest_badge(dc, fonts, score_r.right + 14.0, row_cy, 10.0, &sp.away_abbr, sp.away_color, fade);
+
+            let pill_w = 54.0_f32;
+            let pill_y = (row_cy + 17.0).min(list_bot - 17.0);
+            draw_status_pill(dc, rect(mid_x - pill_w * 0.5, pill_y, mid_x + pill_w * 0.5, pill_y + 15.0), sp);
+        }
+        WidgetLayoutTier::Wide2x1 | WidgetLayoutTier::FullWide3x1 => {
+            let cols = if tier == WidgetLayoutTier::FullWide3x1 { 3 } else { 2 };
+            let gap_x = 8.0_f32;
+            let cell_w = ((tw - pad_x * 2.0 - gap_x * (cols as f32 - 1.0)) / cols as f32).max(96.0);
+            for (ti, it) in items.iter().filter(|i| i.sports.is_some()).take(cols).enumerate() {
+                let sp = it.sports.as_ref().unwrap();
+                let bx = card_r.left + pad_x + ti as f32 * (cell_w + gap_x);
+                let br = rect(bx, body_top + 1.0, bx + cell_w, list_bot - 1.0);
+                fill_rounded(dc, br, 10.0, rgba(24, 24, 28, 0.95 * fade));
+                draw_text_aligned(
+                    dc,
+                    fonts.meta,
+                    &sp.competition,
+                    rect(br.left + 6.0, br.top + 3.0, br.right - 6.0, br.top + 15.0),
+                    rgba(148, 163, 184, 0.78 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                let mid_x = (br.left + br.right) * 0.5;
+                let row_cy = br.top + (br.bottom - br.top) * 0.52;
+                let score_w = 46.0_f32;
+                let score_r = rect(mid_x - score_w * 0.5, row_cy - 10.5, mid_x + score_w * 0.5, row_cy + 10.5);
+                fill_rounded(dc, score_r, 7.0, rgba(14, 14, 18, 0.98 * fade));
+                let center_txt = match sp.state {
+                    SportsMatchState::Upcoming => sp.kickoff_local.clone(),
+                    _ => format!(
+                        "{} - {}",
+                        sp.home_score.as_deref().unwrap_or("0"),
+                        sp.away_score.as_deref().unwrap_or("0")
+                    ),
+                };
+                draw_tnum_or_aligned(
+                    dc,
+                    tnum_ctx,
+                    fonts.bold,
+                    &center_txt,
+                    score_r,
+                    rgba(255, 255, 255, 0.98 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+                draw_sports_crest_badge(dc, fonts, score_r.left - 13.0, row_cy, 9.5, &sp.home_abbr, sp.home_color, fade);
+                draw_sports_crest_badge(dc, fonts, score_r.right + 13.0, row_cy, 9.5, &sp.away_abbr, sp.away_color, fade);
+
+                let pill_w = 50.0_f32;
+                draw_status_pill(dc, rect(mid_x - pill_w * 0.5, br.bottom - 17.5, mid_x + pill_w * 0.5, br.bottom - 3.5), sp);
+            }
+        }
+        WidgetLayoutTier::Tall1x2 | WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull => {
+            let max_rows = match tier {
+                WidgetLayoutTier::Tall1x2 => 3,
+                WidgetLayoutTier::Large2x2 => 3,
+                WidgetLayoutTier::FeatureFull => 5,
+                _ => 3,
+            };
+            let show_comp = matches!(tier, WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull);
+            let sports_items: Vec<&crate::widgets::live_ticker::TickerItem> =
+                items.iter().filter(|i| i.sports.is_some()).take(max_rows).collect();
+            let avail_h = (list_bot - body_top - 4.0).max(36.0);
+            let row_h = (avail_h / sports_items.len().max(1) as f32).clamp(28.0, 44.0);
+            for (ti, it) in sports_items.into_iter().enumerate() {
+                let sp = it.sports.as_ref().unwrap();
+                let ry = body_top + 2.0 + ti as f32 * row_h;
+                let rr = rect(card_r.left + pad_x, ry, card_r.right - pad_x, ry + row_h - 4.0);
+                fill_rounded(dc, rr, 10.0, rgba(24, 24, 28, 0.94 * fade));
+
+                let rw = (rr.right - rr.left).max(110.0);
+                let pill_w = 46.0_f32;
+                let has_side_pill = rw >= 230.0;
+                let board_right = if has_side_pill { rr.right - pill_w - 10.0 } else { rr.right - 6.0 };
+                let mid_x = (rr.left + board_right) * 0.5;
+                let row_cy = if show_comp && row_h >= 34.0 {
+                    rr.top + (rr.bottom - rr.top) * 0.58
+                } else {
+                    (rr.top + rr.bottom) * 0.5
+                };
+                if show_comp && row_h >= 34.0 {
+                    draw_text_aligned(
+                        dc,
+                        fonts.meta,
+                        &sp.competition,
+                        rect(rr.left + 8.0, rr.top + 2.0, board_right - 4.0, rr.top + 14.0),
+                        rgba(148, 163, 184, 0.72 * fade),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        true,
+                    );
+                }
+
+                let score_w = 50.0_f32;
+                let score_r = rect(mid_x - score_w * 0.5, row_cy - 10.0, mid_x + score_w * 0.5, row_cy + 10.0);
+                fill_rounded(dc, score_r, 7.0, rgba(14, 14, 18, 0.98 * fade));
+                let center_txt = match sp.state {
+                    SportsMatchState::Upcoming => sp.kickoff_local.clone(),
+                    _ => format!(
+                        "{} - {}",
+                        sp.home_score.as_deref().unwrap_or("0"),
+                        sp.away_score.as_deref().unwrap_or("0")
+                    ),
+                };
+                draw_tnum_or_aligned(
+                    dc,
+                    tnum_ctx,
+                    fonts.bold,
+                    &center_txt,
+                    score_r,
+                    rgba(255, 255, 255, 0.98 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+
+                let crest_r = 9.0_f32;
+                let h_crest_x = score_r.left - 13.0;
+                let a_crest_x = score_r.right + 13.0;
+                draw_sports_crest_badge(dc, fonts, h_crest_x, row_cy, crest_r, &sp.home_abbr, sp.home_color, fade);
+                draw_sports_crest_badge(dc, fonts, a_crest_x, row_cy, crest_r, &sp.away_abbr, sp.away_color, fade);
+
+                if h_crest_x - rr.left >= 44.0 {
+                    draw_text_aligned(
+                        dc,
+                        fonts.meta,
+                        &sp.home_name,
+                        rect(rr.left + 8.0, row_cy - 9.0, h_crest_x - crest_r - 5.0, row_cy + 9.0),
+                        rgba(244, 244, 248, 0.94 * fade),
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        true,
+                    );
+                }
+                if board_right - a_crest_x >= 44.0 {
+                    draw_text_aligned(
+                        dc,
+                        fonts.meta,
+                        &sp.away_name,
+                        rect(a_crest_x + crest_r + 5.0, row_cy - 9.0, board_right - 4.0, row_cy + 9.0),
+                        rgba(244, 244, 248, 0.94 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
+                }
+
+                if has_side_pill {
+                    draw_status_pill(
+                        dc,
+                        rect(rr.right - pill_w - 6.0, row_cy - 8.5, rr.right - 6.0, row_cy + 8.5),
+                        sp,
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_single_widget_card(
     gpu: &mut GpuRenderer,
@@ -3223,6 +3517,7 @@ pub(crate) unsafe fn draw_single_widget_card(
     floating_hovered: bool,
     float_mode_t: f32,
     edit_mode_t: f32,
+    clip_y_bounds: Option<(f32, f32)>,
     floating_hits: Option<&mut Vec<FloatingWidgetHit>>,
 ) {
     let snap = WidgetCardSnapshot::from_app(app);
@@ -3252,7 +3547,15 @@ pub(crate) unsafe fn draw_single_widget_card(
             hlist.extend(hits);
         } else {
             for h in hits {
-                push_hit(app, cx, sc, h.x, h.y, h.w, h.h, h.action);
+                if let Some((min_y, max_y)) = clip_y_bounds {
+                    if let Some((hx, hy, hw, hh)) =
+                        clip_hit_rect_y(h.x, h.y, h.w, h.h, min_y, max_y)
+                    {
+                        push_hit(app, cx, sc, hx, hy, hw, hh, h.action);
+                    }
+                } else {
+                    push_hit(app, cx, sc, h.x, h.y, h.w, h.h, h.action);
+                }
             }
         }
     }
@@ -3292,6 +3595,7 @@ unsafe fn draw_edit_mode_card_overlay(
     edit_t: f32,
     fade: f32,
     interactive: bool,
+    clip_y_bounds: (f32, f32),
     acc: (f32, f32, f32),
 ) {
     if edit_t <= 0.02 {
@@ -3366,8 +3670,20 @@ unsafe fn draw_edit_mode_card_overlay(
     // `.iter().rev()` naturally prioritizes all 4 corner handles over edges, and both over card body drag.
     if interactive && edit_t > 0.5 {
         let mut push_handle = |axis: WidgetResizeAxis, hl: f32, ht: f32, hr: f32, hb: f32| {
-            let (l, t, r, b) = scale_bounds_dip(app.notch_top_y_dip, cx, sc, hl, ht, hr, hb);
-            app.widget_resize_handles_dip.push((id, axis, l, t, r, b));
+            if let Some((cl_x, cl_y, cl_w, cl_h)) =
+                clip_hit_rect_y(hl, ht, hr - hl, hb - ht, clip_y_bounds.0, clip_y_bounds.1)
+            {
+                let (l, t, r, b) = scale_bounds_dip(
+                    app.notch_top_y_dip,
+                    cx,
+                    sc,
+                    cl_x,
+                    cl_y,
+                    cl_x + cl_w,
+                    cl_y + cl_h,
+                );
+                app.widget_resize_handles_dip.push((id, axis, l, t, r, b));
+            }
         };
         push_handle(WidgetResizeAxis::Top, card_r.left + 14.0, card_r.top - 4.0, card_r.right - 14.0, card_r.top + 8.0);
         push_handle(WidgetResizeAxis::Bottom, card_r.left + 14.0, card_r.bottom - 8.0, card_r.right - 14.0, card_r.bottom + 4.0);
@@ -3432,6 +3748,412 @@ pub(super) unsafe fn draw_page_widgets(
     let dock_r = rect(second_r.left - 6.0 - dock_w, hdr_y, second_r.left - 6.0, hdr_bot);
     let title_right = if show_dock_all { dock_r.left - 8.0 } else { second_r.left - 8.0 };
 
+    let grid_x = x + 6.0;
+    let grid_y = y + hdr_h + 4.0;
+    let grid_w = (w - 16.0).max(200.0);
+    let view_h = (h - hdr_h - 8.0).max(80.0);
+
+    if interactive {
+        app.widgets_grid_bounds_dip = Some(scale_bounds_dip(
+            app.notch_top_y_dip,
+            cx,
+            sc,
+            grid_x,
+            grid_y,
+            grid_x + grid_w,
+            grid_y + view_h,
+        ));
+        app.widgets_scroll_bounds_dip = app.widgets_grid_bounds_dip;
+    }
+
+    let items = visible_docked_widget_items(&app.config.widgets, app.bt_battery_devices.len());
+    if items.is_empty() {
+        app.widgets_max_scroll = 0.0;
+        app.widgets_grid_metrics = None;
+        let (title_s, hint_s) = if detached_count > 0 {
+            ("All Active Widgets Floating", "Click Dock All above or drag a desktop widget back into the Notch.")
+        } else {
+            ("No Widgets Enabled", "Drag a widget card from the Side Tray or enable one in Settings.")
+        };
+        draw_empty_state(
+            gpu,
+            dc,
+            rect(x + 16.0, grid_y + 2.0, x + w - 16.0, grid_y + view_h - 36.0),
+            EmptyStateKind::WidgetsEmpty,
+            title_s,
+            hint_s,
+            (acc_r, acc_g, acc_b),
+            fade,
+        );
+        if detached_count > 0 {
+            let btn_w = 166.0_f32;
+            let bx = x + (w - btn_w) * 0.5;
+            let by = grid_y + view_h * 0.62;
+            let br = rect(bx, by, bx + btn_w, by + 28.0);
+            fill_rounded(dc, br, 12.0, rgba(26, 26, 29, 0.96 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.body,
+                "Dock All Widgets",
+                br,
+                rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if interactive {
+                push_hit(app, cx, sc, bx, by, btn_w, 28.0, UiAction::WidgetDockAll);
+            }
+        }
+    } else {
+        let (slots, max_scroll, metrics) =
+            compute_bento_grid_layout(&items, grid_x, grid_y, grid_w, view_h, app.widgets_scroll);
+        app.widgets_max_scroll = max_scroll;
+        app.widgets_scroll = app.widgets_scroll.clamp(0.0, max_scroll);
+        let scroll_y = app.widgets_scroll;
+        if interactive {
+            app.widgets_grid_metrics = Some((
+                grid_x,
+                grid_y,
+                metrics.cell_w,
+                metrics.cell_h,
+                metrics.gap,
+                metrics.cols,
+            ));
+        }
+
+        // Update per-widget reflow springs
+        let instant_reflow = app.is_ultra_battery_saver()
+            || app.config.motion_preset == crate::config::MotionPreset::ReducedMotion;
+        let pop_id = app.widget_pop_in_id.take();
+        for slot in &slots {
+            let anim = app.widget_card_anims.entry(slot.id).or_insert_with(|| {
+                let pop_start = if pop_id == Some(slot.id) && !instant_reflow {
+                    0.84
+                } else {
+                    1.0
+                };
+                WidgetCardAnim::new_at(slot.x, slot.y_unscrolled, slot.w, slot.h, pop_start)
+            });
+            if pop_id == Some(slot.id) && !instant_reflow {
+                anim.pop_t.snap(0.84);
+                anim.pop_t.set_target(1.0);
+            }
+            anim.set_target(slot.x, slot.y_unscrolled, slot.w, slot.h, instant_reflow);
+        }
+
+        let drag_opt = app.widget_drag;
+        let resize_opt = app.widget_resize;
+        let clip_r = rect(grid_x - 2.0, grid_y, grid_x + grid_w + 4.0, grid_y + view_h + 2.0);
+        let clip_y = (grid_y, grid_y + view_h);
+        dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        // Subtle 3x3 snap grid dots & cell boundaries while Edit Mode is active
+        if edit_t > 0.01 {
+            let guide_cols = metrics.cols.max(3).min(3);
+            let guide_rows = metrics.total_rows.max(3);
+            let guide_stroke = rgba(255, 255, 255, 0.06 * edit_t * fade);
+            let dot_col = rgba(255, 255, 255, 0.24 * edit_t * fade);
+            for rr_i in 0..guide_rows {
+                for cc_i in 0..guide_cols {
+                    let gx0 = grid_x + cc_i as f32 * (metrics.cell_w + metrics.gap);
+                    let gy0 = grid_y + rr_i as f32 * (metrics.cell_h + metrics.gap) - scroll_y;
+                    if gy0 + metrics.cell_h < grid_y || gy0 > grid_y + view_h {
+                        continue;
+                    }
+                    stroke_rounded(
+                        dc,
+                        rect(gx0, gy0, gx0 + metrics.cell_w, gy0 + metrics.cell_h),
+                        12.0,
+                        guide_stroke,
+                        0.85,
+                    );
+                    for (dx, dy) in [
+                        (gx0 + 6.0, gy0 + 6.0),
+                        (gx0 + metrics.cell_w - 6.0, gy0 + 6.0),
+                        (gx0 + 6.0, gy0 + metrics.cell_h - 6.0),
+                        (gx0 + metrics.cell_w - 6.0, gy0 + metrics.cell_h - 6.0),
+                        (gx0 + metrics.cell_w * 0.5, gy0 + metrics.cell_h * 0.5),
+                    ] {
+                        fill_rounded(dc, rect(dx - 0.9, dy - 0.9, dx + 0.9, dy + 0.9), 0.9, dot_col);
+                    }
+                }
+            }
+        }
+
+        let mut dragged_slot: Option<(BentoGridSlot, f32, f32, f32, f32)> = None;
+        let mut resized_slot: Option<(BentoGridSlot, f32, f32, f32, f32)> = None;
+        let allow_card_controls = interactive
+            && drag_opt.is_none_or(|d| !d.dragging)
+            && resize_opt.is_none()
+            && app.tray_drag.is_none_or(|d| !d.dragging);
+
+        for slot in &slots {
+            let (ax, ay_un, aw, ah, pop_sc) = app
+                .widget_card_anims
+                .get(&slot.id)
+                .map(|a| (a.x.value, a.y.value, a.w.value.max(80.0), a.h.value.max(60.0), a.pop_t.value.clamp(0.75, 1.04)))
+                .unwrap_or((slot.x, slot.y_unscrolled, slot.w, slot.h, 1.0));
+            let ay = ay_un - scroll_y;
+
+            if interactive {
+                if let Some((cl_x, cl_y, cl_w, cl_h)) =
+                    clip_hit_rect_y(slot.x, slot.y, slot.w, slot.h, clip_y.0, clip_y.1)
+                {
+                    let (tl, tt, tr, tb) = scale_bounds_dip(
+                        app.notch_top_y_dip,
+                        cx,
+                        sc,
+                        cl_x,
+                        cl_y,
+                        cl_x + cl_w,
+                        cl_y + cl_h,
+                    );
+                    app.widget_target_slot_bounds_dip.push((slot.id, tl, tt, tr, tb));
+                }
+                app.widget_slot_grid_coords.push((slot.id, slot.col, slot.row));
+            }
+
+            if ay + ah < grid_y || ay > grid_y + view_h {
+                continue;
+            }
+            if interactive {
+                if let Some((cl_x, cl_y, cl_w, cl_h)) =
+                    clip_hit_rect_y(ax, ay, aw, ah, clip_y.0, clip_y.1)
+                {
+                    let (dl, dt, dr, db) = scale_bounds_dip(
+                        app.notch_top_y_dip,
+                        cx,
+                        sc,
+                        cl_x,
+                        cl_y,
+                        cl_x + cl_w,
+                        cl_y + cl_h,
+                    );
+                    app.widget_slot_bounds_dip.push((slot.id, dl, dt, dr, db));
+                }
+            }
+
+            if let Some(drag) = drag_opt {
+                if drag.dragging && drag.id == slot.id {
+                    dragged_slot = Some((*slot, ax, ay, aw, ah));
+                    let empty_r = rect(slot.x, slot.y, slot.x + slot.w, slot.y + slot.h);
+                    fill_rounded(dc, empty_r, 15.0, rgba(12, 12, 14, 0.72 * fade));
+                    stroke_dashed_rounded(
+                        dc,
+                        empty_r,
+                        15.0,
+                        rgba_f(acc_r, acc_g, acc_b, 0.45 * fade),
+                        1.2,
+                        gpu.dashed_stroke.as_ref(),
+                    );
+                    continue;
+                }
+            }
+            if let Some(rz) = resize_opt {
+                if rz.id == slot.id {
+                    resized_slot = Some((*slot, ax, ay, aw, ah));
+                }
+            }
+
+            let card_r = rect(ax, ay, ax + aw, ay + ah);
+            let card_tx = if (pop_sc - 1.0).abs() > 0.002 {
+                scale_around_point(ax + aw * 0.5, ay + ah * 0.5, pop_sc) * base_tx
+            } else {
+                base_tx
+            };
+            draw_single_widget_card(
+                gpu,
+                dc,
+                app,
+                slot.id,
+                Some(slot.span),
+                cx,
+                sc,
+                card_r,
+                card_tx,
+                fade,
+                allow_card_controls,
+                false,
+                false,
+                if edit_mode { 0.0 } else { float_mode_t },
+                edit_t,
+                Some(clip_y),
+                None,
+            );
+            dc.SetTransform(&card_tx);
+            draw_edit_mode_card_overlay(
+                gpu,
+                dc,
+                app,
+                slot.id,
+                slot.span,
+                slot.col,
+                slot.row,
+                metrics.cols,
+                cx,
+                sc,
+                card_r,
+                edit_t,
+                fade,
+                allow_card_controls,
+                clip_y,
+                (acc_r, acc_g, acc_b),
+            );
+            if app
+                .tray_drag
+                .is_some_and(|td| td.dragging && td.over_grid && td.hover_target_id == Some(slot.id))
+            {
+                stroke_rounded(
+                    dc,
+                    rect(card_r.left - 1.0, card_r.top - 1.0, card_r.right + 1.0, card_r.bottom + 1.0),
+                    15.5,
+                    rgba_f(acc_r, acc_g, acc_b, 0.90 * fade),
+                    1.6,
+                );
+            }
+            dc.SetTransform(&base_tx);
+        }
+
+        // Crisp translucent Ghost Preview Rectangle while resizing a widget card
+        if let (Some(rz), Some((rslot, _, _, _, _))) = (resize_opt, resized_slot) {
+            let c_span = rz.preview_span.cols().min(metrics.cols).max(1);
+            let r_span = rz.preview_span.rows().clamp(1, 3);
+            let p_col = rz.preview_col.min(metrics.cols.saturating_sub(c_span));
+            let p_row = rz.preview_row;
+            let gx_ghost = grid_x + p_col as f32 * (metrics.cell_w + metrics.gap);
+            let gy_ghost = grid_y + p_row as f32 * (metrics.cell_h + metrics.gap) - scroll_y;
+            let gw_ghost = c_span as f32 * metrics.cell_w + (c_span.saturating_sub(1) as f32) * metrics.gap;
+            let gh_ghost = r_span as f32 * metrics.cell_h + (r_span.saturating_sub(1) as f32) * metrics.gap;
+            let ghost_r = rect(gx_ghost, gy_ghost, gx_ghost + gw_ghost, gy_ghost + gh_ghost);
+            fill_rounded(dc, ghost_r, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.16 * fade));
+            stroke_rounded(dc, ghost_r, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.90 * fade), 1.6);
+            let pill_r = rect(ghost_r.right - 46.0, ghost_r.top + 6.0, ghost_r.right - 8.0, ghost_r.top + 22.0);
+            fill_rounded(dc, pill_r, 6.5, rgba(16, 16, 20, 0.96 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                rz.preview_span.label(),
+                pill_r,
+                rgba_f(acc_r, acc_g, acc_b, 0.98 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            let _ = rslot;
+        }
+
+        // Elevated dragged card following cursor
+        if let (Some(drag), Some((dslot, ax, ay, aw, ah))) = (drag_opt.filter(|d| d.dragging), dragged_slot) {
+            let dx = (drag.cur_x - drag.start_x) / sc.max(0.5);
+            let dy = (drag.cur_y - drag.start_y) / sc.max(0.5);
+            let d_cx = ax + aw * 0.5 + dx;
+            let d_cy = ay + ah * 0.5 + dy;
+            let drag_tx = Matrix3x2::translation(dx, dy)
+                * scale_around_point(d_cx, d_cy, 1.03)
+                * base_tx;
+            let card_r = rect(ax, ay, ax + aw, ay + ah);
+            draw_single_widget_card(
+                gpu,
+                dc,
+                app,
+                dslot.id,
+                Some(dslot.span),
+                cx,
+                sc,
+                card_r,
+                drag_tx,
+                fade * 0.95,
+                false,
+                false,
+                false,
+                0.0,
+                edit_t,
+                None,
+                None,
+            );
+            dc.SetTransform(&drag_tx);
+            stroke_rounded(
+                dc,
+                card_r,
+                15.0,
+                rgba_f(acc_r, acc_g, acc_b, 0.78 * fade),
+                1.4,
+            );
+            dc.SetTransform(&base_tx);
+
+            if drag.over_tray {
+                let bw = 200.0;
+                let br = rect(x + (w - bw) * 0.5, grid_y + view_h - 24.0, x + (w + bw) * 0.5, grid_y + view_h - 4.0);
+                fill_rounded(dc, br, 10.0, rgba(26, 26, 29, 0.96 * fade));
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.small,
+                    "Release on Tray to hide widget",
+                    br,
+                    rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+            } else if drag.outside_notch {
+                let bw = 204.0;
+                let br = rect(x + (w - bw) * 0.5, grid_y + view_h - 24.0, x + (w + bw) * 0.5, grid_y + view_h - 4.0);
+                fill_rounded(dc, br, 10.0, rgba(26, 26, 29, 0.96 * fade));
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.small,
+                    "Release outside to float on desktop",
+                    br,
+                    rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+            }
+        }
+
+        // Highlight drop border when dragging a hidden widget from Side Tray over the grid
+        if app.tray_drag.is_some_and(|td| td.dragging && td.over_grid) {
+            let gr = rect(grid_x, grid_y, grid_x + grid_w, grid_y + view_h);
+            stroke_rounded(dc, gr, 14.0, rgba_f(acc_r, acc_g, acc_b, 0.72 * fade), 1.4);
+        }
+
+        dc.SetTransform(&base_tx);
+        dc.PopAxisAlignedClip();
+
+        if max_scroll > 1.0 {
+            draw_oled_scrollbar(
+                dc,
+                app,
+                cx,
+                sc,
+                OledScrollId::Widgets,
+                x + w - 4.0,
+                grid_y + 4.0,
+                grid_y + view_h - 4.0,
+                app.widgets_scroll,
+                max_scroll,
+                view_h,
+                fade,
+                Some((acc_r, acc_g, acc_b)),
+            );
+        }
+    }
+
+    // Opaque sticky header bar drawn & hit-tested STRICTLY AFTER scrolled grid cards
+    // so clicks on Edit / Float / Dock All / header background never bleed through!
+    dc.SetTransform(&base_tx);
+    fill_rounded(dc, rect(x, y - 2.0, x + w, grid_y), 0.0, rgba(0, 0, 0, 0.99 * fade));
+    if interactive {
+        app.widgets_header_bounds_dip = Some(scale_bounds_dip(
+            app.notch_top_y_dip,
+            cx,
+            sc,
+            x,
+            y,
+            x + w,
+            grid_y,
+        ));
+        push_hit(app, cx, sc, x, y, w, grid_y - y, UiAction::NoOp);
+    }
+
     if edit_mode {
         draw_text_aligned(
             dc,
@@ -3446,7 +4168,7 @@ pub(super) unsafe fn draw_page_widgets(
             draw_text_aligned(
                 dc,
                 &gpu.styles.small,
-                "Drag cards to reorder · Drag edges to resize",
+                "Drag to reorder · Drag edges to resize · Drop on Tray to hide",
                 rect(x + 122.0, hdr_y, title_right, hdr_bot),
                 rgba(148, 163, 184, 0.80 * fade),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3606,350 +4328,240 @@ pub(super) unsafe fn draw_page_widgets(
     if interactive {
         push_hit(app, cx, sc, edit_r.left, edit_r.top, edit_w, hdr_m.action_h_dip, UiAction::WidgetsToggleCustomize);
     }
+}
 
-    let grid_x = x + 6.0;
-    let grid_y = y + hdr_h + 4.0;
-    let grid_w = (w - 16.0).max(200.0);
-    let view_h = (h - hdr_h - 8.0).max(80.0);
-
-    if interactive {
-        app.widgets_grid_bounds_dip = Some(scale_bounds_dip(
-            app.notch_top_y_dip,
-            cx,
-            sc,
-            grid_x,
-            grid_y,
-            grid_x + grid_w,
-            grid_y + view_h,
-        ));
-        app.widgets_scroll_bounds_dip = app.widgets_grid_bounds_dip;
-    }
-
-    let items = visible_docked_widget_items(&app.config.widgets, app.bt_battery_devices.len());
-    if items.is_empty() {
-        app.widgets_max_scroll = 0.0;
-        app.widgets_grid_metrics = None;
-        let (title_s, hint_s) = if detached_count > 0 {
-            ("All Active Widgets Floating", "Click Dock All above or drag a desktop widget back into the Notch.")
-        } else {
-            ("No Widgets Enabled", "Enable widgets in Settings -> Widgets & Calendar.")
-        };
-        draw_empty_state(
-            gpu,
-            dc,
-            rect(x + 16.0, grid_y + 2.0, x + w - 16.0, grid_y + view_h - 36.0),
-            EmptyStateKind::WidgetsEmpty,
-            title_s,
-            hint_s,
-            (acc_r, acc_g, acc_b),
-            fade,
-        );
-        if detached_count > 0 {
-            let btn_w = 166.0_f32;
-            let bx = x + (w - btn_w) * 0.5;
-            let by = grid_y + view_h * 0.62;
-            let br = rect(bx, by, bx + btn_w, by + 28.0);
-            fill_rounded(dc, br, 12.0, rgba(26, 26, 29, 0.96 * fade));
-            draw_text_aligned(
-                dc,
-                &gpu.styles.body,
-                "Dock All Widgets",
-                br,
-                rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
-            if interactive {
-                push_hit(app, cx, sc, bx, by, btn_w, 28.0, UiAction::WidgetDockAll);
-            }
-        }
+/// Draws the floating pure-OLED Side Widget Tray beside the expanded Notch during Edit Mode.
+/// Supports two-way drag (Tray -> Grid to add, Grid -> Tray to hide) and avoids active side islands.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_edit_widget_side_tray(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    sc: f32,
+    main_left: f32,
+    main_right: f32,
+    main_top: f32,
+    main_bottom: f32,
+    main_vis: f32,
+    rim_int: f32,
+) {
+    let t = app.widget_tray_t.value.clamp(0.0, 1.0);
+    let fade = t * main_vis.clamp(0.0, 1.0);
+    if fade <= 0.015 {
         return;
     }
 
-    let (slots, max_scroll, metrics) =
-        compute_bento_grid_layout(&items, grid_x, grid_y, grid_w, view_h, app.widgets_scroll);
-    app.widgets_max_scroll = max_scroll;
-    app.widgets_scroll = app.widgets_scroll.clamp(0.0, max_scroll);
-    let scroll_y = app.widgets_scroll;
-    if interactive {
-        app.widgets_grid_metrics = Some((
-            grid_x,
-            grid_y,
-            metrics.cell_w,
-            metrics.cell_h,
-            metrics.gap,
-            metrics.cols,
-        ));
+    let hidden = hidden_tray_widgets(&app.config.widgets);
+    let left_isl = if app.side_focus.vis_t.value > 0.05 {
+        app.side_focus.base_bounds_dip
+    } else {
+        None
+    };
+    let right_isl = if app.side_rec.vis_t.value > 0.05 {
+        app.side_rec.base_bounds_dip
+    } else {
+        None
+    };
+    let pl = compute_widget_tray_placement(
+        CANVAS_LOGICAL_W,
+        CANVAS_LOGICAL_H,
+        main_left,
+        main_right,
+        main_top,
+        main_bottom,
+        sc,
+        left_isl,
+        right_isl,
+        hidden.len(),
+    );
+    app.widget_tray_bounds_dip = Some((pl.x, pl.y, pl.x + pl.w, pl.y + pl.h));
+
+    let slide_x = match pl.side {
+        WidgetTraySide::Right => lerp(-18.0, 0.0, t),
+        WidgetTraySide::Left => lerp(18.0, 0.0, t),
+    };
+    let tray_sc = lerp(0.94, 1.0, t);
+    let tcx = pl.x + pl.w * 0.5;
+    let tcy = pl.y + pl.h * 0.5;
+    let tray_tx = scale_around_point(tcx, tcy, tray_sc) * Matrix3x2::translation(slide_x, 0.0);
+    dc.SetTransform(&tray_tx);
+
+    let (acc_r, acc_g, acc_b) = harmonized_accent(app);
+    let over_tray = app.widget_drag.is_some_and(|d| d.dragging && d.over_tray);
+    let tray_r = rect(pl.x, pl.y, pl.x + pl.w, pl.y + pl.h);
+
+    // Subtle elevation shadow + pure #000000 OLED squircle + 1px subtle rim
+    paint_radial_glow(
+        dc,
+        tcx,
+        tcy + 6.0,
+        pl.w * 0.58,
+        pl.h * 0.58,
+        rgba(0, 0, 0, 0.52 * fade),
+    );
+    fill_rounded(dc, tray_r, 18.0, rgba(0, 0, 0, 0.99 * fade));
+    if over_tray {
+        fill_rounded(dc, tray_r, 18.0, rgba_f(acc_r, acc_g, acc_b, 0.10 * fade));
+        stroke_rounded(dc, tray_r, 18.0, rgba_f(acc_r, acc_g, acc_b, 0.90 * fade), 1.5);
+    } else {
+        stroke_rounded(
+            dc,
+            tray_r,
+            18.0,
+            rgba(255, 255, 255, (0.11 * rim_int.max(0.7)).clamp(0.06, 0.22) * fade),
+            1.0,
+        );
     }
 
-    // Update per-widget reflow springs
-    let instant_reflow = app.is_ultra_battery_saver()
-        || app.config.motion_preset == crate::config::MotionPreset::ReducedMotion;
-    let pop_id = app.widget_pop_in_id.take();
-    for slot in &slots {
-        let anim = app.widget_card_anims.entry(slot.id).or_insert_with(|| {
-            let pop_start = if pop_id == Some(slot.id) && !instant_reflow {
-                0.84
-            } else {
-                1.0
-            };
-            WidgetCardAnim::new_at(slot.x, slot.y_unscrolled, slot.w, slot.h, pop_start)
-        });
-        if pop_id == Some(slot.id) && !instant_reflow {
-            anim.pop_t.snap(0.84);
-            anim.pop_t.set_target(1.0);
-        }
-        anim.set_target(slot.x, slot.y_unscrolled, slot.w, slot.h, instant_reflow);
-    }
+    // Header
+    let hdr_h = 30.0 * sc;
+    let hdr_txt = if over_tray { "Drop to Hide" } else { "Widget Tray" };
+    draw_text_aligned(
+        dc,
+        &gpu.styles.bold,
+        hdr_txt,
+        rect(pl.x + 12.0, pl.y + 6.0, pl.x + pl.w - 34.0, pl.y + hdr_h),
+        if over_tray {
+            rgba_f(acc_r, acc_g, acc_b, 0.98 * fade)
+        } else {
+            rgba(244, 246, 252, 0.95 * fade)
+        },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    let cnt_r = rect(pl.x + pl.w - 30.0, pl.y + 8.0, pl.x + pl.w - 10.0, pl.y + hdr_h - 4.0);
+    fill_rounded(dc, cnt_r, 7.0, rgba(24, 24, 28, 0.96 * fade));
+    draw_text_tabular(
+        gpu,
+        dc,
+        &gpu.styles.small,
+        &hidden.len().to_string(),
+        cnt_r,
+        rgba(161, 161, 170, 0.92 * fade),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
 
-    let drag_opt = app.widget_drag;
-    let resize_opt = app.widget_resize;
-    let clip_r = rect(grid_x - 2.0, grid_y - 2.0, grid_x + grid_w + 4.0, grid_y + view_h + 2.0);
-    dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let list_top = pl.y + hdr_h + 4.0;
+    let list_bot = pl.y + pl.h - 10.0;
+    let list_h = (list_bot - list_top).max(32.0);
+    let card_pad = 9.0_f32;
+    let card_gap = 6.0_f32;
+    let card_h = (38.0 * sc).clamp(32.0, 44.0);
 
-    // Subtle 3x3 snap grid dots & cell boundaries while Edit Mode is active
-    if edit_t > 0.01 {
-        let guide_cols = metrics.cols.max(3).min(3);
-        let guide_rows = metrics.total_rows.max(3);
-        let guide_stroke = rgba(255, 255, 255, 0.06 * edit_t * fade);
-        let dot_col = rgba(255, 255, 255, 0.24 * edit_t * fade);
-        for rr_i in 0..guide_rows {
-            for cc_i in 0..guide_cols {
-                let gx0 = grid_x + cc_i as f32 * (metrics.cell_w + metrics.gap);
-                let gy0 = grid_y + rr_i as f32 * (metrics.cell_h + metrics.gap) - scroll_y;
-                if gy0 + metrics.cell_h < grid_y || gy0 > grid_y + view_h {
-                    continue;
-                }
-                stroke_rounded(
-                    dc,
-                    rect(gx0, gy0, gx0 + metrics.cell_w, gy0 + metrics.cell_h),
-                    12.0,
-                    guide_stroke,
-                    0.85,
-                );
-                for (dx, dy) in [
-                    (gx0 + 6.0, gy0 + 6.0),
-                    (gx0 + metrics.cell_w - 6.0, gy0 + 6.0),
-                    (gx0 + 6.0, gy0 + metrics.cell_h - 6.0),
-                    (gx0 + metrics.cell_w - 6.0, gy0 + metrics.cell_h - 6.0),
-                    (gx0 + metrics.cell_w * 0.5, gy0 + metrics.cell_h * 0.5),
-                ] {
-                    fill_rounded(dc, rect(dx - 0.9, dy - 0.9, dx + 0.9, dy + 0.9), 0.9, dot_col);
-                }
+    if hidden.is_empty() {
+        app.widget_tray_max_scroll = 0.0;
+        app.widget_tray_scroll = 0.0;
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            "All widgets placed",
+            rect(pl.x + 12.0, list_top + list_h * 0.22, pl.x + pl.w - 12.0, list_top + list_h * 0.56),
+            rgba(226, 232, 240, 0.88 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            "Drag a card here to hide",
+            rect(pl.x + 10.0, list_top + list_h * 0.54, pl.x + pl.w - 10.0, list_bot),
+            rgba(148, 163, 184, 0.72 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+    } else {
+        let total_h = hidden.len() as f32 * card_h + hidden.len().saturating_sub(1) as f32 * card_gap;
+        app.widget_tray_max_scroll = (total_h - list_h).max(0.0);
+        app.widget_tray_scroll = app.widget_tray_scroll.clamp(0.0, app.widget_tray_max_scroll);
+
+        let clip_r = rect(pl.x + 2.0, list_top, pl.x + pl.w - 2.0, list_bot);
+        dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        for (i, wid) in hidden.into_iter().enumerate() {
+            let cy0 = list_top + i as f32 * (card_h + card_gap) - app.widget_tray_scroll;
+            if cy0 + card_h < list_top || cy0 > list_bot {
+                continue;
             }
-        }
-    }
-
-    let mut dragged_slot: Option<(BentoGridSlot, f32, f32, f32, f32)> = None;
-    let mut resized_slot: Option<(BentoGridSlot, f32, f32, f32, f32)> = None;
-    let allow_card_controls = interactive
-        && drag_opt.is_none_or(|d| !d.dragging)
-        && resize_opt.is_none();
-
-    for slot in &slots {
-        let (ax, ay_un, aw, ah, pop_sc) = app
-            .widget_card_anims
-            .get(&slot.id)
-            .map(|a| (a.x.value, a.y.value, a.w.value.max(80.0), a.h.value.max(60.0), a.pop_t.value.clamp(0.75, 1.04)))
-            .unwrap_or((slot.x, slot.y_unscrolled, slot.w, slot.h, 1.0));
-        let ay = ay_un - scroll_y;
-
-        if interactive {
-            let (tl, tt, tr, tb) = scale_bounds_dip(
-                app.notch_top_y_dip,
-                cx,
-                sc,
-                slot.x,
-                slot.y,
-                slot.x + slot.w,
-                slot.y + slot.h,
-            );
-            app.widget_target_slot_bounds_dip.push((slot.id, tl, tt, tr, tb));
-            app.widget_slot_grid_coords.push((slot.id, slot.col, slot.row));
-        }
-
-        if ay + ah < grid_y || ay > grid_y + view_h {
-            continue;
-        }
-        if interactive {
-            let (dl, dt, dr, db) = scale_bounds_dip(
-                app.notch_top_y_dip,
-                cx,
-                sc,
-                ax,
-                ay,
-                ax + aw,
-                ay + ah,
-            );
-            app.widget_slot_bounds_dip.push((slot.id, dl, dt, dr, db));
-        }
-
-        if let Some(drag) = drag_opt {
-            if drag.dragging && drag.id == slot.id {
-                dragged_slot = Some((*slot, ax, ay, aw, ah));
-                let empty_r = rect(slot.x, slot.y, slot.x + slot.w, slot.y + slot.h);
-                fill_rounded(dc, empty_r, 15.0, rgba(12, 12, 14, 0.72 * fade));
+            if app.tray_drag.is_some_and(|td| td.dragging && td.id == wid) {
+                let slot_r = rect(pl.x + card_pad, cy0, pl.x + pl.w - card_pad, cy0 + card_h);
                 stroke_dashed_rounded(
                     dc,
-                    empty_r,
-                    15.0,
+                    slot_r,
+                    11.0,
                     rgba_f(acc_r, acc_g, acc_b, 0.45 * fade),
-                    1.2,
+                    1.0,
                     gpu.dashed_stroke.as_ref(),
                 );
                 continue;
             }
-        }
-        if let Some(rz) = resize_opt {
-            if rz.id == slot.id {
-                resized_slot = Some((*slot, ax, ay, aw, ah));
-            }
-        }
-
-        let card_r = rect(ax, ay, ax + aw, ay + ah);
-        let card_tx = if (pop_sc - 1.0).abs() > 0.002 {
-            scale_around_point(ax + aw * 0.5, ay + ah * 0.5, pop_sc) * base_tx
-        } else {
-            base_tx
-        };
-        draw_single_widget_card(
-            gpu,
-            dc,
-            app,
-            slot.id,
-            Some(slot.span),
-            cx,
-            sc,
-            card_r,
-            card_tx,
-            fade,
-            allow_card_controls,
-            false,
-            false,
-            if edit_mode { 0.0 } else { float_mode_t },
-            edit_t,
-            None,
-        );
-        dc.SetTransform(&card_tx);
-        draw_edit_mode_card_overlay(
-            gpu,
-            dc,
-            app,
-            slot.id,
-            slot.span,
-            slot.col,
-            slot.row,
-            metrics.cols,
-            cx,
-            sc,
-            card_r,
-            edit_t,
-            fade,
-            allow_card_controls,
-            (acc_r, acc_g, acc_b),
-        );
-        dc.SetTransform(&base_tx);
-    }
-
-    // Crisp translucent Ghost Preview Rectangle while resizing a widget card
-    if let (Some(rz), Some((rslot, _, _, _, _))) = (resize_opt, resized_slot) {
-        let c_span = rz.preview_span.cols().min(metrics.cols).max(1);
-        let r_span = rz.preview_span.rows().clamp(1, 3);
-        let p_col = rz.preview_col.min(metrics.cols.saturating_sub(c_span));
-        let p_row = rz.preview_row;
-        let gx_ghost = grid_x + p_col as f32 * (metrics.cell_w + metrics.gap);
-        let gy_ghost = grid_y + p_row as f32 * (metrics.cell_h + metrics.gap) - scroll_y;
-        let gw_ghost = c_span as f32 * metrics.cell_w + (c_span.saturating_sub(1) as f32) * metrics.gap;
-        let gh_ghost = r_span as f32 * metrics.cell_h + (r_span.saturating_sub(1) as f32) * metrics.gap;
-        let ghost_r = rect(gx_ghost, gy_ghost, gx_ghost + gw_ghost, gy_ghost + gh_ghost);
-        fill_rounded(dc, ghost_r, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.16 * fade));
-        stroke_rounded(dc, ghost_r, 15.0, rgba_f(acc_r, acc_g, acc_b, 0.90 * fade), 1.6);
-        let pill_r = rect(ghost_r.right - 46.0, ghost_r.top + 6.0, ghost_r.right - 8.0, ghost_r.top + 22.0);
-        fill_rounded(dc, pill_r, 6.5, rgba(16, 16, 20, 0.96 * fade));
-        draw_text_aligned(
-            dc,
-            &gpu.styles.small,
-            rz.preview_span.label(),
-            pill_r,
-            rgba_f(acc_r, acc_g, acc_b, 0.98 * fade),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
-        );
-        let _ = rslot;
-    }
-
-    // Elevated dragged card following cursor
-    if let (Some(drag), Some((dslot, ax, ay, aw, ah))) = (drag_opt.filter(|d| d.dragging), dragged_slot) {
-        let dx = (drag.cur_x - drag.start_x) / sc.max(0.5);
-        let dy = (drag.cur_y - drag.start_y) / sc.max(0.5);
-        let d_cx = ax + aw * 0.5 + dx;
-        let d_cy = ay + ah * 0.5 + dy;
-        let drag_tx = Matrix3x2::translation(dx, dy)
-            * scale_around_point(d_cx, d_cy, 1.03)
-            * base_tx;
-        let card_r = rect(ax, ay, ax + aw, ay + ah);
-        draw_single_widget_card(
-            gpu,
-            dc,
-            app,
-            dslot.id,
-            Some(dslot.span),
-            cx,
-            sc,
-            card_r,
-            drag_tx,
-            fade * 0.95,
-            false,
-            false,
-            false,
-            0.0,
-            edit_t,
-            None,
-        );
-        dc.SetTransform(&drag_tx);
-        stroke_rounded(
-            dc,
-            card_r,
-            15.0,
-            rgba_f(acc_r, acc_g, acc_b, 0.78 * fade),
-            1.4,
-        );
-        dc.SetTransform(&base_tx);
-
-        if drag.outside_notch {
-            let bw = 204.0;
-            let br = rect(x + (w - bw) * 0.5, grid_y + view_h - 24.0, x + (w + bw) * 0.5, grid_y + view_h - 4.0);
-            fill_rounded(dc, br, 10.0, rgba(26, 26, 29, 0.96 * fade));
+            let cr = rect(pl.x + card_pad, cy0, pl.x + pl.w - card_pad, cy0 + card_h);
+            fill_rounded(dc, cr, 11.0, rgba(18, 18, 20, 0.98 * fade));
+            stroke_rounded(dc, cr, 11.0, rgba(255, 255, 255, 0.06 * fade), 0.8);
+            draw_text_aligned(
+                dc,
+                &gpu.styles.body,
+                wid.short_label(),
+                rect(cr.left + 10.0, cr.top + 3.0, cr.right - 26.0, cr.top + card_h * 0.58),
+                rgba(244, 246, 252, 0.94 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
             draw_text_aligned(
                 dc,
                 &gpu.styles.small,
-                "Release outside to float on desktop",
-                br,
-                rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),
+                WidgetSpan::default_for(wid).label(),
+                rect(cr.left + 10.0, cr.top + card_h * 0.54, cr.right - 26.0, cr.bottom - 3.0),
+                rgba(148, 163, 184, 0.78 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let plus_r = rect(cr.right - 23.0, (cr.top + cr.bottom) * 0.5 - 8.5, cr.right - 6.0, (cr.top + cr.bottom) * 0.5 + 8.5);
+            fill_rounded(dc, plus_r, 6.0, rgba(26, 26, 29, 0.96 * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.bold,
+                "+",
+                plus_r,
+                rgba_f(acc_r, acc_g, acc_b, 0.95 * fade),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 true,
             );
+            if let Some((cx_l, cy_t, cw, ch)) =
+                clip_hit_rect_y(cr.left, cr.top, cr.right - cr.left, card_h, list_top, list_bot)
+            {
+                app.widget_tray_card_bounds_dip
+                    .push((wid, cx_l, cy_t, cx_l + cw, cy_t + ch));
+            }
         }
+        dc.PopAxisAlignedClip();
     }
 
-    dc.SetTransform(&base_tx);
-    dc.PopAxisAlignedClip();
+    dc.SetTransform(&Matrix3x2::identity());
 
-    if max_scroll > 1.0 {
-        draw_oled_scrollbar(
+    // Elevated ghost card following cursor when dragging a widget FROM the tray ONTO the grid
+    if let Some(td) = app.tray_drag.filter(|d| d.dragging) {
+        let gw = 148.0 * sc;
+        let gh = 42.0 * sc;
+        let gr = rect(td.cur_x - gw * 0.5, td.cur_y - gh * 0.5, td.cur_x + gw * 0.5, td.cur_y + gh * 0.5);
+        fill_rounded(dc, gr, 12.0, rgba(26, 26, 29, 0.96 * fade));
+        stroke_rounded(dc, gr, 12.0, rgba_f(acc_r, acc_g, acc_b, 0.92 * fade), 1.4);
+        draw_text_aligned(
             dc,
-            app,
-            cx,
-            sc,
-            OledScrollId::Widgets,
-            x + w - 4.0,
-            grid_y + 4.0,
-            grid_y + view_h - 4.0,
-            app.widgets_scroll,
-            max_scroll,
-            view_h,
-            fade,
-            Some((acc_r, acc_g, acc_b)),
+            &gpu.styles.bold,
+            td.id.short_label(),
+            rect(gr.left + 10.0, gr.top + 4.0, gr.right - 10.0, gr.top + gh * 0.55),
+            rgba(248, 250, 252, 0.98 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            if td.over_grid { "Release to place" } else { "Drag onto grid" },
+            rect(gr.left + 8.0, gr.top + gh * 0.52, gr.right - 8.0, gr.bottom - 3.0),
+            rgba_f(acc_r, acc_g, acc_b, 0.94 * fade),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
         );
     }
 }

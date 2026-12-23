@@ -135,6 +135,97 @@ where
     })
 }
 
+/// Reads an HTTP/1.1 response header block and exact body bytes without waiting for peer TCP FIN
+/// when `Content-Length` or `Transfer-Encoding: chunked` is present.
+fn read_http_response_exact(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
+    let mut hdr_buf = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    let mut found_end = false;
+    while hdr_buf.len() < 64 * 1024 {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                hdr_buf.push(byte[0]);
+                if hdr_buf.ends_with(b"\r\n\r\n") {
+                    found_end = true;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read response header failed: {e}")),
+        }
+    }
+    if !found_end {
+        return Ok((String::from_utf8_lossy(&hdr_buf).into_owned(), Vec::new()));
+    }
+    let hdr_txt = String::from_utf8_lossy(&hdr_buf[..hdr_buf.len() - 4]).into_owned();
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in hdr_txt.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            if kl == "content-length" {
+                content_len = vt.parse::<usize>().ok();
+            } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
+    }
+    const MAX_RESP_BODY: usize = 32 * 1024 * 1024;
+    let body = if is_chunked {
+        let mut reader = HttpChunkedReader::new(stream);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16_384];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() + n > MAX_RESP_BODY {
+                        return Err("response body too large".into());
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) => return Err(format!("read chunked response failed: {e}")),
+            }
+        }
+        out
+    } else if let Some(len) = content_len {
+        if len > MAX_RESP_BODY {
+            return Err("response body exceeds limit".into());
+        }
+        let mut out = vec![0u8; len];
+        if len > 0 {
+            stream
+                .read_exact(&mut out)
+                .map_err(|e| format!("read response body failed: {e}"))?;
+        }
+        out
+    } else {
+        let mut out = Vec::new();
+        let _ = stream.read_to_end(&mut out);
+        out
+    };
+    Ok((hdr_txt, body))
+}
+
+fn is_transient_http_or_socket_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("timed out")
+        || low.contains("timeout")
+        || low.contains("reset")
+        || low.contains("aborted")
+        || low.contains("broken pipe")
+        || low.contains("10054")
+        || low.contains("10053")
+        || low.contains("10060")
+        || low.contains("unexpected eof")
+        || low.contains("http 403")
+        || low.contains("http 409")
+        || low.contains(" 403 ")
+        || low.contains(" 409 ")
+}
+
 /// Streams a single local file cleanly in 64KB chunks directly to the paired phone.
 pub fn send_file_to_phone_hybrid(
     device: &PairedPhoneDevice,
@@ -156,9 +247,17 @@ pub fn send_file_to_phone_hybrid(
     let try_chunked = peer_stream_enc_supported();
     match send_file_to_phone_once(device, token, &key, path, file_name, total_size, try_chunked, &mut on_chunk) {
         Ok(ok) => Ok(ok),
+        Err(e) if try_chunked && e.contains(" 400 ") => {
+            set_peer_stream_enc_supported(false);
+            send_file_to_phone_once(device, token, &key, path, file_name, total_size, false, &mut on_chunk)
+        }
         Err(e) if !try_chunked && e.contains("HTTP/1.1 426") => {
             set_peer_stream_enc_supported(true);
             send_file_to_phone_once(device, token, &key, path, file_name, total_size, true, &mut on_chunk)
+        }
+        Err(ref e) if is_transient_http_or_socket_error(e) => {
+            std::thread::sleep(Duration::from_millis(250));
+            send_file_to_phone_once(device, token, &key, path, file_name, total_size, try_chunked, &mut on_chunk)
         }
         Err(e) => Err(e),
     }
@@ -249,13 +348,8 @@ where
     }
     let _ = stream.flush();
 
-    let mut raw_resp = Vec::new();
-    let _ = stream.read_to_end(&mut raw_resp);
-    let hdr_end = raw_resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(raw_resp.len());
-    let hdr_txt = String::from_utf8_lossy(&raw_resp[..hdr_end]);
+    let (hdr_txt, _body) = read_http_response_exact(&mut stream)
+        .map_err(|e| format!("Upload response error ({route_label}): {e}"))?;
     let status_line = hdr_txt.lines().next().unwrap_or("no response").to_string();
     let status_ok = status_line.contains(" 200 ") || status_line.contains(" 201 ");
     if !status_ok {
@@ -535,20 +629,14 @@ fn send_http_binary_with_mode(
         .write_all(hdr.as_bytes())
         .map_err(|e| format!("Send header failed ({route_label}): {e}"))?;
     let _ = stream.flush();
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| format!("Malformed HTTP response from phone via {route_label}"))?;
-    let hdr_txt = String::from_utf8_lossy(&raw[..split]);
+    let (hdr_txt, mut body) = read_http_response_exact(&mut stream)
+        .map_err(|e| format!("Malformed HTTP response from phone via {route_label}: {e}"))?;
     let status_line = hdr_txt.lines().next().unwrap_or("");
     let code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    let mut body = raw[split + 4..].to_vec();
     if let Some(parsed) = parse_enc_headers_v2_from_block(&hdr_txt) {
         let aad = (parsed.version == EncProtocolVersion::V2)
             .then(|| build_aes_gcm_v2_aad(method, path_only, parsed.ts_secs.unwrap_or(0)));
@@ -845,6 +933,19 @@ pub fn send_http_to_phone_hybrid(
                 Some(EncProtocolVersion::V2),
             )
         }
+        Err(ref err) if is_transient_http_or_socket_error(err) => {
+            std::thread::sleep(Duration::from_millis(180));
+            send_http_to_phone_with_mode(
+                device,
+                token,
+                method,
+                path_and_query,
+                content_type,
+                extra_headers,
+                body,
+                initial_mode,
+            )
+        }
         Err(e) => Err(e),
     }
 }
@@ -860,8 +961,9 @@ fn send_http_to_phone_with_mode(
     mode: Option<EncProtocolVersion>,
 ) -> Result<(u16, String, &'static str), String> {
     connect_with_route_fallback(device, |mut stream, route_label, host_hdr| {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
+    let is_large = body.len() > 256 * 1024;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(if is_large { 30 } else { 10 })));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(if is_large { 35 } else { 15 })));
     let key = derive_aes256_key_from_token(token);
     let path_only = path_and_query.split_once('?').map(|(p, _)| p).unwrap_or(path_and_query);
     let (wire_ct_owned, enc_hdrs, send_ct): (Option<Vec<u8>>, String, &str) = match mode {
@@ -911,13 +1013,9 @@ fn send_http_to_phone_with_mode(
             .map_err(|e| format!("Send body failed ({route_label}): {e}"))?;
     }
     let _ = stream.flush();
-    let mut raw_bytes = Vec::new();
-    let _ = stream.read_to_end(&mut raw_bytes);
-    let (hdr_txt, body_slice) = if let Some(split) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-        (String::from_utf8_lossy(&raw_bytes[..split]).into_owned(), &raw_bytes[split + 4..])
-    } else {
-        (String::from_utf8_lossy(&raw_bytes).into_owned(), &[][..])
-    };
+    let (hdr_txt, body_vec) = read_http_response_exact(&mut stream)
+        .map_err(|e| format!("Read response failed ({route_label}): {e}"))?;
+    let body_slice = body_vec.as_slice();
     let status_line = hdr_txt.lines().next().unwrap_or("");
     let code = status_line
         .split_whitespace()
@@ -1020,7 +1118,7 @@ pub fn spawn_send_clipboard_text_to_phone(
         std::thread::Builder::new()
             .name("MyNotchClipAutoSync".into())
             .spawn(move || {
-                let _ = send_http_to_phone_hybrid(
+                match send_http_to_phone_hybrid(
                     &device,
                     &token,
                     "POST",
@@ -1028,7 +1126,14 @@ pub fn spawn_send_clipboard_text_to_phone(
                     "application/json",
                     "",
                     &payload,
-                );
+                ) {
+                    Ok((_, _, route)) => {
+                        logger::event(&format!("[continuity] auto-synced clipboard text via {route}"));
+                    }
+                    Err(e) => {
+                        logger::warn(&format!("[continuity] auto-sync clipboard text failed: {e}"));
+                    }
+                }
             })
             .ok();
         return;
@@ -1068,7 +1173,7 @@ pub fn spawn_send_clipboard_image_to_phone(
         std::thread::Builder::new()
             .name("MyNotchClipImgAutoSync".into())
             .spawn(move || {
-                let _ = send_http_to_phone_hybrid(
+                match send_http_to_phone_hybrid(
                     &device,
                     &token,
                     "POST",
@@ -1076,7 +1181,14 @@ pub fn spawn_send_clipboard_image_to_phone(
                     mime,
                     &extra,
                     &bytes,
-                );
+                ) {
+                    Ok((_, _, route)) => {
+                        logger::event(&format!("[continuity] auto-synced clipboard image via {route}"));
+                    }
+                    Err(e) => {
+                        logger::warn(&format!("[continuity] auto-sync clipboard image failed: {e}"));
+                    }
+                }
             })
             .ok();
         return;

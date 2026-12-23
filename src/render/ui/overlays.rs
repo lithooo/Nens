@@ -1772,10 +1772,10 @@ pub(super) unsafe fn draw_onboarding_wizard(
 
     match step {
         0 => {
-            // Top section: all 5 closed Notch silhouettes
+            // Top section: active closed Notch silhouettes (Classic, Floating, Dual Pill)
             let shape_h = (body_h * 0.56).clamp(58.0, 92.0);
-            let s_gap = 8.0_f32;
-            let shapes = NotchShapeMode::ALL;
+            let s_gap = 10.0_f32;
+            let shapes = NotchShapeMode::UI_OPTIONS;
             let s_w = (inner_w - s_gap * (shapes.len() as f32 - 1.0)) / shapes.len() as f32;
             for (idx, &st) in shapes.iter().enumerate() {
                 let sx = inner_x + idx as f32 * (s_w + s_gap);

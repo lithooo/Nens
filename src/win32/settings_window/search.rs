@@ -309,21 +309,12 @@ pub const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
 
     // ── 2. Appearance ───────────────────────────────────────────────────────
     SettingSearchEntry {
-        id: "app_live_preview",
-        category: SettingsSection::Appearance,
-        section_title: "Live Notch Desktop Preview",
-        label: "Live Notch Preview",
-        subtitle: "Interactive real-time miniature Notch reflecting shape, OLED theme, corners, and font preset.",
-        keywords: &["live", "preview", "notch", "test expand", "shape", "theme", "appearance"],
-        in_advanced_drawer: None,
-    },
-    SettingSearchEntry {
         id: "app_shape_mode",
         category: SettingsSection::Appearance,
         section_title: "Notch Shape",
         label: "Notch Shape Mode",
-        subtitle: "Attach cleanly to the top bezel (Classic) or float as a rounded Dynamic Island.",
-        keywords: &["shape", "notch", "dynamic", "island", "classic", "floating", "macbook"],
+        subtitle: "Choose Classic attached notch, Floating dynamic island, or Dual Pill.",
+        keywords: &["shape", "notch", "dynamic", "island", "classic", "floating", "dual pill"],
         in_advanced_drawer: None,
     },
     SettingSearchEntry {
@@ -490,15 +481,6 @@ pub const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
     },
 
     // ── 3. Motion & Feel ────────────────────────────────────────────────────
-    SettingSearchEntry {
-        id: "mot_live_preview",
-        category: SettingsSection::MotionAndFeel,
-        section_title: "Live Notch Desktop Preview",
-        label: "Live Motion & Expansion Preview",
-        subtitle: "Interactive miniature Notch previewing expansion styles and spring responsiveness live.",
-        keywords: &["live", "preview", "motion", "expansion", "test expand", "spring"],
-        in_advanced_drawer: None,
-    },
     SettingSearchEntry {
         id: "mot_preset",
         category: SettingsSection::MotionAndFeel,
@@ -1226,15 +1208,6 @@ pub const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         in_advanced_drawer: None,
     },
     SettingSearchEntry {
-        id: "prod_rec_excl_notch",
-        category: SettingsSection::Productivity,
-        section_title: "Screen & Video Recorder",
-        label: "Exclude Notch From Recording",
-        subtitle: "Hide the Nens overlay from your recorded screen captures.",
-        keywords: &["recorder", "exclude", "notch", "wda"],
-        in_advanced_drawer: None,
-    },
-    SettingSearchEntry {
         id: "prod_rec_countdown",
         category: SettingsSection::Productivity,
         section_title: "Screen & Video Recorder",
@@ -1638,9 +1611,9 @@ pub const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         id: "sd_about",
         category: SettingsSection::ShortcutsDiagnostics,
         section_title: "Version & About",
-        label: "About Nens (v1.6.0)",
+        label: "About Nens (v1.7.0)",
         subtitle: "Native Rust Win32 / Direct2D / DirectComposition OLED Dynamic Island.",
-        keywords: &["about", "version", "nens", "credits", "1.6.0"],
+        keywords: &["about", "version", "nens", "credits", "1.7.0"],
         in_advanced_drawer: None,
     },
     SettingSearchEntry {
@@ -1702,8 +1675,17 @@ pub const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         category: SettingsSection::Productivity,
         section_title: "Screen & Video Recorder",
         label: "Include Nens in Screen Recording",
-        subtitle: "Temporarily allow capturing the Notch & floating widgets while recording.",
-        keywords: &["recorder", "include", "nens", "notch", "capture", "affinity"],
+        subtitle: "Off hides the Notch & floating widgets from screen recordings; On includes them.",
+        keywords: &["recorder", "include", "exclude", "hide", "nens", "notch", "capture", "affinity", "wda"],
+        in_advanced_drawer: None,
+    },
+    SettingSearchEntry {
+        id: "wc_dock_on_notch_body",
+        category: SettingsSection::WidgetsAndCalendar,
+        section_title: "Snap-Grid & Floating Desktop Widgets",
+        label: "Dock on Notch Body Touch",
+        subtitle: "Floating widgets dock when dropped anywhere over the open Notch body (top strip when off).",
+        keywords: &["dock", "floating", "widget", "notch", "body", "touch", "drop"],
         in_advanced_drawer: None,
     },
     SettingSearchEntry {

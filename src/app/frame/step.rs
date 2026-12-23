@@ -325,6 +325,7 @@ impl AppState {
         moved |= self.calendar_sel_vis.step(dt);
         moved |= self.calendar_agenda_t.step(dt);
         moved |= self.widgets_edit_t.step(dt);
+        moved |= self.widget_tray_t.step(dt);
         moved |= self.widgets_float_mode_t.step(dt);
         moved |= self.widget_dock_hover_t.step(dt);
         for anim in self.widget_card_anims.values_mut() {

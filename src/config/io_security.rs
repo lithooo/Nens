@@ -456,6 +456,7 @@ fn default_backup_version() -> u32 {
 }
 
 pub fn sanitize_loaded_config(cfg: &mut AppConfig) {
+    cfg.shape_mode = cfg.shape_mode.normalize_legacy();
     cfg.notch_scale = cfg.notch_scale.clamp(0.85, 1.50);
     cfg.notch_width_scale = cfg.notch_width_scale.clamp(0.85, 1.25);
     cfg.font_scale = cfg.font_scale.clamp(0.85, 1.25);

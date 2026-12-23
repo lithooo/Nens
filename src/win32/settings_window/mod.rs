@@ -288,6 +288,7 @@ impl SettingsSection {
                 cfg.live_ticker_sports = d.live_ticker_sports;
                 cfg.clock_analog_face = d.clock_analog_face;
                 cfg.weather_ambient_motion = d.weather_ambient_motion;
+                cfg.dock_on_notch_body = d.dock_on_notch_body;
             }
             SettingsSection::Productivity => {
                 cfg.reset_section(ConfigSectionId::ShelfClipboard);
@@ -428,7 +429,6 @@ pub(super) enum SettingsAction {
     ToggleRecCursor,
     ToggleRecSysAudio,
     ToggleRecMicAudio,
-    ToggleRecExcludeNotch,
     ToggleRecCountdown,
     ToggleRecAutoShelf,
     CycleRecAudioOutputDevice,
@@ -623,7 +623,7 @@ pub(super) enum SettingsAction {
     SetDockBarStyle(config::DockBarStyle),
     ToggleClockAnalogFace,
     ToggleWeatherAmbientMotion,
-    ToggleLiveNotchPreviewExpand,
+    ToggleDockOnNotchBody,
 }
 
 #[derive(Debug, Clone)]
@@ -757,9 +757,6 @@ pub(super) struct SettingsBridge {
     pub(super) pending_update: Option<PendingSettingsUpdate>,
     pub(super) anim_start_ms: u64,
     pub(super) window_anim: SymmetricWindowAnim,
-    pub(super) motion_preview_spring: Spring,
-    pub(super) motion_preview_cycle_ms: u64,
-    pub(super) motion_preview_target_high: bool,
     pub(super) sidebar_pill_y: Spring,
     pub(super) section_trans_t: Spring,
     pub(super) cached_audio_outputs: Vec<crate::widgets::audio_power::AudioOutputDevice>,
@@ -779,8 +776,6 @@ pub(super) struct SettingsBridge {
     pub(super) expanded_drawers: [bool; AdvancedDrawerId::COUNT],
     pub(super) drawer_springs: [Spring; AdvancedDrawerId::COUNT],
     pub(super) drawer_content_heights: [f32; AdvancedDrawerId::COUNT],
-    pub(super) preview_expand_t: Spring,
-    pub(super) preview_expanded: bool,
     pub(super) search_anchors: Vec<(&'static str, f32, f32)>,
     pub(super) pending_scroll_id: Option<&'static str>,
     pub(super) target_scroll_y: Option<f32>,
@@ -864,9 +859,6 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             pending_update: None,
             anim_start_ms: crate::app::get_tick_ms(),
             window_anim: SymmetricWindowAnim::new_opening(),
-            motion_preview_spring: Spring::from_freq_damping(0.0, 20.0, 0.68),
-            motion_preview_cycle_ms: crate::app::get_tick_ms(),
-            motion_preview_target_high: true,
             sidebar_pill_y: Spring::from_freq_damping(SIDEBAR_LIST_TOP, 28.0, 0.84),
             section_trans_t: Spring::from_freq_damping(1.0, 26.0, 0.88),
             cached_audio_outputs: Vec::new(),
@@ -886,8 +878,6 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             expanded_drawers: [false; AdvancedDrawerId::COUNT],
             drawer_springs: std::array::from_fn(|_| Spring::from_freq_damping(0.0, 26.0, 0.86)),
             drawer_content_heights: [0.0; AdvancedDrawerId::COUNT],
-            preview_expand_t: Spring::from_freq_damping(0.0, 20.0, 0.78),
-            preview_expanded: false,
             search_anchors: Vec::with_capacity(96),
             pending_scroll_id: None,
             target_scroll_y: None,
@@ -903,32 +893,6 @@ impl SettingsBridge {
             config::LiveTickerMode::Crypto => cfg.live_ticker_crypto.clone(),
             config::LiveTickerMode::Stocks => cfg.live_ticker_stocks.clone(),
             config::LiveTickerMode::Sports => cfg.live_ticker_sports.clone(),
-        }
-    }
-
-    pub(super) fn sync_motion_preview_tuning(&mut self) {
-        let speed = self.config.spring_speed_scale.clamp(0.5, 2.0);
-        let damp = self.config.spring_damping_scale.clamp(0.75, 1.35);
-        match self.config.motion_preset {
-            MotionPreset::FluidIos => self.motion_preview_spring.tune_freq_damping(20.0 * speed, (0.66 * damp).clamp(0.50, 1.05)),
-            MotionPreset::Snappy => self.motion_preview_spring.tune_freq_damping(30.0 * speed, (0.88 * damp).clamp(0.55, 1.05)),
-            MotionPreset::Silky => self.motion_preview_spring.tune_freq_damping(12.5 * speed, (0.94 * damp).clamp(0.60, 1.05)),
-            MotionPreset::ReducedMotion => {
-                self.motion_preview_spring.tune_freq_damping(60.0, 1.0);
-                self.motion_preview_spring.snap(self.motion_preview_spring.target);
-            }
-        }
-    }
-
-    pub(super) fn trigger_motion_preview(&mut self) {
-        self.sync_motion_preview_tuning();
-        self.motion_preview_target_high = true;
-        self.motion_preview_cycle_ms = crate::app::get_tick_ms();
-        if self.config.motion_preset == MotionPreset::ReducedMotion {
-            self.motion_preview_spring.snap(1.0);
-        } else {
-            self.motion_preview_spring.snap(0.0);
-            self.motion_preview_spring.target = 1.0;
         }
     }
 
@@ -1081,7 +1045,6 @@ pub(super) fn sync_preview_timer(hwnd: HWND, sec: SettingsSection) {
             .map(|g| {
                 !g.sidebar_pill_y.is_settled()
                     || !g.section_trans_t.is_settled()
-                    || !g.preview_expand_t.is_settled()
                     || g.drawer_springs.iter().any(|s| !s.is_settled())
                     || g.target_scroll_y.is_some()
                     || g.highlight_target.is_some()
@@ -1231,7 +1194,6 @@ pub fn open_or_focus(
             g.focused = EditField::None;
             g.recording = RecordTarget::None;
             g.scroll_y = 0.0;
-            g.sync_motion_preview_tuning();
             g.window_anim.begin_open();
             g.status_msg = format!("Config: {}", config::config_file_path().display());
             if section == SettingsSection::ShortcutsDiagnostics {
@@ -1461,14 +1423,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     let snap_instant = g.config.notch_power_mode == NotchPowerMode::UltraBatterySaver
                         || g.config.motion_preset == MotionPreset::ReducedMotion;
                     if snap_instant {
-                        let ptgt = g.preview_expand_t.target;
-                        g.preview_expand_t.snap(ptgt);
                         for ds in &mut g.drawer_springs {
                             let dtgt = ds.target;
                             ds.snap(dtgt);
                         }
                     } else {
-                        g.preview_expand_t.step(0.016);
                         for ds in &mut g.drawer_springs {
                             ds.step(0.016);
                         }
@@ -1493,24 +1452,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             g.highlight_target = None;
                         }
                     }
-                    if g.section == SettingsSection::MotionAndFeel {
-                        let now = crate::app::get_tick_ms();
-                        if now.saturating_sub(g.motion_preview_cycle_ms) >= 1450 {
-                            g.motion_preview_cycle_ms = now;
-                            g.motion_preview_target_high = !g.motion_preview_target_high;
-                            let tgt = if g.motion_preview_target_high { 1.0 } else { 0.0 };
-                            if g.config.motion_preset == MotionPreset::ReducedMotion {
-                                g.motion_preview_spring.snap(tgt);
-                            } else {
-                                g.motion_preview_spring.target = tgt;
-                            }
-                        } else {
-                            g.motion_preview_spring.step(0.033);
-                        }
-                    }
                     let spring_active = !g.sidebar_pill_y.is_settled()
                         || !g.section_trans_t.is_settled()
-                        || !g.preview_expand_t.is_settled()
                         || g.drawer_springs.iter().any(|s| !s.is_settled())
                         || g.target_scroll_y.is_some()
                         || g.highlight_target.is_some();

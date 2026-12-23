@@ -471,25 +471,37 @@ impl AppState {
     }
 
     pub fn show_hud(&mut self, kind: HudKind, duration_ms: u64) {
-        let enabled = match kind {
-            HudKind::Volume => self.config.hud.volume,
-            HudKind::Battery => self.config.hud.battery,
-            HudKind::Brightness => self.config.hud.brightness,
-            HudKind::KeyboardLayout => self.config.hud.keyboard_layout,
-            HudKind::CapsLock => self.config.caps_lock_notice_enabled && self.config.hud.caps_lock,
-            HudKind::DeviceEvent => self.config.hud.device_connections,
-            HudKind::OcrCopied => true,
-            HudKind::TrackChange => self.config.track_change_toast_enabled,
-            HudKind::DailyGlance => true,
-            HudKind::Dictation => true,
-            HudKind::PhoneTransfer => true,
-            HudKind::PhoneContinuity => true,
-            HudKind::ResourceSpike => self.config.resource_spike_alert_enabled,
-            HudKind::OtpDetected => self.config.otp_detector_enabled,
-            HudKind::BatteryHealth => {
-                self.config.battery_health_alerts_enabled || self.config.bt_low_battery_alert_enabled
-            }
-        };
+        self.show_hud_inner(kind, duration_ms, false);
+    }
+
+    pub fn show_hud_preview(&mut self, kind: HudKind, duration_ms: u64) {
+        self.show_hud_inner(kind, duration_ms, true);
+    }
+
+    fn show_hud_inner(&mut self, kind: HudKind, duration_ms: u64, force_preview: bool) {
+        let enabled = force_preview
+            || match kind {
+                HudKind::Volume => self.config.hud.volume,
+                HudKind::Battery => self.config.hud.battery,
+                HudKind::Brightness => self.config.hud.brightness,
+                HudKind::KeyboardLayout => self.config.hud.keyboard_layout,
+                HudKind::CapsLock => self.config.caps_lock_notice_enabled && self.config.hud.caps_lock,
+                HudKind::DeviceEvent => self.config.hud.device_connections,
+                HudKind::OcrCopied => true,
+                HudKind::TrackChange => self.config.track_change_toast_enabled,
+                HudKind::DailyGlance => true,
+                HudKind::Dictation => true,
+                HudKind::PhoneTransfer => true,
+                HudKind::PhoneContinuity => true,
+                HudKind::ResourceSpike => self.config.resource_spike_alert_enabled,
+                HudKind::OtpDetected => self.config.otp_detector_enabled,
+                HudKind::BatteryHealth => {
+                    self.config.battery_health_alerts_enabled
+                        || self.config.battery_80_alert_enabled
+                        || self.config.battery_low_20_alert_enabled
+                        || self.config.bt_low_battery_alert_enabled
+                }
+            };
         if !enabled {
             return;
         }
@@ -988,6 +1000,9 @@ impl AppState {
         self.widgets_edit_t
             .set_target(if self.widgets_customize_mode { 1.0 } else { 0.0 });
         snap_one(&mut self.widgets_edit_t, &mut snapped);
+        self.widget_tray_t
+            .set_target(if self.is_widget_tray_open() { 1.0 } else { 0.0 });
+        snap_one(&mut self.widget_tray_t, &mut snapped);
         self.widgets_float_mode_t
             .set_target(if self.widgets_float_mode { 1.0 } else { 0.0 });
         snap_one(&mut self.widgets_float_mode_t, &mut snapped);
@@ -1948,6 +1963,7 @@ impl AppState {
 
     pub fn apply_motion_preset(&mut self) {
         let speed = self.config.spring_speed_scale.clamp(0.5, 2.0);
+        let damp_scale = self.config.spring_damping_scale.clamp(0.75, 1.35);
         let crisp_speed = crate::util::spring::crisp_ui_speed_scale(speed);
         let light = self.is_light_power_mode();
         let ultra = self.is_ultra_battery_saver();
@@ -1957,21 +1973,18 @@ impl AppState {
             MotionPreset::Silky => 2,
             MotionPreset::ReducedMotion => 3,
         };
-        let (stiff_mul, damp_mul) = if ultra {
-            (12.0, 5.0)
-        } else if light {
-            (1.0, 1.0)
-        } else {
-            match self.config.motion_preset {
-                MotionPreset::FluidIos => (1.0 * speed, 1.0 * speed.sqrt()),
-                MotionPreset::Snappy => (1.75 * speed, 1.42 * speed.sqrt()),
-                MotionPreset::Silky => (0.68 * speed, 0.80 * speed.sqrt()),
-                MotionPreset::ReducedMotion => (6.0, 3.2),
-            }
-        };
+        let params = crate::util::spring::resolve_motion_physics(
+            preset_id,
+            speed,
+            damp_scale,
+            self.config.bouncy_animations_enabled,
+            light,
+            ultra,
+        );
         let tune = |s: &mut Spring, base_k: f32, base_d: f32| {
-            let k = base_k * stiff_mul;
-            let mut d = base_d * damp_mul;
+            let k = base_k * params.stiffness_mul;
+            let _ = base_d;
+            let mut d = 2.0 * params.damping_ratio * k.sqrt();
             if light {
                 // Enforce critical damping (zeta >= 1.0) in Light power mode: zero overshoot/jitter at 30Hz.
                 d = d.max(2.0 * k.sqrt());
@@ -1979,13 +1992,14 @@ impl AppState {
             s.stiffness = k;
             s.damping = d;
         };
-        let (page_w, page_z) = crate::util::spring::page_transition_curve(preset_id, speed, light, ultra);
-        let (pop_w, pop_z) = crate::util::spring::popover_curve(
-            preset_id,
-            speed,
-            light,
-            ultra,
-            self.config.bouncy_animations_enabled,
+        let (page_w, page_z) = (params.page_omega, 1.0);
+        let (pop_w, pop_z) = (
+            params.popover_omega,
+            if light || ultra || !self.config.bouncy_animations_enabled || preset_id == 3 {
+                1.0
+            } else {
+                params.damping_ratio.clamp(0.68, 1.08)
+            },
         );
         let seg_w = if ultra { 120.0 } else if light { 30.0 } else { 23.0 * crisp_speed.sqrt() };
         let seg_z = if light || ultra || !self.config.bouncy_animations_enabled || preset_id == 3 {
@@ -2052,6 +2066,7 @@ impl AppState {
         self.calendar_sel_row.tune_freq_damping(seg_w, seg_z);
         self.calendar_sel_vis.tune_freq_damping(pop_w, 1.0);
         self.widgets_edit_t.tune_freq_damping(pop_w, pop_z.max(0.90));
+        self.widget_tray_t.tune_freq_damping(pop_w, pop_z.max(0.90));
         self.widgets_float_mode_t.tune_freq_damping(pop_w, pop_z.max(0.90));
         self.widget_dock_hover_t.tune_freq_damping(pop_w, pop_z.max(0.88));
         self.cmd_palette_t.tune_freq_damping(pop_w * 1.10, pop_z.max(0.92));
@@ -2275,6 +2290,18 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when the floating Side OLED Widget Tray should be open beside the Notch.
+    #[must_use]
+    pub fn is_widget_tray_open(&self) -> bool {
+        self.lifecycle == NotchLifecycle::Expanded
+            && self.active_page == CarouselPage::Widgets
+            && self.widgets_customize_mode
+            && !self.fullscreen_hidden
+            && self.lightbox_target.is_none()
+            && !self.notif_inbox_open
+            && !self.cmd_palette_open
+    }
+
     /// Toggles Bento Edit Mode (drag-to-resize & drag-to-reorder), mutually exclusive with Float Mode.
     pub fn set_widgets_edit_mode(&mut self, on: bool) {
         self.widgets_customize_mode = on;
@@ -2283,13 +2310,19 @@ impl AppState {
         }
         self.widget_drag = None;
         self.widget_resize = None;
+        if !on {
+            self.tray_drag = None;
+        }
         let target = if on { 1.0 } else { 0.0 };
+        let tray_target = if self.is_widget_tray_open() { 1.0 } else { 0.0 };
         if self.config.motion_preset == MotionPreset::ReducedMotion
             || self.is_ultra_battery_saver()
         {
             self.widgets_edit_t.snap(target);
+            self.widget_tray_t.snap(tray_target);
         } else {
             self.widgets_edit_t.set_target(target);
+            self.widget_tray_t.set_target(tray_target);
         }
         self.dirty = true;
     }
@@ -2305,9 +2338,12 @@ impl AppState {
                 || self.is_ultra_battery_saver()
             {
                 self.widgets_edit_t.snap(0.0);
+                self.widget_tray_t.snap(0.0);
             } else {
                 self.widgets_edit_t.set_target(0.0);
+                self.widget_tray_t.set_target(0.0);
             }
+            self.tray_drag = None;
         }
         let target = if on { 1.0 } else { 0.0 };
         if self.config.motion_preset == MotionPreset::ReducedMotion

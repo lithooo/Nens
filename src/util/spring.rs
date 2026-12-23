@@ -133,9 +133,60 @@ pub fn crisp_ui_speed_scale(spring_speed_scale: f32) -> f32 {
     }
 }
 
+/// Unified motion physics profile derived from `MotionPreset`, speed multiplier, damping scale,
+/// bouncy toggle, and power mode so each preset feels genuinely distinct.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionPhysicsParams {
+    pub stiffness_mul: f32,
+    pub damping_ratio: f32,
+    pub page_omega: f32,
+    pub popover_omega: f32,
+    pub snap_instant: bool,
+}
+
+#[inline]
+pub fn resolve_motion_physics(
+    preset_id: u8,
+    spring_speed_scale: f32,
+    spring_damping_scale: f32,
+    bouncy: bool,
+    is_light: bool,
+    is_ultra: bool,
+) -> MotionPhysicsParams {
+    if is_ultra || preset_id == 3 {
+        return MotionPhysicsParams {
+            stiffness_mul: 16.0,
+            damping_ratio: 1.30,
+            page_omega: 120.0,
+            popover_omega: 120.0,
+            snap_instant: true,
+        };
+    }
+    let speed = spring_speed_scale.clamp(0.5, 2.0);
+    let damp = spring_damping_scale.clamp(0.75, 1.35);
+    let crisp = crisp_ui_speed_scale(speed);
+    let (base_stiff, base_zeta, base_page_w, base_pop_w) = match preset_id {
+        1 => (2.45, if bouncy { 0.94 } else { 1.05 }, 56.0, 34.0), // Snappy
+        2 => (0.42, 1.06, 26.0, 15.5),                            // Silky
+        _ => (1.00, if bouncy { 0.70 } else { 0.95 }, 38.0, 23.0), // FluidIos
+    };
+    let mut damping_ratio = (base_zeta * damp).clamp(0.45, 1.50);
+    if is_light {
+        damping_ratio = damping_ratio.max(1.0);
+    }
+    MotionPhysicsParams {
+        stiffness_mul: base_stiff * speed,
+        damping_ratio,
+        page_omega: base_page_w * crisp.sqrt(),
+        popover_omega: base_pop_w * crisp.sqrt(),
+        snap_instant: false,
+    }
+}
+
 /// Returns critically damped `(omega, zeta)` for direct two-page transitions across
 /// `Normal` (~200-240ms), `Light` (~150ms @ 30fps), and `UltraBatterySaver` (instant).
 #[inline]
+#[allow(dead_code)]
 pub fn page_transition_curve(
     preset_id: u8,
     spring_speed_scale: f32,
@@ -150,10 +201,10 @@ pub fn page_transition_curve(
     }
     let crisp = crisp_ui_speed_scale(spring_speed_scale);
     let base_omega = match preset_id {
-        1 => 46.0, // Snappy (~180ms settle)
-        2 => 36.0, // Silky (~240ms visual settle)
-        3 => 58.0, // ReducedMotion (~140ms)
-        _ => 40.0, // FluidIos (~200-230ms visual settle, full velocity settle <290ms)
+        1 => 56.0, // Snappy (~145ms settle)
+        2 => 26.0, // Silky (~310ms calm glide)
+        3 => 120.0, // ReducedMotion (instant)
+        _ => 38.0, // FluidIos (~220ms settle)
     };
     (base_omega * crisp.sqrt(), 1.0)
 }
@@ -175,10 +226,10 @@ pub fn popover_curve(
     }
     let crisp = crisp_ui_speed_scale(spring_speed_scale);
     let (base_omega, base_zeta): (f32, f32) = match preset_id {
-        1 => (26.0, 0.86), // Snappy
-        2 => (20.5, 0.86), // Silky
-        3 => (42.0, 1.0),  // ReducedMotion
-        _ => (23.0, 0.86), // FluidIos
+        1 => (34.0, 0.92), // Snappy
+        2 => (15.5, 1.02), // Silky
+        3 => (120.0, 1.0), // ReducedMotion
+        _ => (23.0, 0.74), // FluidIos
     };
     let zeta = if bouncy { base_zeta } else { base_zeta.max(1.0) };
     (base_omega * crisp.sqrt(), zeta)

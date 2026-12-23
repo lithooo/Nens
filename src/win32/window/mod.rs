@@ -270,8 +270,8 @@ pub(crate) use context::{compute_hidden_trigger_center_x, should_bypass_hover_op
 use input::*;
 #[cfg(test)]
 pub(crate) use input::{
-    is_point_inside_base_notch, resolve_cursor_for_action, resolve_cursor_for_point,
-    should_be_click_through, NotchCursorKind,
+    is_in_widgets_sticky_header, is_point_inside_base_notch, resolve_cursor_for_action,
+    resolve_cursor_for_point, should_be_click_through, NotchCursorKind,
 };
 
 type SharedCtx = Rc<RefCell<WindowContext>>;

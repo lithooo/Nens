@@ -43,85 +43,7 @@ pub(super) unsafe fn try_handle_input_msg(
         }
         WM_CLIPBOARDUPDATE => {
             with_ctx(|c| {
-                let now = get_tick_ms();
-                let skip_phone_sync = std::mem::take(&mut c.app.suppress_next_auto_sync_to_phone);
-                let skip_otp_internal = c.app.clipboard_history.suppress_next_update;
-                let captured = if c.app.config.clipboard_history_enabled {
-                    c.app.clipboard_history.capture_current(hwnd, c.app.config.clipboard_ignore_passwords)
-                } else {
-                    false
-                };
-                if captured {
-                    if !skip_phone_sync && c.app.config.phone_drop.auto_sync_clipboard_to_phone {
-                        if let Some(dev) = c.app.config.phone_drop.paired_device.clone() {
-                            if let Some(newest) = c.app.clipboard_history.items.iter().find(|e| !e.pinned).cloned() {
-                                let tok = c.app.config.phone_drop.pair_token.clone();
-                                match newest.payload {
-                                    crate::widgets::clipboard_history::ClipboardPayload::Text(t) => {
-                                        if c.app.is_suppressed_remote_clip_text(&t, now) {
-                                            logger::info("[continuity] suppressed echo/binary text clipboard sync");
-                                        } else {
-                                            spawn_send_clipboard_text_to_phone(
-                                                c.hwnd,
-                                                dev,
-                                                tok,
-                                                t,
-                                                c.app.phone_continuity_mailbox.clone(),
-                                                true,
-                                            );
-                                        }
-                                    }
-                                    crate::widgets::clipboard_history::ClipboardPayload::Image(img)
-                                        if img.bytes.len() <= 4 * 1024 * 1024 =>
-                                    {
-                                        if c.app.is_suppressed_remote_clip_image(&img.bytes, now) {
-                                            logger::info("[continuity] suppressed echo image clipboard sync");
-                                        } else {
-                                            spawn_send_clipboard_image_to_phone(
-                                                c.hwnd,
-                                                dev,
-                                                tok,
-                                                img.label,
-                                                img.bytes,
-                                                c.app.phone_continuity_mailbox.clone(),
-                                                true,
-                                            );
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    if c.app.lifecycle == NotchLifecycle::Expanded
-                        && c.app.active_page == CarouselPage::Shelf
-                    {
-                        c.app.dirty = true;
-                    }
-                }
-                if !skip_otp_internal
-                    && c.app.config.otp_detector_enabled
-                    && !(c.app.config.clipboard_ignore_passwords
-                        && crate::widgets::clipboard_history::should_ignore_sensitive_clipboard(hwnd))
-                {
-                    let latest_txt = if captured {
-                        c.app.clipboard_history.items.front().and_then(|e| match &e.payload {
-                            crate::widgets::clipboard_history::ClipboardPayload::Text(t) => Some(t.clone()),
-                            _ => None,
-                        })
-                    } else {
-                        crate::util::clipboard::read_text(hwnd)
-                    };
-                    if let Some(txt) = latest_txt {
-                        if let Some(code) = crate::widgets::clipboard_history::extract_otp_code(&txt) {
-                            c.app.otp_pending_code = Some(code);
-                            c.app.otp_detected_at_ms = now;
-                            c.app.otp_copied_flash_until_ms = 0;
-                            c.app.show_hud(HudKind::OtpDetected, 15_000);
-                            c.sync_window_geometry();
-                        }
-                    }
-                }
+                c.process_clipboard_change(false);
             });
             LRESULT(0)
         }
@@ -301,6 +223,42 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.app.dirty = true;
                     return None;
                 }
+                if let Some(mut td) = c.app.tray_drag {
+                    td.cur_x = x;
+                    td.cur_y = y;
+                    if !td.dragging && (x - td.start_x).hypot(y - td.start_y) >= 6.0 {
+                        td.dragging = true;
+                        c.app.pressed_control_id = None;
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                    }
+                    if td.dragging {
+                        let in_grid = c
+                            .app
+                            .widgets_grid_bounds_dip
+                            .is_some_and(|(l, t, r, b)| x >= l - 10.0 && x <= r + 10.0 && y >= t - 10.0 && y <= b + 10.0);
+                        let (pl, pt, pw, ph) = c.app.last_pill_bounds;
+                        let notch_top = c.app.notch_top_y_dip / c.app.effective_scale().max(0.5);
+                        let in_body = x >= pl && x <= pl + pw && y >= notch_top && y <= notch_top + pt + ph;
+                        td.over_grid = in_grid || in_body;
+                        td.hover_target_id = if td.over_grid {
+                            c.app
+                                .widget_target_slot_bounds_dip
+                                .iter()
+                                .rev()
+                                .find(|&&(_, l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+                                .map(|&(sid, ..)| sid)
+                        } else {
+                            None
+                        };
+                    }
+                    c.app.tray_drag = Some(td);
+                    c.app.dirty = true;
+                    if td.dragging {
+                        return None;
+                    }
+                }
                 if let Some(mut wdrag) = c.app.widget_drag {
                     wdrag.cur_x = x;
                     wdrag.cur_y = y;
@@ -315,25 +273,33 @@ pub(super) unsafe fn try_handle_input_msg(
                     if wdrag.dragging {
                         if c.app.widgets_customize_mode {
                             wdrag.outside_notch = false;
-                            let target_id = c
-                                .app
-                                .widget_target_slot_bounds_dip
-                                .iter()
-                                .rev()
-                                .find(|&&(sid, l, t, r, b)| {
-                                    sid != wdrag.id && x >= l && x <= r && y >= t && y <= b
-                                })
-                                .map(|&(sid, ..)| sid);
-                            if let Some(sid) = target_id {
-                                if (x - wdrag.last_swap_pos.0).hypot(y - wdrag.last_swap_pos.1)
-                                    >= 10.0
-                                    && c.app.config.move_widget_slot_before(wdrag.id, sid)
-                                {
-                                    wdrag.last_swap_pos = (x, y);
-                                    wdrag.reordered = true;
+                            let in_tray = c.app.widget_tray_t.value > 0.25
+                                && c.app.widget_tray_bounds_dip.is_some_and(|(tl, tt, tr, tb)| {
+                                    x >= tl - 10.0 && x <= tr + 10.0 && y >= tt - 10.0 && y <= tb + 10.0
+                                });
+                            wdrag.over_tray = in_tray;
+                            if !in_tray {
+                                let target_id = c
+                                    .app
+                                    .widget_target_slot_bounds_dip
+                                    .iter()
+                                    .rev()
+                                    .find(|&&(sid, l, t, r, b)| {
+                                        sid != wdrag.id && x >= l && x <= r && y >= t && y <= b
+                                    })
+                                    .map(|&(sid, ..)| sid);
+                                if let Some(sid) = target_id {
+                                    if (x - wdrag.last_swap_pos.0).hypot(y - wdrag.last_swap_pos.1)
+                                        >= 10.0
+                                        && c.app.config.move_widget_slot_before(wdrag.id, sid)
+                                    {
+                                        wdrag.last_swap_pos = (x, y);
+                                        wdrag.reordered = true;
+                                    }
                                 }
                             }
                         } else {
+                            wdrag.over_tray = false;
                             let visible =
                                 crate::render::ui::widgets_page::visible_docked_widgets(
                                     &c.app.config.widgets,
@@ -793,9 +759,36 @@ pub(super) unsafe fn try_handle_input_msg(
                     return;
                 }
 
+                // Check Edit Mode Side OLED Widget Tray cards first (Tray -> Grid drag or tap to add)
+                if c.app.widget_tray_t.value > 0.5 && c.app.widgets_customize_mode {
+                    if let Some((wid, ..)) = c
+                        .app
+                        .widget_tray_card_bounds_dip
+                        .iter()
+                        .rev()
+                        .find(|&&(_, l, t2, r, b)| x >= l && x <= r && y >= t2 && y <= b)
+                        .copied()
+                    {
+                        c.app.tray_drag = Some(crate::app::TrayWidgetDragState {
+                            id: wid,
+                            start_x: x,
+                            start_y: y,
+                            cur_x: x,
+                            cur_y: y,
+                            dragging: false,
+                            over_grid: false,
+                            hover_target_id: None,
+                        });
+                        c.app.dirty = true;
+                        return;
+                    }
+                }
+
+                let in_widgets_hdr = is_in_widgets_sticky_header(&c.app, x, y);
                 if c.app.lifecycle == NotchLifecycle::Expanded
                     && c.app.active_page == CarouselPage::Widgets
                     && c.app.widgets_customize_mode
+                    && !in_widgets_hdr
                 {
                     if let Some((wid, axis, ..)) = c
                         .app
@@ -873,6 +866,7 @@ pub(super) unsafe fn try_handle_input_msg(
                             reordered: false,
                             hover_slot_idx: None,
                             outside_notch: false,
+                            over_tray: false,
                         });
                         return;
                     }
@@ -882,6 +876,7 @@ pub(super) unsafe fn try_handle_input_msg(
                 {
                     if c.app.lifecycle == NotchLifecycle::Expanded
                         && c.app.active_page == CarouselPage::Widgets
+                        && !in_widgets_hdr
                         && !matches!(t.action, UiAction::WidgetDetach(_))
                     {
                         if let Some((wid, ..)) = c
@@ -903,6 +898,7 @@ pub(super) unsafe fn try_handle_input_msg(
                                 reordered: false,
                                 hover_slot_idx: None,
                                 outside_notch: false,
+                                over_tray: false,
                             });
                         }
                     }
@@ -1079,6 +1075,7 @@ pub(super) unsafe fn try_handle_input_msg(
                     }
                     if c.app.lifecycle == NotchLifecycle::Expanded
                         && c.app.active_page == CarouselPage::Widgets
+                        && !in_widgets_hdr
                     {
                         if let Some((wid, ..)) = c
                             .app
@@ -1099,6 +1096,7 @@ pub(super) unsafe fn try_handle_input_msg(
                                 reordered: false,
                                 hover_slot_idx: None,
                                 outside_notch: false,
+                                over_tray: false,
                             });
                             return;
                         }
@@ -1226,13 +1224,60 @@ pub(super) unsafe fn try_handle_input_msg(
                     c.app.dirty = true;
                     return;
                 }
+                if let Some(td) = c.app.tray_drag.take() {
+                    if td.dragging {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                    if td.over_grid || !td.dragging {
+                        let slot = c.app.config.widget_slot_mut(td.id);
+                        slot.enabled = true;
+                        slot.detached = false;
+                        slot.floating_x = None;
+                        slot.floating_y = None;
+                        if let Some(target_id) = td.hover_target_id {
+                            let _ = c.app.config.move_widget_slot_before(td.id, target_id);
+                        }
+                        c.app.widget_pop_in_id = Some(td.id);
+                        crate::config::request_debounced_config_save(&c.app.config, 350);
+                        if td.id == crate::config::WidgetId::LiveTicker
+                            && crate::widgets::live_ticker::is_live_ticker_polling_allowed(&c.app.config)
+                        {
+                            c.app.live_ticker_last_poll_ms = get_tick_ms();
+                            let query = crate::widgets::live_ticker::LiveTickerQuery::from_config(&c.app.config);
+                            crate::widgets::live_ticker::spawn_live_ticker_fetch(
+                                c.hwnd.0 as usize,
+                                query,
+                                c.app.live_ticker.clone(),
+                            );
+                        }
+                        c.push_telemetry_demand();
+                        c.app.set_status(format!("{} added to grid", td.id.short_label()));
+                    }
+                    c.app.dirty = true;
+                    return;
+                }
                 if let Some(wdrag) = c.app.widget_drag.take() {
                     if wdrag.dragging {
                         unsafe {
                             let _ = ReleaseCapture();
                         }
                         if c.app.widgets_customize_mode {
-                            if wdrag.reordered {
+                            if wdrag.over_tray {
+                                let slot = c.app.config.widget_slot_mut(wdrag.id);
+                                slot.enabled = false;
+                                slot.detached = false;
+                                slot.floating_x = None;
+                                slot.floating_y = None;
+                                if wdrag.id == crate::config::WidgetId::LiveTicker {
+                                    c.app.live_ticker = None;
+                                }
+                                crate::config::request_debounced_config_save(&c.app.config, 350);
+                                crate::win32::floating_widget::sync_floating_widgets(c.hwnd, &c.app);
+                                c.push_telemetry_demand();
+                                c.app.set_status(format!("{} moved to Widget Tray", wdrag.id.short_label()));
+                            } else if wdrag.reordered {
                                 crate::config::request_debounced_config_save(&c.app.config, 350);
                                 c.app.set_status("Widget grid updated");
                             }
@@ -1400,7 +1445,10 @@ pub(super) unsafe fn try_handle_input_msg(
         }
         WM_CAPTURECHANGED => {
             with_ctx(|c| {
-                if c.app.dragging_scrollbar.take().is_some() || c.app.widget_drag.take().is_some() {
+                if c.app.dragging_scrollbar.take().is_some()
+                    || c.app.widget_drag.take().is_some()
+                    || c.app.tray_drag.take().is_some()
+                {
                     c.app.dirty = true;
                 }
                 if let Some(rz) = c.app.widget_resize.take() {
@@ -1512,6 +1560,17 @@ pub(super) unsafe fn try_handle_input_msg(
                     return;
                 }
                 if c.app.lifecycle == NotchLifecycle::Expanded {
+                    if c.app.widget_tray_t.value > 0.25
+                        && c.app.widget_tray_max_scroll > 0.5
+                        && c.app.widget_tray_bounds_dip.is_some_and(|(tl, tt, tr, tb)| {
+                            lx >= tl && lx <= tr && ly >= tt && ly <= tb
+                        })
+                    {
+                        c.app.widget_tray_scroll = (c.app.widget_tray_scroll - delta * 28.0)
+                            .clamp(0.0, c.app.widget_tray_max_scroll);
+                        c.app.dirty = true;
+                        return;
+                    }
                     let (el, et, er, eb) = c.app.ai_editor.last_rect;
                     if c.app.active_page == CarouselPage::Ai
                         && c.app.ai_editor.max_scroll_y > 1.0
@@ -1817,6 +1876,30 @@ pub(super) unsafe fn try_handle_input_msg(
                         if let Err(e) = crate::util::clipboard::write_image(c.hwnd, &img) {
                             c.app.set_status(format!("Copy failed: {e}"));
                         } else {
+                            c.app.clipboard_history.last_captured_seq =
+                                crate::util::clipboard::get_clipboard_sequence_number();
+                            if c.app.config.clipboard_history_enabled {
+                                let _ = c.app.clipboard_history.record_captured_image(img.clone());
+                                c.app.sync_remote_pc_status();
+                            }
+                            if c.app.config.phone_drop.auto_sync_clipboard_to_phone {
+                                if let Some(dev) = c.app.config.phone_drop.paired_device.clone() {
+                                    let send_img = crate::util::clipboard::downscale_image_if_needed(
+                                        img,
+                                        3_500_000,
+                                        1920,
+                                    );
+                                    crate::widgets::phone_drop::spawn_send_clipboard_image_to_phone(
+                                        c.hwnd,
+                                        dev,
+                                        c.app.config.phone_drop.pair_token.clone(),
+                                        send_img.label,
+                                        send_img.bytes,
+                                        c.app.phone_continuity_mailbox.clone(),
+                                        true,
+                                    );
+                                }
+                            }
                             c.app.set_status("Copied annotated snip to clipboard ✓");
                         }
                         c.app.dirty = true;
@@ -2650,6 +2733,13 @@ pub(crate) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_
     }
 
     if !app.fullscreen_hidden && app.lifecycle != NotchLifecycle::EyesPeek {
+        if app.widget_tray_t.value > 0.05 {
+            if let Some((tl, tt, tr, tb)) = app.widget_tray_bounds_dip {
+                if is_point_inside_rounded_rect(lx, ly, tl, tt, tr, tb, 18.0, 18.0) {
+                    return true;
+                }
+            }
+        }
         for (vis_val, bounds) in [
             (app.side_rec.vis_t.value, app.side_rec.base_bounds_dip),
             (app.side_focus.vis_t.value, app.side_focus.base_bounds_dip),
@@ -2831,14 +2921,43 @@ pub(crate) fn resolve_cursor_for_action(action: &UiAction) -> NotchCursorKind {
     }
 }
 
+/// Returns `true` when `(x, y)` lies inside the Widgets tab sticky header bar.
+/// Prevents scrolled grid card hit rects / resize handles from stealing header clicks.
+#[inline]
+pub(crate) fn is_in_widgets_sticky_header(app: &AppState, x: f32, y: f32) -> bool {
+    app.lifecycle == NotchLifecycle::Expanded
+        && app.active_page == CarouselPage::Widgets
+        && app
+            .widgets_header_bounds_dip
+            .is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+}
+
 /// Resolves the active cursor kind for logical DIP coordinates `(x, y)` on the Notch window.
 #[must_use]
 pub(crate) fn resolve_cursor_for_point(app: &AppState, x: f32, y: f32) -> NotchCursorKind {
     if let Some(rz) = app.widget_resize {
         return cursor_for_resize_axis(rz.axis);
     }
-    if app.widget_drag.is_some_and(|d| d.dragging) {
+    if app.widget_drag.is_some_and(|d| d.dragging)
+        || app.tray_drag.is_some_and(|d| d.dragging)
+    {
         return NotchCursorKind::SizeAll;
+    }
+    if app.widget_tray_t.value > 0.5 && app.widgets_customize_mode {
+        if app
+            .widget_tray_card_bounds_dip
+            .iter()
+            .rev()
+            .any(|&(_, l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+        {
+            return NotchCursorKind::SizeAll;
+        }
+        if app
+            .widget_tray_bounds_dip
+            .is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+        {
+            return NotchCursorKind::Arrow;
+        }
     }
     if app.notch_resizing
         || (app.lifecycle == NotchLifecycle::Expanded
@@ -2853,9 +2972,11 @@ pub(crate) fn resolve_cursor_for_point(app: &AppState, x: f32, y: f32) -> NotchC
     {
         return NotchCursorKind::Hand;
     }
+    let in_widgets_hdr = is_in_widgets_sticky_header(app, x, y);
     if app.lifecycle == NotchLifecycle::Expanded
         && app.active_page == CarouselPage::Widgets
         && app.widgets_customize_mode
+        && !in_widgets_hdr
     {
         if let Some((_, axis, ..)) = app
             .widget_resize_handles_dip

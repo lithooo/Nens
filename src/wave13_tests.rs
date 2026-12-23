@@ -621,23 +621,7 @@ mod wave13_3_tests {
         for (tier, bw, bh) in cases {
             match compute_system_vitals_layout(tier, bw, bh) {
                 SystemVitalsVisualMode::HorizontalBars { cols, row_h } => {
-                    assert!(cols >= 1 && row_h >= 11.0, "invalid bar metrics at {tier:?}");
-                }
-                SystemVitalsVisualMode::CircularRings {
-                    ring_r,
-                    inner_clear_diameter,
-                    max_text_w,
-                    ..
-                } => {
-                    assert!(
-                        ring_r >= 22.0,
-                        "ring diameter ({:.1}px) < 44px at {tier:?}",
-                        ring_r * 2.0
-                    );
-                    assert!(
-                        inner_clear_diameter >= max_text_w + 8.0,
-                        "ring inner clear ({inner_clear_diameter:.1}) too tight for {max_text_w:.1} at {tier:?}"
-                    );
+                    assert!(cols >= 1 && cols <= 2 && row_h >= 11.0, "invalid bar metrics at {tier:?}");
                 }
             }
         }

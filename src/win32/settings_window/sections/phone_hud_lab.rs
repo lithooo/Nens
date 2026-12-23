@@ -365,10 +365,8 @@ pub(super) unsafe fn draw_productivity(
         format!("{} · {} FPS · {}", g.config.recorder.resolution.short_label(), g.config.recorder.fps.value(), g.config.recorder.format.short_label()),
         if g.config.recorder_include_nens {
             "Nens Included".into()
-        } else if g.config.recorder.exclude_notch {
-            "Notch Excluded".into()
         } else {
-            "Notch Visible".into()
+            "Nens Hidden".into()
         },
         if g.config.recorder.countdown_enabled { "3s Countdown".into() } else { "Instant Start".into() },
     ];
@@ -470,16 +468,9 @@ pub(super) unsafe fn draw_productivity(
                 action: SettingsAction::CycleRecAudioInputDevice,
             },
             CardRow::Toggle {
-                id: "prod_rec_excl_notch",
-                title: "Exclude Notch From Recording",
-                subtitle: "Hide the Nens overlay from your recorded screen captures.",
-                on: g.config.recorder.exclude_notch,
-                action: SettingsAction::ToggleRecExcludeNotch,
-            },
-            CardRow::Toggle {
                 id: "prod_rec_include_nens",
                 title: "Include Nens in Screen Recording",
-                subtitle: "Temporarily allow capturing the Notch & floating widgets while recording.",
+                subtitle: "Off (default) hides the Notch & floating widgets from screen recordings; On includes them.",
                 on: g.config.recorder_include_nens,
                 action: SettingsAction::ToggleRecIncludeNens,
             },

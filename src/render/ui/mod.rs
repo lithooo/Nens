@@ -102,7 +102,13 @@ pub use calendar_page::{
     compute_calendar_editor_transition, compute_calendar_grid_layout,
     compute_calendar_month_transition,
 };
-pub use widgets_page::{format_weather_card_texts, is_weather_ambient_motion_active};
+pub(crate) use primitives::draw_visualizer_styled;
+pub use primitives::{evaluate_visualizer_style, VisualizerGeometrySummary};
+pub use widgets_page::{
+    clip_hit_rect_y, compute_widget_tray_placement, format_weather_card_texts,
+    format_weather_temp_with_unit, hidden_tray_widgets, is_weather_ambient_motion_active,
+    WidgetTrayPlacement, WidgetTraySide,
+};
 use record::*;
 use shelf::*;
 use side_islands::*;
@@ -136,6 +142,91 @@ pub fn should_render_top_edge_hint(app: &AppState) -> bool {
         && app.side_focus.vis_t.value <= 0.001
         && app.side_split.vis_t.value <= 0.001
         && app.split_gap_t.value <= 0.001
+}
+
+/// Unified per-frame shell & content geometry for the 3 Notch expansion styles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExpansionGeometry {
+    pub pw: f32,
+    pub ph: f32,
+    pub content_scale: f32,
+    pub outer_opacity: f32,
+    pub content_y_offset: f32,
+}
+
+/// Computes continuous, glitch-free expansion/collapse geometry for `ElasticStretch`,
+/// `VerticalDrop` (curtain open & reverse curtain close — never snaps width mid-close),
+/// and `CalmFadeScale`.
+pub fn compute_expansion_geometry(
+    style: NotchExpansionStyle,
+    ex: f32,
+    opening: bool,
+    base_pw: f32,
+    base_ph: f32,
+    compact_w: f32,
+    expanded_w: f32,
+    compact_h: f32,
+    expanded_h: f32,
+    reduced: bool,
+) -> ExpansionGeometry {
+    if reduced || ex <= 0.002 || ex >= 0.998 {
+        return ExpansionGeometry {
+            pw: base_pw,
+            ph: base_ph,
+            content_scale: 1.0,
+            outer_opacity: 1.0,
+            content_y_offset: 0.0,
+        };
+    }
+    let ec = ex.clamp(0.0, 1.0);
+    match style {
+        NotchExpansionStyle::ElasticStretch => {
+            let stretch = if opening {
+                1.0 + (ec * std::f32::consts::PI).sin() * 0.045
+            } else {
+                1.0 - (ec * std::f32::consts::PI).sin() * 0.025
+            };
+            let t = smooth_step(0.16, 1.0, ec);
+            let w_ratio = (base_pw / expanded_w.max(1.0)).clamp(0.45, 1.04);
+            ExpansionGeometry {
+                pw: (base_pw * stretch).max(16.0),
+                ph: base_ph.max(2.0),
+                content_scale: lerp(0.82, 1.0, t).max(w_ratio * 0.95).min(1.0),
+                outer_opacity: 1.0,
+                content_y_offset: 0.0,
+            }
+        }
+        NotchExpansionStyle::VerticalDrop => {
+            // Smooth two-stage curtain on BOTH open & close using invariant (compact, expanded) bounds
+            // so closing retracts height cleanly upward BEFORE narrowing width — zero glitch/snap!
+            let (w_t, h_t, y_off) = if opening {
+                let wt = smooth_step(0.0, 0.40, ec);
+                let ht = smooth_step(0.16, 1.0, ec);
+                (wt, ht, -(1.0 - ht) * 16.0)
+            } else {
+                let ht = smooth_step(0.16, 1.0, ec);
+                let wt = smooth_step(0.0, 0.42, ec);
+                (wt, ht, -(1.0 - ht) * 14.0)
+            };
+            ExpansionGeometry {
+                pw: lerp(compact_w, expanded_w, w_t).max(16.0),
+                ph: lerp(compact_h, expanded_h, h_t).max(2.0),
+                content_scale: 1.0,
+                outer_opacity: 1.0,
+                content_y_offset: y_off,
+            }
+        }
+        NotchExpansionStyle::CalmFadeScale => {
+            let t = smooth_step(0.0, 1.0, ec);
+            ExpansionGeometry {
+                pw: lerp(compact_w, expanded_w, t).max(16.0),
+                ph: lerp(compact_h, expanded_h, t).max(2.0),
+                content_scale: lerp(0.90, 1.0, t),
+                outer_opacity: lerp(0.55, 1.0, t),
+                content_y_offset: (1.0 - t) * 6.0,
+            }
+        }
+    }
 }
 
 pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
@@ -189,8 +280,11 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     app.widget_slot_grid_coords.clear();
     app.widget_resize_handles_dip.clear();
     app.widgets_grid_bounds_dip = None;
+    app.widgets_header_bounds_dip = None;
     app.widgets_grid_metrics = None;
     app.widgets_scroll_bounds_dip = None;
+    app.widget_tray_bounds_dip = None;
+    app.widget_tray_card_bounds_dip.clear();
     app.ai_scroll_bounds_dip = None;
     app.shelf_scroll_bounds_dip = None;
     app.shelf_phone_drop_bounds_dip = None;
@@ -238,7 +332,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
     // Solid-opacity Liquid Water-Droplet appear/disappear deformation (ZERO opacity fade!)
     let droplet_phase = app.lifecycle != NotchLifecycle::Expanded && ex < 0.08 && vis < 0.995;
     let pour_sin = (vis * std::f32::consts::PI).sin().max(0.0);
-    let (meniscus_x, mut drop_elong_y) = if droplet_phase {
+    let (meniscus_x, drop_elong_y) = if droplet_phase {
         if app.droplet_dir_opening {
             (
                 lerp(0.54, 1.0, (vis / 0.68).clamp(0.0, 1.0).powf(0.72)),
@@ -254,18 +348,43 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
         (1.0, 1.0)
     };
     let mut pw = (app.pill_w.value * meniscus_x * (1.0 - ds * 0.28)).max(16.0);
-    if !is_eyes_isolated
-        && ex > 0.005
-        && ex < 0.995
-        && app.config.notch_expansion_style == NotchExpansionStyle::VerticalDrop
-    {
-        pw = lerp(pw, app.pill_w.target.max(16.0), smooth_step(0.0, 0.36, ex));
-        drop_elong_y = 1.0;
-    }
-    let ph = if app.lifecycle == NotchLifecycle::Expanded && ex > 0.92 {
+    let mut ph = if app.lifecycle == NotchLifecycle::Expanded && ex > 0.92 {
         app.pill_h.value.max(2.0)
     } else {
         (app.pill_h.value * dy * drop_elong_y + mag_y * 0.35).max(2.0)
+    };
+    let (exp_target_w_base, exp_target_h_base) = app.unified_expanded_dims();
+    let exp_geom = if !is_eyes_isolated {
+        let reduced_motion = app.config.motion_preset == MotionPreset::ReducedMotion
+            || app.is_ultra_battery_saver();
+        let ws = (app.config.notch_width_scale.clamp(0.85, 1.25)
+            * app.config.notch_size_preset.width_multiplier())
+        .clamp(0.68, 1.50);
+        let compact_w_ref = (220.0 * ws * sc).max(120.0 * sc);
+        let compact_h_ref = (36.0 * sc).max(24.0);
+        let g = compute_expansion_geometry(
+            app.config.notch_expansion_style,
+            ex,
+            app.lifecycle == NotchLifecycle::Expanded,
+            pw,
+            ph,
+            compact_w_ref,
+            exp_target_w_base * sc,
+            compact_h_ref,
+            exp_target_h_base * sc,
+            reduced_motion,
+        );
+        pw = g.pw;
+        ph = g.ph;
+        g
+    } else {
+        ExpansionGeometry {
+            pw,
+            ph,
+            content_scale: 1.0,
+            outer_opacity: 1.0,
+            content_y_offset: 0.0,
+        }
     };
 
     let is_island = !is_eyes_isolated && app.config.shape_mode.is_floating();
@@ -532,10 +651,7 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
         }
 
         // Clipped inside liquid droplet silhouette with solid opacity
-        let mut outer_opacity = (1.0 - ds * 0.20).clamp(0.75, 1.0);
-        if app.config.notch_expansion_style == NotchExpansionStyle::CalmFadeScale && ex > 0.005 && ex < 0.995 {
-            outer_opacity *= lerp(0.86, 1.0, smooth_step(0.0, 1.0, ex));
-        }
+        let outer_opacity = ((1.0 - ds * 0.20) * exp_geom.outer_opacity).clamp(0.45, 1.0);
         let mut outer_layer = D2D1_LAYER_PARAMETERS1 {
             contentBounds: rect(0.0, 0.0, CANVAS_LOGICAL_W, CANVAS_LOGICAL_H),
             geometricMask: std::mem::ManuallyDrop::new(Some(notch_geom.clone())),
@@ -713,18 +829,13 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
                     (target_w, target_h, center_x - target_w * 0.5)
                 };
                 let morph_sc = if ex < 0.995 && app.config.motion_preset != MotionPreset::ReducedMotion {
-                    let t = smooth_step(0.16, 1.0, ex);
-                    match app.config.notch_expansion_style {
-                        NotchExpansionStyle::CalmFadeScale => lerp(0.94, 1.0, t),
-                        _ => {
-                            let w_ratio = (base_w / target_w.max(1.0)).clamp(0.45, 1.04);
-                            lerp(0.84, 1.0, t).max(w_ratio * 0.96).min(1.0)
-                        }
-                    }
+                    exp_geom.content_scale
                 } else {
                     1.0
                 };
-                let exp_tx = scale_around_point(center_x, island_y + ph * 0.42, morph_sc) * content_tx;
+                let exp_tx = scale_around_point(center_x, island_y + ph * 0.42, morph_sc)
+                    * Matrix3x2::translation(0.0, exp_geom.content_y_offset * sc)
+                    * content_tx;
                 dc.SetTransform(&exp_tx);
                 let fade = ((ex - 0.16) / 0.68).clamp(0.0, 1.0)
                     * (vis / 0.15).clamp(0.0, 1.0)
@@ -939,6 +1050,28 @@ pub fn render_app(gpu: &mut GpuRenderer, app: &mut AppState) {
                 main_right_dip,
                 island_y,
                 ph.min(38.0 * sc),
+                vis,
+                rim_int,
+            );
+        }
+
+        // 6b. Floating Edit Mode Side OLED Widget Tray (smart placement avoiding active side islands)
+        if !app.fullscreen_hidden
+            && !is_eyes_isolated
+            && vis > 0.05
+            && app.widget_tray_t.value > 0.015
+        {
+            let main_left_dip = left - ear * 0.35;
+            let main_right_dip = left + pw + ear * 0.35;
+            widgets_page::draw_edit_widget_side_tray(
+                gpu,
+                &dc,
+                app,
+                sc,
+                main_left_dip,
+                main_right_dip,
+                island_y,
+                island_y + ph,
                 vis,
                 rim_int,
             );
@@ -1413,7 +1546,8 @@ unsafe fn draw_expanded_content(
             app.media.is_playing,
             app.config.visualizer_style,
             app.phase_radians as f32,
-            app.is_ultra_battery_saver(),
+            app.is_ultra_battery_saver()
+                || app.config.motion_preset == MotionPreset::ReducedMotion,
             rgba_f(acc_r, acc_g, acc_b, fade),
             fade,
         );
@@ -2001,10 +2135,15 @@ unsafe fn draw_expanded_content(
         draw_notif_inbox_drawer(gpu, dc, app, cx, sc, left, pw, ph, fade, acc_r, acc_g, acc_b);
     }
 
-    // 4c. Magnetic "Drop to Dock Widget" Pill Overlay when dragging a Floating Widget into expanded Notch
+    // 4c. Magnetic "Drop to Dock Widget" Overlay when dragging a Floating Widget into expanded Notch
     let dock_ht = app.widget_dock_hover_t.value.clamp(0.0, 1.0);
     if dock_ht > 0.02 {
         if let Some(wid) = app.widget_dock_hover {
+            if app.config.dock_on_notch_body {
+                let body_r = rect(left + 6.0, 6.0, left + pw - 6.0, ph - 6.0);
+                fill_rounded(dc, body_r, 20.0, rgba_f(acc_r, acc_g, acc_b, 0.08 * dock_ht * fade));
+                stroke_rounded(dc, body_r, 20.0, rgba_f(acc_r, acc_g, acc_b, 0.72 * dock_ht * fade), 1.6);
+            }
             let pw_pill = 224.0_f32;
             let ph_pill = 30.0_f32;
             let px = cx - pw_pill * 0.5;

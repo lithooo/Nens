@@ -186,6 +186,17 @@ impl AppState {
                     }
                 }
             }
+            if self.widget_tray_t.value > 0.05 {
+                if let Some((tl, tt, tr, tb)) = self.widget_tray_bounds_dip {
+                    let dl = tl / sc;
+                    let dt = tt / sc;
+                    let dr = tr / sc;
+                    let db = tb / sc;
+                    if lx >= dl - pad && lx <= dr + pad && ly >= dt - 2.0 && ly <= db + pad {
+                        return true;
+                    }
+                }
+            }
         }
         false
     }

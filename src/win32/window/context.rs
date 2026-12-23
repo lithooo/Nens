@@ -576,6 +576,49 @@ impl WindowContext {
                 self.app.expand_page(CarouselPage::Focus);
                 self.app.set_status("Test Lab: Cozy Storm 3-Layer Mix");
             }
+            40 => {
+                // Test Battery 80% Charge Limit Alert
+                self.app.battery_health_msg =
+                    "Battery at 80% — Unplug to preserve health (Preview)".into();
+                self.app.show_hud_preview(HudKind::BatteryHealth, 4800);
+                self.app.wake_collapsed();
+                self.app.recompute_targets();
+                self.sync_window_geometry();
+                self.app.set_status("Previewed Battery 80% Alert");
+            }
+            41 => {
+                // Test Battery Low 20% Warning Alert
+                self.app.battery_health_msg =
+                    "Battery Low (20%) · 14.2W · ~1h 18m left (Preview)".into();
+                self.app.show_hud_preview(HudKind::BatteryHealth, 5200);
+                self.app.wake_collapsed();
+                self.app.recompute_targets();
+                self.sync_window_geometry();
+                self.app.set_status("Previewed Battery Low 20% Alert");
+            }
+            42 => {
+                // Test Bluetooth Low Battery (<15%) Alert
+                self.app.battery_health_msg = "Low Battery: AirPods Pro (12%) (Preview)".into();
+                self.app.show_hud_preview(HudKind::BatteryHealth, 5200);
+                self.app.wake_collapsed();
+                self.app.recompute_targets();
+                self.sync_window_geometry();
+                self.app.set_status("Previewed Bluetooth Low Battery Alert");
+            }
+            43 => {
+                // Test Sustained Resource Spike Alert
+                self.app.resource_spike_alert =
+                    Some(crate::widgets::hud_monitors::ResourceSpikeAlert {
+                        kind: crate::widgets::hud_monitors::ResourceSpikeKind::Cpu,
+                        value_pct: 97,
+                        top_process: "cargo.exe (Preview)".into(),
+                    });
+                self.app.show_hud_preview(HudKind::ResourceSpike, 5200);
+                self.app.wake_collapsed();
+                self.app.recompute_targets();
+                self.sync_window_geometry();
+                self.app.set_status("Previewed Resource Spike Alert");
+            }
             _ => {}
         }
         self.app.recompute_targets();
@@ -705,6 +748,47 @@ impl WindowContext {
             }
         }
 
+        if !self.app.fullscreen_hidden
+            && self.app.widget_tray_t.value > 0.05
+        {
+            if let Some((tl, tt, tr, tb)) = self.app.widget_tray_bounds_dip {
+                let tl_px = (tl * scale).floor().max(0.0) as i32;
+                let tt_px = (tt * scale).floor().max(0.0) as i32;
+                let tr_px = (tr * scale).ceil().min(win_w as f32) as i32;
+                let tb_px = (tb * scale).ceil().min(win_h as f32) as i32;
+                if notch_bounds_px.2 > notch_bounds_px.0 {
+                    notch_bounds_px.0 = notch_bounds_px.0.min(tl_px);
+                    notch_bounds_px.1 = notch_bounds_px.1.min(tt_px);
+                    notch_bounds_px.2 = notch_bounds_px.2.max(tr_px);
+                    notch_bounds_px.3 = notch_bounds_px.3.max(tb_px);
+                } else {
+                    notch_bounds_px = (tl_px, tt_px, tr_px, tb_px);
+                }
+            }
+        }
+
+        let body_dock_rect = if !self.app.fullscreen_hidden
+            && self.app.lifecycle == NotchLifecycle::Expanded
+            && notch_bounds_px.2 > notch_bounds_px.0
+        {
+            Some((
+                x + notch_bounds_px.0,
+                y + notch_bounds_px.1,
+                x + notch_bounds_px.2,
+                y + notch_bounds_px.3,
+            ))
+        } else {
+            None
+        };
+        crate::win32::floating_widget::update_notch_dock_target(
+            crate::win32::floating_widget::NotchDockTargetInfo {
+                notch_expanded: !self.app.fullscreen_hidden
+                    && self.app.lifecycle == NotchLifecycle::Expanded,
+                dock_on_notch_body: self.app.config.dock_on_notch_body,
+                notch_body_screen_rect: body_dock_rect,
+            },
+        );
+
         update_notch_screen_bounds(
             self.hwnd,
             x + notch_bounds_px.0,
@@ -804,6 +888,7 @@ impl WindowContext {
             || self.app.dragging_focus_vol
             || self.app.dragging_scrollbar.is_some()
             || self.app.widget_drag.as_ref().is_some_and(|d| d.dragging)
+            || self.app.tray_drag.as_ref().is_some_and(|d| d.dragging)
             || self.app.widget_resize.is_some()
             || self.dragging_focus_mix_sound.is_some()
             || self.dragging_app_vol_pid.is_some()
@@ -1221,9 +1306,153 @@ impl WindowContext {
             }
         }
 
+        // 4b. Reliable Clipboard Sequence Number fallback poll (catches missed WM_CLIPBOARDUPDATE
+        // or delayed locks from Win+Shift+S / Snipping Tool / browsers)
+        if self.poll_tick_count % 8 == 0 && Self::should_listen_clipboard(&self.app.config) {
+            let seq = crate::util::clipboard::get_clipboard_sequence_number();
+            if seq != 0 && seq != self.app.clipboard_history.last_captured_seq {
+                self.process_clipboard_change(true);
+            }
+        }
+
         // 5. Sync background telemetry demand + adaptive interaction polling interval
         self.push_telemetry_demand();
         self.sync_interact_timer();
+    }
+
+    pub fn process_clipboard_change(&mut self, from_poll: bool) {
+        let now = get_tick_ms();
+        let skip_phone_sync = std::mem::take(&mut self.app.suppress_next_auto_sync_to_phone);
+        let skip_otp_internal = self.app.clipboard_history.suppress_next_update;
+        let captured = if self.app.config.clipboard_history_enabled {
+            self.app
+                .clipboard_history
+                .capture_current(self.hwnd, self.app.config.clipboard_ignore_passwords)
+        } else {
+            false
+        };
+        if captured {
+            if from_poll {
+                logger::event("[clipboard] captured update via sequence-number fallback poll");
+            }
+            self.app.sync_remote_pc_status();
+            if let Some(newest) = self
+                .app
+                .clipboard_history
+                .items
+                .iter()
+                .find(|e| !e.pinned)
+            {
+                let (kind, preview, has_image) = match &newest.payload {
+                    crate::widgets::clipboard_history::ClipboardPayload::Text(_) => {
+                        ("text", newest.preview.as_str(), false)
+                    }
+                    crate::widgets::clipboard_history::ClipboardPayload::Image(_) => {
+                        ("image", newest.preview.as_str(), true)
+                    }
+                };
+                crate::widgets::phone_drop::broadcast_ws_event(
+                    "clipboard_updated",
+                    serde_json::json!({
+                        "id": newest.id,
+                        "kind": kind,
+                        "preview": preview,
+                        "has_image": has_image,
+                    }),
+                );
+            }
+            if !skip_phone_sync && self.app.config.phone_drop.auto_sync_clipboard_to_phone {
+                if let Some(dev) = self.app.config.phone_drop.paired_device.clone() {
+                    if let Some(newest) = self
+                        .app
+                        .clipboard_history
+                        .items
+                        .iter()
+                        .find(|e| !e.pinned)
+                        .cloned()
+                    {
+                        let tok = self.app.config.phone_drop.pair_token.clone();
+                        match newest.payload {
+                            crate::widgets::clipboard_history::ClipboardPayload::Text(t) => {
+                                if self.app.is_suppressed_remote_clip_text(&t, now) {
+                                    logger::info(
+                                        "[continuity] suppressed echo/binary text clipboard sync",
+                                    );
+                                } else {
+                                    spawn_send_clipboard_text_to_phone(
+                                        self.hwnd,
+                                        dev,
+                                        tok,
+                                        t,
+                                        self.app.phone_continuity_mailbox.clone(),
+                                        true,
+                                    );
+                                }
+                            }
+                            crate::widgets::clipboard_history::ClipboardPayload::Image(img) => {
+                                let send_img = crate::util::clipboard::downscale_image_if_needed(
+                                    img,
+                                    3_500_000,
+                                    1920,
+                                );
+                                if self
+                                    .app
+                                    .is_suppressed_remote_clip_image(&send_img.bytes, now)
+                                {
+                                    logger::info(
+                                        "[continuity] suppressed echo image clipboard sync",
+                                    );
+                                } else {
+                                    spawn_send_clipboard_image_to_phone(
+                                        self.hwnd,
+                                        dev,
+                                        tok,
+                                        send_img.label,
+                                        send_img.bytes,
+                                        self.app.phone_continuity_mailbox.clone(),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if self.app.lifecycle == NotchLifecycle::Expanded
+                && self.app.active_page == CarouselPage::Shelf
+            {
+                self.app.dirty = true;
+            }
+        }
+        if !skip_otp_internal
+            && self.app.config.otp_detector_enabled
+            && !(self.app.config.clipboard_ignore_passwords
+                && crate::widgets::clipboard_history::should_ignore_sensitive_clipboard(self.hwnd))
+        {
+            let latest_txt = if captured {
+                self.app.clipboard_history.items.iter().find(|e| !e.pinned).and_then(|e| {
+                    match &e.payload {
+                        crate::widgets::clipboard_history::ClipboardPayload::Text(t) => {
+                            Some(t.clone())
+                        }
+                        _ => None,
+                    }
+                })
+            } else if !from_poll {
+                crate::util::clipboard::read_text(self.hwnd)
+            } else {
+                None
+            };
+            if let Some(txt) = latest_txt {
+                if let Some(code) = crate::widgets::clipboard_history::extract_otp_code(&txt) {
+                    self.app.otp_pending_code = Some(code);
+                    self.app.otp_detected_at_ms = now;
+                    self.app.otp_copied_flash_until_ms = 0;
+                    self.app.show_hud(HudKind::OtpDetected, 15_000);
+                    self.sync_window_geometry();
+                }
+            }
+        }
     }
 
     #[must_use]

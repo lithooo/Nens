@@ -21,15 +21,26 @@ pub(super) unsafe fn draw_media_and_hud(
     draw_text_aligned(dc, &r.f_h2, "♫", art_r, rgba(248, 250, 252, 0.90), DWRITE_TEXT_ALIGNMENT_CENTER, true);
     draw_text_aligned(dc, &r.f_bold, "Blinding Lights", rect(art_r.right + 14.0, pv.top + 12.0, pv.right - 130.0, pv.top + 32.0), rgba(248, 250, 252, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     draw_text_aligned(dc, &r.f_small, "Locked transport · Pure #141418 volume pill", rect(art_r.right + 14.0, pv.top + 31.0, pv.right - 130.0, pv.top + 48.0), rgba(156, 164, 184, 0.86), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    for b in 0..5usize {
-        let bh = if g.config.visualizer_enabled {
-            4.0 + 12.0 * ((m_anim * 5.8 + b as f32 * 1.1).sin().abs())
+    let sim_bands: [f32; 5] = std::array::from_fn(|i| {
+        if g.config.visualizer_enabled {
+            0.22 + 0.72 * ((m_anim * 5.2 + i as f32 * 1.15).sin().abs())
         } else {
-            4.0
-        };
-        let bx = pv.right - 38.0 + b as f32 * 5.0;
-        fill_rounded(dc, rect(bx, pv.top + 28.0 - bh, bx + 2.6, pv.top + 28.0), 1.3, rgba(167, 139, 250, if g.config.visualizer_enabled { 0.92 } else { 0.35 }));
-    }
+            0.16
+        }
+    });
+    let vis_static = g.config.notch_power_mode == NotchPowerMode::UltraBatterySaver
+        || g.config.motion_preset == MotionPreset::ReducedMotion;
+    crate::render::ui::draw_visualizer_styled(
+        dc,
+        &sim_bands,
+        rect(pv.right - 46.0, pv.top + 12.0, pv.right - 12.0, pv.top + 30.0),
+        g.config.visualizer_enabled,
+        g.config.visualizer_style,
+        m_anim * 3.0,
+        vis_static,
+        rgba(167, 139, 250, if g.config.visualizer_enabled { 0.94 } else { 0.35 }),
+        1.0,
+    );
     let t_row_y = pv.bottom - 26.0;
     draw_text_aligned(dc, &r.f_small, "-10s   ◀◀    ▶    ▶▶   +10s", rect(art_r.right + 14.0, t_row_y - 11.0, art_r.right + 204.0, t_row_y + 11.0), rgba(244, 244, 248, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     let vol_pill = rect(pv.right - 168.0, t_row_y - 12.0, pv.right - 12.0, t_row_y + 12.0);
@@ -571,33 +582,41 @@ pub(super) unsafe fn draw_media_and_hud(
                 on: g.config.battery_health_alerts_enabled,
                 action: SettingsAction::ToggleBatteryHealthAlerts,
             },
-            CardRow::Toggle {
+            CardRow::ToggleWithButton {
                 id: "mh_bat_80",
                 title: "Battery 80% Charge Limit Alert",
                 subtitle: "Show a one-shot Notch reminder at 80% on AC to unplug and protect battery health (resets below 75%).",
                 on: g.config.battery_80_alert_enabled,
                 action: SettingsAction::ToggleBattery80Alert,
+                btn_label: "Test",
+                btn_action: SettingsAction::TriggerTestLab(40),
             },
-            CardRow::Toggle {
+            CardRow::ToggleWithButton {
                 id: "mh_bat_20",
                 title: "Battery Low 20% Warning Alert",
                 subtitle: "Show a warning pill at 20% on battery with live Watts and estimated time remaining (resets above 25%).",
                 on: g.config.battery_low_20_alert_enabled,
                 action: SettingsAction::ToggleBatteryLow20Alert,
+                btn_label: "Test",
+                btn_action: SettingsAction::TriggerTestLab(41),
             },
-            CardRow::Toggle {
+            CardRow::ToggleWithButton {
                 id: "mh_bt_low",
                 title: "Bluetooth Device Low Battery (<15%)",
                 subtitle: "Alert once when a connected Bluetooth mouse, headset, or keyboard drops below 15%.",
                 on: g.config.bt_low_battery_alert_enabled,
                 action: SettingsAction::ToggleBtLowBatteryAlert,
+                btn_label: "Test",
+                btn_action: SettingsAction::TriggerTestLab(42),
             },
-            CardRow::Toggle {
+            CardRow::ToggleWithButton {
                 id: "hud_resource_spike",
                 title: "Sustained Resource Spike Alert",
                 subtitle: "Warn you when CPU stays >=95% or RAM >=92% for 30 seconds.",
                 on: g.config.resource_spike_alert_enabled,
                 action: SettingsAction::ToggleResourceSpikeAlert,
+                btn_label: "Test",
+                btn_action: SettingsAction::TriggerTestLab(43),
             },
             CardRow::Toggle {
                 id: "hud_sys_mon",
@@ -901,6 +920,13 @@ pub(super) unsafe fn draw_widgets_and_calendar(
         w,
         cy_base,
         &[
+            CardRow::Toggle {
+                id: "wc_dock_on_notch_body",
+                title: "Dock on Notch Body Touch",
+                subtitle: "Floating widgets dock when dropped anywhere over the open Notch body (falls back to the top strip when off).",
+                on: g.config.dock_on_notch_body,
+                action: SettingsAction::ToggleDockOnNotchBody,
+            },
             CardRow::Toggle {
                 id: "wc_clock_12h",
                 title: "12-Hour Clock Format",

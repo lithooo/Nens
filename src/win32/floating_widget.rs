@@ -249,6 +249,48 @@ pub fn is_in_notch_dock_zone(
     cursor_in || widget_top_in
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotchDockTargetInfo {
+    pub notch_expanded: bool,
+    pub dock_on_notch_body: bool,
+    pub notch_body_screen_rect: Option<(i32, i32, i32, i32)>,
+}
+
+/// Flexible dock zone resolver: always supports the top "Drop to Dock" strip, and when
+/// `dock_on_notch_body == true` and the Notch is expanded, also docks on touching the open Notch body.
+#[must_use]
+pub fn is_in_flexible_notch_dock_zone(
+    mon_rect: (i32, i32, i32, i32),
+    dpi: f32,
+    cursor_pt: (i32, i32),
+    widget_rect: (i32, i32, i32, i32),
+    target: NotchDockTargetInfo,
+) -> bool {
+    if is_in_notch_dock_zone(mon_rect, dpi, cursor_pt, widget_rect) {
+        return true;
+    }
+    if target.dock_on_notch_body && target.notch_expanded {
+        if let Some((nl, nt, nr, nb)) = target.notch_body_screen_rect {
+            let cursor_in_body = cursor_pt.0 >= nl - 12
+                && cursor_pt.0 <= nr + 12
+                && cursor_pt.1 >= nt - 8
+                && cursor_pt.1 <= nb + 12;
+            let w_cx = (widget_rect.0 + widget_rect.2) / 2;
+            let w_cy = (widget_rect.1 + widget_rect.3) / 2;
+            let center_in_body = w_cx >= nl && w_cx <= nr && w_cy >= nt && w_cy <= nb;
+            return cursor_in_body || center_in_body;
+        }
+    }
+    false
+}
+
+/// Updates the shared Notch body dock target metadata read during floating widget drags.
+pub fn update_notch_dock_target(info: NotchDockTargetInfo) {
+    if let Ok(mut g) = mgr().lock() {
+        g.notch_dock_target = info;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatDragEndAction {
     DockToNotch,
@@ -335,6 +377,7 @@ struct FloatingManager {
     hosts: HashMap<WidgetId, FloatingHost>,
     events: VecDeque<FloatingWidgetEvent>,
     class_registered: bool,
+    notch_dock_target: NotchDockTargetInfo,
 }
 
 static FLOAT_MGR: OnceLock<Arc<Mutex<FloatingManager>>> = OnceLock::new();
@@ -346,6 +389,7 @@ fn mgr() -> &'static Arc<Mutex<FloatingManager>> {
             hosts: HashMap::new(),
             events: VecDeque::new(),
             class_registered: false,
+            notch_dock_target: NotchDockTargetInfo::default(),
         }))
     })
 }
@@ -803,6 +847,7 @@ pub fn sync_floating_widgets(owner_hwnd: HWND, app: &AppState) {
 
     if let Ok(mut g) = mgr().lock() {
         g.snapshot = Some(snap);
+        g.notch_dock_target.dock_on_notch_body = app.config.dock_on_notch_body;
 
         let current_ids: Vec<WidgetId> = g.hosts.keys().copied().collect();
         for cid in current_ids {
@@ -1421,11 +1466,16 @@ unsafe extern "system" fn float_wnd_proc(
                     let mut wr = RECT::default();
                     let _ = GetWindowRect(hwnd, &mut wr);
                     let mon = monitor_bounds_at_point(pt);
-                    let in_zone = is_in_notch_dock_zone(
+                    let dock_target = mgr()
+                        .lock()
+                        .map(|g| g.notch_dock_target)
+                        .unwrap_or_default();
+                    let in_zone = is_in_flexible_notch_dock_zone(
                         mon,
                         dpi_now,
                         (pt.x, pt.y),
                         (wr.left, wr.top, wr.right, wr.bottom),
+                        dock_target,
                     );
                     if in_zone != prev_dock_hover {
                         if let Ok(mut g) = mgr().lock() {
@@ -1496,15 +1546,17 @@ unsafe extern "system" fn float_wnd_proc(
                 let mut emit: Option<(usize, FloatingWidgetEvent)> = None;
                 let mut dock_drop_owner: Option<(usize, bool)> = None;
                 if let Ok(mut g) = mgr().lock() {
+                    let dock_target = g.notch_dock_target;
                     if let Some(host) = g.hosts.get_mut(&id) {
                         let drag_info = host.drag.take();
                         let was_dock_hover = std::mem::take(&mut host.dock_zone_hover);
                         let moved = drag_info.is_some_and(|d| d.4);
-                        let in_zone_now = is_in_notch_dock_zone(
+                        let in_zone_now = is_in_flexible_notch_dock_zone(
                             mon,
                             host.dpi_scale.max(1.0),
                             (pt.x, pt.y),
                             (wr.left, wr.top, wr.right, wr.bottom),
+                            dock_target,
                         );
                         match resolve_float_drag_end(moved, was_dock_hover, in_zone_now) {
                             FloatDragEndAction::DockToNotch => {
@@ -1576,14 +1628,16 @@ unsafe extern "system" fn float_wnd_proc(
                 let mut notify_leave: Option<usize> = None;
                 let mut emit: Option<(usize, FloatingWidgetEvent)> = None;
                 if let Ok(mut g) = mgr().lock() {
+                    let dock_target = g.notch_dock_target;
                     if let Some(host) = g.hosts.get_mut(&id) {
                         if let Some((_, _, _, _, moved)) = host.drag.take() {
                             let was_dock_hover = std::mem::take(&mut host.dock_zone_hover);
-                            let in_zone_now = is_in_notch_dock_zone(
+                            let in_zone_now = is_in_flexible_notch_dock_zone(
                                 mon,
                                 host.dpi_scale.max(1.0),
                                 (pt.x, pt.y),
                                 (wr.left, wr.top, wr.right, wr.bottom),
+                                dock_target,
                             );
                             if !lbtn_down
                                 && resolve_float_drag_end(moved, was_dock_hover, in_zone_now)

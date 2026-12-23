@@ -323,6 +323,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub dev_status_file_path: String,
     #[serde(default = "default_true")]
+    pub dock_on_notch_body: bool,
+    #[serde(default = "default_true")]
     pub calendar_live_pill_enabled: bool,
     #[serde(default = "default_calendar_lead_mins")]
     pub calendar_lead_mins: u32,
@@ -550,6 +552,7 @@ impl Default for AppConfig {
             widgets: default_widgets_config(),
             dev_status_custom_note: String::new(),
             dev_status_file_path: String::new(),
+            dock_on_notch_body: true,
             calendar_live_pill_enabled: true,
             calendar_lead_mins: default_calendar_lead_mins(),
             calendar_sync_interval_mins: default_calendar_sync_interval_mins(),
@@ -689,6 +692,7 @@ impl AppConfig {
                 self.normalize_pages();
             }
             ConfigSectionId::Widgets => {
+                self.dock_on_notch_body = d.dock_on_notch_body;
                 self.widgets = d.widgets;
                 self.dev_status_custom_note = d.dev_status_custom_note;
                 self.dev_status_file_path = d.dev_status_file_path;

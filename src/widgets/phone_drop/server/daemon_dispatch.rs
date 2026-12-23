@@ -63,6 +63,12 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
         let mut expect_100 = false;
         let mut is_chunked = false;
         let mut keep_alive = false;
+        let mut hdr_host = String::new();
+        let mut hdr_x_forwarded_for = String::new();
+        let mut hdr_x_forwarded_proto = String::new();
+        let mut hdr_cf_connecting_ip = String::new();
+        let mut hdr_upgrade = String::new();
+        let mut hdr_sec_ws_key = String::new();
 
         for l in lines {
             if let Some((k, v)) = l.split_once(':') {
@@ -94,17 +100,78 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
                         is_chunked = val.to_ascii_lowercase().contains("chunked");
                     }
                     "connection" => {
-                        keep_alive = val.eq_ignore_ascii_case("keep-alive");
+                        keep_alive = val.to_ascii_lowercase().contains("keep-alive");
                     }
+                    "host" => hdr_host = val.to_string(),
+                    "x-forwarded-for" => hdr_x_forwarded_for = val.to_string(),
+                    "x-forwarded-proto" => hdr_x_forwarded_proto = val.to_ascii_lowercase(),
+                    "cf-connecting-ip" => hdr_cf_connecting_ip = val.to_string(),
+                    "upgrade" => hdr_upgrade = val.to_string(),
+                    "sec-websocket-key" => hdr_sec_ws_key = val.to_string(),
                     _ => {}
                 }
             }
         }
+        let via_proxy = !hdr_cf_connecting_ip.is_empty() || !hdr_x_forwarded_for.is_empty();
+        let _ = (&hdr_host, &hdr_x_forwarded_proto);
+        let server_capabilities = serde_json::json!([
+            "aes256gcm-v2",
+            "aes256gcm-chunked",
+            "this-pc-files",
+            "websocket-keepalive",
+            "clipboard-image",
+            "battery-health",
+            "focus-guard",
+            "recorder",
+            "live-ticker"
+        ]);
 
         let rt_snap = match runtime.lock() {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
+
+        // Handle RFC 6455 WebSocket upgrade before strict encryption wrapper.
+        if method == "GET"
+            && (path_only == "/ws" || path_only == "/remote/ws")
+            && hdr_upgrade.eq_ignore_ascii_case("websocket")
+            && !hdr_sec_ws_key.is_empty()
+        {
+            let q_tok = query_param(query, "token").unwrap_or_default();
+            let candidate_tok = if !auth_bearer.is_empty() {
+                auth_bearer.as_str()
+            } else {
+                q_tok.as_str()
+            };
+            if !constant_time_eq(candidate_tok, &rt_snap.pair_token) {
+                logger::warn(&format!("[phone-ws] rejected unauthorized upgrade from {peer_ip}"));
+                let _ = write_json_response(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#);
+                return;
+            }
+            handle_websocket_connection(stream, &hdr_sec_ws_key, stop);
+            return;
+        }
+
+        // Fast lightweight unauthenticated health probe for LAN / Tailscale / Cloudflare failover.
+        if method == "GET" && path_only == "/health" {
+            let resp = serde_json::json!({
+                "ok": true,
+                "server": "Nens",
+                "version": crate::widgets::update_checker::RUNNING_APP_VERSION,
+                "capabilities": server_capabilities,
+                "enc_supported": true,
+                "enc_v2_supported": true,
+                "stream_enc_supported": true,
+                "lan_ip": detect_lan_ip().unwrap_or_default(),
+                "tailscale_ip": detect_tailscale_ip().unwrap_or_default(),
+                "port": rt_snap.listen_port,
+                "tunnel_url": current_cloudflare_tunnel_url(),
+                "via_proxy": via_proxy,
+            })
+            .to_string();
+            let _ = write_json_response(&mut stream, 200, &resp);
+            return;
+        }
         let req_stream_enc = header_requests_chunked_stream_enc(&hdr_str);
         if req_stream_enc {
             set_peer_stream_enc_supported(true);
@@ -160,7 +227,9 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
         let resp_enc: Option<&ResponseEncCtx> = resp_enc_ctx.as_ref();
 
         let is_streaming_route = (method == "POST"
-            && (path_only == "/upload" || path_only == "/upload/chunk"))
+            && (path_only == "/upload"
+                || path_only == "/upload/chunk"
+                || path_only == "/remote/files/upload"))
             || (method == "GET"
                 && (path_only == "/remote/file"
                     || path_only == "/pc-files/download"
@@ -290,6 +359,9 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
         ));
         let resp = serde_json::json!({
             "ok": true,
+            "server": "Nens",
+            "version": crate::widgets::update_checker::RUNNING_APP_VERSION,
+            "capabilities": server_capabilities,
             "pc_name": detect_pc_name(),
             "pc_mac": detect_lan_mac().unwrap_or_default(),
             "lan_ip": detect_lan_ip().unwrap_or_default(),
@@ -316,6 +388,9 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
     if method == "GET" && path_only == "/ping" {
         let resp = serde_json::json!({
             "ok": true,
+            "server": "Nens",
+            "version": crate::widgets::update_checker::RUNNING_APP_VERSION,
+            "capabilities": server_capabilities,
             "pc_name": detect_pc_name(),
             "pc_mac": detect_lan_mac().unwrap_or_default(),
             "lan_ip": detect_lan_ip().unwrap_or_default(),
@@ -365,9 +440,13 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
             .as_ref()
             .map(|d| d.phone_tailscale_ip.as_str())
             .unwrap_or("");
-        let via_route = match classify_peer_route(peer_ip, ts_ip) {
-            PhoneConnectionRoute::Tailscale => "Tailscale",
-            _ => "Local Wi-Fi",
+        let via_route = if via_proxy {
+            "Cloudflare Tunnel"
+        } else {
+            match classify_peer_route(peer_ip, ts_ip) {
+                PhoneConnectionRoute::Tailscale => "Tailscale",
+                _ => "Local Wi-Fi",
+            }
         };
         if let Some(bat) = hdr_battery_pct {
             if let Some(dev) = rt_snap.paired_device.clone() {
@@ -660,9 +739,13 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
                     .as_ref()
                     .map(|d| d.phone_tailscale_ip.as_str())
                     .unwrap_or("");
-                let via_route = match classify_peer_route(peer_ip, ts_ip) {
-                    PhoneConnectionRoute::Tailscale => "Tailscale",
-                    _ => "Local Wi-Fi",
+                let via_route = if via_proxy {
+                    "Cloudflare Tunnel"
+                } else {
+                    match classify_peer_route(peer_ip, ts_ip) {
+                        PhoneConnectionRoute::Tailscale => "Tailscale",
+                        _ => "Local Wi-Fi",
+                    }
                 };
                 let phone_name = if !hdr_phone_name.trim().is_empty() {
                     hdr_phone_name
@@ -750,9 +833,13 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
             .as_ref()
             .map(|d| d.phone_tailscale_ip.as_str())
             .unwrap_or("");
-        let via_route = match classify_peer_route(peer_ip, ts_ip) {
-            PhoneConnectionRoute::Tailscale => "Tailscale",
-            _ => "Local Wi-Fi",
+        let via_route = if via_proxy {
+            "Cloudflare Tunnel"
+        } else {
+            match classify_peer_route(peer_ip, ts_ip) {
+                PhoneConnectionRoute::Tailscale => "Tailscale",
+                _ => "Local Wi-Fi",
+            }
         };
 
         match assemble_upload_chunks(
@@ -863,9 +950,13 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
         .as_ref()
         .map(|d| d.phone_tailscale_ip.as_str())
         .unwrap_or("");
-    let via_route_str = match classify_peer_route(peer_ip, ts_ip_route) {
-        PhoneConnectionRoute::Tailscale => "Tailscale",
-        _ => "Local Wi-Fi",
+    let via_route_str = if via_proxy {
+        "Cloudflare Tunnel"
+    } else {
+        match classify_peer_route(peer_ip, ts_ip_route) {
+            PhoneConnectionRoute::Tailscale => "Tailscale",
+            _ => "Local Wi-Fi",
+        }
     }
     .to_string();
 
@@ -1105,6 +1196,7 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
             crate::widgets::hud_monitors::query_display_brightness().or(snap.brightness_pct);
         let resp = serde_json::json!({
             "ok": true,
+            "version": crate::widgets::update_checker::RUNNING_APP_VERSION,
             "pc_name": if snap.pc_name.is_empty() { detect_pc_name() } else { snap.pc_name },
             "pc_mac": detect_lan_mac().unwrap_or_default(),
             "track_title": snap.track_title,
@@ -1127,6 +1219,23 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
             "focus_dnd": snap.focus_dnd,
             "focus": snap.focus,
             "shutdown_target_epoch_ms": current_shutdown_target_epoch_ms().or(snap.shutdown_target_epoch_ms),
+            "battery_health": snap.battery_health,
+            "focus_guard": snap.focus_guard,
+            "recorder": snap.recorder,
+            "live_ticker": snap.live_ticker,
+            "clipboard_latest": snap.clipboard_latest,
+        })
+        .to_string();
+        let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+        return;
+    }
+
+
+    if method == "GET" && path_only == "/remote/files/roots" {
+        let resp = serde_json::json!({
+            "ok": true,
+            "drives": enumerate_logical_drives(),
+            "quick_access": enumerate_quick_access_shortcuts(),
         })
         .to_string();
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
@@ -1137,6 +1246,21 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
     if method == "GET" && path_only == "/remote/files" {
         let root_name = query_param(query, "root").unwrap_or_else(|| "downloads".into());
         let rel_path = query_param(query, "path").unwrap_or_default();
+        if (root_name.eq_ignore_ascii_case("this_pc") || root_name.eq_ignore_ascii_case("roots"))
+            && rel_path.trim().is_empty()
+        {
+            let resp = serde_json::json!({
+                "ok": true,
+                "root": "this_pc",
+                "path": "",
+                "drives": enumerate_logical_drives(),
+                "quick_access": enumerate_quick_access_shortcuts(),
+                "entries": [],
+            })
+            .to_string();
+            let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            return;
+        }
         match list_sandboxed_pc_dir(&root_name, &rel_path) {
             Ok((norm_root, norm_rel, entries)) => {
                 let resp = serde_json::json!({
@@ -1149,8 +1273,140 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
                 let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
             }
             Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e.message()}).to_string();
+                let _ = write_json_response_enc(&mut stream, e.status_code(), &err, resp_enc);
+            }
+        }
+        return;
+    }
+
+
+    if method == "POST" && path_only == "/remote/files/upload" {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+        let root_name = query_param(query, "root").unwrap_or_else(|| "downloads".into());
+        let rel_path = query_param(query, "path").unwrap_or_default();
+        let raw_name = query_param(query, "name")
+            .or_else(|| (!hdr_file_name.trim().is_empty()).then_some(hdr_file_name.clone()))
+            .unwrap_or_default();
+        let valid_name = match validate_pc_filename(&raw_name) {
+            Ok(n) => n,
+            Err(e) => {
                 let err = serde_json::json!({"ok": false, "error": e}).to_string();
                 let _ = write_json_response_enc(&mut stream, 400, &err, resp_enc);
+                return;
+            }
+        };
+        let (norm_root, root_dir) = match resolve_sandboxed_pc_root(&root_name) {
+            Ok(r) => r,
+            Err(e) => {
+                let status = if e.contains("Invalid root") { 403 } else { 404 };
+                let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                let _ = write_json_response_enc(&mut stream, status, &err, resp_enc);
+                return;
+            }
+        };
+        let safe_rel = match sanitize_sandboxed_rel_path(&rel_path) {
+            Ok(s) => s,
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                let _ = write_json_response_enc(&mut stream, 403, &err, resp_enc);
+                return;
+            }
+        };
+        let target_dir = match resolve_sandboxed_in_dir(&root_dir, &safe_rel) {
+            Ok(d) => d,
+            Err(e) => {
+                let status = if e.contains("Access denied")
+                    || e.contains("restricted")
+                    || e.contains("escapes")
+                    || e.contains("traversal")
+                    || e.contains("symlink")
+                    || e.contains("Symlink")
+                {
+                    403
+                } else {
+                    404
+                };
+                let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                let _ = write_json_response_enc(&mut stream, status, &err, resp_enc);
+                return;
+            }
+        };
+        if !target_dir.is_dir() {
+            let _ = write_json_response_enc(
+                &mut stream,
+                400,
+                r#"{"ok":false,"error":"target path is not a directory"}"#,
+                resp_enc,
+            );
+            return;
+        }
+        if expect_100 {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = stream.flush();
+        }
+        let dst_path = unique_receive_path(&target_dir, &valid_name);
+        let saved_name = dst_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&valid_name)
+            .to_string();
+        let stream_res = if req_stream_enc {
+            if is_chunked {
+                let mut dechunked = HttpChunkedReader::new(&mut stream);
+                stream_chunked_aes_gcm_body_to_file(&mut dechunked, &dst_path, &enc_key, &progress, hwnd_raw)
+            } else {
+                stream_chunked_aes_gcm_body_to_file(&mut stream, &dst_path, &enc_key, &progress, hwnd_raw)
+            }
+        } else if req_enc.is_some() && content_len <= 64 * 1024 * 1024 {
+            match read_request_body_maybe_enc_ex(
+                &mut stream,
+                content_len,
+                is_chunked,
+                64 * 1024 * 1024,
+                req_enc.as_ref(),
+                req_aad.as_deref(),
+                &enc_key,
+            ) {
+                Ok(plain) => match fs::write(&dst_path, &plain) {
+                    Ok(()) => Ok(plain.len() as u64),
+                    Err(e) => Err(format!("write encrypted upload failed: {e}")),
+                },
+                Err(e) => Err(e),
+            }
+        } else if is_chunked {
+            stream_chunked_body_to_file(&mut stream, &dst_path, &progress, hwnd_raw)
+        } else {
+            stream_fixed_body_to_file(&mut stream, &dst_path, content_len, &progress, hwnd_raw)
+        };
+        match stream_res {
+            Ok(written) => {
+                let saved_rel = if safe_rel.is_empty() {
+                    saved_name.clone()
+                } else {
+                    format!("{safe_rel}/{saved_name}")
+                };
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "root": norm_root,
+                    "path": saved_rel,
+                    "saved_as": saved_name,
+                    "bytes": written,
+                })
+                .to_string();
+                let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&dst_path);
+                let status = if e.to_ascii_lowercase().contains("permission")
+                    || e.to_ascii_lowercase().contains("access denied")
+                {
+                    403
+                } else {
+                    500
+                };
+                let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                let _ = write_json_response_enc(&mut stream, status, &err, resp_enc);
             }
         }
         return;
@@ -1896,6 +2152,104 @@ pub(in crate::widgets::phone_drop) fn handle_daemon_tcp_client(
         })
         .to_string();
         let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+        return;
+    }
+
+
+    if method == "POST" && path_only == "/remote/focus-guard/action" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid focus-guard action"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        push_continuity_event(
+            &continuity_mailbox,
+            hwnd_raw,
+            ContinuityEvent::RemoteFocusGuardAction(v),
+        );
+        let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true}"#, resp_enc);
+        return;
+    }
+
+
+    if method == "POST" && path_only == "/remote/recorder/action" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid recorder action"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        push_continuity_event(
+            &continuity_mailbox,
+            hwnd_raw,
+            ContinuityEvent::RemoteRecorderAction(v),
+        );
+        let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true}"#, resp_enc);
+        return;
+    }
+
+
+    if method == "POST" && path_only == "/remote/ticker/action" {
+        let Ok(body) = read_request_body_maybe_enc(&mut stream, content_len, 16 * 1024, req_enc.as_ref(), req_aad.as_deref(), &enc_key) else {
+            let _ = write_json_response_enc(&mut stream, 400, r#"{"ok":false,"error":"invalid ticker action"}"#, resp_enc);
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        push_continuity_event(
+            &continuity_mailbox,
+            hwnd_raw,
+            ContinuityEvent::RemoteTickerAction(v),
+        );
+        let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true}"#, resp_enc);
+        return;
+    }
+
+
+    if method == "GET" && path_only == "/remote/clipboard/latest" {
+        let latest = remote_status
+            .lock()
+            .map(|g| g.clipboard_latest.clone())
+            .unwrap_or_default();
+        let resp = serde_json::json!({
+            "ok": true,
+            "clipboard": latest,
+        })
+        .to_string();
+        let _ = write_json_response_enc(&mut stream, 200, &resp, resp_enc);
+        return;
+    }
+
+
+    if method == "GET" && path_only == "/remote/clipboard/image" {
+        let wanted_id = query_param(query, "id").and_then(|s| s.parse::<u64>().ok());
+        let img_opt = remote_status
+            .lock()
+            .ok()
+            .and_then(|g| g.latest_clipboard_image.clone());
+        match img_opt {
+            Some((id, bytes, mime)) if !bytes.is_empty() && wanted_id.is_none_or(|w| w == id) => {
+                let ct = if mime.trim().is_empty() { "image/png" } else { mime.as_str() };
+                let _ = write_binary_response_enc(&mut stream, 200, ct, &bytes, resp_enc);
+            }
+            _ => {
+                let _ = write_json_response_enc(
+                    &mut stream,
+                    404,
+                    r#"{"ok":false,"error":"no clipboard image"}"#,
+                    resp_enc,
+                );
+            }
+        }
+        return;
+    }
+
+
+    if method == "POST" && path_only == "/remote/clipboard/undo" {
+        push_continuity_event(
+            &continuity_mailbox,
+            hwnd_raw,
+            ContinuityEvent::RemoteClipboardUndo,
+        );
+        let _ = write_json_response_enc(&mut stream, 200, r#"{"ok":true}"#, resp_enc);
         return;
     }
 

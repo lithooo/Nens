@@ -48,6 +48,22 @@ impl ThemeKind {
             Self::MonochromeInk => "Monochrome Ink",
         }
     }
+
+    pub fn short_desc(self) -> &'static str {
+        match self {
+            Self::ClassicSolidBlack => "Subtle top rim",
+            Self::PureStealth => "Zero rim · Blackout",
+            Self::MonochromeInk => "Crisp white ink",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::ClassicSolidBlack => "Pure #000000 OLED with subtle top specular rim highlight.",
+            Self::PureStealth => "Pure #000000 OLED with zero rim, zero border, total blackout.",
+            Self::MonochromeInk => "High-contrast white & slate monochrome accents with crisp 1px rim.",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -69,6 +85,22 @@ impl NotchShapeMode {
         Self::PermanentSplitDualPill,
         Self::FlushTopBar,
     ];
+
+    /// Active silhouettes exposed in Settings Studio & Onboarding (legacy variants remain in enum for serde compatibility).
+    pub const UI_OPTIONS: [Self; 3] = [
+        Self::MacBookNotch,
+        Self::DynamicIsland,
+        Self::PermanentSplitDualPill,
+    ];
+
+    /// Gracefully maps retired legacy silhouettes (`MinimalSlimCapsule`, `FlushTopBar`) to `DynamicIsland`.
+    #[inline]
+    pub const fn normalize_legacy(self) -> Self {
+        match self {
+            Self::MinimalSlimCapsule | Self::FlushTopBar => Self::DynamicIsland,
+            other => other,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {

@@ -55,8 +55,10 @@ use crate::widgets::phone_drop::{
     PhoneDropDaemon,
     PhoneDropMailbox, PhoneDropServer, PhoneGalleryItem, PhoneGalleryMailbox, PhonePairMailbox,
     PhonePhotoAction, PhonePhotoMailbox, PhoneProgressState, PhoneReplyMailbox,
-    PhoneTransferProgress, ReceivedPhoneFile, RemoteClipboardItem, RemotePcStatusSnapshot,
-    SharedRemotePcStatus,
+    PhoneTransferProgress, ReceivedPhoneFile, RemoteBatteryHealthSnapshot,
+    RemoteClipboardItem, RemoteClipboardLatestSnapshot, RemoteFocusGuardSnapshot,
+    RemoteLiveTickerItemSnapshot, RemoteLiveTickerSnapshot, RemotePcStatusSnapshot,
+    RemoteRecorderSnapshot, SharedRemotePcStatus,
 };
 use crate::widgets::update_checker::AvailableUpdate;
 use crate::widgets::prayer::{PrayerKind, PrayerManager};

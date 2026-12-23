@@ -1008,6 +1008,19 @@ pub struct WidgetDragState {
     pub reordered: bool,
     pub hover_slot_idx: Option<usize>,
     pub outside_notch: bool,
+    pub over_tray: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayWidgetDragState {
+    pub id: crate::config::WidgetId,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub dragging: bool,
+    pub over_grid: bool,
+    pub hover_target_id: Option<crate::config::WidgetId>,
 }
 
 #[derive(Debug, Clone)]
@@ -1675,9 +1688,16 @@ pub struct AppState {
     pub widget_slot_grid_coords: Vec<(crate::config::WidgetId, usize, usize)>,
     pub widget_resize_handles_dip: Vec<(crate::config::WidgetId, WidgetResizeAxis, f32, f32, f32, f32)>,
     pub widgets_grid_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub widgets_header_bounds_dip: Option<(f32, f32, f32, f32)>,
     pub widgets_grid_metrics: Option<(f32, f32, f32, f32, f32, usize)>,
     pub widget_drag: Option<WidgetDragState>,
     pub widget_resize: Option<WidgetResizeState>,
+    pub widget_tray_t: Spring,
+    pub widget_tray_bounds_dip: Option<(f32, f32, f32, f32)>,
+    pub widget_tray_card_bounds_dip: Vec<(crate::config::WidgetId, f32, f32, f32, f32)>,
+    pub widget_tray_scroll: f32,
+    pub widget_tray_max_scroll: f32,
+    pub tray_drag: Option<TrayWidgetDragState>,
     pub hovered_widget_id: Option<crate::config::WidgetId>,
     pub widgets_scroll: f32,
     pub widgets_max_scroll: f32,

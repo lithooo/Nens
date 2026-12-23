@@ -232,7 +232,8 @@ pub(super) unsafe fn draw_compact_content(
                 app.media.is_playing,
                 app.config.visualizer_style,
                 app.phase_radians as f32,
-                app.is_ultra_battery_saver(),
+                app.is_ultra_battery_saver()
+                    || app.config.motion_preset == MotionPreset::ReducedMotion,
                 rgba_f(acc_r, acc_g, acc_b, fade),
                 fade,
             );
@@ -804,7 +805,8 @@ pub(super) unsafe fn draw_compact_content(
                 true,
                 app.config.visualizer_style,
                 app.phase_radians as f32,
-                app.is_ultra_battery_saver(),
+                app.is_ultra_battery_saver()
+                    || app.config.motion_preset == MotionPreset::ReducedMotion,
                 rgba_f(acc_r, acc_g, acc_b, fade),
                 fade,
             );
@@ -1209,7 +1211,8 @@ pub(super) unsafe fn draw_compact_content(
                 app.media.is_playing,
                 app.config.visualizer_style,
                 app.phase_radians as f32,
-                app.is_ultra_battery_saver(),
+                app.is_ultra_battery_saver()
+                    || app.config.motion_preset == MotionPreset::ReducedMotion,
                 rgba_f(acc_r, acc_g, acc_b, fade),
                 fade,
             );

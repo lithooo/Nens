@@ -298,25 +298,44 @@ pub(super) struct SandboxedFileEntry {
     ext: String,
 }
 
-pub(super) fn resolve_sandboxed_pc_root(root_name: &str) -> Result<(String, PathBuf), String> {
-    let key = root_name.trim().to_ascii_lowercase();
-    let base = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .ok_or_else(|| "USERPROFILE not set".to_string())?;
-    let (norm, known_id, fallback_sub) = match key.as_str() {
-        "desktop" => (
-            "desktop".to_string(),
-            &windows::Win32::UI::Shell::FOLDERID_Desktop,
-            base.join("Desktop"),
-        ),
-        "downloads" => (
-            "downloads".to_string(),
-            &windows::Win32::UI::Shell::FOLDERID_Downloads,
-            base.join("Downloads"),
-        ),
-        _ => return Err("Invalid root; only desktop or downloads allowed".into()),
-    };
-    let sub = unsafe {
+#[derive(Debug, Clone, Serialize)]
+pub struct LogicalDriveInfo {
+    pub letter: String,
+    pub root_id: String,
+    pub root_path: String,
+    pub label: String,
+    pub drive_type: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuickAccessShortcut {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub exists: bool,
+}
+
+/// Returns `true` for protected Windows OS folders that should return HTTP 403 cleanly.
+pub fn is_restricted_system_folder(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "system volume information"
+            | "$recycle.bin"
+            | "config.msi"
+            | "recovery"
+            | "$windows.~bt"
+            | "documents and settings"
+    )
+}
+
+fn known_folder_path(
+    known_id: &windows_core::GUID,
+    fallback_sub: PathBuf,
+) -> PathBuf {
+    unsafe {
         match windows::Win32::UI::Shell::SHGetKnownFolderPath(
             known_id,
             windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG(0),
@@ -330,6 +349,200 @@ pub(super) fn resolve_sandboxed_pc_root(root_name: &str) -> Result<(String, Path
             }
             Err(_) => fallback_sub,
         }
+    }
+}
+
+/// Enumerates mounted Windows logical drives (`A:\`..`Z:\`) with volume labels, drive types, and space info.
+/// Suppresses critical error popups for empty removable/optical drives.
+pub fn enumerate_logical_drives() -> Vec<LogicalDriveInfo> {
+    use windows::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    };
+    use windows::Win32::System::Diagnostics::Debug::{
+        SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
+    };
+
+    let mut prev_mode = THREAD_ERROR_MODE(0);
+    unsafe {
+        let _ = SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut prev_mode));
+    }
+
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for bit in 0u32..26 {
+        if (mask & (1u32 << bit)) == 0 {
+            continue;
+        }
+        let letter_ch = (b'A' + bit as u8) as char;
+        let root_path = format!("{letter_ch}:\\");
+        let root_w: Vec<u16> = root_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let dtype_raw = unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) };
+        // 0 = DRIVE_UNKNOWN, 1 = DRIVE_NO_ROOT_DIR, 2 = REMOVABLE, 3 = FIXED, 4 = REMOTE, 5 = CDROM, 6 = RAMDISK
+        let drive_type = match dtype_raw {
+            2 => "removable",
+            3 => "fixed",
+            4 => "network",
+            5 => "cdrom",
+            6 => "ramdisk",
+            _ => continue,
+        };
+
+        let mut vol_buf = [0u16; 260];
+        let label = if drive_type == "network" {
+            // Avoid blocking on disconnected network shares during volume-label probes.
+            String::from("Network Drive")
+        } else {
+            let vol_ok = unsafe {
+                GetVolumeInformationW(
+                    PCWSTR(root_w.as_ptr()),
+                    Some(&mut vol_buf),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_ok()
+            };
+            let parsed = if vol_ok {
+                let end = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+                String::from_utf16_lossy(&vol_buf[..end]).trim().to_string()
+            } else {
+                String::new()
+            };
+            if !parsed.is_empty() {
+                parsed
+            } else {
+                match drive_type {
+                    "fixed" => "Local Disk".to_string(),
+                    "removable" => "Removable Drive".to_string(),
+                    "cdrom" => "Optical Drive".to_string(),
+                    "ramdisk" => "RAM Disk".to_string(),
+                    _ => "Drive".to_string(),
+                }
+            }
+        };
+
+        let (free_bytes, total_bytes) = if drive_type == "network" {
+            (0, 0)
+        } else {
+            let mut free_avail = 0u64;
+            let mut total = 0u64;
+            let mut total_free = 0u64;
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    PCWSTR(root_w.as_ptr()),
+                    Some(&mut free_avail),
+                    Some(&mut total),
+                    Some(&mut total_free),
+                )
+                .is_ok()
+            };
+            if ok { (free_avail, total) } else { (0, 0) }
+        };
+
+        out.push(LogicalDriveInfo {
+            letter: format!("{letter_ch}:"),
+            root_id: format!("drive:{letter_ch}"),
+            root_path,
+            label,
+            drive_type: drive_type.to_string(),
+            free_bytes,
+            total_bytes,
+        });
+    }
+
+    unsafe {
+        let _ = SetThreadErrorMode(prev_mode, None);
+    }
+    out
+}
+
+/// Enumerates Quick Access shortcuts (`Desktop`, `Downloads`, `Documents`, `Pictures`, `User Profile`).
+pub fn enumerate_quick_access_shortcuts() -> Vec<QuickAccessShortcut> {
+    let base = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let specs: [(&str, &str, PathBuf); 5] = [
+        (
+            "desktop",
+            "Desktop",
+            known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Desktop, base.join("Desktop")),
+        ),
+        (
+            "downloads",
+            "Downloads",
+            known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Downloads, base.join("Downloads")),
+        ),
+        (
+            "documents",
+            "Documents",
+            known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Documents, base.join("Documents")),
+        ),
+        (
+            "pictures",
+            "Pictures",
+            known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Pictures, base.join("Pictures")),
+        ),
+        ("user_profile", "User Profile", base),
+    ];
+    specs
+        .into_iter()
+        .map(|(id, label, p)| QuickAccessShortcut {
+            id: id.to_string(),
+            label: label.to_string(),
+            exists: p.is_dir(),
+            path: p.to_string_lossy().into_owned(),
+        })
+        .collect()
+}
+
+pub(crate) fn resolve_sandboxed_pc_root(root_name: &str) -> Result<(String, PathBuf), String> {
+    let raw = root_name.trim();
+    let key = raw.to_ascii_lowercase();
+
+    // Support logical drive roots: "drive:C", "C:", "C"
+    let drive_letter_opt: Option<char> = if let Some(rest) = key.strip_prefix("drive:") {
+        let r = rest.trim().trim_end_matches([':', '\\', '/']);
+        (r.len() == 1 && r.as_bytes()[0].is_ascii_alphabetic())
+            .then(|| r.as_bytes()[0].to_ascii_uppercase() as char)
+    } else if key.len() == 2 && key.as_bytes()[0].is_ascii_alphabetic() && key.as_bytes()[1] == b':' {
+        Some(key.as_bytes()[0].to_ascii_uppercase() as char)
+    } else if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() {
+        Some(key.as_bytes()[0].to_ascii_uppercase() as char)
+    } else {
+        None
+    };
+
+    if let Some(letter) = drive_letter_opt {
+        let p = PathBuf::from(format!("{letter}:\\"));
+        if p.is_dir() {
+            return Ok((format!("drive:{letter}"), p));
+        }
+        return Err(format!("Drive {letter}: is not accessible"));
+    }
+
+    let base = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .ok_or_else(|| "USERPROFILE not set".to_string())?;
+    let (norm, sub) = match key.as_str() {
+        "desktop" => (
+            "desktop".to_string(),
+            known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Desktop, base.join("Desktop")),
+        ),
+        "downloads" => (
+            "downloads".to_string(),
+            known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Downloads, base.join("Downloads")),
+        ),
+        "documents" => (
+            "documents".to_string(),
+            known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Documents, base.join("Documents")),
+        ),
+        "pictures" => (
+            "pictures".to_string(),
+            known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Pictures, base.join("Pictures")),
+        ),
+        "user_profile" | "profile" | "home" => ("user_profile".to_string(), base),
+        _ => return Err("Invalid root; expected desktop, downloads, documents, pictures, user_profile, or drive:<LETTER>".into()),
     };
     if !sub.is_dir() {
         return Err(format!("{norm} folder unavailable"));
@@ -410,7 +623,7 @@ pub(crate) fn validate_pc_filename(raw: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-pub(super) fn sanitize_sandboxed_rel_path(rel_path: &str) -> Result<String, String> {
+pub(crate) fn sanitize_sandboxed_rel_path(rel_path: &str) -> Result<String, String> {
     let clean = rel_path.trim();
     if clean.is_empty() {
         return Ok(String::new());
@@ -445,6 +658,9 @@ pub(super) fn resolve_sandboxed_in_dir(root_dir: &Path, rel_path: &str) -> Resul
     let mut candidate = root_dir.to_path_buf();
     if !safe_rel.is_empty() {
         for seg in safe_rel.split('/') {
+            if is_restricted_system_folder(seg) {
+                return Err("Access denied to restricted system folder".into());
+            }
             candidate.push(seg);
             if let Ok(meta) = fs::symlink_metadata(&candidate) {
                 if meta.file_type().is_symlink() {
@@ -453,7 +669,13 @@ pub(super) fn resolve_sandboxed_in_dir(root_dir: &Path, rel_path: &str) -> Resul
             }
         }
     }
-    let canon_target = fs::canonicalize(&candidate).map_err(|e| format!("Path not found: {e}"))?;
+    let canon_target = fs::canonicalize(&candidate).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            format!("Access denied: {e}")
+        } else {
+            format!("Path not found: {e}")
+        }
+    })?;
     if !canon_target.starts_with(&canon_root) {
         return Err("Path escapes sandboxed root".into());
     }
@@ -503,6 +725,8 @@ fn map_resolve_err(err: String) -> SandboxedFileOpError {
         || err.contains("symlink")
         || err.contains("Invalid root")
         || err.contains("Forbidden")
+        || err.contains("Access denied")
+        || err.contains("restricted")
     {
         SandboxedFileOpError::Forbidden(err)
     } else if err.contains("not found") || err.contains("Path not found") {
@@ -898,18 +1122,41 @@ pub(super) fn open_sandboxed_pc_entry(
 pub(super) fn list_sandboxed_pc_dir(
     root_name: &str,
     rel_path: &str,
-) -> Result<(String, String, Vec<SandboxedFileEntry>), String> {
-    let (norm_root, _) = resolve_sandboxed_pc_root(root_name)?;
-    let safe_rel = sanitize_sandboxed_rel_path(rel_path)?;
-    let dir_path = resolve_sandboxed_pc_path(&norm_root, &safe_rel)?;
+) -> Result<(String, String, Vec<SandboxedFileEntry>), SandboxedFileOpError> {
+    let (norm_root, _) = resolve_sandboxed_pc_root(root_name).map_err(|e| {
+        if e.contains("Invalid root") {
+            SandboxedFileOpError::Forbidden(e)
+        } else {
+            SandboxedFileOpError::NotFound(e)
+        }
+    })?;
+    let safe_rel = sanitize_sandboxed_rel_path(rel_path).map_err(SandboxedFileOpError::Forbidden)?;
+    let dir_path = resolve_sandboxed_pc_path(&norm_root, &safe_rel).map_err(|e| {
+        if e.contains("Access denied") || e.contains("restricted") || e.contains("escapes") || e.contains("traversal") || e.contains("Symlink") || e.contains("symlink") {
+            SandboxedFileOpError::Forbidden(e)
+        } else {
+            SandboxedFileOpError::NotFound(e)
+        }
+    })?;
     if !dir_path.is_dir() {
-        return Err("Requested path is not a directory".into());
+        return Err(SandboxedFileOpError::BadRequest(
+            "Requested path is not a directory".into(),
+        ));
     }
     let mut entries = Vec::new();
-    let rd = fs::read_dir(&dir_path).map_err(|e| format!("Cannot read directory: {e}"))?;
+    let rd = fs::read_dir(&dir_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            SandboxedFileOpError::Forbidden(format!("Access denied: {e}"))
+        } else {
+            SandboxedFileOpError::Internal(format!("Cannot read directory: {e}"))
+        }
+    })?;
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
-        if name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db") {
+        if name.eq_ignore_ascii_case("desktop.ini")
+            || name.eq_ignore_ascii_case("thumbs.db")
+            || is_restricted_system_folder(&name)
+        {
             continue;
         }
         let Ok(meta) = item.metadata() else {

@@ -130,7 +130,7 @@ pub(super) unsafe fn draw_page_record(
         dc,
         &gpu.styles.title,
         "Screen & GIF Recorder",
-        rect(x, y_in + hdr_m.title_y_offset_dip, x + w - 172.0, y_in + bar_h),
+        rect(x, y_in + hdr_m.title_y_offset_dip, x + w - 142.0, y_in + bar_h),
         rgba(255, 255, 255, 0.94 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
@@ -145,30 +145,6 @@ pub(super) unsafe fn draw_page_record(
     } else {
         format!("{} · {} · {}fps", rec.format.short_label(), rec.resolution.short_label(), effective_fps)
     };
-    let inc_act = UiAction::RecorderToggleIncludeNens;
-    let inc_on = app.config.recorder_include_nens;
-    let (ihov, iprs) = app.control_anim(action_control_id(&inc_act));
-    let inc_r = rect(x + w - 166.0, act_top, x + w - 140.0, act_bot);
-    dc.SetTransform(&(scale_around_point((inc_r.left + inc_r.right) * 0.5, (inc_r.top + inc_r.bottom) * 0.5, button_tactile_scale_bounce(app, action_control_id(&inc_act), ihov, iprs)) * base_tx));
-    fill_rounded(
-        dc,
-        inc_r,
-        11.0,
-        if inc_on {
-            rgba_f(acc_r, acc_g, acc_b, lerp(0.24, 0.34, ihov) * fade)
-        } else {
-            rgba(255, 255, 255, lerp(0.06, 0.12, ihov) * fade)
-        },
-    );
-    let icx = (inc_r.left + inc_r.right) * 0.5;
-    let icy = (inc_r.top + inc_r.bottom) * 0.5;
-    let eye_col = if inc_on { rgba(255, 255, 255, 0.96 * fade) } else { rgba(161, 161, 170, 0.85 * fade) };
-    stroke_rounded(dc, rect(icx - 5.5, icy - 3.2, icx + 5.5, icy + 3.2), 3.2, eye_col, 1.3);
-    fill_rounded(dc, rect(icx - 1.6, icy - 1.6, icx + 1.6, icy + 1.6), 1.6, eye_col);
-    dc.SetTransform(&base_tx);
-    if interactive {
-        push_hit(app, cx, sc, inc_r.left, inc_r.top, 26.0, hdr_m.action_h_dip, inc_act);
-    }
     let rbadge_r = rect(x + w - 134.0, act_top, x + w, act_bot);
     fill_rounded(
         dc,
@@ -339,7 +315,7 @@ pub(super) unsafe fn draw_page_record(
         interactive,
     );
 
-    // 3. Minimal Borderless Option Chips (Cursor, Sys Audio, Mic, Hide Notch, 3s Timer, Auto Shelf, Ripple)
+    // 3. Minimal Borderless Option Chips (Cursor, Sys Audio, Mic, Show Nens, 3s Timer, Auto Shelf, Click Ripple)
     let row2_y = body_y + 36.0;
     let toggles = [
         ("Cursor", rec.show_cursor, UiAction::RecorderToggleCursor),
@@ -348,7 +324,7 @@ pub(super) unsafe fn draw_page_record(
         ("Show Nens", app.config.recorder_include_nens, UiAction::RecorderToggleIncludeNens),
         ("3s Timer", rec.countdown_enabled, UiAction::RecorderToggleCountdown),
         ("Auto Shelf", rec.auto_add_shelf, UiAction::RecorderToggleAutoShelf),
-        ("Ripple", rec.click_ripple_enabled, UiAction::RecorderToggleClickRipple),
+        ("Click Ripple", rec.click_ripple_enabled, UiAction::RecorderToggleClickRipple),
     ];
     let chip_cols = 4;
     let chip_w = (right_w - 18.0) / 4.0;

@@ -260,5 +260,8 @@ pub use backdrops::*;
 pub(in crate::render::ui) use hit_boxes::*;
 pub use text_controls::*;
 pub(in crate::render::ui) use vectors::*;
-pub use vectors::{progress_ring_sweep_deg, resolve_notification_app_accent_rgb};
-pub(crate) use vectors::draw_page_dock_icon;
+pub use vectors::{
+    evaluate_visualizer_style, progress_ring_sweep_deg, resolve_notification_app_accent_rgb,
+    VisualizerGeometrySummary,
+};
+pub(crate) use vectors::{draw_page_dock_icon, draw_visualizer_styled};

@@ -98,7 +98,14 @@ pub use routes_remote::{
     sleep_workstation, turn_off_monitor,
 };
 pub(crate) use routes_remote::{clear_file_thumb_cache, extract_file_thumbnail_jpeg};
-pub use server::{PhoneDropDaemon, PhoneDropServer};
+pub use server::{broadcast_ws_event, PhoneDropDaemon, PhoneDropServer};
+pub use crypto::compute_websocket_accept_key;
+pub use routes_files::{
+    enumerate_logical_drives, enumerate_quick_access_shortcuts, is_restricted_system_folder,
+    LogicalDriveInfo, QuickAccessShortcut,
+};
+#[cfg(test)]
+pub(crate) use routes_files::{resolve_sandboxed_pc_root, sanitize_sandboxed_rel_path};
 
 use client::*;
 use crypto::*;
@@ -173,6 +180,69 @@ pub struct RemoteFocusSnapshot {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteBatteryHealthSnapshot {
+    pub percent: u8,
+    pub is_charging: bool,
+    pub on_ac: bool,
+    pub has_battery: bool,
+    pub watts: Option<f32>,
+    pub remaining_minutes: Option<u32>,
+    pub alert_80_enabled: bool,
+    pub alert_20_enabled: bool,
+    pub active_alert: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteFocusGuardSnapshot {
+    pub enabled: bool,
+    pub mute_notifications: bool,
+    pub focus_active: bool,
+    pub snoozed: bool,
+    pub active_nudge: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteRecorderSnapshot {
+    pub active: bool,
+    pub paused: bool,
+    pub elapsed_secs: u64,
+    pub format: String,
+    pub gif_mode: bool,
+    pub include_nens: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteLiveTickerItemSnapshot {
+    pub symbol: String,
+    pub primary: String,
+    pub secondary: String,
+    pub is_live: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteLiveTickerSnapshot {
+    pub enabled: bool,
+    pub mode: String,
+    pub mode_label: String,
+    pub summary: String,
+    pub updated_at_epoch: u64,
+    pub items: Vec<RemoteLiveTickerItemSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteClipboardLatestSnapshot {
+    pub id: u64,
+    pub kind: String,
+    pub preview: String,
+    pub text: String,
+    pub has_image: bool,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub can_undo: bool,
+    pub timestamp_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RemotePcStatusSnapshot {
     pub pc_name: String,
     pub track_title: String,
@@ -200,6 +270,18 @@ pub struct RemotePcStatusSnapshot {
     pub album_art_mime: String,
     #[serde(default)]
     pub brightness_pct: Option<u8>,
+    #[serde(default)]
+    pub battery_health: RemoteBatteryHealthSnapshot,
+    #[serde(default)]
+    pub focus_guard: RemoteFocusGuardSnapshot,
+    #[serde(default)]
+    pub recorder: RemoteRecorderSnapshot,
+    #[serde(default)]
+    pub live_ticker: RemoteLiveTickerSnapshot,
+    #[serde(default)]
+    pub clipboard_latest: RemoteClipboardLatestSnapshot,
+    #[serde(skip)]
+    pub latest_clipboard_image: Option<(u64, Vec<u8>, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +356,10 @@ pub enum ContinuityEvent {
     RemoteSleepPc,
     RemoteMonitorOff,
     RemoteFocusAction(serde_json::Value),
+    RemoteFocusGuardAction(serde_json::Value),
+    RemoteRecorderAction(serde_json::Value),
+    RemoteTickerAction(serde_json::Value),
+    RemoteClipboardUndo,
     RemoteWebcamFrame {
         jpeg: Vec<u8>,
     },

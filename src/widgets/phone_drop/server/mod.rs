@@ -338,7 +338,8 @@ pub(super) struct ResponseEncCtx {
 }
 
 pub(super) fn is_strict_encryption_exempt(method: &str, path_only: &str) -> bool {
-    method == "POST" && path_only == "/pair"
+    (method == "POST" && path_only == "/pair")
+        || (method == "GET" && path_only == "/health")
 }
 
 pub(super) fn read_request_body_maybe_enc(
@@ -542,5 +543,8 @@ pub(super) fn write_binary_response(
 
 mod daemon_dispatch;
 mod legacy_qr_http;
+mod ws;
 pub(in crate::widgets::phone_drop) use daemon_dispatch::*;
 pub use legacy_qr_http::*;
+pub use ws::broadcast_ws_event;
+pub(in crate::widgets::phone_drop) use ws::handle_websocket_connection;

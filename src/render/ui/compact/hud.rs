@@ -389,7 +389,8 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                     app.media.is_playing,
                     app.config.visualizer_style,
                     app.phase_radians as f32,
-                    app.is_ultra_battery_saver(),
+                    app.is_ultra_battery_saver()
+                        || app.config.motion_preset == MotionPreset::ReducedMotion,
                     rgba_f(acc_r, acc_g, acc_b, fade),
                     fade,
                 );

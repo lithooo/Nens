@@ -17,10 +17,9 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW,
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, RegisterClipboardFormatW,
 };
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, PostMessageW};
 
 use crate::config::pinned_clipboard_file_path;
@@ -643,6 +642,8 @@ pub struct ClipboardHistory {
     pub items: VecDeque<ClipboardEntry>,
     next_id: u64,
     pub suppress_next_update: bool,
+    pub last_captured_seq: u32,
+    last_content_hash: Option<[u8; 32]>,
     persist_path: Option<PathBuf>,
 }
 
@@ -653,10 +654,29 @@ impl ClipboardHistory {
             items: VecDeque::with_capacity(28),
             next_id: 1,
             suppress_next_update: false,
+            last_captured_seq: 0,
+            last_content_hash: None,
             persist_path: Some(p.clone()),
         };
         hist.load_pinned_from(&p);
         hist
+    }
+
+    #[inline]
+    pub fn should_skip_sequence(&self, seq: u32) -> bool {
+        seq != 0 && seq == self.last_captured_seq
+    }
+
+    #[cfg(test)]
+    pub fn new_ephemeral() -> Self {
+        Self {
+            items: VecDeque::new(),
+            next_id: 1,
+            suppress_next_update: false,
+            last_captured_seq: 0,
+            last_content_hash: None,
+            persist_path: None,
+        }
     }
 
     pub fn load_pinned_from(&mut self, path: &Path) {
@@ -841,112 +861,159 @@ impl ClipboardHistory {
         self.push_unpinned(entry);
     }
 
+    pub fn record_captured_image(&mut self, img: ImageAttachment) -> bool {
+        let img = clipboard::downscale_image_if_needed(img, 6 * 1024 * 1024, 2560);
+        if img.bytes.is_empty() || img.bytes.len() > 6 * 1024 * 1024 {
+            return false;
+        }
+        let hash = crate::widgets::phone_drop::clipboard_fingerprint_sha256(&img.bytes);
+        if self.last_content_hash.as_ref() == Some(&hash) {
+            return false;
+        }
+        let first_unpinned = self.items.iter().find(|e| !e.pinned);
+        if let Some(ClipboardEntry {
+            payload: ClipboardPayload::Image(prev),
+            ..
+        }) = first_unpinned
+        {
+            if prev.bytes.len() == img.bytes.len() && prev.bytes == img.bytes {
+                self.last_content_hash = Some(hash);
+                return false;
+            }
+        }
+        if self.items.iter().any(|e| {
+            e.pinned && matches!(&e.payload, ClipboardPayload::Image(prev) if prev.bytes == img.bytes)
+        }) {
+            self.last_content_hash = Some(hash);
+            return false;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let preview = if img.width > 0 && img.height > 0 {
+            format!("Image ({}×{})", img.width, img.height)
+        } else {
+            img.label.clone()
+        };
+        self.push_unpinned(ClipboardEntry {
+            id,
+            payload: ClipboardPayload::Image(img),
+            time_label: current_short_time(),
+            preview,
+            pinned: false,
+            created_epoch_secs: now_epoch_secs(),
+            url_meta: None,
+            cached_smart_kind: SmartClipKind::Plain,
+        });
+        self.last_content_hash = Some(hash);
+        logger::event(&format!("[clipboard] captured image #{id}"));
+        true
+    }
+
+    pub fn record_captured_text(&mut self, hwnd: HWND, txt: String) -> bool {
+        let trimmed = txt.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let hash = crate::widgets::phone_drop::clipboard_fingerprint_sha256(txt.as_bytes());
+        if self.items.iter().any(|e| {
+            e.pinned && matches!(&e.payload, ClipboardPayload::Text(s) if s == &txt)
+        }) {
+            self.last_content_hash = Some(hash);
+            return false;
+        }
+        if let Some(ClipboardEntry {
+            payload: ClipboardPayload::Text(prev),
+            ..
+        }) = self.items.iter().find(|e| !e.pinned)
+        {
+            if prev == &txt {
+                self.last_content_hash = Some(hash);
+                return false;
+            }
+        }
+        // Deduplicate earlier unpinned identical text entry by promoting it to top of unpinned list
+        self.items.retain(|e| {
+            e.pinned || !matches!(&e.payload, ClipboardPayload::Text(s) if s == &txt)
+        });
+
+        let bounded = if txt.len() > 64 * 1024 {
+            txt.chars().take(65_536).collect()
+        } else {
+            txt
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let preview = bounded
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+
+        let mut entry = ClipboardEntry {
+            id,
+            payload: ClipboardPayload::Text(bounded),
+            time_label: current_short_time(),
+            preview,
+            pinned: false,
+            created_epoch_secs: now_epoch_secs(),
+            url_meta: None,
+            cached_smart_kind: SmartClipKind::Plain,
+        };
+        entry.refresh_smart_kind();
+        if let SmartClipKind::Url { url, is_email: false, .. } = &entry.cached_smart_kind {
+            if !hwnd.0.is_null() {
+                spawn_fetch_url_preview(hwnd.0 as usize, id, url.clone());
+            }
+        }
+        self.push_unpinned(entry);
+        self.last_content_hash = Some(hash);
+        logger::event(&format!("[clipboard] captured text #{id}"));
+        true
+    }
+
     pub fn capture_current(&mut self, hwnd: HWND, ignore_passwords: bool) -> bool {
+        let seq = clipboard::get_clipboard_sequence_number();
         if self.suppress_next_update {
             self.suppress_next_update = false;
+            self.last_captured_seq = seq;
+            return false;
+        }
+        if self.should_skip_sequence(seq) {
             return false;
         }
         if ignore_passwords && should_ignore_sensitive_clipboard(hwnd) {
+            self.last_captured_seq = seq;
             logger::event("[clipboard] skipped sensitive/password-manager clipboard entry");
             return false;
         }
 
         // Prefer image capture if clipboard holds an image, else UTF-8 text.
-        if let Some(img) = clipboard::read_image(hwnd) {
-            if img.bytes.len() <= 6 * 1024 * 1024 {
-                let first_unpinned = self.items.iter().find(|e| !e.pinned);
-                if let Some(ClipboardEntry {
-                    payload: ClipboardPayload::Image(prev),
-                    ..
-                }) = first_unpinned
-                {
-                    if prev.bytes.len() == img.bytes.len() && prev.bytes == img.bytes {
-                        return false;
-                    }
-                }
-                if self.items.iter().any(|e| {
-                    e.pinned && matches!(&e.payload, ClipboardPayload::Image(prev) if prev.bytes == img.bytes)
-                }) {
-                    return false;
-                }
-                let id = self.next_id;
-                self.next_id += 1;
-                let preview = if img.width > 0 && img.height > 0 {
-                    format!("Image ({}×{})", img.width, img.height)
-                } else {
-                    img.label.clone()
-                };
-                self.push_unpinned(ClipboardEntry {
-                    id,
-                    payload: ClipboardPayload::Image(img),
-                    time_label: current_short_time(),
-                    preview,
-                    pinned: false,
-                    created_epoch_secs: now_epoch_secs(),
-                    url_meta: None,
-                    cached_smart_kind: SmartClipKind::Plain,
-                });
-                logger::event(&format!("[clipboard] captured image #{id}"));
-                return true;
+        match clipboard::read_image_checked(hwnd) {
+            clipboard::ClipboardReadResult::Found(img) => {
+                self.last_captured_seq = seq;
+                return self.record_captured_image(img);
             }
+            clipboard::ClipboardReadResult::Locked => {
+                logger::warn("[clipboard] clipboard locked during image read; will retry on poll");
+                return false;
+            }
+            clipboard::ClipboardReadResult::Empty => {}
         }
 
-        if let Some(txt) = clipboard::read_text(hwnd) {
-            let trimmed = txt.trim();
-            if trimmed.is_empty() {
+        match clipboard::read_text_checked(hwnd) {
+            clipboard::ClipboardReadResult::Found(txt) => {
+                self.last_captured_seq = seq;
+                return self.record_captured_text(hwnd, txt);
+            }
+            clipboard::ClipboardReadResult::Locked => {
+                logger::warn("[clipboard] clipboard locked during text read; will retry on poll");
                 return false;
             }
-            if self.items.iter().any(|e| {
-                e.pinned && matches!(&e.payload, ClipboardPayload::Text(s) if s == &txt)
-            }) {
-                return false;
+            clipboard::ClipboardReadResult::Empty => {
+                self.last_captured_seq = seq;
             }
-            if let Some(ClipboardEntry {
-                payload: ClipboardPayload::Text(prev),
-                ..
-            }) = self.items.iter().find(|e| !e.pinned)
-            {
-                if prev == &txt {
-                    return false;
-                }
-            }
-            // Deduplicate earlier unpinned identical text entry by promoting it to top of unpinned list
-            self.items.retain(|e| {
-                e.pinned || !matches!(&e.payload, ClipboardPayload::Text(s) if s == &txt)
-            });
-
-            let bounded = if txt.len() > 64 * 1024 {
-                txt.chars().take(65_536).collect()
-            } else {
-                txt
-            };
-            let id = self.next_id;
-            self.next_id += 1;
-            let preview = bounded
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(120)
-                .collect();
-
-            let mut entry = ClipboardEntry {
-                id,
-                payload: ClipboardPayload::Text(bounded),
-                time_label: current_short_time(),
-                preview,
-                pinned: false,
-                created_epoch_secs: now_epoch_secs(),
-                url_meta: None,
-                cached_smart_kind: SmartClipKind::Plain,
-            };
-            entry.refresh_smart_kind();
-            if let SmartClipKind::Url { url, is_email: false, .. } = &entry.cached_smart_kind {
-                spawn_fetch_url_preview(hwnd.0 as usize, id, url.clone());
-            }
-            self.push_unpinned(entry);
-            logger::event(&format!("[clipboard] captured text #{id}"));
-            return true;
         }
 
         false
@@ -1236,17 +1303,21 @@ pub fn is_clipboard_excluded_by_os(hwnd: HWND) -> bool {
         if !check_hist && !check_cloud {
             return false;
         }
-        if OpenClipboard(Some(hwnd)).is_err() {
+        if clipboard::open_clipboard_with_retry(hwnd).is_err() {
             return false;
         }
         let read_dword = |fmt: u32| -> Option<u32> {
             let h = GetClipboardData(fmt).ok()?;
-            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0));
+            let hg = windows::Win32::Foundation::HGLOBAL(h.0);
+            if GlobalSize(hg) < 4 {
+                return None;
+            }
+            let ptr = GlobalLock(hg);
             if ptr.is_null() {
                 return None;
             }
             let val = *(ptr as *const u32);
-            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0));
+            let _ = GlobalUnlock(hg);
             Some(val)
         };
         let hist_dw = if check_hist { read_dword(fmt_can_hist) } else { None };
@@ -1422,12 +1493,7 @@ mod tests {
 
     #[test]
     fn pinned_items_stay_at_top_and_survive_eviction_and_clear() {
-        let mut hist = ClipboardHistory {
-            items: VecDeque::new(),
-            next_id: 1,
-            suppress_next_update: false,
-            persist_path: None,
-        };
+        let mut hist = ClipboardHistory::new_ephemeral();
         let p_id = 1;
         hist.items.push_back(mk_text(p_id, "pinned secret snippet", false));
         hist.next_id = 2;
@@ -1451,12 +1517,7 @@ mod tests {
         // Round-trip save/load pinned file
         let tmp = std::env::temp_dir().join("mynotch_test_pinned_clip.json");
         hist.save_pinned_to(&tmp);
-        let mut hist2 = ClipboardHistory {
-            items: VecDeque::new(),
-            next_id: 1,
-            suppress_next_update: false,
-            persist_path: None,
-        };
+        let mut hist2 = ClipboardHistory::new_ephemeral();
         hist2.load_pinned_from(&tmp);
         let _ = fs::remove_file(&tmp);
         assert_eq!(hist2.items.len(), 1);

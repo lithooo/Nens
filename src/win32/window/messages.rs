@@ -879,7 +879,16 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     let prev_tr = c.app.config.translate_hotkey;
                     let prev_cp_en = c.app.config.command_palette_enabled;
                     let prev_cp_hk = c.app.config.command_palette_hotkey;
+                    let prev_vis_style = c.app.config.visualizer_style;
+                    let prev_vis_en = c.app.config.visualizer_enabled;
                     c.app.config = upd.config;
+                    if c.app.config.visualizer_style != prev_vis_style
+                        || c.app.config.visualizer_enabled != prev_vis_en
+                    {
+                        c.app.pill_trans_active = false;
+                        c.app.pill_snapshot_valid = false;
+                        c.app.dirty = true;
+                    }
                     c.app.api_key = upd.api_key;
                     apply_capture_exclusion(c.hwnd, c.app.config.exclude_from_capture);
                     crate::widgets::audio_power::set_configured_loopback_device_id(
@@ -1492,6 +1501,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.sync_window_geometry();
                 }
                 if snap.active {
+                    c.app.last_error_notif_id = None;
                     let _ = c.app.update_phone_transfer_anim(now, 0.0);
                 } else if snap.finished && !snap.success {
                     c.app.phone_transfer_hold_until_ms = now + 4500;
@@ -1511,6 +1521,7 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         c.app.set_status("Phone Drop failed — click for details");
                     }
                 } else if snap.finished && snap.success {
+                    c.app.last_error_notif_id = None;
                     let _ = c.app.update_phone_transfer_anim(now, 0.0);
                     if snap.sending {
                         c.app.mascot_transfer_joy_until_ms = now + 2_600;
@@ -1899,6 +1910,125 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                 }
                                 _ => {}
                             }
+                        }
+                        ContinuityEvent::RemoteFocusGuardAction(v) => {
+                            let act = v
+                                .get("action")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            match act.as_str() {
+                                "toggle" => {
+                                    c.app.config.focus_distraction_guard_enabled =
+                                        !c.app.config.focus_distraction_guard_enabled;
+                                    let _ = crate::config::save_config(&c.app.config);
+                                }
+                                "toggle_mute_notifications" => {
+                                    c.app.config.focus_mute_notifications =
+                                        !c.app.config.focus_mute_notifications;
+                                    let _ = crate::config::save_config(&c.app.config);
+                                }
+                                "snooze_5m" => {
+                                    c.app.focus_guard.snooze_5m(now);
+                                    c.app.focus_nudge_label = None;
+                                    c.app.focus_nudge_t.set_target(0.0);
+                                    c.app.recompute_targets();
+                                    c.sync_window_geometry();
+                                }
+                                "dismiss" => {
+                                    c.app.focus_guard.dismiss(now);
+                                    c.app.focus_nudge_label = None;
+                                    c.app.focus_nudge_t.set_target(0.0);
+                                    c.app.recompute_targets();
+                                    c.sync_window_geometry();
+                                }
+                                _ => {}
+                            }
+                            c.app.sync_remote_pc_status();
+                        }
+                        ContinuityEvent::RemoteRecorderAction(v) => {
+                            let act = v
+                                .get("action")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            match act.as_str() {
+                                "start" => {
+                                    if !c.app.rec_state.active {
+                                        c.handle_action(UiAction::RecorderStart);
+                                    }
+                                }
+                                "stop" => {
+                                    if c.app.rec_state.active {
+                                        c.handle_action(UiAction::RecorderStop);
+                                    }
+                                }
+                                "toggle" => {
+                                    if c.app.rec_state.active {
+                                        c.handle_action(UiAction::RecorderStop);
+                                    } else {
+                                        c.handle_action(UiAction::RecorderStart);
+                                    }
+                                }
+                                "pause" => {
+                                    if c.app.rec_state.active {
+                                        c.handle_action(UiAction::RecorderTogglePause);
+                                    }
+                                }
+                                "toggle_include_nens" => {
+                                    c.handle_action(UiAction::RecorderToggleIncludeNens);
+                                }
+                                "toggle_gif_mode" => {
+                                    let next = if c.app.config.recorder.format
+                                        == crate::config::RecFormat::Gif
+                                    {
+                                        crate::config::RecFormat::Mp4
+                                    } else {
+                                        crate::config::RecFormat::Gif
+                                    };
+                                    c.handle_action(UiAction::RecorderSetFormat(next));
+                                }
+                                _ => {}
+                            }
+                            c.app.sync_remote_pc_status();
+                        }
+                        ContinuityEvent::RemoteTickerAction(v) => {
+                            let act = v
+                                .get("action")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            match act.as_str() {
+                                "cycle_mode" => c.handle_action(UiAction::LiveTickerCycleMode),
+                                "set_mode" => {
+                                    if let Some(m) = v.get("mode").and_then(|x| x.as_str()) {
+                                        let parsed = match m.trim().to_ascii_lowercase().as_str() {
+                                            "currencies" | "fx" => {
+                                                Some(crate::config::LiveTickerMode::Currencies)
+                                            }
+                                            "crypto" => Some(crate::config::LiveTickerMode::Crypto),
+                                            "stocks" => Some(crate::config::LiveTickerMode::Stocks),
+                                            "sports" => Some(crate::config::LiveTickerMode::Sports),
+                                            _ => None,
+                                        };
+                                        if let Some(mode) = parsed {
+                                            c.app.config.live_ticker_mode = mode;
+                                            let _ = crate::config::save_config(&c.app.config);
+                                            c.handle_action(UiAction::LiveTickerRefreshNow);
+                                        }
+                                    }
+                                }
+                                "refresh" => c.handle_action(UiAction::LiveTickerRefreshNow),
+                                _ => {}
+                            }
+                            c.app.sync_remote_pc_status();
+                        }
+                        ContinuityEvent::RemoteClipboardUndo => {
+                            c.handle_action(UiAction::PhoneClipboardUndo);
+                            c.app.sync_remote_pc_status();
                         }
                         ContinuityEvent::RemoteWebcamFrame { jpeg } => {
                             crate::widgets::virtual_cam::push_phone_webcam_frame(&jpeg);

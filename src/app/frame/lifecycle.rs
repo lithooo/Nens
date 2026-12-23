@@ -35,6 +35,121 @@ impl AppState {
             String::new()
         };
 
+        let (latest_clip, latest_clip_img) = self
+            .clipboard_history
+            .items
+            .iter()
+            .find(|e| !e.pinned)
+            .or_else(|| self.clipboard_history.items.front())
+            .map(|e| {
+                let (kind, text, has_image, iw, ih, img_opt) = match &e.payload {
+                    ClipboardPayload::Text(t) => {
+                        ("text".to_string(), t.clone(), false, 0, 0, None)
+                    }
+                    ClipboardPayload::Image(img) => (
+                        "image".to_string(),
+                        String::new(),
+                        true,
+                        img.width,
+                        img.height,
+                        Some((e.id, img.bytes.clone(), img.mime_type.clone())),
+                    ),
+                };
+                (
+                    RemoteClipboardLatestSnapshot {
+                        id: e.id,
+                        kind,
+                        preview: e.preview.clone(),
+                        text,
+                        has_image,
+                        image_width: iw,
+                        image_height: ih,
+                        can_undo: self.phone_clip_undo_prev.is_some(),
+                        timestamp_secs: e.created_epoch_secs,
+                    },
+                    img_opt,
+                )
+            })
+            .unwrap_or_default();
+
+        let bat_pct = if bat.has_battery { bat.percent } else { self.battery.percent };
+        let bat_chg = if bat.has_battery { bat.charging } else { self.battery.charging };
+        let bat_ac = if bat.has_battery { bat.on_ac } else { self.battery.on_ac };
+        let bat_has = bat.has_battery || self.battery.has_battery;
+        let bat_health = RemoteBatteryHealthSnapshot {
+            percent: bat_pct,
+            is_charging: bat_chg,
+            on_ac: bat_ac,
+            has_battery: bat_has,
+            watts: self.battery_details.power_watts,
+            remaining_minutes: self
+                .battery_details
+                .remaining_secs
+                .map(|s| s.div_ceil(60)),
+            alert_80_enabled: self.config.battery_80_alert_enabled,
+            alert_20_enabled: self.config.battery_low_20_alert_enabled,
+            active_alert: if self.hud_kind == Some(HudKind::BatteryHealth)
+                && !self.battery_health_msg.is_empty()
+            {
+                Some(self.battery_health_msg.clone())
+            } else {
+                None
+            },
+        };
+
+        let focus_guard_snap = RemoteFocusGuardSnapshot {
+            enabled: self.config.focus_distraction_guard_enabled,
+            mute_notifications: self.config.focus_mute_notifications,
+            focus_active: self.focus_timer_running,
+            snoozed: self.focus_guard.is_snoozed(get_tick_ms()),
+            active_nudge: self.focus_nudge_label.clone(),
+        };
+
+        let recorder_snap = RemoteRecorderSnapshot {
+            active: self.rec_state.active,
+            paused: self.rec_state.paused,
+            elapsed_secs: self.rec_state.elapsed_secs.max(0.0) as u64,
+            format: self.config.recorder.format.ext().to_string(),
+            gif_mode: self.config.recorder.format == crate::config::RecFormat::Gif,
+            include_nens: self.config.recorder_include_nens,
+        };
+
+        let ticker_mode = self.config.live_ticker_mode;
+        let ticker_items: Vec<RemoteLiveTickerItemSnapshot> = self
+            .live_ticker
+            .as_ref()
+            .map(|t| {
+                t.items
+                    .iter()
+                    .take(8)
+                    .map(|it| RemoteLiveTickerItemSnapshot {
+                        symbol: it.symbol.clone(),
+                        primary: it.primary.clone(),
+                        secondary: it.secondary.clone(),
+                        is_live: it.is_live,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ticker_summary = self
+            .live_ticker
+            .as_ref()
+            .and_then(|t| t.items.first())
+            .map(|it| format!("{} {}", it.symbol, it.primary))
+            .unwrap_or_default();
+        let live_ticker_snap = RemoteLiveTickerSnapshot {
+            enabled: crate::widgets::live_ticker::is_live_ticker_polling_allowed(&self.config),
+            mode: format!("{ticker_mode:?}").to_ascii_lowercase(),
+            mode_label: ticker_mode.label().to_string(),
+            summary: ticker_summary,
+            updated_at_epoch: self
+                .live_ticker
+                .as_ref()
+                .map(|t| t.updated_epoch_secs)
+                .unwrap_or(0),
+            items: ticker_items,
+        };
+
         let snap = RemotePcStatusSnapshot {
             pc_name: detect_pc_name(),
             track_title: self.media.title.clone(),
@@ -50,9 +165,9 @@ impl AppState {
             ],
             sessions: self.media.sessions.clone(),
             tunnel_url: crate::widgets::phone_drop::current_cloudflare_tunnel_url(),
-            battery_pct: if bat.has_battery { bat.percent } else { self.battery.percent },
-            battery_charging: if bat.has_battery { bat.charging } else { self.battery.charging },
-            has_battery: bat.has_battery || self.battery.has_battery,
+            battery_pct: bat_pct,
+            battery_charging: bat_chg,
+            has_battery: bat_has,
             focus_dnd: self.deep_focus_active,
             clipboard_items,
             focus,
@@ -60,6 +175,12 @@ impl AppState {
             album_art_bytes: art_bytes,
             album_art_mime: art_mime,
             brightness_pct: Some(self.brightness_level),
+            battery_health: bat_health,
+            focus_guard: focus_guard_snap,
+            recorder: recorder_snap,
+            live_ticker: live_ticker_snap,
+            clipboard_latest: latest_clip,
+            latest_clipboard_image: latest_clip_img,
         };
         if let Ok(mut g) = self.phone_remote_status.lock() {
             *g = snap;
@@ -776,6 +897,14 @@ impl AppState {
 
     pub fn recompute_targets(&mut self) {
         self.update_side_island_targets();
+        let tray_tgt = if self.is_widget_tray_open() { 1.0 } else { 0.0 };
+        if self.config.motion_preset == MotionPreset::ReducedMotion
+            || self.is_ultra_battery_saver()
+        {
+            self.widget_tray_t.snap(tray_tgt);
+        } else {
+            self.widget_tray_t.set_target(tray_tgt);
+        }
         let s = self.effective_scale();
         let ws = (self.config.notch_width_scale.clamp(0.85, 1.25)
             * self.config.notch_size_preset.width_multiplier())
@@ -1218,10 +1347,12 @@ impl AppState {
             || !self.calendar_sel_vis.is_settled()
             || !self.calendar_agenda_t.is_settled()
             || !self.widgets_edit_t.is_settled()
+            || !self.widget_tray_t.is_settled()
             || !self.widgets_float_mode_t.is_settled()
             || !self.widget_dock_hover_t.is_settled()
             || self.widget_resize.is_some()
             || self.widget_drag.as_ref().is_some_and(|d| d.dragging)
+            || self.tray_drag.as_ref().is_some_and(|d| d.dragging)
             || self.widget_card_anims.values().any(|a| !a.is_settled())
             || !self.content_sharpness_t.is_settled()
             || self.page_worm_vel.abs() > 0.004
@@ -1515,10 +1646,12 @@ impl AppState {
             || !self.calendar_sel_vis.is_settled()
             || !self.calendar_agenda_t.is_settled()
             || !self.widgets_edit_t.is_settled()
+            || !self.widget_tray_t.is_settled()
             || !self.widgets_float_mode_t.is_settled()
             || !self.widget_dock_hover_t.is_settled()
             || self.widget_resize.is_some()
             || self.widget_drag.as_ref().is_some_and(|d| d.dragging)
+            || self.tray_drag.as_ref().is_some_and(|d| d.dragging)
             || self.widget_card_anims.values().any(|a| !a.is_settled())
             || !self.content_sharpness_t.is_settled()
             || self.page_worm_vel.abs() > 0.004

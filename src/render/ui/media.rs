@@ -373,15 +373,42 @@ pub(super) unsafe fn draw_page_music(
     } else {
         app.media.artist.clone()
     };
+    let show_media_vis = app.config.visualizer_enabled && app.media.has_session;
+    let sub_right = if show_media_vis {
+        (title_right - 46.0).max(title_x + 40.0)
+    } else {
+        title_right.max(title_x + 40.0)
+    };
     draw_text_aligned(
         dc,
         if lm > 0.5 { &gpu.styles.small } else { &gpu.styles.body },
         &sub,
-        rect(title_x, title_y + 24.0, title_right.max(title_x + 40.0), title_y + 44.0),
+        rect(title_x, title_y + 24.0, sub_right, title_y + 44.0),
         rgba(255, 255, 255, 0.58 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
+    if show_media_vis {
+        let vis_r = rect(
+            (title_right - 40.0).max(title_x + 42.0),
+            title_y + 25.0,
+            title_right,
+            title_y + 43.0,
+        );
+        let vis_static = app.is_ultra_battery_saver()
+            || app.config.motion_preset == MotionPreset::ReducedMotion;
+        draw_visualizer_styled(
+            dc,
+            &app.spectrum,
+            vis_r,
+            app.media.is_playing,
+            app.config.visualizer_style,
+            app.phase_radians as f32,
+            vis_static,
+            rgba_f(acc_r, acc_g, acc_b, fade),
+            fade,
+        );
+    }
 
     // Exact Clean Minimalist Seekbar: Full-width slim pill, NO circular thumb knob, elapsed left & remaining right
     let sb_left_edge = lerp(title_x, x + 8.0, lm);

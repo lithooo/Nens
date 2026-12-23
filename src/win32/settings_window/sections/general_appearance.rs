@@ -638,222 +638,6 @@ pub(super) unsafe fn draw_general(
     y
 }
 
-unsafe fn draw_live_notch_preview_card(
-    dc: &ID2D1DeviceContext,
-    r: &SettingsRenderer,
-    g: &mut SettingsBridge,
-    x: f32,
-    mut y: f32,
-    w: f32,
-    cy_base: f32,
-    anchor_id: &'static str,
-) -> f32 {
-    y = draw_card_header(dc, r, x, y, w, "Live Notch Desktop Preview");
-    let card_h = 152.0_f32;
-    let card_r = rect(x, y, x + w, y + card_h);
-    draw_card_box(dc, card_r);
-    g.record_anchor(anchor_id, y - cy_base, card_h);
-    draw_card_highlight_if_active(dc, g, anchor_id, card_r, 14.0);
-
-    let mode = g.config.shape_mode;
-    let theme = g.config.theme;
-    let corner_preset = g.config.notch_corner_preset;
-    let font_preset = g.config.font_preset;
-    let exp_style = g.config.notch_expansion_style;
-
-    let (ar, ag, ab) = if theme == config::ThemeKind::MonochromeInk {
-        (0.93_f32, 0.94_f32, 0.96_f32)
-    } else if let Some(ref hx) = g.config.custom_accent_hex {
-        if let Some([cr, cg, cb]) = config::parse_hex_rgb(hx) {
-            (cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0)
-        } else {
-            (0.55, 0.36, 0.96)
-        }
-    } else if let AccentColorMode::Custom([cr, cg, cb]) = g.config.accent_override {
-        (cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0)
-    } else {
-        (0.55, 0.36, 0.96)
-    };
-
-    let bezel = rect(x + 14.0, y + 10.0, x + w - 14.0, y + 114.0);
-    fill_rounded(dc, bezel, 12.0, rgba(8, 8, 11, 1.0));
-    stroke_rounded(dc, bezel, 12.0, rgba(255, 255, 255, 0.08), 1.0);
-    // Subtle desktop horizon glow inside monitor bezel preview
-    fill_rounded(
-        dc,
-        rect(bezel.left + 12.0, bezel.bottom - 10.0, bezel.right - 12.0, bezel.bottom - 4.0),
-        3.0,
-        rgba((ar * 255.0) as u8, (ag * 255.0) as u8, (ab * 255.0) as u8, 0.14),
-    );
-
-    let t = g.preview_expand_t.value.clamp(0.0, 1.12);
-    let t_c = t.clamp(0.0, 1.0);
-    let b_cx = (bezel.left + bezel.right) * 0.5;
-    let base_w = match mode {
-        NotchShapeMode::MinimalSlimCapsule => 136.0,
-        NotchShapeMode::FlushTopBar => 176.0,
-        _ => 152.0,
-    };
-    let base_h = match mode {
-        NotchShapeMode::MinimalSlimCapsule => 18.0,
-        NotchShapeMode::FlushTopBar => 16.0,
-        _ => 22.0,
-    };
-    let exp_w = 276.0_f32;
-    let exp_h = 84.0_f32;
-    let cur_w = match exp_style {
-        config::NotchExpansionStyle::VerticalDrop => base_w + (exp_w - base_w) * t_c.min(1.0),
-        config::NotchExpansionStyle::CalmFadeScale => (base_w + (exp_w - base_w) * t_c) * (0.94 + 0.06 * t_c),
-        config::NotchExpansionStyle::ElasticStretch => base_w + (exp_w - base_w) * t,
-    };
-    let cur_h = match exp_style {
-        config::NotchExpansionStyle::VerticalDrop => base_h + (exp_h - base_h) * (t_c * t_c),
-        config::NotchExpansionStyle::CalmFadeScale => (base_h + (exp_h - base_h) * t_c) * (0.94 + 0.06 * t_c),
-        config::NotchExpansionStyle::ElasticStretch => base_h + (exp_h - base_h) * t,
-    };
-    let top_y = bezel.top + if mode.is_floating() { mode.top_gap_dip() * (1.0 - t_c * 0.2) } else { 0.0 };
-    let corner_scale = corner_preset.roundness_multiplier();
-    let rad = match mode {
-        NotchShapeMode::FlushTopBar => (6.0 + 10.0 * t_c) * corner_scale,
-        NotchShapeMode::MacBookNotch => (9.0 + 9.0 * t_c) * corner_scale,
-        _ => ((base_h * 0.5) + (16.0 - base_h * 0.5) * t_c) * corner_scale,
-    }
-    .clamp(4.0, 22.0);
-    let rim_col = match theme {
-        config::ThemeKind::PureStealth => rgba(0, 0, 0, 0.0),
-        config::ThemeKind::MonochromeInk => rgba(244, 244, 248, 0.28),
-        config::ThemeKind::ClassicSolidBlack => rgba(255, 255, 255, 0.16),
-    };
-    let acc_col = rgba((ar * 255.0) as u8, (ag * 255.0) as u8, (ab * 255.0) as u8, 0.96);
-
-    if mode == NotchShapeMode::PermanentSplitDualPill && t_c < 0.25 {
-        let split_a = 1.0 - t_c * 4.0;
-        let lw = cur_w * 0.65;
-        let rw = cur_w * 0.28;
-        let gap = 7.0;
-        let lx = b_cx - (lw + gap + rw) * 0.5;
-        let rx = lx + lw + gap;
-        let lr = rect(lx, top_y, lx + lw, top_y + cur_h);
-        let rr = rect(rx, top_y, rx + rw, top_y + cur_h);
-        fill_rounded(dc, lr, rad, rgba(0, 0, 0, split_a));
-        fill_rounded(dc, rr, rad, rgba(0, 0, 0, split_a));
-        if theme != config::ThemeKind::PureStealth {
-            stroke_rounded(dc, lr, rad, rim_col, 1.0);
-            stroke_rounded(dc, rr, rad, rim_col, 1.0);
-        }
-        fill_rounded(dc, rect(lx + 8.0, top_y + cur_h * 0.5 - 3.0, lx + 14.0, top_y + cur_h * 0.5 + 3.0), 3.0, acc_col);
-        fill_rounded(dc, rect(rx + 8.0, top_y + cur_h * 0.5 - 2.0, rx + rw - 8.0, top_y + cur_h * 0.5 + 2.0), 2.0, rgba(255, 255, 255, 0.48 * split_a));
-    } else {
-        let nr = rect(b_cx - cur_w * 0.5, top_y, b_cx + cur_w * 0.5, top_y + cur_h);
-        fill_rounded(dc, nr, rad, rgba(0, 0, 0, 1.0));
-        if theme != config::ThemeKind::PureStealth {
-            stroke_rounded(dc, nr, rad, rim_col, if theme == config::ThemeKind::MonochromeInk { 1.15 } else { 0.95 });
-        }
-        let lbl_fmt = if font_preset == config::FontPreset::TechMono { &r.f_mono } else { &r.f_bold };
-        if t_c < 0.45 {
-            let ca = 1.0 - t_c / 0.45;
-            fill_rounded(dc, rect(nr.left + 9.0, top_y + cur_h * 0.5 - 3.0, nr.left + 15.0, top_y + cur_h * 0.5 + 3.0), 3.0, acc_col);
-            draw_text_aligned(
-                dc,
-                lbl_fmt,
-                "Nens Live",
-                rect(nr.left + 20.0, top_y, nr.right - 20.0, top_y + cur_h),
-                rgba(244, 244, 248, 0.90 * ca),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
-        } else {
-            let ea = ((t_c - 0.35) / 0.65).clamp(0.0, 1.0);
-            draw_text_aligned(
-                dc,
-                lbl_fmt,
-                &format!("Nens · {}", mode.short_label()),
-                rect(nr.left + 12.0, nr.top + 6.0, nr.right - 12.0, nr.top + 24.0),
-                rgba(248, 250, 252, 0.96 * ea),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
-            );
-            fill_rounded(
-                dc,
-                rect(nr.left + 12.0, nr.top + 28.0, nr.left + 114.0, nr.bottom - 10.0),
-                8.0,
-                rgba(18, 18, 22, 0.96 * ea),
-            );
-            fill_rounded(
-                dc,
-                rect(nr.left + 122.0, nr.top + 28.0, nr.right - 12.0, nr.bottom - 10.0),
-                8.0,
-                rgba(26, 26, 30, 0.96 * ea),
-            );
-            fill_rounded(
-                dc,
-                rect(nr.left + 20.0, nr.top + 38.0, nr.left + 50.0, nr.top + 64.0),
-                6.0,
-                rgba((ar * 255.0) as u8, (ag * 255.0) as u8, (ab * 255.0) as u8, 0.32 * ea),
-            );
-            draw_text_aligned(
-                dc,
-                &r.f_small,
-                &format!("{} · {}", font_preset.label(), exp_style.label()),
-                rect(nr.left + 128.0, nr.top + 34.0, nr.right - 18.0, nr.bottom - 14.0),
-                rgba(214, 218, 232, 0.88 * ea),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                true,
-            );
-        }
-    }
-
-    let summary = format!(
-        "{} · {} · {} · {} · {}",
-        mode.short_label(),
-        theme.label(),
-        corner_preset.label(),
-        font_preset.label(),
-        exp_style.label(),
-    );
-    draw_text_aligned(
-        dc,
-        &r.f_small,
-        &summary,
-        rect(x + 16.0, y + 118.0, x + w - 128.0, y + 144.0),
-        rgba(165, 172, 190, 0.92),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    );
-
-    let btn_r = rect(x + w - 120.0, y + 118.0, x + w - 14.0, y + 144.0);
-    fill_rounded(
-        dc,
-        btn_r,
-        9.0,
-        if g.preview_expanded {
-            rgba((ar * 255.0) as u8, (ag * 255.0) as u8, (ab * 255.0) as u8, 0.86)
-        } else {
-            rgba(28, 28, 34, 1.0)
-        },
-    );
-    stroke_rounded(dc, btn_r, 9.0, rgba(255, 255, 255, 0.14), 0.9);
-    draw_text_aligned(
-        dc,
-        &r.f_bold,
-        if g.preview_expanded { "Collapse" } else { "Test Expand" },
-        btn_r,
-        rgba(255, 255, 255, 0.98),
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        true,
-    );
-    g.hit_boxes.push(HitBox {
-        x: btn_r.left,
-        y: btn_r.top,
-        w: btn_r.right - btn_r.left,
-        h: 26.0,
-        action: SettingsAction::ToggleLiveNotchPreviewExpand,
-        slider: None,
-    });
-
-    y + card_h + CARD_GAP
-}
-
 pub(super) unsafe fn draw_appearance(
     dc: &ID2D1DeviceContext,
     r: &SettingsRenderer,
@@ -864,13 +648,11 @@ pub(super) unsafe fn draw_appearance(
     cy_base: f32,
 ) -> f32 {
     let anim_s = (crate::app::get_tick_ms().saturating_sub(g.anim_start_ms) as f32) / 1000.0;
-    y = draw_live_notch_preview_card(dc, r, g, x, y, w, cy_base, "app_live_preview");
 
-    // 1. Notch Shape Live Preview Cards (all 5 OLED silhouettes)
+    // 1. Notch Shape Live Preview Cards (Classic, Floating, Dual Pill)
     y = draw_card_header(dc, r, x, y, w, "Notch Shape · Live Preview");
     let shape_h = 114.0_f32;
-    let gap_s = 10.0_f32;
-    let total_shapes_h = shape_h * 2.0 + gap_s;
+    let total_shapes_h = shape_h;
     g.record_anchor("app_shape_mode", y - cy_base, total_shapes_h);
 
     let draw_shape_preview = |dc: &ID2D1DeviceContext,
@@ -891,11 +673,7 @@ pub(super) unsafe fn draw_appearance(
         let ncx = (bezel.left + bezel.right) * 0.5;
         let morph = 0.5 - 0.5 * (anim_s * 1.55 + idx as f32 * 0.65).cos();
         let nw = (cw * 0.42 + 24.0 * morph).min(cw - 36.0);
-        let nh = match mode {
-            NotchShapeMode::MinimalSlimCapsule => 13.0 + 2.0 * morph,
-            NotchShapeMode::FlushTopBar => 12.0 + 2.0 * morph,
-            _ => 16.0 + 3.0 * morph,
-        };
+        let nh = 16.0 + 3.0 * morph;
         let is_float = mode.is_floating();
         let nt = if is_float {
             bezel.top + mode.top_gap_dip() - 1.2 * morph
@@ -914,7 +692,6 @@ pub(super) unsafe fn draw_appearance(
             stroke_rounded(dc, rect(rx, nt, rx + rw, nt + nh), nh * 0.49, rgba(255, 255, 255, 0.14), 0.8);
         } else {
             let cr_rad = match mode {
-                NotchShapeMode::FlushTopBar => 5.0,
                 NotchShapeMode::MacBookNotch => 8.0,
                 _ => nh * 0.49,
             };
@@ -924,55 +701,44 @@ pub(super) unsafe fn draw_appearance(
             }
         }
         draw_text_aligned(dc, &r.f_bold, mode.short_label(), rect(cx0 + 12.0, cy0 + 66.0, cx0 + cw - 12.0, cy0 + 86.0), rgba(248, 250, 252, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        draw_text_aligned(dc, &r.f_small, mode.subtitle(), rect(cx0 + 12.0, cy0 + 86.0, cx0 + cw - 12.0, cy0 + 106.0), rgba(148, 154, 174, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(dc, &r.f_small, mode.subtitle(), rect(cx0 + 12.0, cy0 + 86.0, cx0 + cw - 12.0, cy0 + 106.0), rgba(162, 169, 188, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING, true);
         g.hit_boxes.push(HitBox { x: cr.left, y: cr.top, w: cw, h: shape_h, action: SettingsAction::SetShapeMode(mode), slider: None });
     };
 
-    let row1_w = (w - 12.0) * 0.5;
-    for (idx, mode) in [NotchShapeMode::MacBookNotch, NotchShapeMode::DynamicIsland]
-        .into_iter()
-        .enumerate()
-    {
-        draw_shape_preview(dc, g, mode, x + idx as f32 * (row1_w + 12.0), y, row1_w, idx);
-    }
-    let row2_w = (w - 20.0) / 3.0;
-    let row2_y = y + shape_h + gap_s;
-    for (idx, mode) in [
-        NotchShapeMode::MinimalSlimCapsule,
-        NotchShapeMode::PermanentSplitDualPill,
-        NotchShapeMode::FlushTopBar,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        draw_shape_preview(dc, g, mode, x + idx as f32 * (row2_w + 10.0), row2_y, row2_w, idx + 2);
+    let col_w = (w - 20.0) / 3.0;
+    for (idx, mode) in NotchShapeMode::UI_OPTIONS.into_iter().enumerate() {
+        draw_shape_preview(dc, g, mode, x + idx as f32 * (col_w + 10.0), y, col_w, idx);
     }
     y += total_shapes_h + CARD_GAP;
 
     // 2. OLED Theme & Custom Accent Color
     y = draw_card_header(dc, r, x, y, w, "OLED Theme & Accent Color");
-    let theme_card_h = 276.0_f32;
+    let theme_card_h = 294.0_f32;
     let theme_box = rect(x, y, x + w, y + theme_card_h);
     draw_card_box(dc, theme_box);
 
     // Row 1: OLED Theme
-    g.record_anchor("app_theme", y - cy_base, 86.0);
-    draw_card_highlight_if_active(dc, g, "app_theme", rect(x + 2.0, y + 2.0, x + w - 2.0, y + 84.0), 12.0);
+    g.record_anchor("app_theme", y - cy_base, 102.0);
+    draw_card_highlight_if_active(dc, g, "app_theme", rect(x + 2.0, y + 2.0, x + w - 2.0, y + 102.0), 12.0);
     draw_text_aligned(dc, &r.f_body, "OLED Theme Palette", rect(x + 16.0, y + 10.0, x + w - 16.0, y + 30.0), rgba(244, 244, 248, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    draw_text_aligned(dc, &r.f_small, "Switch between Classic Solid Black, zero-rim Pure Stealth, and high-contrast Monochrome Ink.", rect(x + 16.0, y + 29.0, x + w - 16.0, y + 46.0), rgba(148, 154, 174, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    draw_text_aligned(dc, &r.f_small, g.config.theme.subtitle(), rect(x + 16.0, y + 29.0, x + w - 16.0, y + 46.0), rgba(168, 175, 196, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     let th_w = (w - 32.0 - 12.0) / 3.0;
     for (ti, th) in config::ThemeKind::ALL.into_iter().enumerate() {
         let bx = x + 16.0 + ti as f32 * (th_w + 6.0);
-        let br = rect(bx, y + 50.0, bx + th_w, y + 80.0);
+        let br = rect(bx, y + 50.0, bx + th_w, y + 96.0);
         let sel = g.config.theme == th;
-        fill_rounded(dc, br, 8.0, if sel { rgba(139, 92, 246, 0.88) } else { rgba(26, 26, 29, 1.0) });
-        draw_text_aligned(dc, if sel { &r.f_bold } else { &r.f_small }, th.label(), br, rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        g.hit_boxes.push(HitBox { x: br.left, y: br.top, w: th_w, h: 30.0, action: SettingsAction::SetThemeKind(th), slider: None });
+        fill_rounded(dc, br, 10.0, if sel { rgba(139, 92, 246, 0.88) } else { rgba(26, 26, 29, 1.0) });
+        if sel {
+            stroke_rounded(dc, br, 10.0, rgba(196, 181, 253, 0.55), 1.0);
+        }
+        draw_text_aligned(dc, if sel { &r.f_bold } else { &r.f_small }, th.label(), rect(br.left + 6.0, br.top + 6.0, br.right - 6.0, br.top + 25.0), rgba(255, 255, 255, if sel { 1.0 } else { 0.90 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        draw_text_aligned(dc, &r.f_small, th.short_desc(), rect(br.left + 6.0, br.top + 24.0, br.right - 6.0, br.bottom - 5.0), rgba(235, 238, 248, if sel { 0.92 } else { 0.62 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        g.hit_boxes.push(HitBox { x: br.left, y: br.top, w: th_w, h: 46.0, action: SettingsAction::SetThemeKind(th), slider: None });
     }
-    draw_row_divider(dc, x, y + 88.0, w);
+    draw_row_divider(dc, x, y + 106.0, w);
 
     // Row 2: Curated Accent Swatches + #RRGGBB Input + Reset
-    let hx_y = y + 96.0;
+    let hx_y = y + 114.0;
     g.record_anchor("app_accent_hex", hx_y - cy_base, 112.0);
     draw_card_highlight_if_active(dc, g, "app_accent_hex", rect(x + 2.0, hx_y - 4.0, x + w - 2.0, hx_y + 110.0), 12.0);
     draw_text_aligned(dc, &r.f_body, "Custom Accent Color (#RRGGBB)", rect(x + 16.0, hx_y, x + w - 260.0, hx_y + 22.0), rgba(244, 244, 248, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
@@ -1008,10 +774,10 @@ pub(super) unsafe fn draw_appearance(
     fill_rounded(dc, rst_hex_r, 8.0, rgba(28, 29, 34, 0.95));
     draw_text_aligned(dc, &r.f_small, "Reset", rst_hex_r, rgba(220, 224, 236, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER, true);
     g.hit_boxes.push(HitBox { x: rst_hex_r.left, y: rst_hex_r.top, w: 114.0, h: 34.0, action: SettingsAction::SetCustomAccentHex(None), slider: None });
-    draw_row_divider(dc, x, y + 188.0, w);
+    draw_row_divider(dc, x, y + 206.0, w);
 
     // Row 3: Album-Art vs Fixed Accent Tint Override
-    let ay = y + 196.0;
+    let ay = y + 214.0;
     g.record_anchor("app_accent_override", ay - cy_base, 76.0);
     draw_card_highlight_if_active(dc, g, "app_accent_override", rect(x + 2.0, ay - 4.0, x + w - 2.0, y + theme_card_h - 2.0), 12.0);
     draw_text_aligned(dc, &r.f_body, "Dynamic Accent Tint", rect(x + 16.0, ay + 4.0, x + w - 280.0, ay + 24.0), rgba(244, 244, 248, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
@@ -1322,51 +1088,31 @@ pub(super) unsafe fn draw_motion_and_feel(
     w: f32,
     cy_base: f32,
 ) -> f32 {
-    y = draw_live_notch_preview_card(dc, r, g, x, y, w, cy_base, "mot_live_preview");
-
-    // 1. Motion Presets & Live Spring Preview
-    y = draw_card_header(dc, r, x, y, w, "Motion Presets & Live Spring Preview");
-    let mp_h = 148.0_f32;
+    // 1. Motion Physics Presets
+    y = draw_card_header(dc, r, x, y, w, "Motion Physics Presets");
+    let mp_h = 98.0_f32;
     let mp_box = rect(x, y, x + w, y + mp_h);
     draw_card_box(dc, mp_box);
     g.record_anchor("mot_preset", y - cy_base, mp_h);
     draw_card_highlight_if_active(dc, g, "mot_preset", mp_box, 14.0);
 
     draw_text_aligned(dc, &r.f_body, "Motion Physics Preset", rect(x + 16.0, y + 10.0, x + w - 16.0, y + 30.0), rgba(244, 244, 248, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    draw_text_aligned(dc, &r.f_small, "Pick Fluid iOS, Snappy, Silky, or instant Reduced Motion across all Notch animations.", rect(x + 16.0, y + 29.0, x + w - 16.0, y + 46.0), rgba(148, 154, 174, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    let preset_hint = match g.config.motion_preset {
+        MotionPreset::FluidIos => "Elastic iOS spring with gentle bounce and natural momentum.",
+        MotionPreset::Snappy => "Fast, high-stiffness response with crisp minimal settle.",
+        MotionPreset::Silky => "Calm, low-stiffness glide with zero overshoot.",
+        MotionPreset::ReducedMotion => "Instant snap transitions with zero spring animation.",
+    };
+    draw_text_aligned(dc, &r.f_small, preset_hint, rect(x + 16.0, y + 29.0, x + w - 16.0, y + 46.0), rgba(162, 169, 188, 0.94), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     let mw4 = (w - 32.0 - 18.0) / 4.0;
     for (idx, mp) in MotionPreset::all().into_iter().enumerate() {
         let bx = x + 16.0 + idx as f32 * (mw4 + 6.0);
-        let br = rect(bx, y + 50.0, bx + mw4, y + 82.0);
+        let br = rect(bx, y + 52.0, bx + mw4, y + 84.0);
         let sel = g.config.motion_preset == mp;
-        fill_rounded(dc, br, 8.0, if sel { rgba(236, 72, 153, 0.86) } else { rgba(255, 255, 255, 0.06) });
+        fill_rounded(dc, br, 8.0, if sel { rgba(236, 72, 153, 0.86) } else { rgba(26, 26, 29, 1.0) });
         draw_text_aligned(dc, &r.f_bold, mp.label(), br, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
         g.hit_boxes.push(HitBox { x: br.left, y: br.top, w: mw4, h: 32.0, action: SettingsAction::SetMotionPreset(mp), slider: None });
     }
-    let bar_r = rect(x + 16.0, y + 90.0, x + w - 16.0, y + 136.0);
-    fill_rounded(dc, bar_r, 12.0, rgba(0, 0, 0, 1.0));
-    let rail_y = (bar_r.top + bar_r.bottom) * 0.5;
-    fill_rounded(dc, rect(bar_r.left + 16.0, rail_y - 2.0, bar_r.right - 16.0, rail_y + 2.0), 2.0, rgba(255, 255, 255, 0.08));
-    let sp_val = g.motion_preview_spring.value;
-    let pill_w = 54.0 + 36.0 * sp_val.clamp(0.0, 1.15);
-    let travel_w = ((bar_r.right - bar_r.left) - 32.0 - 92.0).max(40.0);
-    let pill_x = (bar_r.left + 16.0 + travel_w * sp_val).clamp(bar_r.left + 8.0, bar_r.right - pill_w - 8.0);
-    let pill_r = rect(pill_x, rail_y - 11.0, pill_x + pill_w, rail_y + 11.0);
-    let pill_col = match g.config.motion_preset {
-        MotionPreset::FluidIos => rgba(99, 102, 241, 0.94),
-        MotionPreset::Snappy => rgba(255, 55, 95, 0.92),
-        MotionPreset::Silky => rgba(56, 189, 248, 0.90),
-        MotionPreset::ReducedMotion => rgba(161, 161, 175, 0.82),
-    };
-    fill_rounded(dc, pill_r, 11.0, pill_col);
-    let preset_desc = match g.config.motion_preset {
-        MotionPreset::FluidIos => "Fluid · Elastic iOS",
-        MotionPreset::Snappy => "Snappy · Crisp",
-        MotionPreset::Silky => "Silky · Gentle",
-        MotionPreset::ReducedMotion => "Reduced · Instant",
-    };
-    draw_text_aligned(dc, &r.f_small, preset_desc, rect(bar_r.left + 16.0, bar_r.top + 2.0, bar_r.right - 14.0, bar_r.top + 20.0), rgba(168, 176, 198, 0.86), DWRITE_TEXT_ALIGNMENT_TRAILING, true);
-    g.hit_boxes.push(HitBox { x: bar_r.left, y: bar_r.top, w: bar_r.right - bar_r.left, h: 46.0, action: SettingsAction::SetMotionPreset(g.config.motion_preset), slider: None });
     y += mp_h + CARD_GAP;
 
     // 1b. Notch Expansion Style

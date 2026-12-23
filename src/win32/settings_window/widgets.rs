@@ -37,14 +37,14 @@ pub(super) unsafe fn draw_card_header(
 ) -> f32 {
     draw_text_aligned(
         dc,
-        &r.f_small,
+        &r.f_bold,
         title,
-        rect(x + 4.0, y, x + w - 4.0, y + 20.0),
-        rgba(148, 154, 174, 0.96),
+        rect(x + 4.0, y, x + w - 4.0, y + 22.0),
+        rgba(222, 228, 244, 0.98),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
-    y + 24.0
+    y + 26.0
 }
 
 pub(super) unsafe fn draw_card_box(dc: &ID2D1DeviceContext, r_box: D2D_RECT_F) {
@@ -256,6 +256,15 @@ pub(super) enum CardRow<'a> {
         on: bool,
         action: SettingsAction,
     },
+    ToggleWithButton {
+        id: &'static str,
+        title: &'a str,
+        subtitle: &'a str,
+        on: bool,
+        action: SettingsAction,
+        btn_label: &'a str,
+        btn_action: SettingsAction,
+    },
     Slider {
         id: &'static str,
         title: &'a str,
@@ -300,6 +309,7 @@ impl<'a> CardRow<'a> {
     fn id(&self) -> &'static str {
         match self {
             Self::Toggle { id, .. }
+            | Self::ToggleWithButton { id, .. }
             | Self::Slider { id, .. }
             | Self::Stepper { id, .. }
             | Self::Button { id, .. }
@@ -311,6 +321,7 @@ impl<'a> CardRow<'a> {
     fn right_reserved_w(&self) -> f32 {
         match self {
             Self::Toggle { .. } => 60.0,
+            Self::ToggleWithButton { .. } => 122.0,
             Self::Slider { .. } => 204.0,
             Self::Stepper { .. } => 134.0,
             Self::Button { btn_label, .. } => {
@@ -329,6 +340,7 @@ impl<'a> CardRow<'a> {
         let text_w = text_right - text_left;
         let (title, sub, conflict_extra) = match self {
             Self::Toggle { title, subtitle, .. }
+            | Self::ToggleWithButton { title, subtitle, .. }
             | Self::Slider { title, subtitle, .. }
             | Self::Stepper { title, subtitle, .. }
             | Self::Button { title, subtitle, .. }
@@ -377,6 +389,7 @@ pub(super) unsafe fn draw_settings_card(
 
         let (title, sub) = match row {
             CardRow::Toggle { title, subtitle, .. }
+            | CardRow::ToggleWithButton { title, subtitle, .. }
             | CardRow::Slider { title, subtitle, .. }
             | CardRow::Stepper { title, subtitle, .. }
             | CardRow::Button { title, subtitle, .. }
@@ -406,6 +419,67 @@ pub(super) unsafe fn draw_settings_card(
         );
 
         match row {
+            CardRow::ToggleWithButton { on, action, btn_label, btn_action, .. } => {
+                let sw_x = x + w - 58.0;
+                let sw_y = ctrl_cy - 12.0;
+                let btn_w = 54.0_f32;
+                let br = rect(sw_x - 8.0 - btn_w, ctrl_cy - 13.0, sw_x - 8.0, ctrl_cy + 13.0);
+                let (cx_d, cy_d) = g.cursor_dip;
+                let hov = cx_d >= br.left && cx_d <= br.right && cy_d >= br.top && cy_d <= br.bottom;
+                fill_rounded(
+                    dc,
+                    br,
+                    8.0,
+                    if hov { rgba(56, 189, 248, 0.28) } else { rgba(255, 255, 255, 0.10) },
+                );
+                stroke_rounded(
+                    dc,
+                    br,
+                    8.0,
+                    if hov { rgba(56, 189, 248, 0.65) } else { rgba(255, 255, 255, 0.10) },
+                    0.8,
+                );
+                draw_text_aligned(
+                    dc,
+                    &r.f_small,
+                    btn_label,
+                    br,
+                    if hov { rgba(224, 242, 254, 1.0) } else { rgba(244, 244, 248, 0.96) },
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                g.hit_boxes.push(HitBox {
+                    x: br.left,
+                    y: br.top,
+                    w: btn_w,
+                    h: 26.0,
+                    action: btn_action.clone(),
+                    slider: None,
+                });
+
+                let sw_r = rect(sw_x, sw_y, sw_x + 42.0, sw_y + 24.0);
+                fill_rounded(
+                    dc,
+                    sw_r,
+                    12.0,
+                    if *on { rgba(52, 199, 89, 1.0) } else { rgba(58, 61, 74, 1.0) },
+                );
+                let knob_x = if *on { sw_x + 20.0 } else { sw_x + 2.0 };
+                fill_rounded(
+                    dc,
+                    rect(knob_x, sw_y + 2.0, knob_x + 20.0, sw_y + 22.0),
+                    10.0,
+                    rgba(255, 255, 255, 1.0),
+                );
+                g.hit_boxes.push(HitBox {
+                    x: sw_x - 4.0,
+                    y: ry,
+                    w: 58.0,
+                    h: row_h,
+                    action: action.clone(),
+                    slider: None,
+                });
+            }
             CardRow::Toggle { on, action, .. } => {
                 let sw_x = x + w - 58.0;
                 let sw_y = ctrl_cy - 12.0;

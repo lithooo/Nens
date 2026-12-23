@@ -99,6 +99,95 @@ pub(in crate::render::ui) unsafe fn draw_circular_progress_ring(
     }
 }
 
+/// Pure summary of the geometry produced by a `VisualizerStyle`, useful for verification tests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualizerGeometrySummary {
+    pub style: crate::config::VisualizerStyle,
+    pub primitive_kind: &'static str,
+    pub count: usize,
+    pub primary_metric: f32,
+    pub frozen: bool,
+}
+
+#[inline]
+fn visualizer_effective_band(spectrum: &[f32; 5], i: usize, playing: bool, static_mode: bool) -> f32 {
+    if static_mode {
+        match i % 5 {
+            0 => 0.36,
+            1 => 0.68,
+            2 => 0.54,
+            3 => 0.34,
+            _ => 0.48,
+        }
+    } else if playing {
+        spectrum[i.min(4)].clamp(0.06, 1.0)
+    } else {
+        0.16
+    }
+}
+
+/// Evaluates the distinct geometric signature for any of the 5 `VisualizerStyle` variants.
+#[must_use]
+pub fn evaluate_visualizer_style(
+    style: crate::config::VisualizerStyle,
+    spectrum: &[f32; 5],
+    playing: bool,
+    phase: f32,
+    static_mode: bool,
+) -> VisualizerGeometrySummary {
+    let eff = |i: usize| visualizer_effective_band(spectrum, i, playing, static_mode);
+    let avg = (0..4).map(eff).sum::<f32>() * 0.25;
+    match style {
+        crate::config::VisualizerStyle::ClassicBars => VisualizerGeometrySummary {
+            style,
+            primitive_kind: "bottom_bars",
+            count: 4,
+            primary_metric: (4.0 + eff(1) * 10.0).min(14.0),
+            frozen: static_mode,
+        },
+        crate::config::VisualizerStyle::LiquidWave => {
+            let ph = if static_mode || !playing {
+                0.0
+            } else {
+                (phase * 1.4).sin() * 1.2
+            };
+            VisualizerGeometrySummary {
+                style,
+                primitive_kind: "bezier_wave",
+                count: 5,
+                primary_metric: (2.0 + eff(1) * 5.2 + ph).clamp(1.2, 6.8),
+                frozen: static_mode,
+            }
+        }
+        crate::config::VisualizerStyle::DotMatrixOled => {
+            let lit_total: usize = (0..4)
+                .map(|c| ((eff(c) * 4.0).ceil() as usize).clamp(1, 4))
+                .sum();
+            VisualizerGeometrySummary {
+                style,
+                primitive_kind: "dot_matrix",
+                count: 16,
+                primary_metric: lit_total as f32,
+                frozen: static_mode,
+            }
+        }
+        crate::config::VisualizerStyle::MirroredCenterBars => VisualizerGeometrySummary {
+            style,
+            primitive_kind: "mirrored_bars",
+            count: 4,
+            primary_metric: (2.0 + eff(1) * 5.2).min(6.8) * 2.0,
+            frozen: static_mode,
+        },
+        crate::config::VisualizerStyle::MinimalPulse => VisualizerGeometrySummary {
+            style,
+            primitive_kind: "pulse_orb_halo",
+            count: 3,
+            primary_metric: 2.6 + avg * 2.4,
+            frozen: static_mode,
+        },
+    }
+}
+
 pub(in crate::render::ui) unsafe fn draw_mini_spectrum(
     dc: &ID2D1DeviceContext,
     spectrum: &[f32; 5],
@@ -135,119 +224,204 @@ pub(in crate::render::ui) unsafe fn draw_mini_spectrum_styled(
     active_col: D2D1_COLOR_F,
     fade: f32,
 ) {
+    draw_visualizer_styled(
+        dc,
+        spectrum,
+        rect(x, base_y - 14.0, x + 20.0, base_y),
+        playing,
+        style,
+        phase,
+        static_mode,
+        active_col,
+        fade,
+    );
+}
+
+/// Renders any of the 5 visually distinct audio visualizer styles fitted cleanly into `dst`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn draw_visualizer_styled(
+    dc: &ID2D1DeviceContext,
+    spectrum: &[f32; 5],
+    dst: D2D_RECT_F,
+    playing: bool,
+    style: crate::config::VisualizerStyle,
+    phase: f32,
+    static_mode: bool,
+    active_col: D2D1_COLOR_F,
+    fade: f32,
+) {
+    let w = (dst.right - dst.left).max(16.0);
+    let h = (dst.bottom - dst.top).max(10.0);
+    let cy = (dst.top + dst.bottom) * 0.5;
     let col = if playing {
         active_col
     } else {
         rgba(255, 255, 255, 0.42 * fade)
     };
-    let eff = |i: usize| -> f32 {
-        if static_mode {
-            match i % 4 {
-                0 => 0.35,
-                1 => 0.65,
-                2 => 0.50,
-                _ => 0.30,
-            }
-        } else if playing {
-            spectrum[i.min(4)].clamp(0.05, 1.0)
-        } else {
-            0.16
-        }
-    };
+    let eff = |i: usize| visualizer_effective_band(spectrum, i, playing, static_mode);
+    let bar_count: usize = if w >= 30.0 { 5 } else { 4 };
+
     match style {
         crate::config::VisualizerStyle::ClassicBars => {
-            for i in 0..4 {
-                let bh = (4.0 + eff(i) * 10.0).min(14.0);
-                let bx = x + i as f32 * 5.0;
-                fill_rounded(dc, rect(bx, base_y - bh, bx + 3.0, base_y), 1.5, col);
+            let gap = if bar_count == 5 { 2.4 } else { 2.0 };
+            let bw = ((w - gap * (bar_count.saturating_sub(1) as f32)) / bar_count as f32)
+                .clamp(2.4, 4.2);
+            let total_w = bw * bar_count as f32 + gap * (bar_count.saturating_sub(1) as f32);
+            let start_x = dst.left + (w - total_w) * 0.5;
+            for i in 0..bar_count {
+                let bh = (h * 0.24 + eff(i) * h * 0.74).min(h);
+                let bx = start_x + i as f32 * (bw + gap);
+                fill_rounded(dc, rect(bx, dst.bottom - bh, bx + bw, dst.bottom), bw * 0.5, col);
             }
         }
         crate::config::VisualizerStyle::LiquidWave => {
-            let cy = base_y - 6.5;
-            if let (Ok(factory), Some(br)) = (dc.GetFactory(), solid_brush(dc, col)) {
+            let wave_pts: usize = if w >= 30.0 { 7 } else { 5 };
+            let dx = w / (wave_pts.saturating_sub(1) as f32);
+            let max_amp = (h * 0.44).max(3.0);
+            if let Ok(factory) = dc.GetFactory() {
                 if let Ok(path) = factory.CreatePathGeometry() {
                     if let Ok(sink) = path.Open() {
-                        let pts: Vec<(f32, f32)> = (0..5)
-                            .map(|i| {
-                                let px = x + i as f32 * 4.5;
-                                let dir = if i % 2 == 0 { -1.0 } else { 1.0 };
-                                let ph = if static_mode || !playing {
-                                    0.0
-                                } else {
-                                    (phase * 1.4 + i as f32 * 0.9).sin() * 1.2
-                                };
-                                let amp = (2.0 + eff(i) * 5.2 + ph).clamp(1.2, 6.8);
-                                (px, cy + dir * amp * 0.85)
-                            })
-                            .collect();
+                        let mut pts = Vec::with_capacity(wave_pts);
+                        for i in 0..wave_pts {
+                            let px = dst.left + i as f32 * dx;
+                            let dir = if i % 2 == 0 { -1.0 } else { 1.0 };
+                            let env = if i == 0 || i == wave_pts - 1 {
+                                0.35
+                            } else {
+                                1.0
+                            };
+                            let ph = if static_mode || !playing {
+                                0.0
+                            } else {
+                                (phase * 1.65 + i as f32 * 0.95).sin() * (max_amp * 0.28)
+                            };
+                            let amp = (eff(i % 5) * max_amp * 0.85 * env + ph * env)
+                                .clamp(1.0, max_amp);
+                            pts.push((px, cy + dir * amp));
+                        }
                         sink.BeginFigure(Vector2::new(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
-                        for w in pts.windows(2) {
-                            let mx = (w[0].0 + w[1].0) * 0.5;
-                            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
-                                point1: Vector2::new(mx, w[0].1),
-                                point2: Vector2::new(mx, w[1].1),
-                                point3: Vector2::new(w[1].0, w[1].1),
-                            });
+                        for pair in pts.windows(2) {
+                            let mx = (pair[0].0 + pair[1].0) * 0.5;
+                            sink.AddBezier(
+                                &windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                                    point1: Vector2::new(mx, pair[0].1),
+                                    point2: Vector2::new(mx, pair[1].1),
+                                    point3: Vector2::new(pair[1].0, pair[1].1),
+                                },
+                            );
                         }
                         sink.EndFigure(D2D1_FIGURE_END_OPEN);
                         let _ = sink.Close();
-                        dc.DrawGeometry(&path, &*br, 1.65, None);
+                        if !static_mode && playing {
+                            if let Some(glow_br) =
+                                solid_brush(dc, rgba_f(col.r, col.g, col.b, col.a * 0.34))
+                            {
+                                dc.DrawGeometry(&path, &*glow_br, 2.8, None);
+                            }
+                        }
+                        if let Some(br) = solid_brush(dc, col) {
+                            dc.DrawGeometry(&path, &*br, 1.55, None);
+                        }
                     }
                 }
             }
         }
         crate::config::VisualizerStyle::DotMatrixOled => {
-            for col_i in 0..4usize {
-                let lit = ((eff(col_i) * 4.0).ceil() as usize).clamp(1, 4);
-                let bx = x + col_i as f32 * 4.8;
-                for row_i in 0..4usize {
-                    let dy = base_y - 2.0 - row_i as f32 * 3.4;
-                    let on = row_i < lit;
-                    let dot_c = if on {
+            let rows = 4usize;
+            let gap_x = if bar_count == 5 { 2.2 } else { 1.9 };
+            let gap_y = 1.4_f32;
+            let dot_w = ((w - gap_x * (bar_count.saturating_sub(1) as f32)) / bar_count as f32)
+                .clamp(2.2, 4.0);
+            let dot_h = ((h - gap_y * (rows.saturating_sub(1) as f32)) / rows as f32)
+                .clamp(1.8, 3.0);
+            let total_w = dot_w * bar_count as f32 + gap_x * (bar_count.saturating_sub(1) as f32);
+            let total_h = dot_h * rows as f32 + gap_y * (rows.saturating_sub(1) as f32);
+            let start_x = dst.left + (w - total_w) * 0.5;
+            let base_y = dst.bottom - (h - total_h) * 0.5;
+            for col_i in 0..bar_count {
+                let lit = ((eff(col_i) * rows as f32).ceil() as usize).clamp(1, rows);
+                let bx = start_x + col_i as f32 * (dot_w + gap_x);
+                for row_i in 0..rows {
+                    let dy_bot = base_y - row_i as f32 * (dot_h + gap_y);
+                    let dot_c = if row_i < lit {
                         col
                     } else {
                         rgba(255, 255, 255, 0.14 * fade)
                     };
-                    fill_rounded(dc, rect(bx, dy - 1.2, bx + 2.6, dy + 1.2), 1.2, dot_c);
+                    fill_rounded(
+                        dc,
+                        rect(bx, dy_bot - dot_h, bx + dot_w, dy_bot),
+                        dot_h.min(dot_w) * 0.45,
+                        dot_c,
+                    );
                 }
             }
         }
         crate::config::VisualizerStyle::MirroredCenterBars => {
-            let cy = base_y - 6.5;
-            for i in 0..4usize {
-                let half_h = (2.0 + eff(i) * 5.2).min(6.8);
-                let bx = x + i as f32 * 5.0;
-                fill_rounded(dc, rect(bx, cy - half_h, bx + 3.0, cy + half_h), 1.5, col);
-            }
-        }
-        crate::config::VisualizerStyle::MinimalPulse => {
-            let avg = (0..4).map(eff).sum::<f32>() * 0.25;
-            let cx_p = x + 9.0;
-            let cy_p = base_y - 6.5;
-            let line_half = 4.0 + avg * 5.0;
-            if let Some(br) = solid_brush(dc, rgba_f(col.r, col.g, col.b, col.a * 0.55)) {
+            if let Some(axis_br) = solid_brush(dc, rgba_f(col.r, col.g, col.b, col.a * 0.30)) {
                 dc.DrawLine(
-                    Vector2::new(cx_p - line_half, cy_p),
-                    Vector2::new(cx_p + line_half, cy_p),
-                    &*br,
-                    1.4,
+                    Vector2::new(dst.left, cy),
+                    Vector2::new(dst.right, cy),
+                    &*axis_br,
+                    0.75,
                     None,
                 );
             }
-            let orb_r = 2.6 + avg * 2.4;
+            let gap = if bar_count == 5 { 2.4 } else { 2.0 };
+            let bw = ((w - gap * (bar_count.saturating_sub(1) as f32)) / bar_count as f32)
+                .clamp(2.4, 4.2);
+            let total_w = bw * bar_count as f32 + gap * (bar_count.saturating_sub(1) as f32);
+            let start_x = dst.left + (w - total_w) * 0.5;
+            let max_half = (h * 0.48).max(3.0);
+            for i in 0..bar_count {
+                let half_h = (max_half * 0.22 + eff(i) * max_half * 0.78).min(max_half);
+                let bx = start_x + i as f32 * (bw + gap);
+                fill_rounded(dc, rect(bx, cy - half_h, bx + bw, cy + half_h), bw * 0.5, col);
+            }
+        }
+        crate::config::VisualizerStyle::MinimalPulse => {
+            let avg = (0..bar_count).map(eff).sum::<f32>() / bar_count as f32;
+            let cx_p = (dst.left + dst.right) * 0.5;
+            let line_half = (w * 0.24 + avg * w * 0.24).min(w * 0.48);
+            if let Some(br) = solid_brush(dc, rgba_f(col.r, col.g, col.b, col.a * 0.52)) {
+                dc.DrawLine(
+                    Vector2::new(cx_p - line_half, cy),
+                    Vector2::new(cx_p + line_half, cy),
+                    &*br,
+                    1.3,
+                    None,
+                );
+            }
+            let orb_r = ((h * 0.16) + avg * (h * 0.18)).clamp(2.4, h * 0.34);
+            let halo_r = (orb_r + 1.8 + avg * 2.2).min(h * 0.48);
+            if let Some(ring_br) = solid_brush(
+                dc,
+                rgba_f(col.r, col.g, col.b, if playing { 0.45 * fade } else { 0.20 * fade }),
+            ) {
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(cx_p, cy),
+                        radiusX: halo_r,
+                        radiusY: halo_r,
+                    },
+                    &*ring_br,
+                    1.15,
+                    None,
+                );
+            }
             if !static_mode && playing {
                 paint_radial_glow(
                     dc,
                     cx_p,
-                    cy_p,
-                    orb_r * 2.1,
-                    orb_r * 2.1,
-                    rgba_f(col.r, col.g, col.b, 0.30 * fade),
+                    cy,
+                    halo_r * 1.65,
+                    halo_r * 1.65,
+                    rgba_f(col.r, col.g, col.b, 0.28 * fade),
                 );
             }
             fill_rounded(
                 dc,
-                rect(cx_p - orb_r, cy_p - orb_r, cx_p + orb_r, cy_p + orb_r),
+                rect(cx_p - orb_r, cy - orb_r, cx_p + orb_r, cy + orb_r),
                 orb_r,
                 col,
             );

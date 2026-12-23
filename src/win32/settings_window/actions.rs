@@ -476,7 +476,6 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::SetMotionPreset(mp) => {
                 g.config.motion_preset = mp;
-                g.trigger_motion_preview();
                 should_save_immediate = true;
             }
             SettingsAction::ToggleTopEdgeHint => {
@@ -562,10 +561,6 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::ToggleRecMicAudio => {
                 g.config.recorder.record_mic_audio = !g.config.recorder.record_mic_audio;
-                should_save_immediate = true;
-            }
-            SettingsAction::ToggleRecExcludeNotch => {
-                g.config.recorder.exclude_notch = !g.config.recorder.exclude_notch;
                 should_save_immediate = true;
             }
             SettingsAction::ToggleRecCountdown => {
@@ -677,15 +672,12 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                     }
                     SliderKind::SpringSpeedScale => {
                         g.config.spring_speed_scale = 0.50 + r * (2.00 - 0.50);
-                        g.sync_motion_preview_tuning();
                     }
                     SliderKind::SpringDampingScale => {
                         g.config.spring_damping_scale = 0.75 + r * (1.35 - 0.75);
-                        g.sync_motion_preview_tuning();
                     }
                     SliderKind::DockRevealSpeed => {
                         g.config.dock_reveal_speed = 0.50 + r * (2.50 - 0.50);
-                        g.sync_motion_preview_tuning();
                     }
                     SliderKind::MagneticPullStrength => {
                         g.config.magnetic_edge_pull_strength = r * 2.50;
@@ -1438,30 +1430,9 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.weather_ambient_motion = !g.config.weather_ambient_motion;
                 should_save_immediate = true;
             }
-            SettingsAction::ToggleLiveNotchPreviewExpand => {
-                g.preview_expanded = !g.preview_expanded;
-                let speed = g.config.spring_speed_scale.clamp(0.5, 2.0);
-                let damp = g.config.spring_damping_scale.clamp(0.75, 1.35);
-                match g.config.motion_preset {
-                    MotionPreset::FluidIos => g.preview_expand_t.tune_freq_damping(20.0 * speed, (0.72 * damp).clamp(0.55, 1.05)),
-                    MotionPreset::Snappy => g.preview_expand_t.tune_freq_damping(30.0 * speed, (0.88 * damp).clamp(0.60, 1.05)),
-                    MotionPreset::Silky => g.preview_expand_t.tune_freq_damping(13.0 * speed, (0.94 * damp).clamp(0.65, 1.05)),
-                    MotionPreset::ReducedMotion => g.preview_expand_t.tune_freq_damping(60.0, 1.0),
-                }
-                let tgt = if g.preview_expanded { 1.0 } else { 0.0 };
-                if g.config.notch_power_mode == NotchPowerMode::UltraBatterySaver
-                    || g.config.motion_preset == MotionPreset::ReducedMotion
-                {
-                    g.preview_expand_t.snap(tgt);
-                } else {
-                    g.preview_expand_t.set_target(tgt);
-                }
-                drop(g);
-                unsafe {
-                    let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 16, None);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                return;
+            SettingsAction::ToggleDockOnNotchBody => {
+                g.config.dock_on_notch_body = !g.config.dock_on_notch_body;
+                should_save_immediate = true;
             }
             SettingsAction::ToggleMediaAmbientGlow => {
                 g.config.media_ambient_glow = !g.config.media_ambient_glow;
@@ -1489,7 +1460,6 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::ToggleBouncyAnimations => {
                 g.config.bouncy_animations_enabled = !g.config.bouncy_animations_enabled;
-                g.trigger_motion_preview();
                 should_save_immediate = true;
             }
             SettingsAction::ToggleClipboardIgnorePasswords => {
@@ -1814,6 +1784,7 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::ToggleRecIncludeNens => {
                 g.config.recorder_include_nens = !g.config.recorder_include_nens;
+                g.config.recorder.exclude_notch = !g.config.recorder_include_nens;
                 should_save_immediate = true;
             }
             SettingsAction::ToggleCommandPalette => {
@@ -1916,7 +1887,6 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.magnetic_edge_pull_strength = def.magnetic_edge_pull_strength;
                 g.config.snap_break_distance_px = def.snap_break_distance_px;
                 g.config.droplet_ripple_intensity = def.droplet_ripple_intensity;
-                g.sync_motion_preview_tuning();
                 g.status_msg = "Reset Physics Tuning to preset defaults".into();
                 should_save_immediate = true;
             }
@@ -2214,7 +2184,6 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::ResetCurrentSection => {
                 g.section.reset_category(&mut g.config);
-                g.sync_motion_preview_tuning();
                 g.custom_accent_hex_buf = g.config.custom_accent_hex.clone().unwrap_or_default();
                 g.status_msg = format!("Reset {} to defaults", g.section.title());
                 should_save_immediate = true;

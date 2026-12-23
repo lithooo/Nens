@@ -105,7 +105,6 @@ impl FocusDistractionGuard {
         self.active_nudge_label.as_deref()
     }
 
-    #[cfg(test)]
     pub fn is_snoozed(&self, now_ms: u64) -> bool {
         now_ms < self.snoozed_until_ms
     }

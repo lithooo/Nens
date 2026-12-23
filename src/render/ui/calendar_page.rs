@@ -17,8 +17,9 @@ use crate::app::{
 use crate::render::geometry::{rgba, rgba_f};
 use crate::render::gpu::GpuRenderer;
 use crate::widgets::calendar::{
-    day_event_colors, days_in_month, format_event_time_range, format_month_year,
-    format_ymd_pretty, local_today_and_tz, merge_events_for_day, weekday_of_ymd, CalendarColorTag,
+    day_event_dot_rgbs, days_in_month, format_event_time_range, format_month_year,
+    format_ymd_pretty, local_today_and_tz, merge_events_for_day, weekday_of_ymd, CalendarCategory,
+    CalendarRecurrence,
 };
 
 use super::*;
@@ -174,8 +175,10 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
     dc.PopAxisAlignedClip();
 
     // "Today" pill (when browsing a different month or day)
+    let base_tx_hdr = notch_base_tx(app, cx, sc);
     if !is_viewing_today {
-        let (th, _) = app.control_anim(action_control_id(&UiAction::CalendarJumpToday));
+        let (th, tp) = app.control_anim(action_control_id(&UiAction::CalendarJumpToday));
+        dc.SetTransform(&(scale_around_point((tod_r.left + tod_r.right) * 0.5, (tod_r.top + tod_r.bottom) * 0.5, button_tactile_scale(th, tp)) * base_tx_hdr));
         fill_rounded(
             dc,
             tod_r,
@@ -191,6 +194,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
+        dc.SetTransform(&base_tx_hdr);
         if interactive {
             push_hit(
                 app,
@@ -206,10 +210,10 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
     }
 
     // < Prev and > Next Month Arrows (strictly on unified header baseline)
-    let (ph, _) = app.control_anim(action_control_id(&UiAction::CalendarPrevMonth));
-    let (nh, _) = app.control_anim(action_control_id(&UiAction::CalendarNextMonth));
+    let (ph, pp) = app.control_anim(action_control_id(&UiAction::CalendarPrevMonth));
+    let (nh, np) = app.control_anim(action_control_id(&UiAction::CalendarNextMonth));
+    dc.SetTransform(&(scale_around_point((prev_r.left + prev_r.right) * 0.5, (prev_r.top + prev_r.bottom) * 0.5, button_tactile_scale(ph, pp)) * base_tx_hdr));
     fill_rounded(dc, prev_r, 6.0, rgba(32, 33, 38, (0.55 + 0.35 * ph) * fade));
-    fill_rounded(dc, next_r, 6.0, rgba(32, 33, 38, (0.55 + 0.35 * nh) * fade));
     draw_text_aligned(
         dc,
         &gpu.styles.caption,
@@ -219,6 +223,8 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
         DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
+    dc.SetTransform(&(scale_around_point((next_r.left + next_r.right) * 0.5, (next_r.top + next_r.bottom) * 0.5, button_tactile_scale(nh, np)) * base_tx_hdr));
+    fill_rounded(dc, next_r, 6.0, rgba(32, 33, 38, (0.55 + 0.35 * nh) * fade));
     draw_text_aligned(
         dc,
         &gpu.styles.caption,
@@ -228,6 +234,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
         DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
+    dc.SetTransform(&base_tx_hdr);
     if interactive {
         push_hit(
             app,
@@ -379,7 +386,8 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
         );
 
         // Single Sync & Single + Add pill (zero duplicate bottom "+ Add Event" button)
-        let (sh, _) = app.control_anim(action_control_id(&UiAction::CalendarSyncNow));
+        let (sh, sp) = app.control_anim(action_control_id(&UiAction::CalendarSyncNow));
+        dc.SetTransform(&(scale_around_point((sync_r.left + sync_r.right) * 0.5, (sync_r.top + sync_r.bottom) * 0.5, button_tactile_scale(sh, sp)) * base_tx_hdr));
         fill_rounded(dc, sync_r, 8.0, rgba(28, 29, 34, (0.72 + 0.22 * sh) * ag_fade));
         draw_text_aligned(
             dc,
@@ -394,6 +402,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
+        dc.SetTransform(&base_tx_hdr);
         if ag_interactive {
             push_hit(
                 app,
@@ -407,7 +416,8 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             );
         }
 
-        let (ah, _) = app.control_anim(action_control_id(&UiAction::CalendarOpenNewForm));
+        let (ah, ap) = app.control_anim(action_control_id(&UiAction::CalendarOpenNewForm));
+        dc.SetTransform(&(scale_around_point((add_r.left + add_r.right) * 0.5, (add_r.top + add_r.bottom) * 0.5, button_tactile_scale(ah, ap)) * base_tx_hdr));
         fill_rounded(
             dc,
             add_r,
@@ -423,6 +433,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
+        dc.SetTransform(&base_tx_hdr);
         if ag_interactive {
             push_hit(
                 app,
@@ -492,7 +503,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
                 if ry + rh >= list_y && ry <= list_y + view_h {
                     let rr = rect(list_x, ry, list_x + list_w, ry + rh);
                     fill_rounded(dc, rr, 10.0, rgba(26, 26, 29, 0.96 * day_fade));
-                    let (er, eg, eb) = ev.color.rgb();
+                    let (er, eg, eb) = ev.display_rgb();
                     fill_rounded(
                         dc,
                         rect(list_x + 6.0, ry + 8.0, list_x + 9.0, ry + rh - 8.0),
@@ -510,7 +521,17 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
                     } else {
                         list_x + list_w - 10.0
                     };
-                    let meta_txt = format!("{time_txt} · {}", ev.source_label());
+                    let rec_suffix = if ev.recurrence != CalendarRecurrence::None {
+                        format!(" · ↻ {}", ev.recurrence.short_label())
+                    } else {
+                        String::new()
+                    };
+                    let cat_prefix = if ev.is_local() {
+                        ev.category.label()
+                    } else {
+                        ev.source_label()
+                    };
+                    let meta_txt = format!("{time_txt} · {cat_prefix}{rec_suffix}");
                     draw_text_tabular(
                         gpu,
                         dc,
@@ -522,7 +543,7 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
                         true,
                     );
 
-                    let is_rtl = crate::render::markdown::contains_arabic_rtl(&ev.title);
+                    let is_rtl = detect_bidi_reading_direction(&ev.title) == BidiDirection::Rtl;
                     draw_text_bi(
                         dc,
                         if is_rtl { &gpu.styles.ar_body } else { &gpu.styles.small },
@@ -540,13 +561,12 @@ pub(in crate::render::ui) unsafe fn draw_page_calendar(
                         } else {
                             ev.notes.as_str()
                         };
-                        draw_text_aligned(
+                        draw_text_bidi_auto(
                             dc,
                             &gpu.styles.caption,
                             sub,
                             rect(list_x + 15.0, ry + 35.0, list_x + list_w - 12.0, ry + 50.0),
                             rgba(148, 154, 168, 0.78 * day_fade),
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
                             true,
                         );
                     }
@@ -725,7 +745,7 @@ unsafe fn draw_calendar_month_cells(
             fill_rounded(dc, cell_r, 7.0, rgba(28, 30, 36, 0.80 * dh * fade));
         }
 
-        let dots = day_event_colors(&app.calendar_store.events, &app.calendar_synced_events, ymd);
+        let dots = day_event_dot_rgbs(&app.calendar_store.events, &app.calendar_synced_events, ymd);
         let num_r = if dots.is_empty() {
             rect(cell_r.left, cell_r.top, cell_r.right, cell_r.bottom)
         } else {
@@ -758,8 +778,7 @@ unsafe fn draw_calendar_month_cells(
             let dot_gap = 4.2_f32;
             let start_dx = cx_cell - ((dots.len() as f32 - 1.0) * dot_gap) * 0.5;
             let dot_y = cell_r.bottom - 3.0;
-            for (di, ctag) in dots.iter().enumerate() {
-                let (dr, dg, db) = ctag.rgb();
+            for (di, &(dr, dg, db)) in dots.iter().enumerate() {
                 if let Some(br) = solid_brush(dc, rgba(dr, dg, db, 0.95 * fade)) {
                     dc.FillEllipse(
                         &D2D1_ELLIPSE {
@@ -833,12 +852,18 @@ unsafe fn draw_calendar_inline_editor(
     let blink_on = (get_tick_ms() / 520) % 2 == 0;
     let btn_h = 26.0_f32;
     let by = y + h - btn_h - 12.0;
-    let form_top = hdr_bot + 6.0;
-    let avail_form_h = (by - 8.0 - form_top).max(76.0);
-    let show_labels = avail_form_h >= 106.0;
-    let lbl_h = if show_labels { 12.0_f32 } else { 0.0_f32 };
-    let input_h = if show_labels { 22.0_f32 } else { 24.0_f32 };
-    let row_step = lbl_h + input_h + if show_labels { 3.5 } else { 5.0 };
+    let cat_h = 20.0_f32;
+    let cat_y = by - cat_h - 5.0;
+    let form_top = hdr_bot + 5.0;
+    let avail_inputs_h = (cat_y - 4.0 - form_top).max(66.0);
+    let show_labels = avail_inputs_h >= 116.0;
+    let lbl_h = if show_labels { 11.5_f32 } else { 0.0_f32 };
+    let input_h = if show_labels {
+        22.0_f32
+    } else {
+        ((avail_inputs_h - 8.0) / 3.0).clamp(19.0, 23.0)
+    };
+    let row_step = lbl_h + input_h + if show_labels { 3.5 } else { 4.0 };
 
     // Row 1: Title
     let y0 = form_top;
@@ -987,42 +1012,134 @@ unsafe fn draw_calendar_inline_editor(
         (acc_r, acc_g, acc_b),
     );
 
-    // Validation error line cleanly above footer buttons
+    // Row 4: Category selector pills (Personal / Work / Study / Other)
+    let cat_gap = 5.0_f32;
+    let cat_w = ((ag_w - 24.0 - cat_gap * 3.0) / 4.0).max(46.0);
+    for (ci, cat) in CalendarCategory::ALL.into_iter().enumerate() {
+        let cx0 = ag_x + 12.0 + ci as f32 * (cat_w + cat_gap);
+        let cr_rect = rect(cx0, cat_y, cx0 + cat_w, cat_y + cat_h);
+        let selected = app.calendar_form_category == cat;
+        let (cr, cg, cb) = cat.dot_rgb();
+        fill_rounded(
+            dc,
+            cr_rect,
+            7.0,
+            if selected {
+                rgba(cr, cg, cb, 0.22 * fade)
+            } else {
+                rgba(24, 24, 28, 0.92 * fade)
+            },
+        );
+        stroke_rounded(
+            dc,
+            cr_rect,
+            7.0,
+            if selected {
+                rgba(cr, cg, cb, 0.72 * fade)
+            } else {
+                rgba(255, 255, 255, 0.07 * fade)
+            },
+            0.85,
+        );
+        if let Some(br) = solid_brush(dc, rgba(cr, cg, cb, 0.96 * fade)) {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx0 + 9.0, cat_y + cat_h * 0.5),
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                },
+                &*br,
+            );
+        }
+        draw_text_aligned(
+            dc,
+            &gpu.styles.caption,
+            cat.label(),
+            rect(cx0 + 14.0, cat_y, cr_rect.right - 3.0, cat_y + cat_h),
+            if selected {
+                rgba(248, 250, 252, 0.98 * fade)
+            } else {
+                rgba(195, 200, 214, 0.84 * fade)
+            },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+        if interactive {
+            push_hit(
+                app,
+                cx,
+                sc,
+                cr_rect.left,
+                cr_rect.top,
+                cat_w,
+                cat_h,
+                UiAction::CalendarSetCategory(cat),
+            );
+        }
+    }
+
+    // Validation error line cleanly overlaid if present
     if let Some(ref err) = app.calendar_form_error {
         draw_text_aligned(
             dc,
             &gpu.styles.caption,
             err,
-            rect(ag_x + 12.0, (by - 15.0).max(y2 + lbl_h + input_h + 1.0), ag_x + ag_w - 12.0, by - 2.0),
+            rect(ag_x + 12.0, cat_y - 14.0, ag_x + ag_w - 12.0, cat_y - 1.0),
             rgba(255, 130, 110, 0.95 * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
     }
 
-    // Bottom controls with comfortable 12px bottom margin: Color pill, Reminder pill, Cancel, Save
-    let (ch, _) = app.control_anim(action_control_id(&UiAction::CalendarCycleColor));
-    let col_r = rect(ag_x + 12.0, by, ag_x + 74.0, by + btn_h);
-    let (cr, cg, cb) = app.calendar_form_color.rgb();
-    fill_rounded(dc, col_r, 8.5, rgba(26, 26, 30, lerp(0.92, 1.0, ch) * fade));
-    stroke_rounded(dc, col_r, 8.5, rgba(255, 255, 255, lerp(0.08, 0.18, ch) * fade), 0.85);
-    if let Some(br) = solid_brush(dc, rgba(cr, cg, cb, 0.95 * fade)) {
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: Vector2::new(col_r.left + 11.0, by + btn_h * 0.5),
-                radiusX: 3.5,
-                radiusY: 3.5,
-            },
-            &*br,
-        );
-    }
+    // Bottom controls with comfortable 12px bottom margin: Recurrence pill, Reminder pill, Cancel, Save
+    let avail_btn_w = (ag_w - 24.0).max(220.0);
+    let save_w = 54.0_f32;
+    let can_w = 54.0_f32;
+    let right_pair_w = save_w + 5.0 + can_w;
+    let left_avail = (avail_btn_w - right_pair_w - 12.0).max(112.0);
+    let rep_w = (left_avail * 0.54).clamp(62.0, 90.0);
+    let rem_w = (left_avail - rep_w - 5.0).clamp(50.0, 74.0);
+
+    let (ch, _) = app.control_anim(action_control_id(&UiAction::CalendarCycleRecurrence));
+    let rep_r = rect(ag_x + 12.0, by, ag_x + 12.0 + rep_w, by + btn_h);
+    let rep_active = app.calendar_form_recurrence != CalendarRecurrence::None;
+    fill_rounded(
+        dc,
+        rep_r,
+        8.5,
+        if rep_active {
+            rgba_f(acc_r, acc_g, acc_b, lerp(0.18, 0.28, ch) * fade)
+        } else {
+            rgba(26, 26, 30, lerp(0.92, 1.0, ch) * fade)
+        },
+    );
+    stroke_rounded(
+        dc,
+        rep_r,
+        8.5,
+        if rep_active {
+            rgba_f(acc_r, acc_g, acc_b, 0.65 * fade)
+        } else {
+            rgba(255, 255, 255, lerp(0.08, 0.18, ch) * fade)
+        },
+        0.85,
+    );
+    let rep_lbl = if rep_active {
+        format!("↻ {}", app.calendar_form_recurrence.short_label())
+    } else {
+        "Once".to_string()
+    };
     draw_text_aligned(
         dc,
         &gpu.styles.caption,
-        app.calendar_form_color.label(),
-        rect(col_r.left + 18.0, by, col_r.right - 4.0, by + btn_h),
-        rgba(220, 224, 234, 0.92 * fade),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
+        &rep_lbl,
+        rep_r,
+        if rep_active {
+            rgba(244, 246, 252, 0.98 * fade)
+        } else {
+            rgba(205, 210, 222, 0.90 * fade)
+        },
+        DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
     if interactive {
@@ -1030,11 +1147,11 @@ unsafe fn draw_calendar_inline_editor(
             app,
             cx,
             sc,
-            col_r.left,
-            col_r.top,
-            col_r.right - col_r.left,
+            rep_r.left,
+            rep_r.top,
+            rep_w,
             btn_h,
-            UiAction::CalendarCycleColor,
+            UiAction::CalendarCycleRecurrence,
         );
     }
 
@@ -1049,7 +1166,7 @@ unsafe fn draw_calendar_inline_editor(
         None => "Alert Off",
     };
     let (rh, _) = app.control_anim(action_control_id(&UiAction::CalendarCycleReminder));
-    let rem_r = rect(ag_x + 80.0, by, ag_x + 146.0, by + btn_h);
+    let rem_r = rect(rep_r.right + 5.0, by, rep_r.right + 5.0 + rem_w, by + btn_h);
     fill_rounded(dc, rem_r, 8.5, rgba(26, 26, 30, lerp(0.92, 1.0, rh) * fade));
     stroke_rounded(dc, rem_r, 8.5, rgba(255, 255, 255, lerp(0.08, 0.18, rh) * fade), 0.85);
     draw_text_aligned(
@@ -1068,7 +1185,7 @@ unsafe fn draw_calendar_inline_editor(
             sc,
             rem_r.left,
             rem_r.top,
-            rem_r.right - rem_r.left,
+            rem_w,
             btn_h,
             UiAction::CalendarCycleReminder,
         );
@@ -1076,8 +1193,8 @@ unsafe fn draw_calendar_inline_editor(
 
     let (canh, _) = app.control_anim(action_control_id(&UiAction::CalendarCancelForm));
     let (savh, _) = app.control_anim(action_control_id(&UiAction::CalendarSaveForm));
-    let save_r = rect(ag_x + ag_w - 70.0, by, ag_x + ag_w - 12.0, by + btn_h);
-    let can_r = rect(ag_x + ag_w - 134.0, by, ag_x + ag_w - 76.0, by + btn_h);
+    let save_r = rect(ag_x + ag_w - 12.0 - save_w, by, ag_x + ag_w - 12.0, by + btn_h);
+    let can_r = rect(save_r.left - 5.0 - can_w, by, save_r.left - 5.0, by + btn_h);
     fill_rounded(dc, can_r, 8.5, rgba(32, 33, 38, lerp(0.90, 1.0, canh) * fade));
     stroke_rounded(dc, can_r, 8.5, rgba(255, 255, 255, lerp(0.09, 0.20, canh) * fade), 0.85);
     draw_text_aligned(

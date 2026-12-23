@@ -330,6 +330,10 @@ impl AppState {
         self.notif_inbox_open = false;
         self.inbox_reply_id = None;
         self.inbox_reply_text.clear();
+        self.cmd_palette_open = false;
+        self.cmd_palette_t.set_target(0.0);
+        self.qr_generator_open = false;
+        self.clipboard_qr_text = None;
         self.notch_resizing = false;
         self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
@@ -393,6 +397,10 @@ impl AppState {
         self.notif_inbox_open = false;
         self.inbox_reply_id = None;
         self.inbox_reply_text.clear();
+        self.cmd_palette_open = false;
+        self.cmd_palette_t.set_target(0.0);
+        self.qr_generator_open = false;
+        self.clipboard_qr_text = None;
         self.notch_resizing = false;
         self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
@@ -456,6 +464,10 @@ impl AppState {
         self.notif_inbox_open = false;
         self.inbox_reply_id = None;
         self.inbox_reply_text.clear();
+        self.cmd_palette_open = false;
+        self.cmd_palette_t.set_target(0.0);
+        self.qr_generator_open = false;
+        self.clipboard_qr_text = None;
         self.notch_resizing = false;
         self.notch_resize_live_h = None;
         self.notch_resize_preview_preset = None;
@@ -534,6 +546,8 @@ impl AppState {
             Some("hud_active")
         } else if self.has_prayer_reminder(now) {
             Some("prayer_reminder")
+        } else if self.focus_nudge_label.is_some() {
+            Some("focus_distraction_nudge")
         } else if self.has_active_notification(now) {
             Some("active_notification")
         } else if rec_banner_active {
@@ -563,7 +577,10 @@ impl AppState {
             Some("drag_hover")
         } else if self.pinned {
             Some("pinned")
-        } else if self.focused_field != FocusedField::None {
+        } else if self.focused_field != FocusedField::None
+            || self.cmd_palette_open
+            || self.qr_generator_open
+        {
             Some("focused_input")
         } else if self.ai_busy {
             Some("ai_busy")
@@ -773,7 +790,7 @@ impl AppState {
         let floating_lyrics = self.is_floating_lyrics_pill(now);
         let activities = self.live_activities(now);
 
-        let (vis, tw, th, te, tb, tex) = if matches!(
+        let (vis, mut tw, mut th, mut te, mut tb, tex) = if matches!(
             self.monitor_switch_phase,
             MonitorSwitchPhase::PullingUp { .. }
         ) {
@@ -812,6 +829,8 @@ impl AppState {
                         (1.0, 340.0 * s * ws, 52.0 * s, 12.0 * s, 20.0 * s * cr, 0.0)
                     } else if has_prayer_banner {
                         (1.0, (348.0 + priv_extra_w) * s * ws, 44.0 * s, 11.0 * s, 18.0 * s * cr, 0.0)
+                    } else if self.focus_nudge_label.is_some() {
+                        (1.0, 412.0 * s * ws, 48.0 * s, 11.0 * s, 19.0 * s * cr, 0.0)
                     } else if has_notif {
                         if self.notif_reply_open {
                             (1.0, 420.0 * s * ws, 94.0 * s, 12.0 * s, 22.0 * s * cr, 0.0)
@@ -907,6 +926,8 @@ impl AppState {
                                     }
                                 } else if proc_active {
                                     246.0
+                                } else if self.active_prayer_pre_countdown().is_some() {
+                                    226.0
                                 } else if self.active_upcoming_calendar_event().is_some() {
                                     278.0
                                 } else if (self.config.show_telemetry_pill
@@ -936,6 +957,34 @@ impl AppState {
                 }
             }
         };
+
+        if self.lifecycle == NotchLifecycle::Collapsed
+            && !self.notif_reply_open
+            && !self.phone_notif_reply_open
+        {
+            match self.config.shape_mode {
+                crate::config::NotchShapeMode::MinimalSlimCapsule => {
+                    th = (th - 5.0 * s).max(26.0 * s);
+                    te = 0.0;
+                    tb = (th * 0.49).max(12.0 * s);
+                }
+                crate::config::NotchShapeMode::FlushTopBar => {
+                    th = (th - 6.0 * s).max(24.0 * s);
+                    tw = (tw + 14.0 * s).min(580.0 * s);
+                    te = 0.0;
+                    tb = 8.0 * s;
+                }
+                crate::config::NotchShapeMode::PermanentSplitDualPill => {
+                    tw = (tw + 76.0 * s).min(590.0 * s);
+                    te = 0.0;
+                    tb = (th * 0.49).max(14.0 * s);
+                }
+                crate::config::NotchShapeMode::DynamicIsland => {
+                    te = 0.0;
+                }
+                crate::config::NotchShapeMode::MacBookNotch => {}
+            }
+        }
 
         let show_split = self.lifecycle == NotchLifecycle::Collapsed
             && !self.drag_hover
@@ -1248,6 +1297,8 @@ impl AppState {
             || !self.audio_output_t.is_settled()
             || !self.notif_inbox_t.is_settled()
             || !self.clipboard_qr_t.is_settled()
+            || !self.cmd_palette_t.is_settled()
+            || !self.focus_nudge_t.is_settled()
             || !self.onboarding_step_t.is_settled()
             || !self.focus_mixer_strip_t.is_settled()
             || self.notch_resizing
@@ -1289,6 +1340,7 @@ impl AppState {
             || !self.shelf_card_anims.is_empty()
             || !self.notif_dismiss_anims.is_empty()
             || !self.shelf_dismiss_anims.is_empty()
+            || self.scrollbar_vis_alpha.iter().any(|&a| a > 0.01)
             || self.has_active_odometer()
             || self.live_state.active;
 
@@ -1354,6 +1406,13 @@ impl AppState {
             && (self.media_preview.playing || self.lightbox_has_animated_media);
         let live_notif_inbox_anim = self.notif_inbox_open && self.notif_inbox_has_animated_media;
         let active_toast = !self.toast_pill_t.is_settled();
+        let widgets_page_open =
+            visible_now && self.lifecycle == NotchLifecycle::Expanded && self.active_page == CarouselPage::Widgets;
+        let live_weather_clock_anim = widgets_page_open
+            && (crate::render::ui::is_weather_ambient_motion_active(
+                self.config.weather_ambient_motion,
+                self.effective_power_mode(),
+            ) || (self.config.clock_analog_face && !ultra));
         let long_marquee_active = !reduced
             && visible_now
             && (self.compact_marquee.is_pending_or_active()
@@ -1361,6 +1420,8 @@ impl AppState {
                 || self.expanded_media_marquee.is_pending_or_active()
                 || (self.media.has_session
                     && self.media.title.chars().count() >= 18
+                    && !self.compact_marquee.paused_on_hover
+                    && !self.expanded_media_marquee.paused_on_hover
                     && (self.lifecycle == NotchLifecycle::Collapsed
                         || (self.lifecycle == NotchLifecycle::Expanded
                             && self.active_page == CarouselPage::Music)))
@@ -1387,6 +1448,7 @@ impl AppState {
             || live_preview_anim
             || live_notif_inbox_anim
             || active_toast
+            || live_weather_clock_anim
             || long_marquee_active
     }
 
@@ -1474,6 +1536,8 @@ impl AppState {
             || !self.audio_output_t.is_settled()
             || !self.notif_inbox_t.is_settled()
             || !self.clipboard_qr_t.is_settled()
+            || !self.cmd_palette_t.is_settled()
+            || !self.focus_nudge_t.is_settled()
             || !self.onboarding_step_t.is_settled()
             || !self.focus_mixer_strip_t.is_settled()
             || !self.update_pill_t.is_settled()

@@ -217,14 +217,17 @@ pub fn button_magnetic_offset(
 }
 
 pub(super) fn button_tactile_scale(hover: f32, press: f32) -> f32 {
-    1.0 + hover * 0.015 - press * 0.05
+    lerp(1.0 + hover * 0.015, 0.96, press.clamp(0.0, 1.0))
 }
 
 #[allow(dead_code)]
 pub(super) fn button_tactile_scale_bounce(app: &AppState, id: u32, hover: f32, press: f32) -> f32 {
+    if app.is_ultra_battery_saver() {
+        return 1.0;
+    }
     let base = app.control_bounce_scale(id);
     if (base - 1.0).abs() > 0.002 {
-        (base + hover * 0.015).clamp(0.92, 1.05)
+        (base + hover * 0.015).clamp(0.955, 1.05)
     } else {
         button_tactile_scale(hover, press)
     }
@@ -257,4 +260,5 @@ pub use backdrops::*;
 pub(in crate::render::ui) use hit_boxes::*;
 pub use text_controls::*;
 pub(in crate::render::ui) use vectors::*;
+pub use vectors::{progress_ring_sweep_deg, resolve_notification_app_accent_rgb};
 pub(crate) use vectors::draw_page_dock_icon;

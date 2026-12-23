@@ -36,6 +36,19 @@ pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
+/// Computes `(left_x, left_w, right_x, right_w)` for `NotchShapeMode::PermanentSplitDualPill`
+/// centered on `center_x` with a transparent `gap` between left status capsule and right visualizer/clock capsule.
+#[must_use]
+pub fn compute_dual_pill_rects(center_x: f32, total_w: f32, gap: f32) -> (f32, f32, f32, f32) {
+    let eff_w = total_w.max(148.0);
+    let right_w = (eff_w * 0.28).clamp(58.0, 92.0);
+    let left_w = (eff_w - right_w - gap).max(74.0);
+    let actual_total = left_w + gap + right_w;
+    let left_x = center_x - actual_total * 0.5;
+    let right_x = left_x + left_w + gap;
+    (left_x, left_w, right_x, right_w)
+}
+
 #[inline]
 pub fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {

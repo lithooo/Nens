@@ -39,7 +39,7 @@ pub(super) fn decode_bytes_bgra(
     }
 }
 
-pub(super) fn decode_file_bgra(wic: &IWICImagingFactory, path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn decode_file_bgra(wic: &IWICImagingFactory, path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let bytes = fs::read(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
     decode_bytes_bgra(wic, &bytes, &path.display().to_string())
 }
@@ -100,7 +100,7 @@ pub(super) fn encode_bgra_png_alpha(wic: &IWICImagingFactory, w: u32, h: u32, bg
     }
 }
 
-pub(super) fn encode_bgra_jpeg(
+pub(crate) fn encode_bgra_jpeg(
     wic: &IWICImagingFactory,
     w: u32,
     h: u32,

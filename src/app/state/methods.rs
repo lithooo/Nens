@@ -328,6 +328,14 @@ impl AppState {
         id
     }
 
+    /// Marks an OLED scrollbar active so it stays visible for 900ms before fading out cleanly.
+    pub fn mark_scrollbar_active(&mut self, id: OledScrollId) {
+        let idx = id.index();
+        self.scrollbar_last_active_ms[idx] = get_tick_ms();
+        self.scrollbar_vis_alpha[idx] = 1.0;
+        self.dirty = true;
+    }
+
     /// Updates the scroll position for a unified OLED scrollbar ID, clamped to its max scroll.
     pub fn set_scroll_offset(&mut self, id: OledScrollId, val: f32) {
         match id {
@@ -359,7 +367,7 @@ impl AppState {
                     val.clamp(0.0, self.calendar_agenda_max_scroll.max(0.0));
             }
         }
-        self.dirty = true;
+        self.mark_scrollbar_active(id);
     }
 
     /// Mutable access to the active single-line text buffer (for uniform Ctrl+A/C/V/X/Z handling).
@@ -373,6 +381,10 @@ impl AppState {
             FocusedField::CalendarStart => Some(&mut self.calendar_form_start),
             FocusedField::CalendarEnd => Some(&mut self.calendar_form_end),
             FocusedField::CalendarNotes => Some(&mut self.calendar_form_notes),
+            FocusedField::CommandPalette => Some(&mut self.cmd_palette_query),
+            FocusedField::QrCustomInput => Some(&mut self.qr_custom_text),
+            FocusedField::QrWifiSsid => Some(&mut self.qr_wifi_ssid),
+            FocusedField::QrWifiPass => Some(&mut self.qr_wifi_pass),
             FocusedField::NotificationReply => {
                 if self.inbox_reply_id.is_some() {
                     Some(&mut self.inbox_reply_text)
@@ -394,6 +406,10 @@ impl AppState {
             FocusedField::CalendarStart => Some(&self.calendar_form_start),
             FocusedField::CalendarEnd => Some(&self.calendar_form_end),
             FocusedField::CalendarNotes => Some(&self.calendar_form_notes),
+            FocusedField::CommandPalette => Some(&self.cmd_palette_query),
+            FocusedField::QrCustomInput => Some(&self.qr_custom_text),
+            FocusedField::QrWifiSsid => Some(&self.qr_wifi_ssid),
+            FocusedField::QrWifiPass => Some(&self.qr_wifi_pass),
             FocusedField::NotificationReply => {
                 if self.inbox_reply_id.is_some() {
                     Some(&self.inbox_reply_text)
@@ -470,7 +486,9 @@ impl AppState {
             HudKind::PhoneContinuity => true,
             HudKind::ResourceSpike => self.config.resource_spike_alert_enabled,
             HudKind::OtpDetected => self.config.otp_detector_enabled,
-            HudKind::BatteryHealth => self.config.battery_health_alerts_enabled,
+            HudKind::BatteryHealth => {
+                self.config.battery_health_alerts_enabled || self.config.bt_low_battery_alert_enabled
+            }
         };
         if !enabled {
             return;
@@ -504,6 +522,15 @@ impl AppState {
         play_ui_sound_profile(kind, profile, self.config.ui_sound_volume);
     }
 
+    pub fn active_prayer_pre_countdown(&self) -> Option<String> {
+        let snap = self.prayer.snapshot.as_ref()?;
+        crate::widgets::prayer::prayer_pre_countdown_text(
+            snap.next_prayer,
+            snap.seconds_remaining,
+            self.config.prayer_pre_countdown_enabled,
+        )
+    }
+
     pub fn is_phone_transfer_pill_active(&self, now: u64) -> bool {
         self.phone_progress_snap.active
             || (self.phone_progress_snap.finished
@@ -525,6 +552,9 @@ impl AppState {
         }
         if self.has_prayer_reminder(now) {
             return PillContentKey::PrayerReminder;
+        }
+        if self.focus_nudge_label.is_some() {
+            return PillContentKey::FocusDistractionNudge;
         }
         if self.has_active_notification(now) {
             if let Some(n) = &self.active_notification {
@@ -572,6 +602,9 @@ impl AppState {
                     .is_some_and(|(_, _, exp)| now < exp))
         {
             return PillContentKey::ProcessMonitor;
+        }
+        if self.active_prayer_pre_countdown().is_some() {
+            return PillContentKey::PrayerCountdown;
         }
         if self.active_upcoming_calendar_event().is_some() {
             return PillContentKey::CalendarUpcoming;
@@ -961,6 +994,12 @@ impl AppState {
         self.widget_dock_hover_t
             .set_target(if self.widget_dock_hover.is_some() { 1.0 } else { 0.0 });
         snap_one(&mut self.widget_dock_hover_t, &mut snapped);
+        self.cmd_palette_t
+            .set_target(if self.cmd_palette_open { 1.0 } else { 0.0 });
+        snap_one(&mut self.cmd_palette_t, &mut snapped);
+        self.focus_nudge_t
+            .set_target(if self.focus_nudge_label.is_some() { 1.0 } else { 0.0 });
+        snap_one(&mut self.focus_nudge_t, &mut snapped);
         for anim in self.widget_card_anims.values_mut() {
             snapped |= anim.snap_to_targets();
         }
@@ -1024,39 +1063,66 @@ impl AppState {
 
     /// Evaluates once-per-charge-cycle battery health alerts (charging >= 80% / discharging <= 20%).
     pub fn evaluate_battery_health_alerts(&mut self, updated: BatteryState) -> bool {
+        self.evaluate_battery_health_alerts_with_details(updated, self.battery_details)
+    }
+
+    /// Evaluates battery health alerts with live Watts & remaining-time details and 75%/25% hysteresis.
+    pub fn evaluate_battery_health_alerts_with_details(
+        &mut self,
+        updated: BatteryState,
+        details: crate::widgets::audio_power::BatteryPowerDetails,
+    ) -> bool {
         if !updated.has_battery {
             return false;
         }
-        if !updated.charging && updated.percent < 75 {
+        // Hysteresis resets
+        if (!updated.on_ac && !updated.charging) || updated.percent < 75 {
             self.battery_80_alerted = false;
         }
-        if updated.charging && updated.percent > 25 {
+        if updated.on_ac || updated.charging || updated.percent > 25 {
             self.battery_20_alerted = false;
         }
         if !self.config.battery_health_alerts_enabled {
             return false;
         }
-        if updated.charging && updated.percent >= 80 && !self.battery_80_alerted {
+        if self.config.battery_80_alert_enabled
+            && (updated.on_ac || updated.charging)
+            && updated.percent >= 80
+            && !self.battery_80_alerted
+        {
             self.battery_80_alerted = true;
-            self.battery_health_msg = format!(
-                "Battery at {}% — unplug to protect longevity",
-                updated.percent
-            );
-            self.show_hud(HudKind::BatteryHealth, 4500);
+            self.battery_health_msg = if updated.percent == 80 {
+                "Battery at 80% — Unplug to preserve health".to_string()
+            } else {
+                format!("Battery at {}% — Unplug to preserve health", updated.percent)
+            };
+            self.show_hud(HudKind::BatteryHealth, 4800);
             return true;
         }
-        if !updated.charging
+        if self.config.battery_low_20_alert_enabled
+            && !updated.charging
             && !updated.on_ac
             && updated.percent > 0
             && updated.percent <= 20
             && !self.battery_20_alerted
         {
             self.battery_20_alerted = true;
-            self.battery_health_msg = format!(
-                "Battery at {}% — plug in charger soon",
-                updated.percent
-            );
-            self.show_hud(HudKind::BatteryHealth, 4500);
+            let mut parts = vec![format!("Low Battery {}%", updated.percent)];
+            if let Some(w) = crate::widgets::audio_power::format_battery_watts(&details) {
+                parts.push(w);
+            }
+            if let Some(secs) = details.remaining_secs {
+                parts.push(format!(
+                    "{} left",
+                    crate::widgets::audio_power::format_battery_remaining(secs)
+                ));
+            }
+            self.battery_health_msg = if parts.len() > 1 {
+                parts.join(" · ")
+            } else {
+                format!("Low Battery {}% — Plug in charger soon", updated.percent)
+            };
+            self.show_hud(HudKind::BatteryHealth, 5200);
             return true;
         }
         false
@@ -1988,6 +2054,8 @@ impl AppState {
         self.widgets_edit_t.tune_freq_damping(pop_w, pop_z.max(0.90));
         self.widgets_float_mode_t.tune_freq_damping(pop_w, pop_z.max(0.90));
         self.widget_dock_hover_t.tune_freq_damping(pop_w, pop_z.max(0.88));
+        self.cmd_palette_t.tune_freq_damping(pop_w * 1.10, pop_z.max(0.92));
+        self.focus_nudge_t.tune_freq_damping(pop_w, pop_z.max(0.90));
         for anim in self.widget_card_anims.values_mut() {
             anim.tune(seg_w, seg_z.max(0.86));
         }
@@ -2321,5 +2389,80 @@ impl AppState {
         self.set_status(format!("{} docked to Notch", id.short_label()));
         self.recompute_targets();
         self.dirty = true;
+    }
+
+    pub fn refresh_command_palette_results(&mut self) {
+        let apps = crate::widgets::command_palette::snapshot_indexed_apps();
+        self.cmd_palette_results =
+            crate::widgets::command_palette::search_command_palette(&self.cmd_palette_query, &apps, 8);
+        if self.cmd_palette_results.is_empty() {
+            self.cmd_palette_selected = 0;
+        } else {
+            self.cmd_palette_selected = self
+                .cmd_palette_selected
+                .min(self.cmd_palette_results.len() - 1);
+        }
+    }
+
+    pub fn open_command_palette(&mut self, hwnd_raw: usize) {
+        crate::widgets::command_palette::ensure_apps_indexed(hwnd_raw);
+        if self.lifecycle != NotchLifecycle::Expanded {
+            let page = self.default_open_page();
+            self.expand_page(page);
+        }
+        self.notif_inbox_open = false;
+        self.webcam_overlay_open = false;
+        self.clipboard_qr_text = None;
+        self.qr_generator_open = false;
+        self.close_lightbox();
+        self.cmd_palette_open = true;
+        self.cmd_palette_query.clear();
+        self.cmd_palette_selected = 0;
+        self.cmd_palette_scroll = 0.0;
+        self.focused_field = FocusedField::CommandPalette;
+        self.refresh_command_palette_results();
+        self.cmd_palette_t.set_target(1.0);
+        if self.config.motion_preset == MotionPreset::ReducedMotion || self.is_ultra_battery_saver() {
+            self.cmd_palette_t.snap(1.0);
+        }
+        self.recompute_targets();
+        self.dirty = true;
+    }
+
+    pub fn close_command_palette(&mut self) {
+        if !self.cmd_palette_open && self.cmd_palette_t.target == 0.0 {
+            return;
+        }
+        self.cmd_palette_open = false;
+        self.cmd_palette_t.set_target(0.0);
+        if self.focused_field == FocusedField::CommandPalette {
+            self.focused_field = FocusedField::None;
+        }
+        if self.config.motion_preset == MotionPreset::ReducedMotion || self.is_ultra_battery_saver() {
+            self.cmd_palette_t.snap(0.0);
+        }
+        self.dirty = true;
+    }
+
+    pub fn active_qr_payload(&self) -> Option<String> {
+        if self.qr_generator_open {
+            if self.qr_wifi_mode {
+                if self.qr_wifi_ssid.trim().is_empty() {
+                    None
+                } else {
+                    Some(crate::widgets::pdf_merge::format_wifi_qr_payload(
+                        &self.qr_wifi_ssid,
+                        &self.qr_wifi_pass,
+                        "WPA",
+                    ))
+                }
+            } else if self.qr_custom_text.trim().is_empty() {
+                None
+            } else {
+                Some(self.qr_custom_text.trim().to_string())
+            }
+        } else {
+            self.clipboard_qr_text.clone()
+        }
     }
 }

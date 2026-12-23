@@ -46,7 +46,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, GetSystemTimes, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, GetLastInputInfo, LASTINPUTINFO, VK_CAPITAL,
@@ -1550,6 +1550,66 @@ pub struct BtDeviceBattery {
     pub percent: u8,
 }
 
+/// One-shot per-device cooldown & hysteresis tracker for `< 15%` Bluetooth peripheral battery alerts.
+#[derive(Debug, Clone)]
+pub struct BtLowBatteryTracker {
+    last_alerted_ms: HashMap<String, u64>,
+    cooldown_ms: u64,
+}
+
+impl Default for BtLowBatteryTracker {
+    fn default() -> Self {
+        Self {
+            last_alerted_ms: HashMap::new(),
+            cooldown_ms: 30 * 60 * 1000,
+        }
+    }
+}
+
+impl BtLowBatteryTracker {
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn with_cooldown_ms(cooldown_ms: u64) -> Self {
+        Self {
+            last_alerted_ms: HashMap::new(),
+            cooldown_ms,
+        }
+    }
+
+    pub fn evaluate(
+        &mut self,
+        devices: &[BtDeviceBattery],
+        enabled: bool,
+        now_ms: u64,
+    ) -> Option<(String, u8)> {
+        if !enabled {
+            return None;
+        }
+        let mut alert_match: Option<(String, u8)> = None;
+        for dev in devices {
+            let key = dev.name.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if dev.percent >= 20 {
+                self.last_alerted_ms.remove(&key);
+                continue;
+            }
+            if dev.percent < 15 && alert_match.is_none() {
+                let on_cooldown = self
+                    .last_alerted_ms
+                    .get(&key)
+                    .is_some_and(|&prev| now_ms.saturating_sub(prev) < self.cooldown_ms);
+                if !on_cooldown {
+                    self.last_alerted_ms.insert(key, now_ms);
+                    alert_match = Some((dev.name.clone(), dev.percent));
+                }
+            }
+        }
+        alert_match
+    }
+}
+
 /// Enumerates ONLY connected Bluetooth devices that expose a real readable battery percentage.
 /// Returns an empty list if none are detected so UI never shows empty placeholders.
 pub fn query_connected_bt_battery_devices() -> Vec<BtDeviceBattery> {
@@ -1739,10 +1799,105 @@ fn query_locale_str(lcid: u32, lctype: u32) -> Option<String> {
 
 pub const WM_APP_WEATHER_UPDATED: u32 = 0x8000 + 74;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HourlyWeatherPoint {
+    pub hour_label: String,
+    pub temp_c: f32,
+    pub weather_code: i64,
+    pub precip_prob: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalWeatherSnapshot {
     pub temp_c: f32,
     pub label: String,
+    pub humidity_pct: Option<u8>,
+    pub wind_kmh: Option<f32>,
+    pub hourly: Vec<HourlyWeatherPoint>,
+}
+
+#[must_use]
+pub fn wmo_weather_icon_char(code: i64) -> &'static str {
+    match code {
+        0 => "☀",
+        1..=3 => "⛅",
+        45 | 48 => "🌫",
+        51..=67 | 80..=82 => "🌧",
+        71..=77 | 85 | 86 => "❄",
+        95..=99 => "⛈",
+        _ => "☁",
+    }
+}
+
+fn format_open_meteo_hour(raw: &str) -> String {
+    if let Some(t_pos) = raw.find('T') {
+        let rest = &raw[t_pos + 1..];
+        if rest.len() >= 2 {
+            return format!("{}:00", &rest[..2]);
+        }
+    }
+    raw.to_string()
+}
+
+/// Parses Open-Meteo current + 6h hourly forecast JSON cleanly.
+#[must_use]
+pub fn parse_open_meteo_weather_json(raw: &str) -> Option<LocalWeatherSnapshot> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let cur = val.get("current")?;
+    let temp_c = cur.get("temperature_2m")?.as_f64()? as f32;
+    let code = cur
+        .get("weather_code")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let is_night = cur
+        .get("is_day")
+        .and_then(|v| v.as_i64())
+        .map(|d| d == 0)
+        .unwrap_or(false);
+    let humidity_pct = cur
+        .get("relative_humidity_2m")
+        .and_then(|v| v.as_f64())
+        .map(|h| h.round().clamp(0.0, 100.0) as u8);
+    let wind_kmh = cur
+        .get("wind_speed_10m")
+        .and_then(|v| v.as_f64())
+        .map(|w| w.max(0.0) as f32);
+
+    let mut hourly = Vec::new();
+    if let Some(hr) = val.get("hourly") {
+        let times = hr.get("time").and_then(|v| v.as_array());
+        let temps = hr.get("temperature_2m").and_then(|v| v.as_array());
+        let codes = hr.get("weather_code").and_then(|v| v.as_array());
+        let precips = hr.get("precipitation_probability").and_then(|v| v.as_array());
+        if let (Some(ts), Some(t2ms)) = (times, temps) {
+            for idx in 0..ts.len().min(t2ms.len()).min(6) {
+                let Some(t_str) = ts[idx].as_str() else { continue };
+                let Some(htemp) = t2ms[idx].as_f64() else { continue };
+                let hcode = codes
+                    .and_then(|c| c.get(idx))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(code);
+                let hpop = precips
+                    .and_then(|p| p.get(idx))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v.round().clamp(0.0, 100.0) as u8);
+                hourly.push(HourlyWeatherPoint {
+                    hour_label: format_open_meteo_hour(t_str),
+                    temp_c: htemp as f32,
+                    weather_code: hcode,
+                    precip_prob: hpop,
+                });
+            }
+        }
+    }
+
+    Some(LocalWeatherSnapshot {
+        temp_c,
+        label: wmo_weather_label(code, is_night).to_string(),
+        humidity_pct,
+        wind_kmh,
+        hourly,
+    })
 }
 
 static WEATHER_MAILBOX: OnceLock<Mutex<Option<LocalWeatherSnapshot>>> = OnceLock::new();
@@ -1782,7 +1937,7 @@ pub fn spawn_fetch_local_weather(hwnd: HWND, lat: f64, lon: f64, now_ms: u64) {
         .name("MyNotchWeather".into())
         .spawn(move || {
             let path = format!(
-                "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code,is_day",
+                "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code,is_day&hourly=temperature_2m,weather_code,precipitation_probability&forecast_hours=6&timezone=auto",
                 lat, lon
             );
             match crate::widgets::gemini::winhttp_request(
@@ -1793,42 +1948,25 @@ pub fn spawn_fetch_local_weather(hwnd: HWND, lat: f64, lon: f64, now_ms: u64) {
                 &[],
             ) {
                 Ok((status, raw)) if (200..300).contains(&status) => {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        if let Some(cur) = val.get("current") {
-                            let temp_c = cur
-                                .get("temperature_2m")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(22.0) as f32;
-                            let code = cur
-                                .get("weather_code")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let is_night = cur
-                                .get("is_day")
-                                .and_then(|v| v.as_i64())
-                                .map(|d| d == 0)
-                                .unwrap_or(false);
-                            let snap = LocalWeatherSnapshot {
-                                temp_c,
-                                label: wmo_weather_label(code, is_night).to_string(),
-                            };
-                            logger::info(&format!(
-                                "[weather] fetched {:.1}C ({}) from Open-Meteo",
-                                snap.temp_c, snap.label
-                            ));
-                            if let Ok(mut g) = WEATHER_MAILBOX.get_or_init(|| Mutex::new(None)).lock() {
-                                *g = Some(snap);
-                            }
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(hwnd_raw as _)),
-                                    WM_APP_WEATHER_UPDATED,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        } else {
-                            logger::warn("[weather] Open-Meteo response missing 'current' object");
+                    if let Some(snap) = parse_open_meteo_weather_json(&raw) {
+                        logger::info(&format!(
+                            "[weather] fetched {:.1}C ({}, hum={:?}%, wind={:?}km/h, {}h hourly) from Open-Meteo",
+                            snap.temp_c,
+                            snap.label,
+                            snap.humidity_pct,
+                            snap.wind_kmh,
+                            snap.hourly.len()
+                        ));
+                        if let Ok(mut g) = WEATHER_MAILBOX.get_or_init(|| Mutex::new(None)).lock() {
+                            *g = Some(snap);
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as _)),
+                                WM_APP_WEATHER_UPDATED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
                     } else {
                         logger::warn("[weather] Failed to parse Open-Meteo JSON payload");
@@ -2297,16 +2435,192 @@ mod tests {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessSortMode {
+    #[default]
+    Cpu,
+    Ram,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopProcessEntry {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_pct: f32,
+    pub ram_mb: u32,
+}
+
+/// Strictly blocks terminating critical Windows system processes and Nens itself.
+#[must_use]
+pub fn is_protected_process(name: &str) -> bool {
+    let base = name
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        ""
+            | "system"
+            | "idle"
+            | "system idle process"
+            | "registry"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "lsass.exe"
+            | "services.exe"
+            | "smss.exe"
+            | "svchost.exe"
+            | "dwm.exe"
+            | "explorer.exe"
+            | "nens.exe"
+            | "my_notch.exe"
+    )
+}
+
+/// Safely terminates a user-space process, rejecting protected OS processes & Nens itself.
+pub fn safe_terminate_process(pid: u32, name: &str) -> Result<(), String> {
+    if pid <= 4 || pid == unsafe { GetCurrentProcessId() } || is_protected_process(name) {
+        return Err(format!("Blocked terminating protected process: {name}"));
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
+            return Err(format!("Access denied closing {name} ({pid})"));
+        };
+        let res = TerminateProcess(h, 1);
+        let _ = CloseHandle(h);
+        res.map_err(|e| format!("Failed closing {name}: {e}"))
+    }
+}
+
+struct TopProcessSampler {
+    prev_times_by_pid: HashMap<u32, u64>,
+    prev_sample_ms: u64,
+    cpu_cores: u64,
+}
+
+impl Default for TopProcessSampler {
+    fn default() -> Self {
+        let mut si = SYSTEM_INFO::default();
+        unsafe {
+            GetSystemInfo(&mut si);
+        }
+        Self {
+            prev_times_by_pid: HashMap::new(),
+            prev_sample_ms: 0,
+            cpu_cores: (si.dwNumberOfProcessors as u64).max(1),
+        }
+    }
+}
+
+impl TopProcessSampler {
+    fn sample(&mut self, sort: ProcessSortMode, now_ms: u64) -> Vec<TopProcessEntry> {
+        let dt_100ns = if self.prev_sample_ms > 0 {
+            now_ms.saturating_sub(self.prev_sample_ms).max(100) * 10_000
+        } else {
+            0
+        };
+        self.prev_sample_ms = now_ms;
+
+        let mut next_times = HashMap::new();
+        let mut entries = Vec::new();
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return Vec::new();
+            };
+            let mut pe = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    let pid = pe.th32ProcessID;
+                    if pid > 4 {
+                        let name = slice_z_to_string(&pe.szExeFile);
+                        if !name.is_empty() && !name.eq_ignore_ascii_case("System Idle Process") {
+                            if let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                                let mut c = FILETIME::default();
+                                let mut e = FILETIME::default();
+                                let mut k = FILETIME::default();
+                                let mut u = FILETIME::default();
+                                let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+                                let cpu_100ns = if GetProcessTimes(hproc, &mut c, &mut e, &mut k, &mut u).is_ok() {
+                                    to_u64(k).saturating_add(to_u64(u))
+                                } else {
+                                    0
+                                };
+                                next_times.insert(pid, cpu_100ns);
+                                let cpu_pct = if dt_100ns > 0 {
+                                    if let Some(&prev_t) = self.prev_times_by_pid.get(&pid) {
+                                        let diff = cpu_100ns.saturating_sub(prev_t);
+                                        ((diff as f64 / (dt_100ns as f64 * self.cpu_cores as f64)) * 100.0)
+                                            .clamp(0.0, 100.0) as f32
+                                    } else {
+                                        0.0
+                                    }
+                                } else {
+                                    0.0
+                                };
+                                let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+                                pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+                                let ram_mb = if GetProcessMemoryInfo(hproc, &mut pmc, pmc.cb).is_ok() {
+                                    (pmc.WorkingSetSize / (1024 * 1024)) as u32
+                                } else {
+                                    0
+                                };
+                                let _ = CloseHandle(hproc);
+                                entries.push(TopProcessEntry {
+                                    pid,
+                                    name,
+                                    cpu_pct,
+                                    ram_mb,
+                                });
+                            }
+                        }
+                    }
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        self.prev_times_by_pid = next_times;
+
+        match sort {
+            ProcessSortMode::Cpu => entries.sort_by(|a, b| {
+                b.cpu_pct
+                    .total_cmp(&a.cpu_pct)
+                    .then_with(|| b.ram_mb.cmp(&a.ram_mb))
+            }),
+            ProcessSortMode::Ram => entries.sort_by(|a, b| {
+                b.ram_mb
+                    .cmp(&a.ram_mb)
+                    .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+            }),
+        }
+        entries.truncate(3);
+        entries
+    }
+}
+
 /// Active telemetry demands pushed from the UI thread without blocking it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TelemetryDemand {
     pub privacy_enabled: bool,
     pub vitals_active: bool,
+    pub vitals_top_procs_active: bool,
+    pub vitals_proc_sort: ProcessSortMode,
     pub stats_active: bool,
     pub stats_net_enabled: bool,
     pub proc_mon_enabled: bool,
     pub widgets_bt_active: bool,
+    pub bt_low_alert_enabled: bool,
     pub widgets_power_active: bool,
+    pub bat_details_active: bool,
     pub widgets_dev_active: bool,
     pub brightness_enabled: bool,
     pub spike_alert_enabled: bool,
@@ -2331,6 +2645,8 @@ pub struct TelemetrySnapshot {
     pub stats: Option<SystemStats>,
     pub bt_batteries: Option<Vec<BtDeviceBattery>>,
     pub power_plan: Option<crate::widgets::audio_power::WindowsPowerPlan>,
+    pub battery_details: Option<crate::widgets::audio_power::BatteryPowerDetails>,
+    pub top_processes: Option<Vec<TopProcessEntry>>,
     pub dev_flags: Option<(bool, bool)>,
     pub brightness_changed: Option<u8>,
     pub process_update: Option<TelemetryProcessUpdate>,
@@ -2371,8 +2687,10 @@ impl TelemetryWorker {
                 let mut monitors = SmartHudMonitors::new();
                 let mut proc_mon = crate::widgets::process_monitor::ProcessMonitorState::new();
                 let mut spike_mon = ResourceSpikeMonitor::default();
+                let mut top_proc_sampler = TopProcessSampler::default();
                 let mut prev_spike_cpu = read_system_cpu_times();
                 let mut last_spike_poll_ms = 0u64;
+                let mut last_top_procs_poll_ms = 0u64;
 
                 // Populate expensive Bluetooth + DXVA2/WMI baselines off the UI thread.
                 let init_bt: HashSet<String> = query_connected_bt_devices().into_keys().collect();
@@ -2398,10 +2716,13 @@ impl TelemetryWorker {
                             let any_enabled = !guard.display_off
                                 && (guard.privacy_enabled
                                     || guard.vitals_active
+                                    || guard.vitals_top_procs_active
                                     || guard.stats_active
                                     || guard.proc_mon_enabled
                                     || guard.widgets_bt_active
+                                    || guard.bt_low_alert_enabled
                                     || guard.widgets_power_active
+                                    || guard.bat_details_active
                                     || guard.widgets_dev_active
                                     || guard.brightness_enabled
                                     || guard.spike_alert_enabled);
@@ -2442,6 +2763,11 @@ impl TelemetryWorker {
                     if cur_demand.vitals_active && !prev_demand.vitals_active {
                         monitors.last_vitals_ms = 0;
                     }
+                    if (cur_demand.vitals_top_procs_active && !prev_demand.vitals_top_procs_active)
+                        || cur_demand.vitals_proc_sort != prev_demand.vitals_proc_sort
+                    {
+                        last_top_procs_poll_ms = 0;
+                    }
                     if cur_demand.stats_active && !prev_demand.stats_active {
                         monitors.last_sys_ms = 0;
                     }
@@ -2466,14 +2792,29 @@ impl TelemetryWorker {
                     {
                         last_bt_bat_poll_ms = now;
                         Some(query_connected_bt_battery_devices())
+                    } else if cur_demand.bt_low_alert_enabled
+                        && (last_bt_bat_poll_ms == 0 || now.saturating_sub(last_bt_bat_poll_ms) >= 60_000)
+                    {
+                        last_bt_bat_poll_ms = now;
+                        Some(query_connected_bt_battery_devices())
                     } else {
                         None
                     };
+                    let mut bat_details_upd = None;
                     let power_plan_upd = if cur_demand.widgets_power_active
                         && now.saturating_sub(last_plan_poll_ms) >= (slow_iv_ms * 2).max(1800)
                     {
                         last_plan_poll_ms = now;
+                        if cur_demand.bat_details_active {
+                            bat_details_upd = Some(crate::widgets::audio_power::query_battery_power_details());
+                        }
                         Some(crate::widgets::audio_power::query_active_power_plan())
+                    } else if cur_demand.bat_details_active
+                        && (last_plan_poll_ms == 0 || now.saturating_sub(last_plan_poll_ms) >= 60_000)
+                    {
+                        last_plan_poll_ms = now;
+                        bat_details_upd = Some(crate::widgets::audio_power::query_battery_power_details());
+                        None
                     } else {
                         None
                     };
@@ -2533,11 +2874,28 @@ impl TelemetryWorker {
                         None
                     };
 
+                    let top_procs_upd = if cur_demand.vitals_top_procs_active {
+                        if last_top_procs_poll_ms == 0
+                            || now.saturating_sub(last_top_procs_poll_ms) >= (slow_iv_ms * 2).max(1800)
+                        {
+                            last_top_procs_poll_ms = now;
+                            Some(top_proc_sampler.sample(cur_demand.vitals_proc_sort, now))
+                        } else {
+                            None
+                        }
+                    } else {
+                        last_top_procs_poll_ms = 0;
+                        top_proc_sampler.prev_times_by_pid.clear();
+                        top_proc_sampler.prev_sample_ms = 0;
+                        None
+                    };
                     if priv_upd.is_some()
                         || vitals_upd.is_some()
+                        || top_procs_upd.is_some()
                         || stats_upd.is_some()
                         || bt_bat_upd.is_some()
                         || power_plan_upd.is_some()
+                        || bat_details_upd.is_some()
                         || dev_flags_upd.is_some()
                         || br_upd.is_some()
                         || proc_upd.is_some()
@@ -2550,6 +2908,9 @@ impl TelemetryWorker {
                             if let Some(v) = vitals_upd {
                                 snap.vitals = Some(v);
                             }
+                            if let Some(tp) = top_procs_upd {
+                                snap.top_processes = Some(tp);
+                            }
                             if let Some(s) = stats_upd {
                                 snap.stats = Some(s);
                             }
@@ -2558,6 +2919,9 @@ impl TelemetryWorker {
                             }
                             if let Some(pp) = power_plan_upd {
                                 snap.power_plan = Some(pp);
+                            }
+                            if let Some(bd) = bat_details_upd {
+                                snap.battery_details = Some(bd);
                             }
                             if let Some(df) = dev_flags_upd {
                                 snap.dev_flags = Some(df);

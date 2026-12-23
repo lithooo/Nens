@@ -261,14 +261,74 @@ pub(super) unsafe fn draw_productivity(
         y,
         w,
         cy_base,
-        &[CardRow::Toggle {
-            id: "prod_focus_dnd",
-            title: "Sync Deep Focus DND to Phone",
-            subtitle: "Automatically enable Do Not Disturb on your paired Android phone during Focus.",
-            on: g.config.focus_deep_sync_dnd,
-            action: SettingsAction::ToggleFocusDeepSyncDnd,
-        }],
+        &[
+            CardRow::Toggle {
+                id: "prod_focus_dnd",
+                title: "Sync Deep Focus DND to Phone",
+                subtitle: "Automatically enable Do Not Disturb on your paired Android phone during Focus.",
+                on: g.config.focus_deep_sync_dnd,
+                action: SettingsAction::ToggleFocusDeepSyncDnd,
+            },
+            CardRow::Toggle {
+                id: "prod_focus_mute_notif",
+                title: "Auto Quiet Notifications During Focus",
+                subtitle: "Silence Nens notification banners & enable Windows toast quiet mode while Focus runs.",
+                on: g.config.focus_mute_notifications,
+                action: SettingsAction::ToggleFocusMuteNotifications,
+            },
+            CardRow::Toggle {
+                id: "prod_focus_distraction_guard",
+                title: "Focus Distraction Guard",
+                subtitle: "Show a gentle OLED nudge if a distracting app or site stays focused over 3s.",
+                on: g.config.focus_distraction_guard_enabled,
+                action: SettingsAction::ToggleFocusDistractionGuard,
+            },
+        ],
     );
+
+    // Focus Distraction Guard Keywords
+    let fg_cols = 3usize;
+    let fg_chips = g.config.focus_distraction_keywords.len();
+    let fg_rows = if fg_chips == 0 { 1 } else { fg_chips.div_ceil(fg_cols) };
+    let fg_card_h = 104.0 + fg_rows as f32 * 34.0;
+    let fg_r = rect(x, y, x + w, y + fg_card_h);
+    draw_card_box(dc, fg_r);
+    g.record_anchor("prod_focus_distraction_keywords", y - cy_base, fg_card_h);
+    draw_card_highlight_if_active(dc, g, "prod_focus_distraction_keywords", fg_r, 14.0);
+
+    draw_text_aligned(dc, &r.f_body, "Distracting App / Site Keywords", rect(x + 16.0, y + 10.0, x + w - 16.0, y + 30.0), rgba(244, 244, 248, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    draw_text_aligned(dc, &r.f_small, "Matched case-insensitively against active process names and window titles during Focus.", rect(x + 16.0, y + 30.0, x + w - 16.0, y + 48.0), rgba(148, 154, 174, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    let fg_inp_w = (w - 134.0).max(120.0);
+    let fg_inp_r = rect(x + 16.0, y + 54.0, x + 16.0 + fg_inp_w, y + 88.0);
+    let fg_inp_foc = g.focused == EditField::FocusGuardKeywordInput;
+    fill_rounded(dc, fg_inp_r, 8.0, rgba(10, 10, 13, 1.0));
+    stroke_rounded(dc, fg_inp_r, 8.0, if fg_inp_foc { rgba(56, 189, 248, 0.90) } else { rgba(255, 255, 255, 0.10) }, if fg_inp_foc { 1.4 } else { 1.0 });
+    let fg_inp_txt = if g.focus_guard_input_buf.is_empty() { "Add keyword (e.g. youtube, reddit, discord)" } else { g.focus_guard_input_buf.as_str() };
+    draw_text_aligned(dc, &r.f_small, fg_inp_txt, rect(fg_inp_r.left + 10.0, fg_inp_r.top, fg_inp_r.right - 10.0, fg_inp_r.bottom), if g.focus_guard_input_buf.is_empty() { rgba(130, 136, 154, 0.80) } else { rgba(244, 244, 248, 0.96) }, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    g.hit_boxes.push(HitBox { x: fg_inp_r.left, y: fg_inp_r.top, w: fg_inp_r.right - fg_inp_r.left, h: 34.0, action: SettingsAction::FocusField(EditField::FocusGuardKeywordInput), slider: None });
+    let fg_add_r = rect(fg_inp_r.right + 10.0, y + 54.0, x + w - 16.0, y + 88.0);
+    fill_rounded(dc, fg_add_r, 8.0, rgba(10, 132, 255, 0.88));
+    draw_text_aligned(dc, &r.f_bold, "Add Keyword", fg_add_r, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    g.hit_boxes.push(HitBox { x: fg_add_r.left, y: fg_add_r.top, w: fg_add_r.right - fg_add_r.left, h: 34.0, action: SettingsAction::AddFocusGuardKeyword, slider: None });
+    let fg_chips_y = y + 98.0;
+    if g.config.focus_distraction_keywords.is_empty() {
+        draw_text_aligned(dc, &r.f_small, "No distraction keywords configured.", rect(x + 16.0, fg_chips_y, x + w - 16.0, fg_chips_y + 28.0), rgba(148, 163, 184, 0.82), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    } else {
+        let chip_gap = 8.0_f32;
+        let chip_w = ((w - 32.0 - chip_gap * (fg_cols as f32 - 1.0)) / fg_cols as f32).max(80.0);
+        for idx in 0..g.config.focus_distraction_keywords.len() {
+            let row = idx / fg_cols;
+            let col = idx % fg_cols;
+            let cx0 = x + 16.0 + col as f32 * (chip_w + chip_gap);
+            let cy0 = fg_chips_y + row as f32 * 34.0;
+            let cr = rect(cx0, cy0, cx0 + chip_w, cy0 + 28.0);
+            fill_rounded(dc, cr, 8.0, rgba(26, 26, 30, 1.0));
+            stroke_rounded(dc, cr, 8.0, rgba(255, 255, 255, 0.12), 1.0);
+            draw_text_aligned(dc, &r.f_small, &format!("×  {}", g.config.focus_distraction_keywords[idx]), cr, rgba(244, 244, 248, 0.94), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            g.hit_boxes.push(HitBox { x: cr.left, y: cr.top, w: chip_w, h: 28.0, action: SettingsAction::RemoveFocusGuardKeyword(idx), slider: None });
+        }
+    }
+    y += fg_card_h + CARD_GAP;
 
     // ── Group 3: Screen & Video Recorder ────────────────────────────────────
     y = draw_card_header(dc, r, x, y, w, "Screen & Video Recorder · Live Preview");
@@ -303,7 +363,13 @@ pub(super) unsafe fn draw_productivity(
     let badges = [
         format!("Target: {}", g.config.recorder.target.label()),
         format!("{} · {} FPS · {}", g.config.recorder.resolution.short_label(), g.config.recorder.fps.value(), g.config.recorder.format.short_label()),
-        if g.config.recorder.exclude_notch { "Notch Excluded".into() } else { "Notch Visible".into() },
+        if g.config.recorder_include_nens {
+            "Nens Included".into()
+        } else if g.config.recorder.exclude_notch {
+            "Notch Excluded".into()
+        } else {
+            "Notch Visible".into()
+        },
         if g.config.recorder.countdown_enabled { "3s Countdown".into() } else { "Instant Start".into() },
     ];
     let bw = (w - 42.0) / 4.0;
@@ -411,6 +477,13 @@ pub(super) unsafe fn draw_productivity(
                 action: SettingsAction::ToggleRecExcludeNotch,
             },
             CardRow::Toggle {
+                id: "prod_rec_include_nens",
+                title: "Include Nens in Screen Recording",
+                subtitle: "Temporarily allow capturing the Notch & floating widgets while recording.",
+                on: g.config.recorder_include_nens,
+                action: SettingsAction::ToggleRecIncludeNens,
+            },
+            CardRow::Toggle {
                 id: "prod_rec_countdown",
                 title: "3-Second Recording Countdown",
                 subtitle: "Show a 3 · 2 · 1 countdown before capture starts.",
@@ -493,6 +566,13 @@ pub(super) unsafe fn draw_productivity(
                 subtitle: "Display the upcoming prayer countdown in the idle Notch when nothing is playing.",
                 on: g.config.show_prayer_in_idle_pill,
                 action: SettingsAction::TogglePrayerIdlePill,
+            },
+            CardRow::Toggle {
+                id: "pr_pre_15m",
+                title: "15-Minute Pre-Adhan Countdown Pill",
+                subtitle: "Show a subtle live countdown in the compact Notch during the final 15 minutes before the next prayer.",
+                on: g.config.prayer_pre_countdown_enabled,
+                action: SettingsAction::TogglePrayerPreCountdown,
             },
         ],
     );
@@ -928,6 +1008,13 @@ pub(super) unsafe fn draw_ai_phone_mascot(
                 action: SettingsAction::TogglePhoneAutoSyncClipboard,
             },
             CardRow::Toggle {
+                id: "apm_phone_instant_clip",
+                title: "Instant Clipboard Sync from Phone (with Undo)",
+                subtitle: "Apply text/links sent from Nens Companion immediately to Windows clipboard with a 1-click Undo pill.",
+                on: g.config.phone_drop_instant_clipboard_sync,
+                action: SettingsAction::TogglePhoneInstantClipboardSync,
+            },
+            CardRow::Toggle {
                 id: "apm_phone_bat",
                 title: "Phone Battery & Charging Alerts",
                 subtitle: "Show a Notch alert when your phone reaches 100% or drops to 15% or lower.",
@@ -938,7 +1025,7 @@ pub(super) unsafe fn draw_ai_phone_mascot(
     );
 
     // Collapsible Drawer: Named Cloudflare Tunnel (Optional)
-    let (ny, cf_open) = draw_collapsible_drawer(
+    let (ny, cf_visible) = draw_collapsible_drawer(
         dc,
         r,
         g,
@@ -952,66 +1039,78 @@ pub(super) unsafe fn draw_ai_phone_mascot(
         cy_base,
     );
     y = ny;
-    if cf_open {
-        let cf_h = 148.0_f32;
-        let cf_box = rect(x, y, x + w, y + cf_h);
-        draw_card_box(dc, cf_box);
-        g.record_anchor("apm_cf_named", y - cy_base, cf_h);
-        draw_card_highlight_if_active(dc, g, "apm_cf_named", cf_box, 14.0);
+    if cf_visible {
+        y = draw_animated_drawer_body(
+            dc,
+            r,
+            g,
+            x,
+            y,
+            w,
+            cy_base,
+            AdvancedDrawerId::NamedTunnel,
+            |dc, r, g, x, y, w, cy_base| {
+                let cf_h = 148.0_f32;
+                let cf_box = rect(x, y, x + w, y + cf_h);
+                draw_card_box(dc, cf_box);
+                g.record_anchor("apm_cf_named", y - cy_base, cf_h);
+                draw_card_highlight_if_active(dc, g, "apm_cf_named", cf_box, 14.0);
 
-        draw_text_aligned(dc, &r.f_small, "Fixed URL:", rect(x + 14.0, y + 12.0, x + 108.0, y + 44.0), rgba(185, 192, 210, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        let cf_url_focused = g.focused == EditField::CloudflareTunnelUrl;
-        let cf_url_r = rect(x + 112.0, y + 12.0, x + w - 92.0, y + 44.0);
-        fill_rounded(dc, cf_url_r, 8.0, rgba(26, 26, 29, 1.0));
-        if cf_url_focused { stroke_rounded(dc, cf_url_r, 8.0, rgba(10, 132, 255, 0.9), 1.1); }
-        let cf_url_disp = if cf_url_focused { format!("{}|", g.cf_tunnel_url_buf) } else if g.cf_tunnel_url_buf.is_empty() { "https://notch.example.com (blank = Quick Tunnel)".into() } else { g.cf_tunnel_url_buf.clone() };
-        draw_text_aligned(dc, &r.f_mono, &cf_url_disp, rect(cf_url_r.left + 8.0, cf_url_r.top, cf_url_r.right - 8.0, cf_url_r.bottom), if cf_url_focused || !g.cf_tunnel_url_buf.is_empty() { rgba(255, 255, 255, 0.95) } else { rgba(148, 163, 184, 0.72) }, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        g.hit_boxes.push(HitBox { x: cf_url_r.left, y: cf_url_r.top, w: cf_url_r.right - cf_url_r.left, h: 32.0, action: SettingsAction::FocusField(EditField::CloudflareTunnelUrl), slider: None });
-        let cf_clr_r = rect(x + w - 84.0, y + 12.0, x + w - 14.0, y + 44.0);
-        fill_rounded(dc, cf_clr_r, 8.0, rgba(255, 255, 255, 0.08));
-        draw_text_aligned(dc, &r.f_small, "Clear", cf_clr_r, rgba(252, 165, 165, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        g.hit_boxes.push(HitBox { x: cf_clr_r.left, y: cf_clr_r.top, w: 70.0, h: 32.0, action: SettingsAction::ClearCfNamedTunnel, slider: None });
+                draw_text_aligned(dc, &r.f_small, "Fixed URL:", rect(x + 14.0, y + 12.0, x + 108.0, y + 44.0), rgba(185, 192, 210, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                let cf_url_focused = g.focused == EditField::CloudflareTunnelUrl;
+                let cf_url_r = rect(x + 112.0, y + 12.0, x + w - 92.0, y + 44.0);
+                fill_rounded(dc, cf_url_r, 8.0, rgba(26, 26, 29, 1.0));
+                if cf_url_focused { stroke_rounded(dc, cf_url_r, 8.0, rgba(10, 132, 255, 0.9), 1.1); }
+                let cf_url_disp = if cf_url_focused { format!("{}|", g.cf_tunnel_url_buf) } else if g.cf_tunnel_url_buf.is_empty() { "https://notch.example.com (blank = Quick Tunnel)".into() } else { g.cf_tunnel_url_buf.clone() };
+                draw_text_aligned(dc, &r.f_mono, &cf_url_disp, rect(cf_url_r.left + 8.0, cf_url_r.top, cf_url_r.right - 8.0, cf_url_r.bottom), if cf_url_focused || !g.cf_tunnel_url_buf.is_empty() { rgba(255, 255, 255, 0.95) } else { rgba(148, 163, 184, 0.72) }, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                g.hit_boxes.push(HitBox { x: cf_url_r.left, y: cf_url_r.top, w: cf_url_r.right - cf_url_r.left, h: 32.0, action: SettingsAction::FocusField(EditField::CloudflareTunnelUrl), slider: None });
+                let cf_clr_r = rect(x + w - 84.0, y + 12.0, x + w - 14.0, y + 44.0);
+                fill_rounded(dc, cf_clr_r, 8.0, rgba(255, 255, 255, 0.08));
+                draw_text_aligned(dc, &r.f_small, "Clear", cf_clr_r, rgba(252, 165, 165, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox { x: cf_clr_r.left, y: cf_clr_r.top, w: 70.0, h: 32.0, action: SettingsAction::ClearCfNamedTunnel, slider: None });
 
-        draw_row_divider(dc, x, y + 50.0, w);
-        draw_text_aligned(dc, &r.f_small, "Tunnel Token:", rect(x + 14.0, y + 58.0, x + 108.0, y + 90.0), rgba(185, 192, 210, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        let cf_tok_focused = g.focused == EditField::CloudflareTunnelToken;
-        let cf_tok_r = rect(x + 112.0, y + 58.0, x + w - 210.0, y + 90.0);
-        fill_rounded(dc, cf_tok_r, 8.0, rgba(26, 26, 29, 1.0));
-        if cf_tok_focused { stroke_rounded(dc, cf_tok_r, 8.0, rgba(10, 132, 255, 0.9), 1.1); }
-        let cf_tok_disp = if !g.cf_tunnel_token_buf.is_empty() {
-            if g.show_cf_token {
-                if cf_tok_focused { format!("{}|", g.cf_tunnel_token_buf) } else { g.cf_tunnel_token_buf.clone() }
-            } else {
-                let stars = "•".repeat(g.cf_tunnel_token_buf.chars().count().min(28));
-                if cf_tok_focused { format!("{stars}|") } else { stars }
-            }
-        } else if cf_tok_focused { "|".into() } else if g.cf_token_saved { "•••••••••••••••• (DPAPI Encrypted)".into() } else { "Paste cloudflared token (DPAPI encrypted)...".into() };
-        draw_text_aligned(dc, &r.f_mono, &cf_tok_disp, rect(cf_tok_r.left + 8.0, cf_tok_r.top, cf_tok_r.right - 8.0, cf_tok_r.bottom), if cf_tok_focused || !g.cf_tunnel_token_buf.is_empty() || g.cf_token_saved { rgba(255, 255, 255, 0.95) } else { rgba(148, 163, 184, 0.72) }, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        g.hit_boxes.push(HitBox { x: cf_tok_r.left, y: cf_tok_r.top, w: cf_tok_r.right - cf_tok_r.left, h: 32.0, action: SettingsAction::FocusField(EditField::CloudflareTunnelToken), slider: None });
-        let cf_paste_r = rect(x + w - 202.0, y + 58.0, x + w - 146.0, y + 90.0);
-        fill_rounded(dc, cf_paste_r, 8.0, rgba(255, 255, 255, 0.09));
-        draw_text_aligned(dc, &r.f_small, "Paste", cf_paste_r, rgba(255, 255, 255, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        g.hit_boxes.push(HitBox { x: cf_paste_r.left, y: cf_paste_r.top, w: 56.0, h: 32.0, action: SettingsAction::PasteCfTunnelToken, slider: None });
-        let cf_eye_r = rect(x + w - 140.0, y + 58.0, x + w - 84.0, y + 90.0);
-        fill_rounded(dc, cf_eye_r, 8.0, rgba(255, 255, 255, 0.08));
-        draw_text_aligned(dc, &r.f_small, if g.show_cf_token { "Hide" } else { "Show" }, cf_eye_r, rgba(203, 213, 225, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        g.hit_boxes.push(HitBox { x: cf_eye_r.left, y: cf_eye_r.top, w: 56.0, h: 32.0, action: SettingsAction::ToggleShowCfToken, slider: None });
-        let cf_save_r = rect(x + w - 78.0, y + 58.0, x + w - 14.0, y + 90.0);
-        fill_rounded(dc, cf_save_r, 8.0, rgba(10, 132, 255, 0.85));
-        draw_text_aligned(dc, &r.f_small, "Save", cf_save_r, rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        g.hit_boxes.push(HitBox { x: cf_save_r.left, y: cf_save_r.top, w: 64.0, h: 32.0, action: SettingsAction::SaveCfNamedTunnel, slider: None });
+                draw_row_divider(dc, x, y + 50.0, w);
+                draw_text_aligned(dc, &r.f_small, "Tunnel Token:", rect(x + 14.0, y + 58.0, x + 108.0, y + 90.0), rgba(185, 192, 210, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                let cf_tok_focused = g.focused == EditField::CloudflareTunnelToken;
+                let cf_tok_r = rect(x + 112.0, y + 58.0, x + w - 210.0, y + 90.0);
+                fill_rounded(dc, cf_tok_r, 8.0, rgba(26, 26, 29, 1.0));
+                if cf_tok_focused { stroke_rounded(dc, cf_tok_r, 8.0, rgba(10, 132, 255, 0.9), 1.1); }
+                let cf_tok_disp = if !g.cf_tunnel_token_buf.is_empty() {
+                    if g.show_cf_token {
+                        if cf_tok_focused { format!("{}|", g.cf_tunnel_token_buf) } else { g.cf_tunnel_token_buf.clone() }
+                    } else {
+                        let stars = "•".repeat(g.cf_tunnel_token_buf.chars().count().min(28));
+                        if cf_tok_focused { format!("{stars}|") } else { stars }
+                    }
+                } else if cf_tok_focused { "|".into() } else if g.cf_token_saved { "•••••••••••••••• (DPAPI Encrypted)".into() } else { "Paste cloudflared token (DPAPI encrypted)...".into() };
+                draw_text_aligned(dc, &r.f_mono, &cf_tok_disp, rect(cf_tok_r.left + 8.0, cf_tok_r.top, cf_tok_r.right - 8.0, cf_tok_r.bottom), if cf_tok_focused || !g.cf_tunnel_token_buf.is_empty() || g.cf_token_saved { rgba(255, 255, 255, 0.95) } else { rgba(148, 163, 184, 0.72) }, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                g.hit_boxes.push(HitBox { x: cf_tok_r.left, y: cf_tok_r.top, w: cf_tok_r.right - cf_tok_r.left, h: 32.0, action: SettingsAction::FocusField(EditField::CloudflareTunnelToken), slider: None });
+                let cf_paste_r = rect(x + w - 202.0, y + 58.0, x + w - 146.0, y + 90.0);
+                fill_rounded(dc, cf_paste_r, 8.0, rgba(255, 255, 255, 0.09));
+                draw_text_aligned(dc, &r.f_small, "Paste", cf_paste_r, rgba(255, 255, 255, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox { x: cf_paste_r.left, y: cf_paste_r.top, w: 56.0, h: 32.0, action: SettingsAction::PasteCfTunnelToken, slider: None });
+                let cf_eye_r = rect(x + w - 140.0, y + 58.0, x + w - 84.0, y + 90.0);
+                fill_rounded(dc, cf_eye_r, 8.0, rgba(255, 255, 255, 0.08));
+                draw_text_aligned(dc, &r.f_small, if g.show_cf_token { "Hide" } else { "Show" }, cf_eye_r, rgba(203, 213, 225, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox { x: cf_eye_r.left, y: cf_eye_r.top, w: 56.0, h: 32.0, action: SettingsAction::ToggleShowCfToken, slider: None });
+                let cf_save_r = rect(x + w - 78.0, y + 58.0, x + w - 14.0, y + 90.0);
+                fill_rounded(dc, cf_save_r, 8.0, rgba(10, 132, 255, 0.85));
+                draw_text_aligned(dc, &r.f_small, "Save", cf_save_r, rgba(255, 255, 255, 0.98), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                g.hit_boxes.push(HitBox { x: cf_save_r.left, y: cf_save_r.top, w: 64.0, h: 32.0, action: SettingsAction::SaveCfNamedTunnel, slider: None });
 
-        let has_tok_now = g.cf_token_saved || !g.cf_tunnel_token_buf.trim().is_empty();
-        let norm_preview_url = config::normalize_named_tunnel_url(&g.cf_tunnel_url_buf).unwrap_or_default();
-        let (mode_msg, mode_col) = if !norm_preview_url.is_empty() && has_tok_now {
-            (format!("Mode: Named Tunnel -> {} (token stored via DPAPI)", norm_preview_url), rgba(110, 231, 183, 0.94))
-        } else if !g.cf_tunnel_url_buf.trim().is_empty() || has_tok_now {
-            ("Incomplete: provide BOTH a valid https:// URL and DPAPI token to activate Named Tunnel".into(), rgba(253, 224, 71, 0.92))
-        } else {
-            ("Mode: Automatic Quick Tunnel (uses ephemeral trycloudflare.com URL when enabled)".into(), rgba(148, 163, 184, 0.86))
-        };
-        draw_text_aligned(dc, &r.f_small, &mode_msg, rect(x + 14.0, y + 100.0, x + w - 14.0, y + 140.0), mode_col, DWRITE_TEXT_ALIGNMENT_LEADING, false);
-        y += cf_h + CARD_GAP;
+                let has_tok_now = g.cf_token_saved || !g.cf_tunnel_token_buf.trim().is_empty();
+                let norm_preview_url = config::normalize_named_tunnel_url(&g.cf_tunnel_url_buf).unwrap_or_default();
+                let (mode_msg, mode_col) = if !norm_preview_url.is_empty() && has_tok_now {
+                    (format!("Mode: Named Tunnel -> {} (token stored via DPAPI)", norm_preview_url), rgba(110, 231, 183, 0.94))
+                } else if !g.cf_tunnel_url_buf.trim().is_empty() || has_tok_now {
+                    ("Incomplete: provide BOTH a valid https:// URL and DPAPI token to activate Named Tunnel".into(), rgba(253, 224, 71, 0.92))
+                } else {
+                    ("Mode: Automatic Quick Tunnel (uses ephemeral trycloudflare.com URL when enabled)".into(), rgba(148, 163, 184, 0.86))
+                };
+                draw_text_aligned(dc, &r.f_small, &mode_msg, rect(x + 14.0, y + 100.0, x + w - 14.0, y + 140.0), mode_col, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+                y + cf_h + CARD_GAP
+            },
+        );
     }
 
     // Virtual Camera Bridge
@@ -1151,8 +1250,8 @@ pub(super) unsafe fn draw_ai_phone_mascot(
             },
             CardRow::Toggle {
                 id: "apm_mascot_context",
-                title: "Context-Aware Eyes (Drag / Battery / Sleep)",
-                subtitle: "React to dragged files, low battery, focus sessions, and late-night hours.",
+                title: "Context-Aware Eyes (Idle / Media / Focus / Battery)",
+                subtitle: "React with drowsy blinks when idle, rhythmic media eye bounce, focused gaze during Pomodoro, drag, and low battery.",
                 on: g.config.mascot_context_aware_enabled,
                 action: SettingsAction::ToggleMascotContextAware,
             },
@@ -1250,6 +1349,7 @@ pub(super) unsafe fn draw_shortcuts_diagnostics(
         ("Recorder", g.config.recorder_hotkey),
         ("Dictation", g.config.dictation_hotkey),
         ("Translator", g.config.translate_hotkey),
+        ("Command Palette", g.config.command_palette_hotkey),
     ];
     let hk_conf = |label: &str, spec: HotkeySpec| -> Option<String> {
         crate::config::detect_hotkey_conflicts(spec, &hk_siblings, label).into_iter().next()
@@ -1326,10 +1426,26 @@ pub(super) unsafe fn draw_shortcuts_diagnostics(
                 conflict: hk_conf("Translator", g.config.translate_hotkey),
                 action: SettingsAction::StartRecordHotkey(RecordTarget::TranslateHotkey),
             },
+            CardRow::Toggle {
+                id: "sd_cmd_palette_enabled",
+                title: "Enable Command Palette Quick Launcher",
+                subtitle: "Global search for Math, Nens actions, Settings jumps, and Windows apps.",
+                on: g.config.command_palette_enabled,
+                action: SettingsAction::ToggleCommandPalette,
+            },
+            CardRow::Hotkey {
+                id: "sd_hk_cmd_palette",
+                title: "Command Palette Hotkey",
+                subtitle: "Open the keyboard-first OLED Command Palette inside the Notch.",
+                combo: g.config.command_palette_hotkey.display_string(),
+                recording: g.recording == RecordTarget::CommandPaletteHotkey,
+                conflict: hk_conf("Command Palette", g.config.command_palette_hotkey),
+                action: SettingsAction::StartRecordHotkey(RecordTarget::CommandPaletteHotkey),
+            },
             CardRow::Button {
                 id: "sd_hk_reset",
                 title: "Reset All Hotkeys to Defaults",
-                subtitle: "Restore all 7 global shortcuts back to their factory combinations.",
+                subtitle: "Restore all 8 global shortcuts back to their factory combinations.",
                 btn_label: "Reset Hotkeys".into(),
                 action: SettingsAction::ResetHotkeys,
             },
@@ -1460,7 +1576,7 @@ pub(super) unsafe fn draw_shortcuts_diagnostics(
     );
 
     // 5. Collapsible Drawer: Developer Test Lab & Live Demos (collapsed by default)
-    let (ny, lab_open) = draw_collapsible_drawer(
+    let (ny, lab_visible) = draw_collapsible_drawer(
         dc,
         r,
         g,
@@ -1474,83 +1590,95 @@ pub(super) unsafe fn draw_shortcuts_diagnostics(
         cy_base,
     );
     y = ny;
-    if lab_open {
-        g.record_anchor("sd_test_lab", y - cy_base, 120.0);
-        y = draw_card_header(dc, r, x, y, w, "1. HUDs, Motion & Notification Previews");
-        y = draw_test_lab_grid_card(
-            dc, r, g, x, y, w,
-            &[
-                ("Volume Odometer HUD", 1),
-                ("Mute Shake HUD", 2),
-                ("Brightness Sweep HUD", 3),
-                ("AR <-> EN Keyboard Flip", 4),
-                ("Caps Lock HUD", 5),
-                ("Upward Motion-Blur Pill", 6),
-                ("Phone Charging HUD", 9),
-                ("Track Change Toast", 10),
-            ],
-        );
+    if lab_visible {
+        y = draw_animated_drawer_body(
+            dc,
+            r,
+            g,
+            x,
+            y,
+            w,
+            cy_base,
+            AdvancedDrawerId::TestLab,
+            |dc, r, g, x, mut y, w, cy_base| {
+                g.record_anchor("sd_test_lab", y - cy_base, 120.0);
+                y = draw_card_header(dc, r, x, y, w, "1. HUDs, Motion & Notification Previews");
+                y = draw_test_lab_grid_card(
+                    dc, r, g, x, y, w,
+                    &[
+                        ("Volume Odometer HUD", 1),
+                        ("Mute Shake HUD", 2),
+                        ("Brightness Sweep HUD", 3),
+                        ("AR <-> EN Keyboard Flip", 4),
+                        ("Caps Lock HUD", 5),
+                        ("Upward Motion-Blur Pill", 6),
+                        ("Phone Charging HUD", 9),
+                        ("Track Change Toast", 10),
+                    ],
+                );
 
-        y = draw_card_header(dc, r, x, y, w, "2. Transitions, Drag Shelf, Floating Basket & Transform Studio");
-        y = draw_test_lab_grid_card(
-            dc, r, g, x, y, w,
-            &[
-                ("Toggle Drag-Drop Overlay", 11),
-                ("Open Floating File Basket", 12),
-                ("Launch Transform Studio", 13),
-                ("Snap Island to Top Center", 14),
-            ],
-        );
+                y = draw_card_header(dc, r, x, y, w, "2. Transitions, Drag Shelf, Floating Basket & Transform Studio");
+                y = draw_test_lab_grid_card(
+                    dc, r, g, x, y, w,
+                    &[
+                        ("Toggle Drag-Drop Overlay", 11),
+                        ("Open Floating File Basket", 12),
+                        ("Launch Transform Studio", 13),
+                        ("Snap Island to Top Center", 14),
+                    ],
+                );
 
-        y = draw_card_header(dc, r, x, y, w, "3. Mascot Eyes, Offline OCR & Rich URL Previews");
-        y = draw_test_lab_grid_card(
-            dc, r, g, x, y, w,
-            &[
-                ("Trigger Mascot Peek", 15),
-                ("Run Sample Offline OCR", 16),
-                ("Fetch Rich URL Preview", 17),
-                ("Incoming Clipboard Toast", 7),
-            ],
-        );
+                y = draw_card_header(dc, r, x, y, w, "3. Mascot Eyes, Offline OCR & Rich URL Previews");
+                y = draw_test_lab_grid_card(
+                    dc, r, g, x, y, w,
+                    &[
+                        ("Trigger Mascot Peek", 15),
+                        ("Run Sample Offline OCR", 16),
+                        ("Fetch Rich URL Preview", 17),
+                        ("Incoming Clipboard Toast", 7),
+                    ],
+                );
 
-        y = draw_card_header(dc, r, x, y, w, "4. Companion Phone Continuity & Live Screen Diagnostics");
-        y = draw_test_lab_grid_card(
-            dc, r, g, x, y, w,
-            &[
-                ("Ping Connected Phone", 18),
-                ("Incoming Photo Banner", 8),
-                ("Check DXGI Screen Health", 19),
-            ],
-        );
+                y = draw_card_header(dc, r, x, y, w, "4. Companion Phone Continuity & Live Screen Diagnostics");
+                y = draw_test_lab_grid_card(
+                    dc, r, g, x, y, w,
+                    &[
+                        ("Ping Connected Phone", 18),
+                        ("Incoming Photo Banner", 8),
+                        ("Check DXGI Screen Health", 19),
+                    ],
+                );
 
-        y = draw_card_header(dc, r, x, y, w, "5. Quick Triggers & Focus");
-        y = draw_test_lab_grid_card(
-            dc, r, g, x, y, w,
-            &[
-                ("Lightshot Snip & Annotate", 20),
-                ("Instant Translator (AR <-> EN)", 21),
-                ("Shelf Auto-Clean Prune Check", 22),
-                ("Toggle Deep Focus + Pomodoro", 23),
-                ("Preview Video Controls (-10s/+10s)", 24),
-                ("Telemetry Odometer Sweep", 25),
-            ],
-        );
+                y = draw_card_header(dc, r, x, y, w, "5. Quick Triggers & Focus");
+                y = draw_test_lab_grid_card(
+                    dc, r, g, x, y, w,
+                    &[
+                        ("Lightshot Snip & Annotate", 20),
+                        ("Instant Translator (AR <-> EN)", 21),
+                        ("Shelf Auto-Clean Prune Check", 22),
+                        ("Toggle Deep Focus + Pomodoro", 23),
+                        ("Preview Video Controls (-10s/+10s)", 24),
+                        ("Telemetry Odometer Sweep", 25),
+                    ],
+                );
 
-        y = draw_card_header(dc, r, x, y, w, "6. Visual Craftsmanship & Live Previews");
-        y = draw_test_lab_grid_card(
-            dc, r, g, x, y, w,
-            &[
-                ("Gooey Liquid Merge Pill", 26),
-                ("Beat-Reactive Album Glow", 27),
-                ("Animated Tab Micro-Icons", 28),
-                ("Smart Greeting + Weather Pill", 30),
-                ("Per-Digit Odometer (49% → 50%)", 31),
-                ("Context Eyes: Idle Sleep", 32),
-                ("GitHub Update Available Pill", 33),
-                ("3-Step Onboarding Wizard", 34),
-                ("Per-App Volume Mixer Drawer", 35),
-                ("Multi-Sound 3-Layer Mixer", 36),
-            ],
+                y = draw_card_header(dc, r, x, y, w, "6. Visual Craftsmanship & Live Previews");
+                draw_test_lab_grid_card(
+                    dc, r, g, x, y, w,
+                    &[
+                        ("Gooey Liquid Merge Pill", 26),
+                        ("Beat-Reactive Album Glow", 27),
+                        ("Animated Tab Micro-Icons", 28),
+                        ("Smart Greeting + Weather Pill", 30),
+                        ("Per-Digit Odometer (49% → 50%)", 31),
+                        ("Context Eyes: Idle Sleep", 32),
+                        ("GitHub Update Available Pill", 33),
+                        ("3-Step Onboarding Wizard", 34),
+                        ("Per-App Volume Mixer Drawer", 35),
+                        ("Multi-Sound 3-Layer Mixer", 36),
+                    ],
+                )
+            },
         );
     }
 

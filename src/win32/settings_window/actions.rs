@@ -42,6 +42,7 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 RecordTarget::RecorderHotkey => g.config.recorder_hotkey = spec,
                 RecordTarget::DictationHotkey => g.config.dictation_hotkey = spec,
                 RecordTarget::TranslateHotkey => g.config.translate_hotkey = spec,
+                RecordTarget::CommandPaletteHotkey => g.config.command_palette_hotkey = spec,
                 RecordTarget::None => {}
             }
             g.recording = RecordTarget::None;
@@ -72,6 +73,8 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 EditField::DevStatusFilePath => g.config.dev_status_file_path.clone(),
                 EditField::CalendarIcsInput => g.calendar_ics_buf.clone(),
                 EditField::CustomAccentHex => g.custom_accent_hex_buf.clone(),
+                EditField::FocusGuardKeywordInput => g.focus_guard_input_buf.clone(),
+                EditField::LiveTickerConfigInput => g.live_ticker_input_buf.clone(),
                 EditField::SearchSettings => g.search_query.clone(),
                 EditField::None => return None,
             };
@@ -96,6 +99,8 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                         EditField::DevStatusFilePath => g.config.dev_status_file_path.clear(),
                         EditField::CalendarIcsInput => g.calendar_ics_buf.clear(),
                         EditField::CustomAccentHex => g.custom_accent_hex_buf.clear(),
+                        EditField::FocusGuardKeywordInput => g.focus_guard_input_buf.clear(),
+                        EditField::LiveTickerConfigInput => g.live_ticker_input_buf.clear(),
                         EditField::SearchSettings => g.search_query.clear(),
                         EditField::None => {}
                     }
@@ -165,6 +170,12 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                     EditField::CustomAccentHex => {
                         g.custom_accent_hex_buf = txt.trim().chars().take(12).collect();
                     }
+                    EditField::FocusGuardKeywordInput => {
+                        g.focus_guard_input_buf = txt.trim().chars().take(64).collect();
+                    }
+                    EditField::LiveTickerConfigInput => {
+                        g.live_ticker_input_buf = txt.trim().chars().take(160).collect();
+                    }
                     EditField::SearchSettings => {
                         let clean = txt.trim().chars().take(48).collect::<String>();
                         g.search_query.push_str(&clean);
@@ -194,6 +205,8 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 EditField::DevStatusFilePath => { g.config.dev_status_file_path.pop(); }
                 EditField::CalendarIcsInput => { g.calendar_ics_buf.pop(); }
                 EditField::CustomAccentHex => { g.custom_accent_hex_buf.pop(); }
+                EditField::FocusGuardKeywordInput => { g.focus_guard_input_buf.pop(); }
+                EditField::LiveTickerConfigInput => { g.live_ticker_input_buf.pop(); }
                 EditField::None => {}
             }
         }
@@ -208,10 +221,14 @@ pub(super) fn handle_key_down(hwnd: HWND, vk: u32) {
                 })
             } else if g.focused == EditField::HiddenAppInput {
                 Some(SettingsAction::AddHiddenApp)
+            } else if g.focused == EditField::FocusGuardKeywordInput {
+                Some(SettingsAction::AddFocusGuardKeyword)
             } else if g.focused == EditField::CalendarIcsInput {
                 Some(SettingsAction::AddCalendarSubscription)
             } else if g.focused == EditField::CustomAccentHex {
                 Some(SettingsAction::ApplyCustomAccentHex)
+            } else if g.focused == EditField::LiveTickerConfigInput {
+                Some(SettingsAction::ApplyLiveTickerConfig)
             } else {
                 None
             }
@@ -326,6 +343,16 @@ pub(super) fn handle_char_input(code: u32) {
             EditField::SearchSettings => {
                 if g.search_query.chars().count() < 48 {
                     g.search_query.push(ch);
+                }
+            }
+            EditField::FocusGuardKeywordInput => {
+                if g.focus_guard_input_buf.len() < 64 && !ch.is_control() {
+                    g.focus_guard_input_buf.push(ch);
+                }
+            }
+            EditField::LiveTickerConfigInput => {
+                if g.live_ticker_input_buf.chars().count() < 160 && !ch.is_control() {
+                    g.live_ticker_input_buf.push(ch);
                 }
             }
             EditField::None => {}
@@ -705,6 +732,9 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                     SliderKind::DragDetectMargin => {
                         g.config.drag_detect_margin_px = (16.0 + r * (96.0 - 16.0)).round() as u32;
                     }
+                    SliderKind::MarqueeSpeed => {
+                        g.config.marquee_speed_px_s = (16.0 + r * (64.0 - 16.0)).round().clamp(16.0, 64.0);
+                    }
                 }
                 should_save_immediate = g.active_slider.is_none();
             }
@@ -888,6 +918,7 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 g.config.recorder_hotkey = config::default_recorder_hotkey();
                 g.config.dictation_hotkey = config::default_dictation_hotkey();
                 g.config.translate_hotkey = config::default_translate_hotkey();
+                g.config.command_palette_hotkey = config::default_command_palette_hotkey();
                 should_save_immediate = true;
             }
             SettingsAction::SelectCityPreset(idx) => {
@@ -919,6 +950,10 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             SettingsAction::TogglePrayerIdlePill => {
                 g.config.show_prayer_in_idle_pill = !g.config.show_prayer_in_idle_pill;
                 g.config.prayer.show_countdown_in_pill = g.config.show_prayer_in_idle_pill;
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePrayerPreCountdown => {
+                g.config.prayer_pre_countdown_enabled = !g.config.prayer_pre_countdown_enabled;
                 should_save_immediate = true;
             }
             SettingsAction::ToggleClipboardHistory => {
@@ -1139,6 +1174,10 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::TogglePhoneAutoSyncClipboard => {
                 g.config.phone_drop.auto_sync_clipboard_to_phone = !g.config.phone_drop.auto_sync_clipboard_to_phone;
+                should_save_immediate = true;
+            }
+            SettingsAction::TogglePhoneInstantClipboardSync => {
+                g.config.phone_drop_instant_clipboard_sync = !g.config.phone_drop_instant_clipboard_sync;
                 should_save_immediate = true;
             }
             SettingsAction::TogglePhoneBatteryAlerts => {
@@ -1363,7 +1402,66 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::SetShapeMode(mode) => {
                 g.config.shape_mode = mode;
+                g.status_msg = format!("Notch shape set to {}", mode.label());
                 should_save_immediate = true;
+            }
+            SettingsAction::SetVisualizerStyle(style) => {
+                g.config.visualizer_style = style;
+                g.status_msg = format!("Visualizer style set to {}", style.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::SetAlbumArtStyle(style) => {
+                g.config.album_art_style = style;
+                g.status_msg = format!("Album art style set to {}", style.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::SetFontPreset(preset) => {
+                g.config.font_preset = preset;
+                g.status_msg = format!("Font preset set to {}", preset.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::SetNotchExpansionStyle(style) => {
+                g.config.notch_expansion_style = style;
+                g.status_msg = format!("Expansion style set to {}", style.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::SetDockBarStyle(style) => {
+                g.config.dock_bar_style = style;
+                g.status_msg = format!("Dock bar style set to {}", style.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleClockAnalogFace => {
+                g.config.clock_analog_face = !g.config.clock_analog_face;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleWeatherAmbientMotion => {
+                g.config.weather_ambient_motion = !g.config.weather_ambient_motion;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleLiveNotchPreviewExpand => {
+                g.preview_expanded = !g.preview_expanded;
+                let speed = g.config.spring_speed_scale.clamp(0.5, 2.0);
+                let damp = g.config.spring_damping_scale.clamp(0.75, 1.35);
+                match g.config.motion_preset {
+                    MotionPreset::FluidIos => g.preview_expand_t.tune_freq_damping(20.0 * speed, (0.72 * damp).clamp(0.55, 1.05)),
+                    MotionPreset::Snappy => g.preview_expand_t.tune_freq_damping(30.0 * speed, (0.88 * damp).clamp(0.60, 1.05)),
+                    MotionPreset::Silky => g.preview_expand_t.tune_freq_damping(13.0 * speed, (0.94 * damp).clamp(0.65, 1.05)),
+                    MotionPreset::ReducedMotion => g.preview_expand_t.tune_freq_damping(60.0, 1.0),
+                }
+                let tgt = if g.preview_expanded { 1.0 } else { 0.0 };
+                if g.config.notch_power_mode == NotchPowerMode::UltraBatterySaver
+                    || g.config.motion_preset == MotionPreset::ReducedMotion
+                {
+                    g.preview_expand_t.snap(tgt);
+                } else {
+                    g.preview_expand_t.set_target(tgt);
+                }
+                drop(g);
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 16, None);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return;
             }
             SettingsAction::ToggleMediaAmbientGlow => {
                 g.config.media_ambient_glow = !g.config.media_ambient_glow;
@@ -1616,6 +1714,112 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
                 }
                 return;
             }
+            SettingsAction::ExportNensProfile => {
+                let cfg_snap = g.config.clone();
+                drop(g);
+                if let Some(path) = crate::win32::hooks::save_nens_profile_dialog(hwnd, "nens-profile.nensprofile") {
+                    let msg = match config::export_nens_profile(&cfg_snap, &path) {
+                        Ok(_) => format!(
+                            "Exported profile to {}",
+                            path.file_name().and_then(|s| s.to_str()).unwrap_or("nens-profile.nensprofile")
+                        ),
+                        Err(e) => format!("Profile export failed: {e}"),
+                    };
+                    if let Ok(mut g) = get_bridge().lock() {
+                        g.status_msg = msg;
+                    }
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+                return;
+            }
+            SettingsAction::ImportNensProfile => {
+                let cur_token = g.config.phone_drop.pair_token.clone();
+                drop(g);
+                if let Some(path) = crate::win32::hooks::open_nens_profile_dialog(hwnd) {
+                    match config::import_nens_profile(&path, &cur_token) {
+                        Ok(imported) => {
+                            let mut notch_raw = 0usize;
+                            if let Ok(mut g) = get_bridge().lock() {
+                                g.config = imported.config.clone();
+                                g.lat_buf = format!("{:.4}", imported.config.prayer.latitude);
+                                g.lng_buf = format!("{:.4}", imported.config.prayer.longitude);
+                                g.custom_model_buf = imported.config.ai_model.clone();
+                                g.local_ai_base_url_buf = imported.config.effective_local_ai_base_url();
+                                g.local_ai_model_buf = imported.config.local_ai_model.clone();
+                                g.custom_accent_hex_buf = imported.config.custom_accent_hex.clone().unwrap_or_default();
+                                notch_raw = g.notch_hwnd;
+                                g.status_msg = "Imported .nensprofile bundle & applied live!".into();
+                            }
+                            let notch = HWND(notch_raw as _);
+                            if !notch.is_invalid() {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(notch),
+                                        crate::win32::window::WM_APP_PROFILE_IMPORTED,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = get_bridge().lock() {
+                                g.status_msg = format!("Profile import failed: {e}");
+                            }
+                        }
+                    }
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+                return;
+            }
+            SettingsAction::ToggleFocusMuteNotifications => {
+                g.config.focus_mute_notifications = !g.config.focus_mute_notifications;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleFocusDistractionGuard => {
+                g.config.focus_distraction_guard_enabled = !g.config.focus_distraction_guard_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::AddFocusGuardKeyword => {
+                let parts: Vec<String> = g
+                    .focus_guard_input_buf
+                    .split([',', ';'])
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    g.status_msg = "Enter a keyword (e.g. youtube, reddit, discord)".into();
+                    g.focused = EditField::FocusGuardKeywordInput;
+                    return;
+                }
+                for p in parts {
+                    if !g.config.focus_distraction_keywords.iter().any(|k| k.eq_ignore_ascii_case(&p)) {
+                        g.config.focus_distraction_keywords.push(p);
+                    }
+                }
+                config::normalize_focus_keywords(&mut g.config.focus_distraction_keywords);
+                g.focus_guard_input_buf.clear();
+                g.status_msg = format!(
+                    "Focus Guard keywords updated ({})",
+                    g.config.focus_distraction_keywords.len()
+                );
+                should_save_immediate = true;
+            }
+            SettingsAction::RemoveFocusGuardKeyword(idx) => {
+                if idx < g.config.focus_distraction_keywords.len() {
+                    let removed = g.config.focus_distraction_keywords.remove(idx);
+                    g.status_msg = format!("Removed \"{removed}\" from Focus Distraction Guard");
+                    should_save_immediate = true;
+                }
+            }
+            SettingsAction::ToggleRecIncludeNens => {
+                g.config.recorder_include_nens = !g.config.recorder_include_nens;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleCommandPalette => {
+                g.config.command_palette_enabled = !g.config.command_palette_enabled;
+                should_save_immediate = true;
+            }
             SettingsAction::TriggerTestLab(code) => {
                 let notch = HWND(g.notch_hwnd as _);
                 g.status_msg = format!("Triggered Test Lab action #{code}");
@@ -1682,6 +1886,11 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             SettingsAction::ToggleAdvancedDrawer(d) => {
                 let next = !g.is_drawer_open(d);
                 g.set_drawer_open(d, next);
+                drop(g);
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_SETTINGS_PREVIEW, 16, None);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 return;
             }
             SettingsAction::ResetAppearanceTuningToPreset => {
@@ -1765,6 +1974,37 @@ pub(super) fn handle_action(hwnd: HWND, act: SettingsAction) {
             }
             SettingsAction::ToggleBatteryHealthAlerts => {
                 g.config.battery_health_alerts_enabled = !g.config.battery_health_alerts_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleBattery80Alert => {
+                g.config.battery_80_alert_enabled = !g.config.battery_80_alert_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleBatteryLow20Alert => {
+                g.config.battery_low_20_alert_enabled = !g.config.battery_low_20_alert_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::ToggleBtLowBatteryAlert => {
+                g.config.bt_low_battery_alert_enabled = !g.config.bt_low_battery_alert_enabled;
+                should_save_immediate = true;
+            }
+            SettingsAction::SetLiveTickerMode(mode) => {
+                g.config.live_ticker_mode = mode;
+                g.live_ticker_input_buf = SettingsBridge::active_live_ticker_str(&g.config);
+                g.status_msg = format!("Live Ticker mode set to {}", mode.label());
+                should_save_immediate = true;
+            }
+            SettingsAction::ApplyLiveTickerConfig => {
+                let cleaned = g.live_ticker_input_buf.trim().to_string();
+                let mode = g.config.live_ticker_mode;
+                match mode {
+                    config::LiveTickerMode::Currencies => g.config.live_ticker_fx_pairs = cleaned.clone(),
+                    config::LiveTickerMode::Crypto => g.config.live_ticker_crypto = cleaned.clone(),
+                    config::LiveTickerMode::Stocks => g.config.live_ticker_stocks = cleaned.clone(),
+                    config::LiveTickerMode::Sports => g.config.live_ticker_sports = cleaned.clone(),
+                }
+                g.live_ticker_input_buf = cleaned;
+                g.status_msg = format!("Saved {} watchlist", mode.label());
                 should_save_immediate = true;
             }
             SettingsAction::ToggleWidgetEnabled(id) => {

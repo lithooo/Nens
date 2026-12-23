@@ -346,7 +346,7 @@ pub(super) fn probe_and_decode_pdf_page1(
     })
 }
 
-pub(super) fn render_pdf_selected_pages_bgra(
+pub(crate) fn render_pdf_selected_pages_bgra(
     wic: &IWICImagingFactory,
     path: &Path,
     dest_width: u32,

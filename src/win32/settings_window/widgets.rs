@@ -134,20 +134,38 @@ pub(super) unsafe fn draw_collapsible_drawer(
         1.0,
     );
 
-    let chev = if is_open { "▾" } else { "▸" };
-    draw_text_aligned(
-        dc,
-        &r.f_bold,
-        chev,
-        rect(x + 12.0, y, x + 34.0, y + box_h),
-        if is_open {
-            rgba(196, 181, 253, 0.98)
-        } else {
-            rgba(165, 172, 190, 0.90)
-        },
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        true,
-    );
+    let drawer_t = g.drawer_springs[drawer_id.index()].value.clamp(0.0, 1.0);
+    let chev_col = if is_open || drawer_t > 0.25 {
+        rgba(196, 181, 253, 0.98)
+    } else {
+        rgba(165, 172, 190, 0.90)
+    };
+    let chev_cx = x + 23.0;
+    let chev_cy = y + box_h * 0.5;
+    let mut prev_tx = Matrix3x2::identity();
+    dc.GetTransform(&mut prev_tx);
+    let rot_tx = Matrix3x2::translation(-chev_cx, -chev_cy)
+        * Matrix3x2::rotation(drawer_t * std::f32::consts::FRAC_PI_2)
+        * Matrix3x2::translation(chev_cx, chev_cy)
+        * prev_tx;
+    dc.SetTransform(&rot_tx);
+    if let Some(br) = solid_brush(dc, chev_col) {
+        dc.DrawLine(
+            Vector2::new(chev_cx - 2.2, chev_cy - 4.0),
+            Vector2::new(chev_cx + 2.2, chev_cy),
+            &*br,
+            1.6,
+            r.round_stroke.as_ref(),
+        );
+        dc.DrawLine(
+            Vector2::new(chev_cx + 2.2, chev_cy),
+            Vector2::new(chev_cx - 2.2, chev_cy + 4.0),
+            &*br,
+            1.6,
+            r.round_stroke.as_ref(),
+        );
+    }
+    dc.SetTransform(&prev_tx);
 
     draw_text_aligned(
         dc,
@@ -185,7 +203,49 @@ pub(super) unsafe fn draw_collapsible_drawer(
         slider: None,
     });
 
-    (y + box_h + if is_open { 10.0 } else { CARD_GAP }, is_open)
+    let gap = 10.0 + (CARD_GAP - 10.0) * (1.0 - drawer_t);
+    (y + box_h + gap, drawer_t > 0.01)
+}
+
+pub(super) unsafe fn draw_animated_drawer_body<F>(
+    dc: &ID2D1DeviceContext,
+    r: &SettingsRenderer,
+    g: &mut SettingsBridge,
+    x: f32,
+    y: f32,
+    w: f32,
+    cy_base: f32,
+    drawer_id: AdvancedDrawerId,
+    build_body: F,
+) -> f32
+where
+    F: FnOnce(&ID2D1DeviceContext, &SettingsRenderer, &mut SettingsBridge, f32, f32, f32, f32) -> f32,
+{
+    let idx = drawer_id.index();
+    let drawer_t = g.drawer_springs[idx].value.clamp(0.0, 1.0);
+    if drawer_t <= 0.01 {
+        return y;
+    }
+    let hit_len_before = g.hit_boxes.len();
+    let est_h = g.drawer_content_heights[idx];
+    let use_clip = drawer_t < 0.999;
+    if use_clip {
+        let clip_h = if est_h > 1.0 { (est_h * drawer_t).max(1.0) } else { 1.0 };
+        dc.PushAxisAlignedClip(
+            &rect(x - 4.0, y, x + w + 4.0, y + clip_h),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+    }
+    let end_y = build_body(dc, r, g, x, y, w, cy_base);
+    let measured_h = (end_y - y).max(0.0);
+    g.drawer_content_heights[idx] = measured_h;
+    if use_clip {
+        dc.PopAxisAlignedClip();
+    }
+    if drawer_t < 0.85 {
+        g.hit_boxes.truncate(hit_len_before);
+    }
+    y + measured_h * drawer_t
 }
 
 pub(super) enum CardRow<'a> {

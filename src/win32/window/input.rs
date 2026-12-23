@@ -815,7 +815,7 @@ pub(super) unsafe fn try_handle_input_msg(
                             .unwrap_or((0, 0));
                         c.app.config.normalize_widgets();
                         let mut orig_order = crate::config::WidgetId::ALL;
-                        for (idx, w) in c.app.config.widgets.iter().take(8).enumerate() {
+                        for (idx, w) in c.app.config.widgets.iter().take(crate::config::WidgetId::ALL.len()).enumerate() {
                             orig_order[idx] = w.id;
                         }
                         let orig_rect_dip = c
@@ -1103,7 +1103,7 @@ pub(super) unsafe fn try_handle_input_msg(
                             return;
                         }
                     }
-                    if c.app.config.shape_mode == NotchShapeMode::DynamicIsland
+                    if c.app.config.shape_mode.is_floating()
                         && c.app.lifecycle != NotchLifecycle::Hidden
                     {
                         let (bx, _by, bw, bh) = c.app.last_pill_bounds;
@@ -1311,8 +1311,13 @@ pub(super) unsafe fn try_handle_input_msg(
                     };
                     if ctrl_held {
                         if let UiAction::ShelfSelect(idx) = t.action {
-                            if let Some(path) = c.app.shelf.items.get(idx).map(|it| it.path.clone()) {
-                                c.app.execute_action(c.hwnd, UiAction::ShelfToggleSelectPath(path));
+                            let path_opt = match c.app.shelf_mode {
+                                crate::app::ShelfMode::Files => c.app.shelf.items.get(idx).map(|it| it.path.clone()),
+                                crate::app::ShelfMode::Phone => c.app.phone_received_items.get(idx).map(|it| it.path.clone()),
+                                crate::app::ShelfMode::Clipboard => None,
+                            };
+                            if let Some(path) = path_opt {
+                                c.handle_action(UiAction::ShelfToggleSelectPath(path));
                                 return;
                             }
                         }
@@ -1353,6 +1358,10 @@ pub(super) unsafe fn try_handle_input_msg(
                                 | UiAction::CalendarFocusField(_)
                                 | UiAction::CalendarOpenNewForm
                                 | UiAction::CalendarEditLocal(_)
+                                | UiAction::CommandPaletteOpen
+                                | UiAction::ClipboardOpenQrGenerator
+                                | UiAction::ClipboardQrToggleWifiMode
+                                | UiAction::ClipboardQrFocusField(_)
                         );
                         if !keep_focus {
                             c.app.focused_field = FocusedField::None;
@@ -1523,12 +1532,12 @@ pub(super) unsafe fn try_handle_input_msg(
                         WheelZone::ScrollNotifInbox => {
                             c.app.notif_inbox_scroll = (c.app.notif_inbox_scroll - delta * 34.0)
                                 .clamp(0.0, c.app.notif_inbox_max_scroll);
-                            c.app.dirty = true;
+                            c.app.mark_scrollbar_active(crate::app::OledScrollId::NotifInbox);
                         }
                         WheelZone::ScrollAppMixer => {
                             c.app.app_mixer_scroll = (c.app.app_mixer_scroll - delta * 26.0)
                                 .clamp(0.0, c.app.app_mixer_max_scroll);
-                            c.app.dirty = true;
+                            c.app.mark_scrollbar_active(crate::app::OledScrollId::AppMixer);
                         }
                         WheelZone::ScrollFocusMixer => {
                             c.app.focus_mixer_scroll_x = (c.app.focus_mixer_scroll_x - delta * 44.0)
@@ -1547,13 +1556,13 @@ pub(super) unsafe fn try_handle_input_msg(
                         WheelZone::ScrollWidgets => {
                             c.app.widgets_scroll = (c.app.widgets_scroll - delta * 30.0)
                                 .clamp(0.0, c.app.widgets_max_scroll.max(0.0));
-                            c.app.dirty = true;
+                            c.app.mark_scrollbar_active(crate::app::OledScrollId::Widgets);
                         }
                         WheelZone::ScrollCalendarAgenda => {
                             c.app.calendar_agenda_scroll =
                                 (c.app.calendar_agenda_scroll - delta * 30.0)
                                     .clamp(0.0, c.app.calendar_agenda_max_scroll.max(0.0));
-                            c.app.dirty = true;
+                            c.app.mark_scrollbar_active(crate::app::OledScrollId::CalendarAgenda);
                         }
                         WheelZone::ScrollLyrics => {
                             c.handle_action(UiAction::LyricsScrollDelta(-delta * 26.0));
@@ -1770,6 +1779,21 @@ pub(super) unsafe fn try_handle_input_msg(
                         c.app.set_status("Copy or highlight text to translate (AR <-> EN)");
                     }
                     c.sync_window_geometry();
+                });
+            } else if id == HOTKEY_COMMAND_PALETTE_ID {
+                logger::event("Global Command Palette hotkey triggered");
+                with_ctx(|c| {
+                    if c.app.cmd_palette_open {
+                        c.app.close_command_palette();
+                        c.focus_for_typing(false);
+                        c.sync_window_geometry();
+                    } else if c.app.config.command_palette_enabled {
+                        c.app.fullscreen_hidden = false;
+                        let _ = ShowWindow(c.hwnd, SW_SHOWNA);
+                        c.app.open_command_palette(c.hwnd.0 as usize);
+                        c.sync_window_geometry();
+                        c.focus_for_typing(true);
+                    }
                 });
             }
             LRESULT(0)
@@ -2005,6 +2029,13 @@ pub(super) unsafe fn try_handle_input_msg(
                             }
                             if cur_field == FocusedField::ClipSearch {
                                 c.app.clip_scroll_x = 0.0;
+                            } else if cur_field == FocusedField::CommandPalette {
+                                c.app.refresh_command_palette_results();
+                            } else if matches!(
+                                cur_field,
+                                FocusedField::QrCustomInput | FocusedField::QrWifiSsid | FocusedField::QrWifiPass
+                            ) {
+                                c.app.clipboard_qr_text = c.app.active_qr_payload();
                             }
                             c.app.single_line_select_all = false;
                             c.app.dirty = true;
@@ -2018,6 +2049,13 @@ pub(super) unsafe fn try_handle_input_msg(
                                     }
                                     if cur_field == FocusedField::ClipSearch {
                                         c.app.clip_scroll_x = 0.0;
+                                    } else if cur_field == FocusedField::CommandPalette {
+                                        c.app.refresh_command_palette_results();
+                                    } else if matches!(
+                                        cur_field,
+                                        FocusedField::QrCustomInput | FocusedField::QrWifiSsid | FocusedField::QrWifiPass
+                                    ) {
+                                        c.app.clipboard_qr_text = c.app.active_qr_payload();
                                     }
                                     c.app.single_line_select_all = false;
                                     c.app.dirty = true;
@@ -2117,6 +2155,33 @@ pub(super) unsafe fn try_handle_input_msg(
                                     c.app.dirty = true;
                                 }
                             }
+                            FocusedField::CommandPalette => {
+                                if clear_first {
+                                    c.app.cmd_palette_query.clear();
+                                }
+                                let space = 96usize.saturating_sub(c.app.cmd_palette_query.len());
+                                c.app.cmd_palette_query.extend(txt.trim().chars().take(space));
+                                c.app.refresh_command_palette_results();
+                                c.app.dirty = true;
+                            }
+                            FocusedField::QrCustomInput
+                            | FocusedField::QrWifiSsid
+                            | FocusedField::QrWifiPass => {
+                                let max_len = match cur_field {
+                                    FocusedField::QrWifiSsid => 64usize,
+                                    FocusedField::QrWifiPass => 128usize,
+                                    _ => 300usize,
+                                };
+                                if let Some(buf) = c.app.active_single_line_buf_mut() {
+                                    if clear_first {
+                                        buf.clear();
+                                    }
+                                    let space = max_len.saturating_sub(buf.len());
+                                    buf.extend(txt.trim().chars().take(space));
+                                }
+                                c.app.clipboard_qr_text = c.app.active_qr_payload();
+                                c.app.dirty = true;
+                            }
                             FocusedField::None | FocusedField::AiPrompt => {}
                         }
                     }
@@ -2136,7 +2201,11 @@ pub(super) unsafe fn try_handle_input_msg(
 
                 match vk {
                     0x1B => {
-                        if c.app.focused_field == FocusedField::ClipSearch {
+                        if c.app.cmd_palette_open {
+                            c.app.close_command_palette();
+                            c.focus_for_typing(false);
+                            c.sync_window_geometry();
+                        } else if c.app.focused_field == FocusedField::ClipSearch {
                             c.app.clip_search_query.clear();
                             c.app.clip_scroll_x = 0.0;
                             c.app.focused_field = FocusedField::None;
@@ -2161,8 +2230,9 @@ pub(super) unsafe fn try_handle_input_msg(
                             c.app.recompute_targets();
                             c.sync_window_geometry();
                             c.app.dirty = true;
-                        } else if c.app.clipboard_qr_text.is_some() {
+                        } else if c.app.qr_generator_open || c.app.clipboard_qr_text.is_some() {
                             c.handle_action(UiAction::ClipboardCloseQr);
+                            c.focus_for_typing(false);
                         } else if c.app.lightbox_target.is_some() {
                             c.handle_action(UiAction::LightboxClose);
                         } else if c.app.ai_editing_idx.is_some() {
@@ -2182,8 +2252,9 @@ pub(super) unsafe fn try_handle_input_msg(
                         // NEVER triggers Music Play/Pause under any circumstance.
                         if c.app.focused_field != FocusedField::None {
                             // Handled normally by WM_CHAR
-                        } else if c.app.clipboard_qr_text.is_some() {
+                        } else if c.app.qr_generator_open || c.app.clipboard_qr_text.is_some() {
                             c.handle_action(UiAction::ClipboardCloseQr);
+                            c.focus_for_typing(false);
                         } else if c.app.lightbox_target.is_some() {
                             c.handle_action(UiAction::LightboxClose);
                         } else if c.app.active_page == CarouselPage::Shelf {
@@ -2219,8 +2290,23 @@ pub(super) unsafe fn try_handle_input_msg(
                         }
                     }
                     0x25..=0x28 => {
-                        // Arrow keys navigate PDF pages inside Lightbox OR Shelf/Clipboard card focus
-                        if c.app.lightbox_target.is_some() {
+                        // Arrow keys navigate Command Palette, PDF pages inside Lightbox, or Shelf/Clipboard cards
+                        if c.app.cmd_palette_open {
+                            let len = c.app.cmd_palette_results.len();
+                            if len > 0 {
+                                if vk == 0x26 {
+                                    c.app.cmd_palette_selected = if c.app.cmd_palette_selected == 0 {
+                                        len - 1
+                                    } else {
+                                        c.app.cmd_palette_selected - 1
+                                    };
+                                    c.app.dirty = true;
+                                } else if vk == 0x28 {
+                                    c.app.cmd_palette_selected = (c.app.cmd_palette_selected + 1) % len;
+                                    c.app.dirty = true;
+                                }
+                            }
+                        } else if c.app.lightbox_target.is_some() {
                             if vk == 0x25 {
                                 c.handle_action(UiAction::LightboxPdfPrevPage);
                             } else if vk == 0x27 {
@@ -2279,13 +2365,26 @@ pub(super) unsafe fn try_handle_input_msg(
                                 }
                                 if cur_field == FocusedField::ClipSearch {
                                     c.app.clip_scroll_x = 0.0;
+                                } else if cur_field == FocusedField::CommandPalette {
+                                    c.app.refresh_command_palette_results();
+                                } else if matches!(
+                                    cur_field,
+                                    FocusedField::QrCustomInput | FocusedField::QrWifiSsid | FocusedField::QrWifiPass
+                                ) {
+                                    c.app.clipboard_qr_text = c.app.active_qr_payload();
                                 }
                                 c.app.dirty = true;
                             }
                         }
                     }
                     0x0D => {
-                        if c.app.focused_field == FocusedField::OnboardingApiKey {
+                        if c.app.cmd_palette_open {
+                            let idx = c.app.cmd_palette_selected;
+                            c.handle_action(UiAction::CommandPaletteExecute(idx));
+                            if !c.app.cmd_palette_open && c.app.focused_field == FocusedField::None {
+                                c.focus_for_typing(false);
+                            }
+                        } else if c.app.focused_field == FocusedField::OnboardingApiKey {
                             c.handle_action(UiAction::OnboardingNextStep);
                         } else if c.app.focused_field == FocusedField::ClipSearch {
                             c.app.focused_field = FocusedField::None;
@@ -2324,6 +2423,17 @@ pub(super) unsafe fn try_handle_input_msg(
                                 _ => FocusedField::CalendarTitle,
                             };
                             c.app.focused_field = next_f;
+                            c.app.single_line_select_all = true;
+                            c.app.dirty = true;
+                        } else if matches!(
+                            c.app.focused_field,
+                            FocusedField::QrWifiSsid | FocusedField::QrWifiPass
+                        ) {
+                            c.app.focused_field = if c.app.focused_field == FocusedField::QrWifiSsid {
+                                FocusedField::QrWifiPass
+                            } else {
+                                FocusedField::QrWifiSsid
+                            };
                             c.app.single_line_select_all = true;
                             c.app.dirty = true;
                         }
@@ -2419,6 +2529,30 @@ pub(super) unsafe fn try_handle_input_msg(
                                     c.app.calendar_form_error = None;
                                     c.app.dirty = true;
                                 }
+                            }
+                        }
+                    } else if !ch.is_control() && c.app.focused_field == FocusedField::CommandPalette {
+                        if c.app.cmd_palette_query.len() < 96 {
+                            c.app.cmd_palette_query.push(ch);
+                            c.app.refresh_command_palette_results();
+                            c.app.dirty = true;
+                        }
+                    } else if !ch.is_control()
+                        && matches!(
+                            c.app.focused_field,
+                            FocusedField::QrCustomInput | FocusedField::QrWifiSsid | FocusedField::QrWifiPass
+                        )
+                    {
+                        let max_len = match c.app.focused_field {
+                            FocusedField::QrWifiSsid => 64usize,
+                            FocusedField::QrWifiPass => 128usize,
+                            _ => 300usize,
+                        };
+                        if let Some(buf) = c.app.active_single_line_buf_mut() {
+                            if buf.len() < max_len {
+                                buf.push(ch);
+                                c.app.clipboard_qr_text = c.app.active_qr_payload();
+                                c.app.dirty = true;
                             }
                         }
                     }
@@ -2541,20 +2675,43 @@ pub(crate) fn is_point_inside_base_notch(app: &AppState, lx: f32, ly: f32, lbtn_
     let top = app.notch_top_y_dip;
     let bottom = top + ph;
 
-    let is_island = app.lifecycle != NotchLifecycle::EyesPeek
-        && app.config.shape_mode == NotchShapeMode::DynamicIsland;
-    let r_bot = app.bottom_r.value.clamp(0.0, (pw * 0.5).min(ph * 0.5));
-    let r_top = if is_island {
-        let ex = app.expand_t.value.clamp(0.0, 1.0);
-        (ph * 0.49 + (app.bottom_r.value.max(22.0) - ph * 0.49) * ex)
-            .min(ph * 0.49)
-            .max(6.0)
+    let ex = app.expand_t.value.clamp(0.0, 1.0);
+    let is_dual_pill = app.lifecycle != NotchLifecycle::EyesPeek
+        && app.config.shape_mode == NotchShapeMode::PermanentSplitDualPill
+        && ex < 0.20
+        && !app.notif_reply_open
+        && !app.phone_notif_reply_open;
+    if is_dual_pill {
+        let (dlx, dlw, drx, drw) = crate::render::geometry::compute_dual_pill_rects(cx, pw, 10.0 * sc);
+        let rad = (ph * 0.49).min(dlw * 0.49).max(6.0);
+        if is_point_inside_rounded_rect(lx, ly, dlx, top, dlx + dlw, bottom, rad, rad)
+            || is_point_inside_rounded_rect(lx, ly, drx, top, drx + drw, bottom, rad, rad)
+        {
+            return true;
+        }
     } else {
-        0.0
-    };
-    let eff_r_bot = if is_island { r_top } else { r_bot };
-    if is_point_inside_rounded_rect(lx, ly, left, top, right, bottom, r_top, eff_r_bot) {
-        return true;
+        let is_island = app.lifecycle != NotchLifecycle::EyesPeek
+            && app.config.shape_mode.is_floating();
+        let is_flush = app.lifecycle != NotchLifecycle::EyesPeek
+            && app.config.shape_mode == NotchShapeMode::FlushTopBar;
+        let r_bot = app.bottom_r.value.clamp(0.0, (pw * 0.5).min(ph * 0.5));
+        let r_top = if is_island {
+            (ph * 0.49 + (app.bottom_r.value.max(22.0) - ph * 0.49) * ex)
+                .min(ph * 0.49)
+                .max(6.0)
+        } else {
+            0.0
+        };
+        let eff_r_bot = if is_island {
+            r_top
+        } else if is_flush {
+            (8.0 * sc + (r_bot - 8.0 * sc) * ex).min(ph * 0.48).max(3.0)
+        } else {
+            r_bot
+        };
+        if is_point_inside_rounded_rect(lx, ly, left, top, right, bottom, r_top, eff_r_bot) {
+            return true;
+        }
     }
 
     // Detached interactive Translation pill below Notch (when visible)
@@ -2668,7 +2825,8 @@ pub(crate) fn resolve_cursor_for_action(action: &UiAction) -> NotchCursorKind {
         | UiAction::FocusCustomDurationFocus
         | UiAction::NotesFocusTodoInput
         | UiAction::NotesFocusQuickNote
-        | UiAction::CalendarFocusField(_) => NotchCursorKind::IBeam,
+        | UiAction::CalendarFocusField(_)
+        | UiAction::ClipboardQrFocusField(_) => NotchCursorKind::IBeam,
         _ => NotchCursorKind::Hand,
     }
 }

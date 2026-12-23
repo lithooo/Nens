@@ -27,6 +27,37 @@ pub(in crate::render::ui) unsafe fn draw_mini_spinner(
 }
 
 
+/// Clamps circular progress ring sweep angle cleanly to `[0.0, 360.0]` degrees.
+#[must_use]
+pub fn progress_ring_sweep_deg(frac: f32) -> f32 {
+    (frac.clamp(0.0, 1.0) * 360.0).clamp(0.0, 360.0)
+}
+
+/// Resolves app-specific 2px notification accent strip color (`WhatsApp`, `Telegram`, `YouTube`,
+/// `Discord`, `Gmail`/`Mail`, `Slack`), falling back to `fallback_rgb`.
+#[must_use]
+pub fn resolve_notification_app_accent_rgb(
+    app_name: &str,
+    fallback_rgb: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    let low = app_name.trim().to_ascii_lowercase();
+    if low.contains("whatsapp") {
+        (37, 211, 102)
+    } else if low.contains("telegram") {
+        (56, 189, 248)
+    } else if low.contains("youtube") {
+        (239, 68, 68)
+    } else if low.contains("discord") {
+        (129, 140, 248)
+    } else if low.contains("gmail") || low.contains("mail") || low.contains("outlook") {
+        (251, 113, 133)
+    } else if low.contains("slack") {
+        (217, 70, 239)
+    } else {
+        fallback_rgb
+    }
+}
+
 pub(in crate::render::ui) unsafe fn draw_circular_progress_ring(
     dc: &ID2D1DeviceContext,
     cx: f32,
@@ -49,7 +80,8 @@ pub(in crate::render::ui) unsafe fn draw_circular_progress_ring(
             None,
         );
     }
-    let f = frac.clamp(0.0, 1.0);
+    let sweep_rad = progress_ring_sweep_deg(frac).to_radians();
+    let f = sweep_rad / std::f32::consts::TAU;
     if f <= 0.01 {
         return;
     }
@@ -67,8 +99,6 @@ pub(in crate::render::ui) unsafe fn draw_circular_progress_ring(
     }
 }
 
-
-
 pub(in crate::render::ui) unsafe fn draw_mini_spectrum(
     dc: &ID2D1DeviceContext,
     spectrum: &[f32; 5],
@@ -78,15 +108,150 @@ pub(in crate::render::ui) unsafe fn draw_mini_spectrum(
     active_col: D2D1_COLOR_F,
     fade: f32,
 ) {
-    for i in 0..4 {
-        let bh = (4.0 + spectrum[i] * 10.0).min(14.0);
-        let bx = x + i as f32 * 5.0;
-        let col = if playing {
-            active_col
+    draw_mini_spectrum_styled(
+        dc,
+        spectrum,
+        x,
+        base_y,
+        playing,
+        crate::config::VisualizerStyle::ClassicBars,
+        0.0,
+        false,
+        active_col,
+        fade,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::render::ui) unsafe fn draw_mini_spectrum_styled(
+    dc: &ID2D1DeviceContext,
+    spectrum: &[f32; 5],
+    x: f32,
+    base_y: f32,
+    playing: bool,
+    style: crate::config::VisualizerStyle,
+    phase: f32,
+    static_mode: bool,
+    active_col: D2D1_COLOR_F,
+    fade: f32,
+) {
+    let col = if playing {
+        active_col
+    } else {
+        rgba(255, 255, 255, 0.42 * fade)
+    };
+    let eff = |i: usize| -> f32 {
+        if static_mode {
+            match i % 4 {
+                0 => 0.35,
+                1 => 0.65,
+                2 => 0.50,
+                _ => 0.30,
+            }
+        } else if playing {
+            spectrum[i.min(4)].clamp(0.05, 1.0)
         } else {
-            rgba(255, 255, 255, 0.42 * fade)
-        };
-        fill_rounded(dc, rect(bx, base_y - bh, bx + 3.0, base_y), 1.5, col);
+            0.16
+        }
+    };
+    match style {
+        crate::config::VisualizerStyle::ClassicBars => {
+            for i in 0..4 {
+                let bh = (4.0 + eff(i) * 10.0).min(14.0);
+                let bx = x + i as f32 * 5.0;
+                fill_rounded(dc, rect(bx, base_y - bh, bx + 3.0, base_y), 1.5, col);
+            }
+        }
+        crate::config::VisualizerStyle::LiquidWave => {
+            let cy = base_y - 6.5;
+            if let (Ok(factory), Some(br)) = (dc.GetFactory(), solid_brush(dc, col)) {
+                if let Ok(path) = factory.CreatePathGeometry() {
+                    if let Ok(sink) = path.Open() {
+                        let pts: Vec<(f32, f32)> = (0..5)
+                            .map(|i| {
+                                let px = x + i as f32 * 4.5;
+                                let dir = if i % 2 == 0 { -1.0 } else { 1.0 };
+                                let ph = if static_mode || !playing {
+                                    0.0
+                                } else {
+                                    (phase * 1.4 + i as f32 * 0.9).sin() * 1.2
+                                };
+                                let amp = (2.0 + eff(i) * 5.2 + ph).clamp(1.2, 6.8);
+                                (px, cy + dir * amp * 0.85)
+                            })
+                            .collect();
+                        sink.BeginFigure(Vector2::new(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+                        for w in pts.windows(2) {
+                            let mx = (w[0].0 + w[1].0) * 0.5;
+                            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                                point1: Vector2::new(mx, w[0].1),
+                                point2: Vector2::new(mx, w[1].1),
+                                point3: Vector2::new(w[1].0, w[1].1),
+                            });
+                        }
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        dc.DrawGeometry(&path, &*br, 1.65, None);
+                    }
+                }
+            }
+        }
+        crate::config::VisualizerStyle::DotMatrixOled => {
+            for col_i in 0..4usize {
+                let lit = ((eff(col_i) * 4.0).ceil() as usize).clamp(1, 4);
+                let bx = x + col_i as f32 * 4.8;
+                for row_i in 0..4usize {
+                    let dy = base_y - 2.0 - row_i as f32 * 3.4;
+                    let on = row_i < lit;
+                    let dot_c = if on {
+                        col
+                    } else {
+                        rgba(255, 255, 255, 0.14 * fade)
+                    };
+                    fill_rounded(dc, rect(bx, dy - 1.2, bx + 2.6, dy + 1.2), 1.2, dot_c);
+                }
+            }
+        }
+        crate::config::VisualizerStyle::MirroredCenterBars => {
+            let cy = base_y - 6.5;
+            for i in 0..4usize {
+                let half_h = (2.0 + eff(i) * 5.2).min(6.8);
+                let bx = x + i as f32 * 5.0;
+                fill_rounded(dc, rect(bx, cy - half_h, bx + 3.0, cy + half_h), 1.5, col);
+            }
+        }
+        crate::config::VisualizerStyle::MinimalPulse => {
+            let avg = (0..4).map(eff).sum::<f32>() * 0.25;
+            let cx_p = x + 9.0;
+            let cy_p = base_y - 6.5;
+            let line_half = 4.0 + avg * 5.0;
+            if let Some(br) = solid_brush(dc, rgba_f(col.r, col.g, col.b, col.a * 0.55)) {
+                dc.DrawLine(
+                    Vector2::new(cx_p - line_half, cy_p),
+                    Vector2::new(cx_p + line_half, cy_p),
+                    &*br,
+                    1.4,
+                    None,
+                );
+            }
+            let orb_r = 2.6 + avg * 2.4;
+            if !static_mode && playing {
+                paint_radial_glow(
+                    dc,
+                    cx_p,
+                    cy_p,
+                    orb_r * 2.1,
+                    orb_r * 2.1,
+                    rgba_f(col.r, col.g, col.b, 0.30 * fade),
+                );
+            }
+            fill_rounded(
+                dc,
+                rect(cx_p - orb_r, cy_p - orb_r, cx_p + orb_r, cy_p + orb_r),
+                orb_r,
+                col,
+            );
+        }
     }
 }
 
@@ -1238,11 +1403,20 @@ pub(in crate::render::ui) unsafe fn draw_empty_state(
         area.top + (h * 0.36).max(26.0)
     };
     let badge_r = if compact { 14.0 } else { 19.0 };
+    let badge_rect = rect(cx - badge_r, icon_cy - badge_r, cx + badge_r, icon_cy + badge_r);
+    let badge_rad = if compact { 10.0 } else { 13.0 };
     fill_rounded(
         dc,
-        rect(cx - badge_r, icon_cy - badge_r, cx + badge_r, icon_cy + badge_r),
-        if compact { 10.0 } else { 13.0 },
-        rgba(26, 26, 30, 0.90 * fade),
+        badge_rect,
+        badge_rad,
+        rgba(22, 22, 26, 0.92 * fade),
+    );
+    stroke_rounded(
+        dc,
+        badge_rect,
+        badge_rad,
+        rgba(255, 255, 255, 0.08 * fade),
+        0.9,
     );
     let icon_col = rgba_f(acc_rgb.0, acc_rgb.1, acc_rgb.2, 0.86 * fade);
     let ss_opt = sf_round_stroke_style(dc);

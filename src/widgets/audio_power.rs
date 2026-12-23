@@ -337,6 +337,213 @@ impl Drop for PowerMonitor {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BatteryPowerDetails {
+    pub power_watts: Option<f32>,
+    pub is_charging_rate: bool,
+    pub remaining_secs: Option<u32>,
+}
+
+#[must_use]
+pub fn format_battery_remaining(secs: u32) -> String {
+    let mins = (secs + 30) / 60;
+    if mins >= 60 {
+        format!("{}h {}m", mins / 60, mins % 60)
+    } else {
+        format!("{}m", mins.max(1))
+    }
+}
+
+#[must_use]
+pub fn format_battery_watts(details: &BatteryPowerDetails) -> Option<String> {
+    let w = details.power_watts?;
+    if !w.is_finite() || w <= 0.05 {
+        return None;
+    }
+    let sign = if details.is_charging_rate { "+" } else { "-" };
+    Some(format!("{sign}{w:.1}W"))
+}
+
+pub fn query_battery_power_details() -> BatteryPowerDetails {
+    let mut details = BatteryPowerDetails::default();
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut sps).is_ok() } {
+        let has_bat = sps.BatteryFlag != 128 && sps.BatteryFlag != 255;
+        if !has_bat {
+            return details;
+        }
+        if sps.BatteryLifeTime != u32::MAX && sps.BatteryLifeTime > 0 && sps.BatteryLifeTime < 86_400 * 7 {
+            details.remaining_secs = Some(sps.BatteryLifeTime);
+        }
+    }
+
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+        SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+        SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BatteryWaitStatus {
+        battery_tag: u32,
+        timeout: u32,
+        power_state: u32,
+        low_capacity: u32,
+        high_capacity: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BatteryStatusIoctl {
+        power_state: u32,
+        capacity: u32,
+        voltage: u32,
+        rate: i32,
+    }
+
+    const GUID_DEVCLASS_BATTERY: GUID = GUID::from_u128(0x72631e54_78a4_11d0_bcf7_00aa00b7b32a);
+    const IOCTL_BATTERY_QUERY_TAG: u32 = 0x0029_4040;
+    const IOCTL_BATTERY_QUERY_STATUS: u32 = 0x0029_404C;
+    const BATTERY_CHARGING_FLAG: u32 = 0x0000_0004;
+    const BATTERY_UNKNOWN_RATE: i32 = 0x8000_0000u32 as i32;
+
+    let Ok(dev_info) = (unsafe {
+        SetupDiGetClassDevsW(
+            Some(&GUID_DEVCLASS_BATTERY),
+            None,
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    }) else {
+        return details;
+    };
+
+    let mut total_mw: i64 = 0;
+    let mut any_rate = false;
+    let mut any_charging = false;
+
+    let mut idx = 0u32;
+    loop {
+        let mut did = SP_DEVICE_INTERFACE_DATA {
+            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe { SetupDiEnumDeviceInterfaces(dev_info, None, &GUID_DEVCLASS_BATTERY, idx, &mut did) }.is_err() {
+            break;
+        }
+        idx += 1;
+
+        let mut req_bytes = 0u32;
+        unsafe {
+            let _ = SetupDiGetDeviceInterfaceDetailW(dev_info, &did, None, 0, Some(&mut req_bytes), None);
+        }
+        if req_bytes < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 || req_bytes > 4096 {
+            continue;
+        }
+        let mut buf = vec![0u8; req_bytes as usize];
+        let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        unsafe {
+            (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        }
+        if unsafe {
+            SetupDiGetDeviceInterfaceDetailW(dev_info, &did, Some(detail_ptr), req_bytes, None, None)
+        }
+        .is_err()
+        {
+            continue;
+        }
+        let offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+        if buf.len() <= offset + 2 {
+            continue;
+        }
+        let path_w = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr().add(offset) as *const u16,
+                (buf.len() - offset) / 2,
+            )
+        };
+        let Ok(h_bat) = (unsafe {
+            CreateFileW(
+                PCWSTR(path_w.as_ptr()),
+                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }) else {
+            continue;
+        };
+
+        let wait_timeout: u32 = 0;
+        let mut bat_tag: u32 = 0;
+        let mut bytes_ret: u32 = 0;
+        let got_tag = unsafe {
+            DeviceIoControl(
+                h_bat,
+                IOCTL_BATTERY_QUERY_TAG,
+                Some(&wait_timeout as *const _ as *const _),
+                4,
+                Some(&mut bat_tag as *mut _ as *mut _),
+                4,
+                Some(&mut bytes_ret),
+                None,
+            )
+            .is_ok()
+        };
+        if got_tag && bat_tag != 0 {
+            let bws = BatteryWaitStatus {
+                battery_tag: bat_tag,
+                timeout: 0,
+                power_state: 0,
+                low_capacity: 0,
+                high_capacity: 0,
+            };
+            let mut bst = BatteryStatusIoctl::default();
+            let got_st = unsafe {
+                DeviceIoControl(
+                    h_bat,
+                    IOCTL_BATTERY_QUERY_STATUS,
+                    Some(&bws as *const _ as *const _),
+                    std::mem::size_of::<BatteryWaitStatus>() as u32,
+                    Some(&mut bst as *mut _ as *mut _),
+                    std::mem::size_of::<BatteryStatusIoctl>() as u32,
+                    Some(&mut bytes_ret),
+                    None,
+                )
+                .is_ok()
+            };
+            if got_st && bst.rate != BATTERY_UNKNOWN_RATE && bst.rate != 0 {
+                any_rate = true;
+                total_mw += bst.rate.abs() as i64;
+                if (bst.power_state & BATTERY_CHARGING_FLAG) != 0 || bst.rate > 0 {
+                    any_charging = true;
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(h_bat);
+        }
+    }
+
+    unsafe {
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+    }
+
+    if any_rate && total_mw > 0 {
+        details.power_watts = Some(total_mw as f32 / 1000.0);
+        details.is_charging_rate = any_charging;
+    }
+    details
+}
+
 pub fn query_battery_state() -> BatteryState {
     let mut sps = SYSTEM_POWER_STATUS::default();
     let ok = unsafe { GetSystemPowerStatus(&mut sps).is_ok() };

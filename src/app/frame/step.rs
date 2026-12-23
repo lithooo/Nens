@@ -87,22 +87,36 @@ impl AppState {
             && self.media.is_playing;
         self.audio_visualizer.set_active(want_loopback);
 
-        // Clipboard QR Code Modal spring
-        self.clipboard_qr_t.set_target(
-            if self.clipboard_qr_text.is_some() && self.lifecycle == NotchLifecycle::Expanded {
+        // Clipboard / QR Code Modal spring
+        let qr_open = (self.clipboard_qr_text.is_some() || self.qr_generator_open)
+            && self.lifecycle == NotchLifecycle::Expanded;
+        self.clipboard_qr_t.set_target(if qr_open { 1.0 } else { 0.0 });
+        if self.clipboard_qr_t.step(dt) {
+            self.dirty = true;
+        }
+        if (self.clipboard_qr_text.is_some() || self.qr_generator_open)
+            && self.clipboard_qr_t.value <= 0.01
+            && self.clipboard_qr_t.target == 0.0
+        {
+            self.clipboard_qr_text = None;
+            self.qr_generator_open = false;
+        }
+
+        // Command Palette & Focus Guard Nudge springs
+        self.cmd_palette_t.set_target(
+            if self.cmd_palette_open && self.lifecycle == NotchLifecycle::Expanded {
                 1.0
             } else {
                 0.0
             },
         );
-        if self.clipboard_qr_t.step(dt) {
+        if self.cmd_palette_t.step(dt) {
             self.dirty = true;
         }
-        if self.clipboard_qr_text.is_some()
-            && self.clipboard_qr_t.value <= 0.01
-            && self.clipboard_qr_t.target == 0.0
-        {
-            self.clipboard_qr_text = None;
+        self.focus_nudge_t
+            .set_target(if self.focus_nudge_label.is_some() { 1.0 } else { 0.0 });
+        if self.focus_nudge_t.step(dt) {
+            self.dirty = true;
         }
 
         // Synced lyrics active line transition + auto-scroll centering + Floating pill line animation
@@ -322,15 +336,44 @@ impl AppState {
             self.phone_send_anim_t.set_target(0.0);
         }
         let sb_rate = 1.0 - (-18.0 * dt).exp();
+        let sb_ultra = self.is_ultra_battery_saver();
         for (idx, val) in self.scrollbar_anims.iter_mut().enumerate() {
-            let active = self.hovered_scrollbar.is_some_and(|s| s.index() == idx)
-                || self.dragging_scrollbar.is_some_and(|(s, _)| s.index() == idx);
+            let hovered = self.hovered_scrollbar.is_some_and(|s| s.index() == idx);
+            let dragging = self.dragging_scrollbar.is_some_and(|(s, _)| s.index() == idx);
+            let active = hovered || dragging;
+            if active {
+                self.scrollbar_last_active_ms[idx] = now;
+            }
             let target = if active { 1.0 } else { 0.0 };
             if (*val - target).abs() > 0.002 {
                 *val += (target - *val) * sb_rate;
                 moved = true;
             } else {
                 *val = target;
+            }
+            let vis_target = crate::render::ui::compute_auto_fade_scrollbar_alpha(
+                now,
+                self.scrollbar_last_active_ms[idx],
+                hovered,
+                dragging,
+            );
+            let cur_vis = self.scrollbar_vis_alpha[idx];
+            if sb_ultra {
+                if (cur_vis - vis_target).abs() > 0.002 {
+                    self.scrollbar_vis_alpha[idx] = vis_target;
+                    moved = true;
+                }
+            } else if (cur_vis - vis_target).abs() > 0.004 {
+                self.scrollbar_vis_alpha[idx] += (vis_target - cur_vis) * sb_rate;
+                moved = true;
+            } else {
+                self.scrollbar_vis_alpha[idx] = vis_target;
+                if vis_target <= 0.002 && !active {
+                    self.scrollbar_last_active_ms[idx] = 0;
+                }
+            }
+            if vis_target > 0.004 && !active {
+                moved = true;
             }
         }
         moved |= self.completion_pulse_t.step(dt);
@@ -610,7 +653,8 @@ impl AppState {
                     self.rec_countdown_until_ms = None;
                     if let Some((rx, ry, rw, rh)) = self.rec_pending_target_rect.take() {
                         let hwnd = windows::Win32::Foundation::HWND(self.notch_hwnd_raw as _);
-                        let opts = RecordJobOptions::from_config(rx, ry, rw, rh, &self.config.recorder);
+                        let opts = RecordJobOptions::from_config(rx, ry, rw, rh, &self.config.recorder)
+                            .with_include_nens(self.config.recorder_include_nens);
                         self.screen_recorder.start_with_options(hwnd, opts);
                         if let Ok(st) = self.screen_recorder.state.lock() {
                             self.rec_state = st.clone();
@@ -742,8 +786,14 @@ impl AppState {
                 self.mascot_eyes.wake_perk_t.set_target(0.0);
             }
 
+            let idle_drowsy_now = ctx_enabled
+                && !self.mouse_inside_notch
+                && !drag_near
+                && self.pc_idle_ms >= 120_000
+                && self.pc_idle_ms < 300_000;
             let midnight_drowsy = self.mascot_context_override == MascotContextOverride::LateNightSleepy;
             let want_sleep = idle_sleep_now
+                || idle_drowsy_now
                 || (!self.mouse_inside_notch
                     && !drag_near
                     && (midnight_drowsy
@@ -755,6 +805,8 @@ impl AppState {
                             && self.config.mascot_expr_enabled[MascotExpression::SleepyDoze.index()])));
             self.mascot_eyes.sleep_t.set_target(if idle_sleep_now {
                 1.0
+            } else if idle_drowsy_now {
+                0.58
             } else if want_sleep {
                 if cur_expr == MascotExpression::CozyDrowsy {
                     0.56
@@ -961,18 +1013,29 @@ impl AppState {
         }
         let hov_id = self.hovered_control_id;
         let prs_id = self.pressed_control_id;
+        let ultra_ctrl = self.is_ultra_battery_saver();
         self.control_anims.retain(|&id, anim| {
             let th = if hov_id == Some(id) { 1.0 } else { 0.0 };
             let is_pressed = prs_id == Some(id);
             let tp = if is_pressed { 1.0 } else { 0.0 };
+            if ultra_ctrl {
+                if anim.hover != th || anim.press != tp || !anim.bounce.is_settled() {
+                    moved = true;
+                }
+                anim.hover = th;
+                anim.press = tp;
+                anim.bounce.snap(1.0);
+                return is_pressed || hov_id == Some(id);
+            }
             if is_pressed {
-                anim.bounce.set_target(0.95);
+                anim.bounce.set_target(0.96);
             } else if anim.bounce.target < 0.98 {
                 anim.bounce.set_target(1.0);
-                anim.bounce.impulse(0.65);
+                anim.bounce.impulse(0.55);
             }
-            let (nh, mh) = exp_lerp(anim.hover, th, 14.5, dt);
-            let (np, mp) = exp_lerp(anim.press, tp, 17.5, dt);
+            // Unified ~120ms ease-out hover & press curve
+            let (nh, mh) = exp_lerp(anim.hover, th, 25.0, dt);
+            let (np, mp) = exp_lerp(anim.press, tp, 28.0, dt);
             let mb = anim.bounce.step(dt);
             anim.hover = nh;
             anim.press = np;
@@ -1012,6 +1075,16 @@ impl AppState {
         });
 
         let power_mode = self.effective_power_mode();
+        if !self.display_off
+            && power_mode != NotchPowerMode::UltraBatterySaver
+            && (power_mode != NotchPowerMode::Light || self.lifecycle == NotchLifecycle::Expanded)
+            && self.visibility_t.value > 0.02
+            && self.media.has_session
+            && self.media.is_playing
+            && self.config.album_art_style == crate::config::AlbumArtStyle::SpinningVinyl
+        {
+            self.vinyl_angle_rad = (self.vinyl_angle_rad + dt * 0.95) % std::f32::consts::TAU;
+        }
         if !self.display_off
             && power_mode != NotchPowerMode::UltraBatterySaver
             && (power_mode != NotchPowerMode::Light || self.lifecycle == NotchLifecycle::Expanded)

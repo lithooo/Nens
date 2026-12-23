@@ -1,6 +1,7 @@
 use super::*;
 
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_floating_lyrics_styled(
     dwrite: &IDWriteFactory,
     dc: &ID2D1DeviceContext,
@@ -16,6 +17,31 @@ pub unsafe fn draw_floating_lyrics_styled(
     fade: f32,
     accent: (f32, f32, f32),
 ) {
+    draw_floating_lyrics_styled_opts(
+        dwrite, dc, f_body, f_pixel, tx_rect, cur_line, prev_line, style, lt, line_prog, anim_s,
+        fade, accent, true,
+    );
+}
+
+/// Renders styled floating lyrics with optional smooth progressive Karaoke highlight sweep
+/// (or static active highlight when `karaoke_sweep == false` in `UltraBatterySaver`).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_floating_lyrics_styled_opts(
+    dwrite: &IDWriteFactory,
+    dc: &ID2D1DeviceContext,
+    f_body: &IDWriteTextFormat,
+    f_pixel: &IDWriteTextFormat,
+    tx_rect: D2D_RECT_F,
+    cur_line: &str,
+    prev_line: &str,
+    style: FloatingLyricsStyle,
+    lt: f32,
+    line_prog: f32,
+    anim_s: f32,
+    fade: f32,
+    accent: (f32, f32, f32),
+    karaoke_sweep: bool,
+) {
     let rtl = contains_arabic_rtl(cur_line);
     let align = if rtl {
         DWRITE_TEXT_ALIGNMENT_TRAILING
@@ -30,6 +56,59 @@ pub unsafe fn draw_floating_lyrics_styled(
             draw_text_aligned(dc, fmt, text, r, col, align, true);
         }
     };
+    let draw_karaoke_text = |text: &str, r: D2D_RECT_F, base_alpha: f32| {
+        if !karaoke_sweep {
+            let hi_r = lerp(1.0, accent.0, 0.22);
+            let hi_g = lerp(1.0, accent.1, 0.22);
+            let hi_b = lerp(1.0, accent.2, 0.22);
+            draw_dir(text, r, rgba_f(hi_r, hi_g, hi_b, base_alpha), f_body);
+            return;
+        }
+        draw_dir(text, r, rgba(255, 255, 255, 0.36 * base_alpha), f_body);
+        let max_w = (r.right - r.left).max(1.0);
+        let line_w = measure_single_line_w(dwrite, f_body, text, h).min(max_w);
+        let p = line_prog.clamp(0.0, 1.0);
+        let feather = (line_w * 0.16).clamp(10.0, 26.0);
+        let (x0, x1) = if contains_arabic_rtl(text) {
+            let front = r.right - p * (line_w + feather);
+            (front + feather, front)
+        } else {
+            let front = r.left + p * (line_w + feather);
+            (front - feather, front)
+        };
+        let hi_r = lerp(1.0, accent.0, 0.24);
+        let hi_g = lerp(1.0, accent.1, 0.24);
+        let hi_b = lerp(1.0, accent.2, 0.24);
+        if let Some(mask) = create_horizontal_alpha_mask(dc, &[(0.0, base_alpha), (1.0, 0.0)], x0, x1) {
+            let mut lp = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: r,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(Some(mask.into())),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            dc.PushLayer(&lp, None);
+            std::mem::ManuallyDrop::drop(&mut lp.opacityBrush);
+            draw_dir(text, r, rgba_f(hi_r, hi_g, hi_b, 1.0), f_body);
+            dc.PopLayer();
+        } else {
+            let clip_r = if contains_arabic_rtl(text) {
+                rect(r.right - line_w * p, r.top, r.right, r.bottom)
+            } else {
+                rect(r.left, r.top, r.left + line_w * p, r.bottom)
+            };
+            dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            draw_dir(text, r, rgba_f(hi_r, hi_g, hi_b, base_alpha), f_body);
+            dc.PopAxisAlignedClip();
+        }
+    };
+
+    if !karaoke_sweep {
+        draw_karaoke_text(cur_line, tx_rect, 0.96 * fade);
+        return;
+    }
 
     match style {
         FloatingLyricsStyle::ClassicGlide => {
@@ -43,11 +122,10 @@ pub unsafe fn draw_floating_lyrics_styled(
                 );
             }
             let y_in = 14.0 * (1.0 - lt);
-            draw_dir(
+            draw_karaoke_text(
                 cur_line,
                 rect(tx_rect.left, tx_rect.top + y_in, tx_rect.right, tx_rect.bottom + y_in),
-                rgba(255, 255, 255, 0.96 * lt * fade),
-                f_body,
+                lt * fade,
             );
         }
         FloatingLyricsStyle::RetroArcadePixelPop => {
@@ -178,21 +256,7 @@ pub unsafe fn draw_floating_lyrics_styled(
             }
         }
         FloatingLyricsStyle::KaraokeSpotlightFill => {
-            // Base un-highlighted lyric text
-            draw_dir(cur_line, tx_rect, rgba(255, 255, 255, 0.34 * fade), f_body);
-            let line_w = measure_single_line_w(dwrite, f_body, cur_line, h).min(tx_rect.right - tx_rect.left);
-            let p = line_prog.clamp(0.0, 1.0);
-            let clip_r = if rtl {
-                rect(tx_rect.right - line_w * p, tx_rect.top, tx_rect.right, tx_rect.bottom)
-            } else {
-                rect(tx_rect.left, tx_rect.top, tx_rect.left + line_w * p, tx_rect.bottom)
-            };
-            dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            let hi_r = lerp(1.0, accent.0, 0.22);
-            let hi_g = lerp(1.0, accent.1, 0.22);
-            let hi_b = lerp(1.0, accent.2, 0.22);
-            draw_dir(cur_line, tx_rect, rgba_f(hi_r, hi_g, hi_b, fade), f_body);
-            dc.PopAxisAlignedClip();
+            draw_karaoke_text(cur_line, tx_rect, fade);
         }
         FloatingLyricsStyle::BlurMaterialize => {
             if lt < 0.92 && !prev_line.is_empty() {
@@ -558,7 +622,18 @@ pub(in crate::render::ui) unsafe fn draw_split_activity_bubble(
         }
         LiveActivity::MediaPlaying => {
             let (acc_r, acc_g, acc_b) = harmonized_accent(app);
-            draw_mini_spectrum(dc, &app.spectrum, b_cx - 9.0, b_cy + 5.0, true, rgba_f(acc_r, acc_g, acc_b, fade), fade);
+            draw_mini_spectrum_styled(
+                dc,
+                &app.spectrum,
+                b_cx - 9.0,
+                b_cy + 5.0,
+                true,
+                app.config.visualizer_style,
+                app.phase_radians as f32,
+                app.is_ultra_battery_saver(),
+                rgba_f(acc_r, acc_g, acc_b, fade),
+                fade,
+            );
             CarouselPage::Music
         }
     };

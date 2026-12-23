@@ -381,12 +381,15 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                 true,
             );
             if app.config.visualizer_enabled {
-                draw_mini_spectrum(
+                draw_mini_spectrum_styled(
                     dc,
                     &app.spectrum,
                     eq_x,
                     ph * 0.5 + 5.5,
                     app.media.is_playing,
+                    app.config.visualizer_style,
+                    app.phase_radians as f32,
+                    app.is_ultra_battery_saver(),
                     rgba_f(acc_r, acc_g, acc_b, fade),
                     fade,
                 );
@@ -639,6 +642,23 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                     } else {
                         notif_app_brand_rgb(&b.app_name)
                     };
+                    let (acc_r, acc_g, acc_b) = harmonized_accent(app);
+                    let strip_fallback = (
+                        (acc_r * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (acc_g * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (acc_b * 255.0).round().clamp(0.0, 255.0) as u8,
+                    );
+                    let (sr, sg, sb) = if b.is_call {
+                        (52, 211, 153)
+                    } else {
+                        resolve_notification_app_accent_rgb(&b.app_name, strip_fallback)
+                    };
+                    fill_rounded(
+                        dc,
+                        rect(left + 7.0, 8.0, left + 9.0, row1_h - 8.0),
+                        1.0,
+                        rgba(sr, sg, sb, 0.94 * fade),
+                    );
                     let av_sz = 28.0_f32;
                     let av_x = left + 14.0;
                     let av_y = (row1_h - av_sz) * 0.5;
@@ -692,7 +712,11 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                         || app.pill_trans_active
                         || !app.pill_trans_t.is_settled()
                         || !app.expand_t.is_settled();
+                    let marquee_speed = app.config.marquee_speed_px_s;
+                    let cursor_in_pill = app.mouse_inside_notch || app.hovered;
                     let ctx_key = 0x4000_u64.wrapping_add(app.hud_event_rev);
+                    let dst_h = rect(msg_l, 5.0, right_edge, row1_h * 0.50);
+                    let hov_h = cursor_in_pill && cursor_in_logical_rect(app.cursor_pos, app.notch_top_y_dip, cx, sc, dst_h);
                     let mut trk_h = std::mem::take(&mut app.compact_marquee);
                     draw_text_marquee_tracked(
                         gpu,
@@ -701,13 +725,17 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                         &mut trk_h,
                         &top_hdr,
                         ctx_key,
-                        rect(msg_l, 5.0, right_edge, row1_h * 0.50),
+                        dst_h,
                         rgba(248, 250, 252, 0.98 * fade),
                         now,
                         container_moving,
                         marquee_on,
+                        marquee_speed,
+                        hov_h,
                     );
                     app.compact_marquee = trk_h;
+                    let dst_s = rect(msg_l, row1_h * 0.48, right_edge, row1_h - 5.0);
+                    let hov_s = cursor_in_pill && cursor_in_logical_rect(app.cursor_pos, app.notch_top_y_dip, cx, sc, dst_s);
                     let mut trk_s = std::mem::take(&mut app.compact_sub_marquee);
                     draw_text_marquee_tracked(
                         gpu,
@@ -716,11 +744,13 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                         &mut trk_s,
                         &sub_line,
                         ctx_key,
-                        rect(msg_l, row1_h * 0.48, right_edge, row1_h - 5.0),
+                        dst_s,
                         rgba(226, 232, 240, 0.88 * fade),
                         now,
                         container_moving,
                         marquee_on,
+                        marquee_speed,
+                        hov_s,
                     );
                     app.compact_sub_marquee = trk_s;
 
@@ -775,17 +805,19 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                             let ic_cy = ph * 0.5;
                             fill_rounded(dc, rect(ic_cx - 10.0, ic_cy - 10.0, ic_cx + 10.0, ic_cy + 10.0), 10.0, rgba(52, 211, 153, 0.18 * fade));
                             draw_vector_device(dc, ic_cx, ic_cy, DeviceKind::WiredPhone, rgba(167, 243, 208, fade));
+                            let has_undo = app.phone_clip_undo_prev.is_some();
+                            let right_lim = if has_undo { left + pw - 68.0 } else { left + pw - 14.0 };
                             let friendly = friendly_phone_display_name(&phone_name);
                             let sub_l = if via_route.is_empty() {
-                                format!("Copied from {friendly}")
+                                format!("Copied from Phone · {friendly}")
                             } else {
-                                format!("Copied from {friendly} · {via_route}")
+                                format!("Copied from Phone · {via_route}")
                             };
                             draw_text_aligned(
                                 dc,
                                 &gpu.styles.bold,
                                 &preview,
-                                rect(left + 36.0, 3.0, left + pw - 14.0, ph * 0.54),
+                                rect(left + 36.0, 3.0, right_lim, ph * 0.54),
                                 rgba(248, 250, 252, 0.97 * fade),
                                 DWRITE_TEXT_ALIGNMENT_LEADING,
                                 true,
@@ -794,11 +826,35 @@ pub(in crate::render::ui) unsafe fn draw_compact_hud(
                                 dc,
                                 &gpu.styles.caption,
                                 &sub_l,
-                                rect(left + 36.0, ph * 0.48, left + pw - 14.0, ph - 3.0),
+                                rect(left + 36.0, ph * 0.48, right_lim, ph - 3.0),
                                 rgba(167, 243, 208, 0.86 * fade),
                                 DWRITE_TEXT_ALIGNMENT_LEADING,
                                 true,
                             );
+                            if has_undo {
+                                let undo_r = rect(left + pw - 62.0, ph * 0.5 - 11.0, left + pw - 10.0, ph * 0.5 + 11.0);
+                                fill_rounded(dc, undo_r, 8.0, rgba(255, 255, 255, 0.12 * fade));
+                                stroke_rounded(dc, undo_r, 8.0, rgba(167, 243, 208, 0.36 * fade), 0.9);
+                                draw_text_aligned(
+                                    dc,
+                                    &gpu.styles.caption,
+                                    "Undo",
+                                    undo_r,
+                                    rgba(248, 250, 252, 0.96 * fade),
+                                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                                    true,
+                                );
+                                push_hit(
+                                    app,
+                                    cx,
+                                    sc,
+                                    undo_r.left,
+                                    undo_r.top,
+                                    undo_r.right - undo_r.left,
+                                    undo_r.bottom - undo_r.top,
+                                    UiAction::PhoneClipboardUndo,
+                                );
+                            }
                         }
                         PhoneContinuityBanner::ClipboardImage { phone_name, image_id, bytes, via_route, .. } => {
                             let th_sz = (ph - 10.0).clamp(22.0, 30.0);

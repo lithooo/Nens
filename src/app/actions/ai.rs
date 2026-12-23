@@ -679,7 +679,7 @@ impl AppState {
             UiAction::AiModelScrollDelta(delta) => {
                 self.ai_model_menu_scroll =
                     (self.ai_model_menu_scroll + delta).clamp(0.0, self.ai_model_menu_max_scroll);
-                self.dirty = true;
+                self.mark_scrollbar_active(OledScrollId::AiModelDropdown);
             }
             UiAction::AiSelectModel(m) => {
                 crate::widgets::gemini::invalidate_model_cooldown(&m);
@@ -745,7 +745,7 @@ impl AppState {
                 } else if delta > 0.5 && self.ai_scroll >= (self.ai_max_scroll - 4.0).max(0.0) {
                     self.ai_pin_to_bottom = true;
                 }
-                self.dirty = true;
+                self.mark_scrollbar_active(OledScrollId::AiChat);
             }
             UiAction::CopyAiSelection => {
                 if let Some(txt) = self.selected_ai_text() {

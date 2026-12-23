@@ -30,7 +30,8 @@ use crate::app::{
 };
 use crate::config::{
     AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
-    MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution, RecTarget,
+    MediaBgPreset, MotionPreset, NotchShapeMode, PageId, RecFormat, RecFps, RecResolution,
+    RecTarget, ThemeKind,
 };
 use crate::widgets::phone_drop::{friendly_phone_display_name, PhoneConnectionRoute};
 use crate::logger;
@@ -1275,6 +1276,23 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
             let rr = rect(vp.left + 2.0, cy, vp.right - 6.0, cy + rh);
             // Borderless #121214 OLED squircle card
             fill_rounded(dc, rr, 16.0, rgba(18, 18, 20, 0.98 * card_a));
+            // 2px crisp app-specific vertical accent strip on card left edge
+            let fallback_u8 = (
+                (acc_r * 255.0).round().clamp(0.0, 255.0) as u8,
+                (acc_g * 255.0).round().clamp(0.0, 255.0) as u8,
+                (acc_b * 255.0).round().clamp(0.0, 255.0) as u8,
+            );
+            let (sr, sg, sb) = if it.is_call {
+                (52, 211, 153)
+            } else {
+                resolve_notification_app_accent_rgb(&it.app_name, fallback_u8)
+            };
+            fill_rounded(
+                dc,
+                rect(rr.left + 2.0, rr.top + 10.0, rr.left + 4.0, rr.bottom - 10.0),
+                1.0,
+                rgba(sr, sg, sb, 0.92 * card_a),
+            );
             if inbox_interactive && !dismissing {
                 push_hit_swipe_card(
                     app,
@@ -1672,7 +1690,9 @@ pub(super) unsafe fn draw_notif_inbox_drawer(
 }
 
 /// Clean 3-step first-run OLED onboarding flow inside the expanded Notch:
-/// 1) Notch vs Dynamic Island shape, 2) Optional Gemini API Key, 3) Optional Phone QR Pairing.
+/// 1) Shape & Look (5 Notch silhouettes + 3 OLED Themes),
+/// 2) Target Monitor selector from live detected monitors,
+/// 3) Favorite Dock Tabs customization (`PageId::ALL`).
 pub(super) unsafe fn draw_onboarding_wizard(
     dc: &ID2D1DeviceContext,
     gpu: &GpuRenderer,
@@ -1692,9 +1712,9 @@ pub(super) unsafe fn draw_onboarding_wizard(
 
     // Header + 3 Step Dots + Skip Button
     let titles = [
-        "1 · Choose Your Notch Shape",
-        "2 · Optional Gemini AI Key",
-        "3 · Pair Android Companion",
+        "1 · Shape & Look",
+        "2 · Choose Monitor",
+        "3 · Favorite Dock Tabs",
     ];
     let step = app.onboarding_step.min(2) as usize;
     draw_text_aligned(
@@ -1724,179 +1744,295 @@ pub(super) unsafe fn draw_onboarding_wizard(
     }
 
     let skip_r = rect(inner_x + inner_w - 72.0, y + 12.0, inner_x + inner_w, y + 34.0);
-    fill_rounded(dc, skip_r, 11.0, rgba(24, 24, 28, alpha));
+    let (sk_h, sk_p) = app.control_anim(action_control_id(&UiAction::OnboardingSkip));
+    let base_tx = notch_base_tx(app, cx, sc);
+    dc.SetTransform(&(scale_around_point((skip_r.left + skip_r.right) * 0.5, (skip_r.top + skip_r.bottom) * 0.5, button_tactile_scale(sk_h, sk_p)) * base_tx));
+    fill_rounded(dc, skip_r, 11.0, rgba(24, 24, 28, (0.90 + 0.10 * sk_h) * alpha));
     draw_text_aligned(
         dc,
         &gpu.styles.small,
         "Skip",
         skip_r,
-        rgba(161, 161, 175, 0.92 * alpha),
+        rgba(186, 192, 206, 0.94 * alpha),
         DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
+    dc.SetTransform(&base_tx);
     push_hit(app, cx, sc, skip_r.left, skip_r.top, 72.0, 22.0, UiAction::OnboardingSkip);
 
     let step_t = app.onboarding_step_t.value.clamp(0.0, 1.0);
     let step_a = alpha * step_t;
     let step_dx = lerp(18.0 * app.onboarding_step_dir, 0.0, step_t);
-    let base_tx = notch_base_tx(app, cx, sc);
-    dc.SetTransform(&(Matrix3x2::translation(step_dx, 0.0) * base_tx));
+    let step_tx = Matrix3x2::translation(step_dx, 0.0) * base_tx;
+    dc.SetTransform(&step_tx);
 
-    let body_y = y + 54.0;
-    let body_h = (h - 108.0).max(110.0);
+    let body_y = y + 52.0;
+    let body_h = (h - 104.0).max(112.0);
     let alpha = step_a;
 
     match step {
         0 => {
-            let gap = 14.0;
-            let card_w = (inner_w - gap) * 0.5;
-            let cards = [
-                (NotchShapeMode::MacBookNotch, "Hardware Notch", "Top-edge seamless cutout"),
-                (NotchShapeMode::DynamicIsland, "Dynamic Island", "Floating rounded capsule"),
-            ];
-            for (idx, (st, label, sub)) in cards.iter().enumerate() {
-                let cr_x = inner_x + idx as f32 * (card_w + gap);
-                let cr = rect(cr_x, body_y + 4.0, cr_x + card_w, body_y + body_h - 4.0);
-                let sel = app.config.shape_mode == *st;
+            // Top section: all 5 closed Notch silhouettes
+            let shape_h = (body_h * 0.56).clamp(58.0, 92.0);
+            let s_gap = 8.0_f32;
+            let shapes = NotchShapeMode::ALL;
+            let s_w = (inner_w - s_gap * (shapes.len() as f32 - 1.0)) / shapes.len() as f32;
+            for (idx, &st) in shapes.iter().enumerate() {
+                let sx = inner_x + idx as f32 * (s_w + s_gap);
+                let sr = rect(sx, body_y, sx + s_w, body_y + shape_h);
+                let sel = app.config.shape_mode == st;
+                let (sh, sp) = app.control_anim(action_control_id(&UiAction::OnboardingSelectStyle(st)));
+                dc.SetTransform(&(scale_around_point(sx + s_w * 0.5, body_y + shape_h * 0.5, button_tactile_scale(sh, sp)) * step_tx));
                 fill_rounded(
                     dc,
-                    cr,
-                    16.0,
+                    sr,
+                    12.0,
                     if sel {
-                        rgba(32, 34, 52, alpha)
+                        rgba(26, 28, 36, alpha)
                     } else {
-                        rgba(18, 18, 20, alpha)
+                        rgba(18, 18, 21, (0.92 + 0.08 * sh) * alpha)
                     },
                 );
                 if sel {
-                    stroke_rounded(dc, cr, 16.0, D2D1_COLOR_F { a: 0.9 * alpha, ..accent }, 1.5);
+                    stroke_rounded(dc, sr, 12.0, D2D1_COLOR_F { a: 0.92 * alpha, ..accent }, 1.4);
                 }
-                // Mini silhouette preview
-                let prev_cx = cr_x + card_w * 0.5;
-                let prev_y = body_y + 26.0;
-                if *st == NotchShapeMode::MacBookNotch {
-                    fill_rounded(dc, rect(prev_cx - 46.0, prev_y, prev_cx + 46.0, prev_y + 20.0), 10.0, rgba(0, 0, 0, alpha));
-                } else {
-                    fill_rounded(dc, rect(prev_cx - 42.0, prev_y + 10.0, prev_cx + 42.0, prev_y + 28.0), 9.0, rgba(0, 0, 0, alpha));
+                let p_cx = sx + s_w * 0.5;
+                let p_top = body_y + 12.0;
+                match st {
+                    NotchShapeMode::MacBookNotch => {
+                        fill_rounded(dc, rect(p_cx - 24.0, p_top - 4.0, p_cx + 24.0, p_top + 10.0), 6.0, rgba(0, 0, 0, alpha));
+                    }
+                    NotchShapeMode::DynamicIsland => {
+                        fill_rounded(dc, rect(p_cx - 22.0, p_top + 2.0, p_cx + 22.0, p_top + 15.0), 6.5, rgba(0, 0, 0, alpha));
+                        stroke_rounded(dc, rect(p_cx - 22.0, p_top + 2.0, p_cx + 22.0, p_top + 15.0), 6.5, rgba(255, 255, 255, 0.16 * alpha), 0.7);
+                    }
+                    NotchShapeMode::MinimalSlimCapsule => {
+                        fill_rounded(dc, rect(p_cx - 22.0, p_top + 4.0, p_cx + 22.0, p_top + 13.0), 4.5, rgba(0, 0, 0, alpha));
+                        stroke_rounded(dc, rect(p_cx - 22.0, p_top + 4.0, p_cx + 22.0, p_top + 13.0), 4.5, rgba(255, 255, 255, 0.16 * alpha), 0.7);
+                    }
+                    NotchShapeMode::PermanentSplitDualPill => {
+                        fill_rounded(dc, rect(p_cx - 24.0, p_top + 2.0, p_cx + 6.0, p_top + 14.0), 6.0, rgba(0, 0, 0, alpha));
+                        fill_rounded(dc, rect(p_cx + 10.0, p_top + 2.0, p_cx + 24.0, p_top + 14.0), 6.0, rgba(0, 0, 0, alpha));
+                    }
+                    NotchShapeMode::FlushTopBar => {
+                        fill_rounded(dc, rect(p_cx - 28.0, p_top - 4.0, p_cx + 28.0, p_top + 7.0), 4.0, rgba(0, 0, 0, alpha));
+                    }
                 }
                 draw_text_aligned(
                     dc,
+                    &gpu.styles.caption,
+                    st.short_label(),
+                    rect(sx + 4.0, body_y + shape_h - 24.0, sx + s_w - 4.0, body_y + shape_h - 4.0),
+                    rgba(244, 246, 252, if sel { 0.98 } else { 0.84 } * alpha),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                dc.SetTransform(&step_tx);
+                push_hit(app, cx, sc, sr.left, sr.top, s_w, shape_h, UiAction::OnboardingSelectStyle(st));
+            }
+
+            // Bottom section: 3 OLED Themes
+            let theme_y = body_y + shape_h + 10.0;
+            let theme_h = (body_y + body_h - theme_y).clamp(38.0, 56.0);
+            let t_gap = 10.0_f32;
+            let themes = ThemeKind::ALL;
+            let t_w = (inner_w - t_gap * (themes.len() as f32 - 1.0)) / themes.len() as f32;
+            for (ti, &th) in themes.iter().enumerate() {
+                let tx0 = inner_x + ti as f32 * (t_w + t_gap);
+                let tr = rect(tx0, theme_y, tx0 + t_w, theme_y + theme_h);
+                let sel = app.config.theme == th;
+                let (thh, thp) = app.control_anim(action_control_id(&UiAction::OnboardingSelectTheme(th)));
+                dc.SetTransform(&(scale_around_point(tx0 + t_w * 0.5, theme_y + theme_h * 0.5, button_tactile_scale(thh, thp)) * step_tx));
+                fill_rounded(
+                    dc,
+                    tr,
+                    12.0,
+                    if sel {
+                        rgba(26, 28, 36, alpha)
+                    } else {
+                        rgba(18, 18, 21, (0.92 + 0.08 * thh) * alpha)
+                    },
+                );
+                if sel {
+                    stroke_rounded(dc, tr, 12.0, D2D1_COLOR_F { a: 0.92 * alpha, ..accent }, 1.3);
+                }
+                let rim_swatch = match th {
+                    ThemeKind::ClassicSolidBlack => rgba(255, 255, 255, 0.25 * alpha),
+                    ThemeKind::PureStealth => rgba(0, 0, 0, 0.0),
+                    ThemeKind::MonochromeInk => rgba(244, 244, 248, 0.55 * alpha),
+                };
+                let sw_r = rect(tx0 + 12.0, theme_y + (theme_h - 14.0) * 0.5, tx0 + 26.0, theme_y + (theme_h + 14.0) * 0.5);
+                fill_rounded(dc, sw_r, 5.0, rgba(0, 0, 0, alpha));
+                stroke_rounded(dc, sw_r, 5.0, rim_swatch, 1.1);
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.small,
+                    th.label(),
+                    rect(tx0 + 32.0, theme_y, tx0 + t_w - 8.0, theme_y + theme_h),
+                    rgba(244, 246, 252, if sel { 0.98 } else { 0.86 } * alpha),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                dc.SetTransform(&step_tx);
+                push_hit(app, cx, sc, tr.left, tr.top, t_w, theme_h, UiAction::OnboardingSelectTheme(th));
+            }
+        }
+        1 => {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                "Pick which display hosts Nens (you can switch or enable Follow Active Monitor anytime in Settings).",
+                rect(inner_x, body_y, inner_x + inner_w, body_y + 22.0),
+                rgba(165, 174, 192, 0.92 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let mon_count = app.monitors.len().max(1);
+            let row_y = body_y + 28.0;
+            let row_h = (body_h - 32.0).clamp(56.0, 96.0);
+            let m_gap = 10.0_f32;
+            let cols = mon_count.min(3);
+            let m_w = (inner_w - m_gap * (cols as f32 - 1.0)) / cols as f32;
+            for idx in 0..cols {
+                let mx = inner_x + idx as f32 * (m_w + m_gap);
+                let mr = rect(mx, row_y, mx + m_w, row_y + row_h);
+                let sel = app.config.monitor_index == idx || (app.config.monitor_index >= mon_count && idx == 0);
+                let (mh, mp) = app.control_anim(action_control_id(&UiAction::OnboardingSelectMonitor(idx)));
+                dc.SetTransform(&(scale_around_point(mx + m_w * 0.5, row_y + row_h * 0.5, button_tactile_scale(mh, mp)) * step_tx));
+                fill_rounded(
+                    dc,
+                    mr,
+                    14.0,
+                    if sel { rgba(26, 28, 36, alpha) } else { rgba(18, 18, 21, (0.92 + 0.08 * mh) * alpha) },
+                );
+                if sel {
+                    stroke_rounded(dc, mr, 14.0, D2D1_COLOR_F { a: 0.92 * alpha, ..accent }, 1.4);
+                }
+                let (title_s, res_s, is_pri) = if let Some(m) = app.monitors.get(idx) {
+                    let mw = (m.rect.right - m.rect.left).max(1);
+                    let mh_px = (m.rect.bottom - m.rect.top).max(1);
+                    (
+                        format!("Display {}", idx + 1),
+                        format!("{mw} × {mh_px}"),
+                        m.is_primary,
+                    )
+                } else {
+                    ("Display 1".to_string(), "Primary Screen".to_string(), true)
+                };
+                draw_text_aligned(
+                    dc,
                     &gpu.styles.bold,
-                    label,
-                    rect(cr_x + 8.0, body_y + body_h - 52.0, cr_x + card_w - 8.0, body_y + body_h - 30.0),
-                    rgba(248, 250, 252, 0.96 * alpha),
+                    &title_s,
+                    rect(mx + 12.0, row_y + 10.0, mx + m_w - 12.0, row_y + 32.0),
+                    rgba(248, 250, 252, 0.98 * alpha),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     true,
                 );
                 draw_text_aligned(
                     dc,
                     &gpu.styles.caption,
-                    sub,
-                    rect(cr_x + 8.0, body_y + body_h - 28.0, cr_x + card_w - 8.0, body_y + body_h - 10.0),
-                    rgba(148, 163, 184, 0.85 * alpha),
+                    &res_s,
+                    rect(mx + 12.0, row_y + 32.0, mx + m_w - 12.0, row_y + 50.0),
+                    rgba(165, 174, 192, 0.90 * alpha),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     true,
                 );
-                push_hit(app, cx, sc, cr.left, cr.top, card_w, body_h - 8.0, UiAction::OnboardingSelectStyle(*st));
+                if is_pri {
+                    draw_text_aligned(
+                        dc,
+                        &gpu.styles.caption,
+                        "Primary",
+                        rect(mx + 12.0, row_y + row_h - 22.0, mx + m_w - 12.0, row_y + row_h - 6.0),
+                        D2D1_COLOR_F { a: 0.95 * alpha, ..accent },
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        true,
+                    );
+                }
+                dc.SetTransform(&step_tx);
+                push_hit(app, cx, sc, mr.left, mr.top, m_w, row_h, UiAction::OnboardingSelectMonitor(idx));
             }
-        }
-        1 => {
-            draw_text_aligned(
-                dc,
-                &gpu.styles.body,
-                "Paste your Google Gemini API key to enable Ask AI & Live Voice (stored encrypted via Windows DPAPI, or skip anytime).",
-                rect(inner_x, body_y + 4.0, inner_x + inner_w, body_y + 44.0),
-                rgba(186, 192, 206, 0.92 * alpha),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
-            let box_r = rect(inner_x, body_y + 52.0, inner_x + inner_w, body_y + 92.0);
-            let focused = app.focused_field == FocusedField::OnboardingApiKey;
-            fill_rounded(dc, box_r, 14.0, rgba(18, 18, 20, alpha));
-            if focused {
-                stroke_rounded(dc, box_r, 14.0, D2D1_COLOR_F { a: 0.9 * alpha, ..accent }, 1.25);
-            }
-            let raw = app.onboarding_api_input.trim();
-            let display = if raw.is_empty() {
-                "Click & paste AIza... key (Ctrl+V)".to_string()
-            } else {
-                let tail: String = raw.chars().rev().take(4).collect::<String>().chars().rev().collect();
-                format!("{}••••{tail}", "•".repeat(raw.len().saturating_sub(4).min(18)))
-            };
-            draw_text_aligned(
-                dc,
-                &gpu.styles.mono,
-                &display,
-                rect(box_r.left + 14.0, box_r.top, box_r.right - 14.0, box_r.bottom),
-                if raw.is_empty() { rgba(113, 113, 128, alpha) } else { rgba(244, 244, 248, 0.96 * alpha) },
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
-            );
-            push_hit(app, cx, sc, box_r.left, box_r.top, inner_w, 40.0, UiAction::OnboardingSelectStyle(app.config.shape_mode));
         }
         _ => {
-            let qr = &app.onboarding_qr_matrix;
-            let qr_sz = 98.0f32;
-            let qr_r = rect(inner_x, body_y + 6.0, inner_x + qr_sz, body_y + 6.0 + qr_sz);
-            fill_rounded(dc, qr_r, 12.0, rgba(255, 255, 255, 0.98 * alpha));
-            if !qr.is_empty() {
-                let n = qr.len();
-                let cell = (qr_sz - 12.0) / n as f32;
-                if let Ok(br) = dc.CreateSolidColorBrush(&rgba(10, 10, 14, alpha), None) {
-                    for (ry, row) in qr.iter().enumerate() {
-                        for (cx_i, &on) in row.iter().enumerate() {
-                            if on {
-                                let mx = qr_r.left + 6.0 + cx_i as f32 * cell;
-                                let my = qr_r.top + 6.0 + ry as f32 * cell;
-                                dc.FillRectangle(&rect(mx, my, mx + cell, my + cell), &br);
-                            }
-                        }
-                    }
-                }
-            }
-            let tx = inner_x + qr_sz + 16.0;
-            let paired = app.config.phone_drop.paired_device.as_ref().map(|d| d.phone_name.as_str());
-            let status = if let Some(pn) = paired {
-                format!("Paired with {pn} ✓")
-            } else {
-                "Open Nens Companion on Android -> Scan QR to pair over encrypted LAN.".to_string()
-            };
             draw_text_aligned(
                 dc,
-                &gpu.styles.body,
-                &status,
-                rect(tx, body_y + 12.0, inner_x + inner_w, body_y + 68.0),
-                if paired.is_some() { rgba(110, 231, 183, alpha) } else { rgba(212, 212, 224, 0.92 * alpha) },
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
-            draw_text_aligned(
-                dc,
-                &gpu.styles.caption,
-                "You can also pair anytime later in Settings -> Phone Drop.",
-                rect(tx, body_y + 72.0, inner_x + inner_w, body_y + 98.0),
-                rgba(130, 136, 152, 0.85 * alpha),
+                &gpu.styles.small,
+                "Choose which tabs live in your Nens Dock (at least one tab stays active).",
+                rect(inner_x, body_y, inner_x + inner_w, body_y + 20.0),
+                rgba(165, 174, 192, 0.92 * alpha),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             );
+            let cols = 3usize;
+            let rows = 3usize;
+            let g_gap = 8.0_f32;
+            let grid_top = body_y + 24.0;
+            let avail_h = (body_h - 26.0).max(78.0);
+            let cell_w = (inner_w - g_gap * (cols as f32 - 1.0)) / cols as f32;
+            let cell_h = ((avail_h - g_gap * (rows as f32 - 1.0)) / rows as f32).clamp(24.0, 36.0);
+            for (ti, &pid) in PageId::ALL.iter().enumerate() {
+                let r_i = ti / cols;
+                let c_i = ti % cols;
+                let tx0 = inner_x + c_i as f32 * (cell_w + g_gap);
+                let ty0 = grid_top + r_i as f32 * (cell_h + g_gap);
+                let tr = rect(tx0, ty0, tx0 + cell_w, ty0 + cell_h);
+                let enabled = app.config.pages.iter().any(|p| p.id == pid && p.enabled);
+                let (th, tp) = app.control_anim(action_control_id(&UiAction::OnboardingToggleTab(pid)));
+                dc.SetTransform(&(scale_around_point(tx0 + cell_w * 0.5, ty0 + cell_h * 0.5, button_tactile_scale(th, tp)) * step_tx));
+                fill_rounded(
+                    dc,
+                    tr,
+                    10.0,
+                    if enabled {
+                        rgba(26, 28, 36, alpha)
+                    } else {
+                        rgba(18, 18, 21, 0.88 * alpha)
+                    },
+                );
+                if enabled {
+                    stroke_rounded(dc, tr, 10.0, D2D1_COLOR_F { a: 0.85 * alpha, ..accent }, 1.15);
+                }
+                let lbl = if enabled {
+                    format!("✓  {}", pid.label())
+                } else {
+                    pid.label().to_string()
+                };
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.small,
+                    &lbl,
+                    tr,
+                    rgba(244, 246, 252, if enabled { 0.98 } else { 0.54 } * alpha),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                dc.SetTransform(&step_tx);
+                push_hit(app, cx, sc, tr.left, tr.top, cell_w, cell_h, UiAction::OnboardingToggleTab(pid));
+            }
         }
     }
 
-    dc.SetTransform(&notch_base_tx(app, cx, sc));
+    dc.SetTransform(&base_tx);
 
     // Footer Back / Next / Finish buttons
     let foot_y = y + h - 42.0;
     if step > 0 {
         let back_r = rect(inner_x, foot_y, inner_x + 92.0, foot_y + 30.0);
+        let (bh, bp) = app.control_anim(action_control_id(&UiAction::OnboardingPrevStep));
+        dc.SetTransform(&(scale_around_point((back_r.left + back_r.right) * 0.5, (back_r.top + back_r.bottom) * 0.5, button_tactile_scale(bh, bp)) * base_tx));
         fill_rounded(dc, back_r, 11.0, rgba(24, 24, 28, alpha));
         draw_text_aligned(dc, &gpu.styles.bold, "← Back", back_r, rgba(226, 232, 240, 0.94 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        dc.SetTransform(&base_tx);
         push_hit(app, cx, sc, back_r.left, back_r.top, 92.0, 30.0, UiAction::OnboardingPrevStep);
     }
 
     let next_r = rect(inner_x + inner_w - 118.0, foot_y, inner_x + inner_w, foot_y + 30.0);
+    let next_act = if step < 2 { UiAction::OnboardingNextStep } else { UiAction::OnboardingFinish };
+    let (nh, np) = app.control_anim(action_control_id(&next_act));
+    dc.SetTransform(&(scale_around_point((next_r.left + next_r.right) * 0.5, (next_r.top + next_r.bottom) * 0.5, button_tactile_scale(nh, np)) * base_tx));
     fill_rounded(dc, next_r, 11.0, D2D1_COLOR_F { a: 0.95 * alpha, ..accent });
     let next_lbl = if step < 2 { "Next →" } else { "Finish ✓" };
     draw_text_aligned(dc, &gpu.styles.bold, next_lbl, next_r, rgba(255, 255, 255, alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    dc.SetTransform(&base_tx);
     push_hit(
         app,
         cx,
@@ -1905,7 +2041,7 @@ pub(super) unsafe fn draw_onboarding_wizard(
         next_r.top,
         118.0,
         30.0,
-        if step < 2 { UiAction::OnboardingNextStep } else { UiAction::OnboardingFinish },
+        next_act,
     );
 }
 
@@ -1924,15 +2060,12 @@ pub(super) unsafe fn draw_clipboard_qr_modal(
     acc_g: f32,
     acc_b: f32,
 ) {
-    let Some(ref text) = app.clipboard_qr_text.clone() else {
-        return;
-    };
     let qt = app.clipboard_qr_t.value.clamp(0.0, 1.0);
-    let alpha = fade * qt;
-    if alpha <= 0.02 {
+    if qt <= 0.02 {
         return;
     }
-
+    let alpha = (fade * qt).clamp(0.0, 1.0);
+    let qr_payload = app.active_qr_payload();
     let modal_r = rect(left + 12.0, 34.0, left + pw - 12.0, ph - 14.0);
     let modal_w = (modal_r.right - modal_r.left).max(180.0);
     let modal_h = (modal_r.bottom - modal_r.top).max(120.0);
@@ -1958,63 +2091,174 @@ pub(super) unsafe fn draw_clipboard_qr_modal(
     let qr_outer = rect(qr_x, qr_y, qr_x + qr_sz, qr_y + qr_sz);
     fill_rounded(dc, qr_outer, 12.0, rgba(255, 255, 255, 0.99 * alpha));
 
-    if let Some(matrix) = crate::widgets::phone_drop::encode_qr(text) {
-        let n = matrix.len().max(1);
-        let pad = 10.0_f32;
-        let cell = ((qr_sz - pad * 2.0) / n as f32).max(1.2);
-        let qr_draw = cell * n as f32;
-        let ox = qr_x + (qr_sz - qr_draw) * 0.5;
-        let oy = qr_y + (qr_sz - qr_draw) * 0.5;
-        if let Ok(dark) = dc.CreateSolidColorBrush(&rgba(0, 0, 0, alpha), None) {
-            for (ri, row) in matrix.iter().enumerate() {
-                for (ci, &bit) in row.iter().enumerate() {
-                    if bit {
-                        let mx = ox + ci as f32 * cell;
-                        let my = oy + ri as f32 * cell;
-                        dc.FillRectangle(&rect(mx, my, mx + cell + 0.2, my + cell + 0.2), &dark);
+    if let Some(ref payload) = qr_payload {
+        if let Some(matrix) = crate::widgets::pdf_merge::generate_qr_matrix(payload) {
+            let n = matrix.len().max(1);
+            let pad = 10.0_f32;
+            let cell = ((qr_sz - pad * 2.0) / n as f32).max(1.2);
+            let qr_draw = cell * n as f32;
+            let ox = qr_x + (qr_sz - qr_draw) * 0.5;
+            let oy = qr_y + (qr_sz - qr_draw) * 0.5;
+            if let Ok(dark) = dc.CreateSolidColorBrush(&rgba(0, 0, 0, alpha), None) {
+                for (ri, row) in matrix.iter().enumerate() {
+                    for (ci, &bit) in row.iter().enumerate() {
+                        if bit {
+                            let mx = ox + ci as f32 * cell;
+                            let my = oy + ri as f32 * cell;
+                            dc.FillRectangle(&rect(mx, my, mx + cell + 0.2, my + cell + 0.2), &dark);
+                        }
                     }
                 }
+            }
+        } else {
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                "QR too long",
+                qr_outer,
+                rgba(24, 24, 28, alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        }
+    } else {
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            if app.qr_wifi_mode { "Enter SSID" } else { "Type text/URL" },
+            qr_outer,
+            rgba(63, 63, 70, alpha),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+    }
+
+    // Right: Header + optional Generator fields + Copy Image / Close actions
+    let tx = qr_x + qr_sz + 18.0;
+    let tr = (modal_r.right - 16.0).max(tx + 120.0);
+    draw_text_aligned(
+        dc,
+        &gpu.styles.title,
+        if app.qr_generator_open { "QR Generator" } else { "Scan QR with Phone" },
+        rect(tx, qr_y + 2.0, tr - 32.0, qr_y + 26.0),
+        rgba(255, 255, 255, 0.96 * alpha),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    if app.qr_generator_open {
+        let mode_r = rect(tx, qr_y + 29.0, (tx + 152.0).min(tr), qr_y + 51.0);
+        fill_rounded(dc, mode_r, 10.5, rgba(26, 26, 30, alpha));
+        let half_w = (mode_r.right - mode_r.left) * 0.5;
+        let left_m = rect(mode_r.left + 2.0, mode_r.top + 2.0, mode_r.left + half_w - 1.0, mode_r.bottom - 2.0);
+        let right_m = rect(mode_r.left + half_w + 1.0, mode_r.top + 2.0, mode_r.right - 2.0, mode_r.bottom - 2.0);
+        fill_rounded(
+            dc,
+            if app.qr_wifi_mode { right_m } else { left_m },
+            8.5,
+            rgba_f(acc_r, acc_g, acc_b, 0.34 * alpha),
+        );
+        draw_text_aligned(dc, &gpu.styles.caption, "Text / Link", left_m, rgba(248, 250, 252, 0.96 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        draw_text_aligned(dc, &gpu.styles.caption, "Wi-Fi", right_m, rgba(248, 250, 252, 0.96 * alpha), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        if qt > 0.45 {
+            push_hit(app, cx, sc, modal_r.left, modal_r.top, modal_w, modal_h, UiAction::NoOp);
+            push_hit(app, cx, sc, mode_r.left, mode_r.top, mode_r.right - mode_r.left, 22.0, UiAction::ClipboardQrToggleWifiMode);
+        }
+
+        let caret_on = (app.phase_radians * 2.5).sin() > -0.1;
+        if app.qr_wifi_mode {
+            let ssid_r = rect(tx, qr_y + 57.0, tr, qr_y + 82.0);
+            let pass_r = rect(tx, qr_y + 88.0, tr, qr_y + 113.0);
+            let s_foc = app.focused_field == FocusedField::QrWifiSsid;
+            let p_foc = app.focused_field == FocusedField::QrWifiPass;
+            fill_rounded(dc, ssid_r, 9.0, rgba(24, 24, 28, alpha));
+            fill_rounded(dc, pass_r, 9.0, rgba(24, 24, 28, alpha));
+            if s_foc {
+                stroke_rounded(dc, ssid_r, 9.0, rgba_f(acc_r, acc_g, acc_b, 0.72 * alpha), 1.1);
+            }
+            if p_foc {
+                stroke_rounded(dc, pass_r, 9.0, rgba_f(acc_r, acc_g, acc_b, 0.72 * alpha), 1.1);
+            }
+            let s_disp = if app.qr_wifi_ssid.is_empty() && !s_foc {
+                "Wi-Fi Network Name (SSID)".to_string()
+            } else if s_foc && caret_on {
+                format!("{}|", app.qr_wifi_ssid)
+            } else {
+                app.qr_wifi_ssid.clone()
+            };
+            let p_disp = if app.qr_wifi_pass.is_empty() && !p_foc {
+                "Wi-Fi Password (optional)".to_string()
+            } else if p_foc && caret_on {
+                format!("{}|", app.qr_wifi_pass)
+            } else {
+                app.qr_wifi_pass.clone()
+            };
+            draw_text_aligned(dc, &gpu.styles.small, &s_disp, rect(ssid_r.left + 8.0, ssid_r.top, ssid_r.right - 8.0, ssid_r.bottom), rgba(244, 244, 248, if app.qr_wifi_ssid.is_empty() && !s_foc { 0.45 } else { 0.96 } * alpha), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            draw_text_aligned(dc, &gpu.styles.small, &p_disp, rect(pass_r.left + 8.0, pass_r.top, pass_r.right - 8.0, pass_r.bottom), rgba(244, 244, 248, if app.qr_wifi_pass.is_empty() && !p_foc { 0.45 } else { 0.96 } * alpha), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            if qt > 0.45 {
+                push_hit(app, cx, sc, ssid_r.left, ssid_r.top, ssid_r.right - ssid_r.left, 25.0, UiAction::ClipboardQrFocusField(FocusedField::QrWifiSsid));
+                push_hit(app, cx, sc, pass_r.left, pass_r.top, pass_r.right - pass_r.left, 25.0, UiAction::ClipboardQrFocusField(FocusedField::QrWifiPass));
+            }
+        } else {
+            let inp_r = rect(tx, qr_y + 58.0, tr, qr_y + 106.0);
+            let foc = app.focused_field == FocusedField::QrCustomInput;
+            fill_rounded(dc, inp_r, 10.0, rgba(24, 24, 28, alpha));
+            if foc {
+                stroke_rounded(dc, inp_r, 10.0, rgba_f(acc_r, acc_g, acc_b, 0.72 * alpha), 1.1);
+            }
+            let disp = if app.qr_custom_text.is_empty() && !foc {
+                "Paste or type any URL / text...".to_string()
+            } else if foc && caret_on {
+                format!("{}|", app.qr_custom_text)
+            } else {
+                app.qr_custom_text.clone()
+            };
+            draw_text_aligned(
+                dc,
+                &gpu.styles.small,
+                &disp,
+                rect(inp_r.left + 9.0, inp_r.top + 6.0, inp_r.right - 9.0, inp_r.bottom - 6.0),
+                rgba(244, 244, 248, if app.qr_custom_text.is_empty() && !foc { 0.45 } else { 0.96 } * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            if qt > 0.45 {
+                push_hit(app, cx, sc, inp_r.left, inp_r.top, inp_r.right - inp_r.left, 48.0, UiAction::ClipboardQrFocusField(FocusedField::QrCustomInput));
             }
         }
     } else {
         draw_text_aligned(
             dc,
             &gpu.styles.small,
-            "QR too long",
-            qr_outer,
-            rgba(24, 24, 28, alpha),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
+            qr_payload.as_deref().unwrap_or(""),
+            rect(tx, qr_y + 32.0, tr, (qr_y + qr_sz - 34.0).max(qr_y + 64.0)),
+            rgba_f(acc_r, acc_g, acc_b, 0.90 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
         );
+        if qt > 0.45 {
+            push_hit(app, cx, sc, modal_r.left, modal_r.top, modal_w, modal_h, UiAction::NoOp);
+        }
     }
 
-    // Right: Header + preview text + Copy / Close actions
-    let tx = qr_x + qr_sz + 18.0;
-    let tr = (modal_r.right - 16.0).max(tx + 80.0);
+    let btn_top = qr_y + qr_sz - 28.0;
+    let copy_r = rect(tx, btn_top, (tx + 104.0).min(tr - 84.0), qr_y + qr_sz);
+    let done_r = rect(copy_r.right + 8.0, btn_top, (copy_r.right + 84.0).min(tr), qr_y + qr_sz);
+    fill_rounded(dc, copy_r, 11.0, rgba_f(acc_r, acc_g, acc_b, 0.28 * alpha));
     draw_text_aligned(
         dc,
-        &gpu.styles.title,
-        "Scan QR with Phone",
-        rect(tx, qr_y + 4.0, tr - 26.0, qr_y + 28.0),
-        rgba(255, 255, 255, 0.96 * alpha),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
+        &gpu.styles.bold,
+        "Copy Image",
+        copy_r,
+        rgba(248, 250, 252, 0.98 * alpha),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
-    draw_text_aligned(
-        dc,
-        &gpu.styles.small,
-        text,
-        rect(tx, qr_y + 32.0, tr, (qr_y + qr_sz - 34.0).max(qr_y + 64.0)),
-        rgba_f(acc_r, acc_g, acc_b, 0.90 * alpha),
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-    let done_r = rect(tx, qr_y + qr_sz - 28.0, (tx + 96.0).min(tr), qr_y + qr_sz);
     fill_rounded(dc, done_r, 11.0, rgba(26, 26, 29, alpha));
     draw_text_aligned(
         dc,
         &gpu.styles.bold,
-        "Done",
+        "Close",
         done_r,
         rgba(248, 250, 252, 0.96 * alpha),
         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -2023,8 +2267,179 @@ pub(super) unsafe fn draw_clipboard_qr_modal(
 
     dc.SetTransform(&base_tx);
     if qt > 0.45 {
-        push_hit(app, cx, sc, modal_r.left, modal_r.top, modal_w, modal_h, UiAction::NoOp);
         push_hit(app, cx, sc, close_r.left, close_r.top, 22.0, 22.0, UiAction::ClipboardCloseQr);
+        push_hit(app, cx, sc, copy_r.left, copy_r.top, copy_r.right - copy_r.left, 28.0, UiAction::ClipboardCopyQrImage);
         push_hit(app, cx, sc, done_r.left, done_r.top, done_r.right - done_r.left, 28.0, UiAction::ClipboardCloseQr);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw_command_palette_overlay(
+    gpu: &GpuRenderer,
+    dc: &ID2D1DeviceContext,
+    app: &mut AppState,
+    cx: f32,
+    sc: f32,
+    left: f32,
+    pw: f32,
+    ph: f32,
+    fade: f32,
+    acc_r: f32,
+    acc_g: f32,
+    acc_b: f32,
+) {
+    let pt = app.cmd_palette_t.value.clamp(0.0, 1.0);
+    let alpha = fade * pt;
+    if alpha <= 0.02 {
+        return;
+    }
+
+    let modal_r = rect(left + 12.0, 34.0, left + pw - 12.0, ph - 12.0);
+    let modal_w = (modal_r.right - modal_r.left).max(240.0);
+    let modal_h = (modal_r.bottom - modal_r.top).max(160.0);
+    let base_tx = notch_base_tx(app, cx, sc);
+    let anim_tx = scale_around_point(
+        (modal_r.left + modal_r.right) * 0.5,
+        modal_r.top + 36.0,
+        lerp(0.95, 1.0, pt),
+    ) * base_tx;
+    dc.SetTransform(&anim_tx);
+
+    fill_rounded(dc, modal_r, 18.0, rgba(13, 13, 16, 0.99 * alpha));
+    stroke_rounded(dc, modal_r, 18.0, rgba(255, 255, 255, 0.08 * alpha), 1.0);
+
+    // Search Input Row
+    let bar_r = rect(modal_r.left + 12.0, modal_r.top + 10.0, modal_r.right - 12.0, modal_r.top + 44.0);
+    fill_rounded(dc, bar_r, 12.0, rgba(22, 22, 26, alpha));
+    stroke_rounded(dc, bar_r, 12.0, rgba_f(acc_r, acc_g, acc_b, 0.55 * alpha), 1.1);
+
+    let caret_on = (app.phase_radians * 2.6).sin() > -0.1;
+    let q_disp = if app.cmd_palette_query.is_empty() {
+        if caret_on {
+            "|  Type math (1450 * 0.15), action, setting, or app...".to_string()
+        } else {
+            "Type math (1450 * 0.15), action, setting, or app...".to_string()
+        }
+    } else if caret_on {
+        format!("{}|", app.cmd_palette_query)
+    } else {
+        app.cmd_palette_query.clone()
+    };
+    draw_text_aligned(
+        dc,
+        &gpu.styles.body,
+        &q_disp,
+        rect(bar_r.left + 14.0, bar_r.top, bar_r.right - 64.0, bar_r.bottom),
+        rgba(
+            248,
+            250,
+            252,
+            if app.cmd_palette_query.is_empty() { 0.48 } else { 0.98 } * alpha,
+        ),
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    let esc_r = rect(bar_r.right - 52.0, bar_r.top + 6.0, bar_r.right - 8.0, bar_r.bottom - 6.0);
+    fill_rounded(dc, esc_r, 7.0, rgba(34, 34, 40, alpha));
+    draw_text_aligned(
+        dc,
+        &gpu.styles.caption,
+        "ESC",
+        esc_r,
+        rgba(161, 161, 175, 0.92 * alpha),
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+
+    // Results List
+    let list_top = bar_r.bottom + 8.0;
+    let list_bot = modal_r.bottom - 10.0;
+    let row_h = 34.0_f32;
+    let row_gap = 4.0_f32;
+    let max_rows = (((list_bot - list_top) / (row_h + row_gap)).floor() as usize).clamp(1, 7);
+
+    if pt > 0.35 {
+        push_hit(app, cx, sc, modal_r.left, modal_r.top, modal_w, modal_h, UiAction::NoOp);
+        push_hit(app, cx, sc, esc_r.left, esc_r.top, 44.0, 22.0, UiAction::CommandPaletteClose);
+    }
+
+    if app.cmd_palette_results.is_empty() {
+        draw_text_aligned(
+            dc,
+            &gpu.styles.small,
+            "No matching commands, settings, or apps.",
+            rect(bar_r.left, list_top + 12.0, bar_r.right, list_top + 48.0),
+            rgba(148, 163, 184, 0.78 * alpha),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+    } else {
+        let items = app.cmd_palette_results.clone();
+        for (idx, item) in items.iter().take(max_rows).enumerate() {
+            let ry = list_top + idx as f32 * (row_h + row_gap);
+            let rr = rect(bar_r.left, ry, bar_r.right, ry + row_h);
+            let is_sel = idx == app.cmd_palette_selected;
+            let is_math = item.badge == "Math";
+            let act = UiAction::CommandPaletteExecute(idx);
+            let (hov, _) = app.control_anim(action_control_id(&act));
+            fill_rounded(
+                dc,
+                rr,
+                10.0,
+                if is_sel {
+                    rgba_f(acc_r, acc_g, acc_b, if is_math { 0.28 } else { 0.20 } * alpha)
+                } else if hov > 0.04 {
+                    rgba(26, 26, 30, 0.96 * hov * alpha)
+                } else {
+                    rgba(18, 18, 20, 0.92 * alpha)
+                },
+            );
+            let badge_w = 56.0_f32;
+            let badge_r = rect(rr.right - badge_w - 8.0, ry + 7.0, rr.right - 8.0, ry + row_h - 7.0);
+            let badge_col = match item.badge {
+                "Math" => rgba(52, 211, 153, 0.22 * alpha),
+                "Action" => rgba(56, 189, 248, 0.20 * alpha),
+                "Setting" => rgba(167, 139, 250, 0.20 * alpha),
+                _ => rgba(255, 255, 255, 0.10 * alpha),
+            };
+            fill_rounded(dc, badge_r, 6.0, badge_col);
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                item.badge,
+                badge_r,
+                rgba(228, 228, 235, 0.94 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.bold,
+                &item.title,
+                rect(rr.left + 12.0, ry + 2.0, badge_r.left - 8.0, ry + 19.0),
+                if is_math {
+                    rgba(167, 243, 208, 0.98 * alpha)
+                } else {
+                    rgba(248, 250, 252, 0.96 * alpha)
+                },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                &item.subtitle,
+                rect(rr.left + 12.0, ry + 17.0, badge_r.left - 8.0, ry + row_h - 2.0),
+                rgba(148, 163, 184, 0.88 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            if pt > 0.35 {
+                push_hit(app, cx, sc, rr.left, rr.top, rr.right - rr.left, row_h, act);
+            }
+        }
+    }
+
+    dc.SetTransform(&base_tx);
 }

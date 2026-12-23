@@ -16,6 +16,18 @@ pub struct AppConfig {
     pub dictation_hotkey: HotkeySpec,
     #[serde(default = "default_translate_hotkey")]
     pub translate_hotkey: HotkeySpec,
+    #[serde(default = "default_true")]
+    pub command_palette_enabled: bool,
+    #[serde(default = "default_command_palette_hotkey")]
+    pub command_palette_hotkey: HotkeySpec,
+    #[serde(default = "default_true")]
+    pub focus_mute_notifications: bool,
+    #[serde(default = "default_true")]
+    pub focus_distraction_guard_enabled: bool,
+    #[serde(default = "default_focus_distraction_keywords")]
+    pub focus_distraction_keywords: Vec<String>,
+    #[serde(default)]
+    pub recorder_include_nens: bool,
     #[serde(default)]
     pub dictation_hold_mode: bool,
     #[serde(default)]
@@ -266,7 +278,7 @@ pub struct AppConfig {
     pub focus_mixer_volumes: [f32; 9],
     #[serde(default = "default_focus_custom_mixes")]
     pub focus_custom_mixes: Vec<FocusCustomMix>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub onboarding_completed: bool,
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
@@ -330,6 +342,42 @@ pub struct AppConfig {
     pub subtle_dot_grid_enabled: bool,
     #[serde(default)]
     pub compact_album_progress_ring: bool,
+    #[serde(default)]
+    pub live_ticker_mode: LiveTickerMode,
+    #[serde(default = "default_live_ticker_fx_pairs")]
+    pub live_ticker_fx_pairs: String,
+    #[serde(default = "default_live_ticker_crypto")]
+    pub live_ticker_crypto: String,
+    #[serde(default = "default_live_ticker_stocks")]
+    pub live_ticker_stocks: String,
+    #[serde(default = "default_live_ticker_sports")]
+    pub live_ticker_sports: String,
+    #[serde(default = "default_true")]
+    pub battery_80_alert_enabled: bool,
+    #[serde(default = "default_true")]
+    pub battery_low_20_alert_enabled: bool,
+    #[serde(default = "default_true")]
+    pub bt_low_battery_alert_enabled: bool,
+    #[serde(default = "default_true")]
+    pub prayer_pre_countdown_enabled: bool,
+    #[serde(default = "default_true")]
+    pub phone_drop_instant_clipboard_sync: bool,
+    #[serde(default = "default_marquee_speed")]
+    pub marquee_speed_px_s: f32,
+    #[serde(default)]
+    pub visualizer_style: VisualizerStyle,
+    #[serde(default)]
+    pub album_art_style: AlbumArtStyle,
+    #[serde(default)]
+    pub font_preset: FontPreset,
+    #[serde(default)]
+    pub notch_expansion_style: NotchExpansionStyle,
+    #[serde(default)]
+    pub dock_bar_style: DockBarStyle,
+    #[serde(default)]
+    pub clock_analog_face: bool,
+    #[serde(default = "default_true")]
+    pub weather_ambient_motion: bool,
     /// Optional plaintext override if user manually adds `gemini_api_key` to `config.json`.
     /// When saved through the app UI, the key is stored encrypted in `gemini.key` via DPAPI and kept empty here.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -347,6 +395,12 @@ impl Default for AppConfig {
             recorder_hotkey: default_recorder_hotkey(),
             dictation_hotkey: default_dictation_hotkey(),
             translate_hotkey: default_translate_hotkey(),
+            command_palette_enabled: true,
+            command_palette_hotkey: default_command_palette_hotkey(),
+            focus_mute_notifications: true,
+            focus_distraction_guard_enabled: true,
+            focus_distraction_keywords: default_focus_distraction_keywords(),
+            recorder_include_nens: false,
             dictation_hold_mode: false,
             ai_quick_action_mode: AiQuickActionMode::default(),
             tts_voice_pref: TtsVoicePref::default(),
@@ -506,6 +560,24 @@ impl Default for AppConfig {
             ui_density: UiDensity::Comfortable,
             subtle_dot_grid_enabled: false,
             compact_album_progress_ring: false,
+            live_ticker_mode: LiveTickerMode::Currencies,
+            live_ticker_fx_pairs: default_live_ticker_fx_pairs(),
+            live_ticker_crypto: default_live_ticker_crypto(),
+            live_ticker_stocks: default_live_ticker_stocks(),
+            live_ticker_sports: default_live_ticker_sports(),
+            battery_80_alert_enabled: true,
+            battery_low_20_alert_enabled: true,
+            bt_low_battery_alert_enabled: true,
+            prayer_pre_countdown_enabled: true,
+            phone_drop_instant_clipboard_sync: true,
+            marquee_speed_px_s: default_marquee_speed(),
+            visualizer_style: VisualizerStyle::default(),
+            album_art_style: AlbumArtStyle::default(),
+            font_preset: FontPreset::default(),
+            notch_expansion_style: NotchExpansionStyle::default(),
+            dock_bar_style: DockBarStyle::default(),
+            clock_analog_face: false,
+            weather_ambient_motion: true,
             gemini_api_key: String::new(),
         }
     }
@@ -539,6 +611,8 @@ impl AppConfig {
                 self.recorder_hotkey = d.recorder_hotkey;
                 self.dictation_hotkey = d.dictation_hotkey;
                 self.translate_hotkey = d.translate_hotkey;
+                self.command_palette_enabled = d.command_palette_enabled;
+                self.command_palette_hotkey = d.command_palette_hotkey;
             }
             ConfigSectionId::DisplayAutoHide => {
                 self.monitor_index = d.monitor_index;
@@ -569,6 +643,9 @@ impl AppConfig {
             ConfigSectionId::Appearance => {
                 self.theme = d.theme;
                 self.shape_mode = d.shape_mode;
+                self.font_preset = d.font_preset;
+                self.notch_expansion_style = d.notch_expansion_style;
+                self.dock_bar_style = d.dock_bar_style;
                 self.expanded_size_preset = d.expanded_size_preset;
                 self.expanded_width_override = d.expanded_width_override;
                 self.expanded_height_override = d.expanded_height_override;
@@ -615,6 +692,13 @@ impl AppConfig {
                 self.widgets = d.widgets;
                 self.dev_status_custom_note = d.dev_status_custom_note;
                 self.dev_status_file_path = d.dev_status_file_path;
+                self.live_ticker_mode = d.live_ticker_mode;
+                self.live_ticker_fx_pairs = d.live_ticker_fx_pairs;
+                self.live_ticker_crypto = d.live_ticker_crypto;
+                self.live_ticker_stocks = d.live_ticker_stocks;
+                self.live_ticker_sports = d.live_ticker_sports;
+                self.clock_analog_face = d.clock_analog_face;
+                self.weather_ambient_motion = d.weather_ambient_motion;
                 self.normalize_widgets();
             }
             ConfigSectionId::MusicLyrics => {
@@ -627,8 +711,11 @@ impl AppConfig {
                 self.floating_lyrics_style = d.floating_lyrics_style;
                 self.lyrics_font_scale = d.lyrics_font_scale;
                 self.float_lyrics_max_width = d.float_lyrics_max_width;
+                self.marquee_speed_px_s = d.marquee_speed_px_s;
                 self.visualizer_enabled = d.visualizer_enabled;
                 self.visualizer_sensitivity = d.visualizer_sensitivity;
+                self.visualizer_style = d.visualizer_style;
+                self.album_art_style = d.album_art_style;
                 self.compact_album_progress_ring = d.compact_album_progress_ring;
                 self.track_change_toast_enabled = d.track_change_toast_enabled;
                 self.track_change_toast_secs = d.track_change_toast_secs;
@@ -652,6 +739,7 @@ impl AppConfig {
             ConfigSectionId::Prayer => {
                 self.prayer = d.prayer;
                 self.show_prayer_in_idle_pill = d.show_prayer_in_idle_pill;
+                self.prayer_pre_countdown_enabled = d.prayer_pre_countdown_enabled;
             }
             ConfigSectionId::ShelfClipboard => {
                 self.clipboard_history_enabled = d.clipboard_history_enabled;
@@ -673,6 +761,10 @@ impl AppConfig {
                 self.focus_auto_cycle = d.focus_auto_cycle;
                 self.focus_custom_audio_enabled = d.focus_custom_audio_enabled;
                 self.focus_custom_audio_path = d.focus_custom_audio_path;
+                self.focus_mute_notifications = d.focus_mute_notifications;
+                self.focus_distraction_guard_enabled = d.focus_distraction_guard_enabled;
+                self.focus_distraction_keywords = d.focus_distraction_keywords;
+                self.recorder_include_nens = d.recorder_include_nens;
             }
             ConfigSectionId::PhoneDrop => {
                 self.phone_drop.auto_sync_clipboard_to_phone = d.phone_drop.auto_sync_clipboard_to_phone;
@@ -682,6 +774,7 @@ impl AppConfig {
                 self.phone_drop.strict_lan_encryption = d.phone_drop.strict_lan_encryption;
                 self.phone_drop.virtual_cam_enabled = d.phone_drop.virtual_cam_enabled;
                 self.phone_drop.receive_dir = d.phone_drop.receive_dir;
+                self.phone_drop_instant_clipboard_sync = d.phone_drop_instant_clipboard_sync;
             }
             ConfigSectionId::HudPopups => {
                 self.hud = d.hud;
@@ -692,6 +785,9 @@ impl AppConfig {
                 self.process_monitor_chime = d.process_monitor_chime;
                 self.caps_lock_notice_enabled = d.caps_lock_notice_enabled;
                 self.battery_health_alerts_enabled = d.battery_health_alerts_enabled;
+                self.battery_80_alert_enabled = d.battery_80_alert_enabled;
+                self.battery_low_20_alert_enabled = d.battery_low_20_alert_enabled;
+                self.bt_low_battery_alert_enabled = d.bt_low_battery_alert_enabled;
                 self.resource_spike_alert_enabled = d.resource_spike_alert_enabled;
                 self.daily_glance_enabled = d.daily_glance_enabled;
                 self.smart_greeting_on_wake = d.smart_greeting_on_wake;

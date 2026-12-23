@@ -78,6 +78,9 @@ pub struct MarqueeTracker {
     pub locked_avail_w: f32,
     pub is_rtl: bool,
     pub overflowing: bool,
+    pub accum_elapsed_ms: u64,
+    pub last_tick_ms: Option<u64>,
+    pub paused_on_hover: bool,
 }
 
 impl MarqueeTracker {
@@ -95,16 +98,17 @@ impl MarqueeTracker {
         self.locked_avail_w = 0.0;
         self.is_rtl = false;
         self.overflowing = false;
+        self.accum_elapsed_ms = 0;
+        self.last_tick_ms = None;
+        self.paused_on_hover = false;
     }
 
     #[must_use]
     pub fn is_pending_or_active(&self) -> bool {
-        self.overflowing
+        self.overflowing && !self.paused_on_hover
     }
 
-    /// Advances stabilization state and computes `(dx_neg, active, rtl)`:
-    /// - `dx_neg <= 0.0` is the magnitude (`-mag`) along reading progress (caller shifts left for LTR, right for RTL).
-    /// - `active` is true once settled `>= 150ms` and enabled.
+    /// Advances stabilization state with default speed (`28.0 px/s`) and `hovered = false`.
     pub fn update(
         &mut self,
         text: &str,
@@ -114,6 +118,35 @@ impl MarqueeTracker {
         now_ms: u64,
         container_moving: bool,
         enabled: bool,
+    ) -> (f32, bool, bool) {
+        self.update_with_speed(
+            text,
+            context_key,
+            text_w,
+            avail_w,
+            now_ms,
+            container_moving,
+            enabled,
+            28.0,
+            false,
+        )
+    }
+
+    /// Advances stabilization & hover-pause state and computes `(dx_neg, active, rtl)`:
+    /// - `dx_neg <= 0.0` is the magnitude (`-mag`) along reading progress (caller shifts left for LTR, right for RTL).
+    /// - Freezes smoothly at the current offset when `hovered` is true and resumes seamlessly on mouse leave.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_speed(
+        &mut self,
+        text: &str,
+        context_key: u64,
+        text_w: f32,
+        avail_w: f32,
+        now_ms: u64,
+        container_moving: bool,
+        enabled: bool,
+        speed_px_s: f32,
+        hovered: bool,
     ) -> (f32, bool, bool) {
         let rtl = contains_arabic_rtl(text);
         self.is_rtl = rtl;
@@ -126,6 +159,9 @@ impl MarqueeTracker {
             self.stable_since_ms = None;
             self.marquee_start_ms = None;
             self.locked_avail_w = avail_w;
+            self.accum_elapsed_ms = 0;
+            self.last_tick_ms = None;
+            self.paused_on_hover = false;
         }
 
         let overflows = avail_w > 8.0 && text_w > avail_w + 4.0;
@@ -135,6 +171,9 @@ impl MarqueeTracker {
             self.last_avail_w = avail_w;
             self.stable_since_ms = None;
             self.marquee_start_ms = None;
+            self.accum_elapsed_ms = 0;
+            self.last_tick_ms = None;
+            self.paused_on_hover = false;
             return (0.0, false, rtl);
         }
 
@@ -143,6 +182,9 @@ impl MarqueeTracker {
             self.stable_since_ms = None;
             self.marquee_start_ms = None;
             self.locked_avail_w = avail_w;
+            self.accum_elapsed_ms = 0;
+            self.last_tick_ms = None;
+            self.paused_on_hover = false;
             return (0.0, false, rtl);
         }
 
@@ -150,32 +192,60 @@ impl MarqueeTracker {
         if now_ms.saturating_sub(settled_at) < Self::SETTLE_HOLD_MS {
             self.marquee_start_ms = None;
             self.locked_avail_w = avail_w;
+            self.accum_elapsed_ms = 0;
+            self.last_tick_ms = None;
+            self.paused_on_hover = false;
             return (0.0, false, rtl);
         }
 
-        let start_ms = *self.marquee_start_ms.get_or_insert_with(|| {
+        let _ = *self.marquee_start_ms.get_or_insert_with(|| {
             self.locked_avail_w = avail_w;
             now_ms
         });
-        let elapsed = now_ms.saturating_sub(start_ms);
-        let (dx, active) = compute_marquee_offset(text_w, self.locked_avail_w.max(avail_w.min(self.locked_avail_w)), elapsed, true);
+        self.paused_on_hover = hovered;
+        if hovered {
+            self.last_tick_ms = Some(now_ms);
+        } else {
+            if let Some(prev) = self.last_tick_ms {
+                let step = now_ms.saturating_sub(prev);
+                self.accum_elapsed_ms = self.accum_elapsed_ms.saturating_add(step);
+            }
+            self.last_tick_ms = Some(now_ms);
+        }
+        let (dx, active) = compute_marquee_offset_with_speed(
+            text_w,
+            self.locked_avail_w.max(avail_w.min(self.locked_avail_w)),
+            self.accum_elapsed_ms,
+            speed_px_s,
+            true,
+        );
         (dx, active, rtl)
     }
 }
 
-/// Computes horizontal marquee scroll offset `(x_shift_px, should_animate)` from **elapsed** settle time.
-/// Pauses 1.4s at start, scrolls at 28 px/s to show trailing characters, pauses 1.2s at end, and smoothly eases back.
-/// Returns `(0.0, false)` when `enabled` is false (Ultra Battery Saver) or `text_w <= avail_w`.
+/// Computes horizontal marquee scroll offset `(x_shift_px, should_animate)` using configurable speed
+/// (`16.0..=64.0` px/s). Pauses 1.4s at start, scrolls to trailing characters, pauses 1.2s at end, eases back.
 #[must_use]
-pub fn compute_marquee_offset(text_w: f32, avail_w: f32, elapsed_ms: u64, enabled: bool) -> (f32, bool) {
+pub fn compute_marquee_offset_with_speed(
+    text_w: f32,
+    avail_w: f32,
+    elapsed_ms: u64,
+    speed_px_s: f32,
+    enabled: bool,
+) -> (f32, bool) {
     if !enabled || avail_w <= 8.0 || text_w <= avail_w + 4.0 {
         return (0.0, false);
     }
+    let speed = if speed_px_s.is_finite() {
+        speed_px_s.clamp(16.0, 64.0)
+    } else {
+        28.0
+    };
     let overflow = (text_w - avail_w + 10.0).max(0.0);
     const PAUSE_START_MS: u64 = 1400;
     const PAUSE_END_MS: u64 = 1200;
     const RETURN_MS: u64 = 500;
-    let scroll_ms = ((overflow / 28.0) * 1000.0).round().max(600.0) as u64;
+    let scroll_ms = ((overflow / speed) * 1000.0).round().max(450.0) as u64;
     let cycle = PAUSE_START_MS + scroll_ms + PAUSE_END_MS + RETURN_MS;
     let t = elapsed_ms % cycle;
     if t < PAUSE_START_MS {
@@ -190,6 +260,27 @@ pub fn compute_marquee_offset(text_w: f32, avail_w: f32, elapsed_ms: u64, enable
         let smooth = raw * raw * (3.0 - 2.0 * raw);
         (-overflow * (1.0 - smooth), true)
     }
+}
+
+/// Computes horizontal marquee scroll offset `(x_shift_px, should_animate)` from **elapsed** settle time
+/// at the default 28 px/s scroll speed.
+#[must_use]
+pub fn compute_marquee_offset(text_w: f32, avail_w: f32, elapsed_ms: u64, enabled: bool) -> (f32, bool) {
+    compute_marquee_offset_with_speed(text_w, avail_w, elapsed_ms, 28.0, enabled)
+}
+
+#[inline]
+pub(in crate::render::ui) fn cursor_in_logical_rect(
+    cursor_pos: (f32, f32),
+    notch_top_y_dip: f32,
+    cx: f32,
+    sc: f32,
+    r: D2D_RECT_F,
+) -> bool {
+    let sc_safe = if sc.abs() > 0.01 { sc } else { 1.0 };
+    let lx = cx + (cursor_pos.0 - cx) / sc_safe;
+    let ly = (cursor_pos.1 - notch_top_y_dip) / sc_safe;
+    lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom
 }
 
 unsafe fn create_horizontal_edge_fade_mask(
@@ -313,7 +404,8 @@ unsafe fn render_marquee_clipped(
 }
 
 /// Stateful Smart Marquee drawing with automatic text/context reset, width-settle stabilization,
-/// BiDi Arabic RTL awareness, edge-fade masking, and UltraBatterySaver static ellipsis fallback.
+/// configurable speed, hover-pause freeze/resume, BiDi Arabic RTL awareness, edge-fade masking,
+/// and UltraBatterySaver static ellipsis fallback.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::render::ui) unsafe fn draw_text_marquee_tracked(
     gpu: &GpuRenderer,
@@ -327,11 +419,13 @@ pub(in crate::render::ui) unsafe fn draw_text_marquee_tracked(
     now_ms: u64,
     container_moving: bool,
     enabled: bool,
+    speed_px_s: f32,
+    hovered: bool,
 ) {
     let avail_w = (dst.right - dst.left).max(0.0);
     let rtl = contains_arabic_rtl(text);
     let text_w = measure_single_line_w_bidi(&gpu.dwrite, fmt, text, (dst.bottom - dst.top).max(16.0), rtl);
-    let (dx_neg, active, rtl) = tracker.update(
+    let (dx_neg, active, rtl) = tracker.update_with_speed(
         text,
         context_key,
         text_w,
@@ -339,6 +433,8 @@ pub(in crate::render::ui) unsafe fn draw_text_marquee_tracked(
         now_ms,
         container_moving,
         enabled,
+        speed_px_s,
+        hovered,
     );
     let overflows = avail_w > 8.0 && text_w > avail_w + 4.0;
     if !enabled || !overflows {
@@ -988,11 +1084,34 @@ pub unsafe fn draw_text_bi(
 
 
 
+/// Resolved paragraph reading direction for mixed BiDi text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BidiDirection {
+    Ltr,
+    Rtl,
+}
+
+/// Detects reading direction from the first strong directional Unicode scalar
+/// (Arabic/Hebrew -> `Rtl`, Latin/Greek/Cyrillic -> `Ltr`), ignoring leading digits & punctuation.
+#[must_use]
+pub fn detect_bidi_reading_direction(text: &str) -> BidiDirection {
+    for ch in text.chars() {
+        let code = ch as u32;
+        if matches!(code, 0x0590..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF) {
+            return BidiDirection::Rtl;
+        }
+        if ch.is_alphabetic() {
+            return BidiDirection::Ltr;
+        }
+    }
+    BidiDirection::Ltr
+}
+
 /// Draws user/notification text with automatic per-string Arabic RTL or English LTR direction.
 ///
 /// DirectWrite `DWRITE_TEXT_ALIGNMENT_LEADING` aligns to the right edge when
 /// `DWRITE_READING_DIRECTION_RIGHT_TO_LEFT` is active and to the left edge for LTR.
-/// Never applies UI localization translation to user-provided notification content.
+/// Never applies UI localization translation to user-provided content.
 pub(in crate::render::ui) unsafe fn draw_text_content_bidi(
     dc: &ID2D1DeviceContext,
     fmt: &IDWriteTextFormat,
@@ -1001,13 +1120,65 @@ pub(in crate::render::ui) unsafe fn draw_text_content_bidi(
     color: D2D1_COLOR_F,
     single_line: bool,
 ) {
-    let rtl = contains_arabic_rtl(text);
+    let rtl = detect_bidi_reading_direction(text) == BidiDirection::Rtl;
     let _ = fmt.SetReadingDirection(if rtl {
         DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
     } else {
         DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
     });
     let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    let _ = fmt.SetParagraphAlignment(if single_line {
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    } else {
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+    });
+    let _ = fmt.SetWordWrapping(if single_line {
+        DWRITE_WORD_WRAPPING_NO_WRAP
+    } else {
+        DWRITE_WORD_WRAPPING_WRAP
+    });
+    with_utf16_buf(text, |w| {
+        if let Some(brush) = solid_brush(dc, color) {
+            dc.DrawText(
+                w,
+                fmt,
+                &dst,
+                &*brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    });
+    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+}
+
+pub(in crate::render::ui) unsafe fn draw_text_bidi_auto(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    single_line: bool,
+) {
+    draw_text_content_bidi(dc, fmt, text, dst, color, single_line);
+}
+
+pub(in crate::render::ui) unsafe fn draw_text_bidi_aligned(
+    dc: &ID2D1DeviceContext,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    dst: D2D_RECT_F,
+    color: D2D1_COLOR_F,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    single_line: bool,
+) {
+    let rtl = detect_bidi_reading_direction(text) == BidiDirection::Rtl;
+    let _ = fmt.SetReadingDirection(if rtl {
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+    } else {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    });
+    let _ = fmt.SetTextAlignment(align);
     let _ = fmt.SetParagraphAlignment(if single_line {
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
     } else {

@@ -450,6 +450,7 @@ mod visual_wave8b {
             g.app.local_weather = Some(LocalWeatherSnapshot {
                 temp_c: 24.0,
                 label: "Clear".into(),
+                ..Default::default()
             });
             g.app.system_vitals.cpu_pct = 28;
             g.app.system_vitals.ram_pct = 54;

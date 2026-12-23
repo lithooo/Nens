@@ -808,6 +808,39 @@ impl ClipboardHistory {
         self.enforce_limits();
     }
 
+    pub fn push_text_snippet(&mut self, txt: &str) {
+        let trimmed = txt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let bounded: String = if txt.len() > 64 * 1024 {
+            txt.chars().take(65_536).collect()
+        } else {
+            txt.to_string()
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let preview = bounded
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        let mut entry = ClipboardEntry {
+            id,
+            payload: ClipboardPayload::Text(bounded),
+            time_label: current_short_time(),
+            preview,
+            pinned: false,
+            created_epoch_secs: now_epoch_secs(),
+            url_meta: None,
+            cached_smart_kind: SmartClipKind::Plain,
+        };
+        entry.refresh_smart_kind();
+        self.push_unpinned(entry);
+    }
+
     pub fn capture_current(&mut self, hwnd: HWND, ignore_passwords: bool) -> bool {
         if self.suppress_next_update {
             self.suppress_next_update = false;

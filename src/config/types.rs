@@ -1001,10 +1001,11 @@ pub enum WidgetId {
     ConnectedDevicesBattery,
     CodingAgentsDevStatus,
     QuickNotesScratchpad,
+    LiveTicker,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; 8] = [
+    pub const ALL: [WidgetId; 9] = [
         WidgetId::Weather,
         WidgetId::Clock,
         WidgetId::SystemVitals,
@@ -1013,6 +1014,7 @@ impl WidgetId {
         WidgetId::ConnectedDevicesBattery,
         WidgetId::CodingAgentsDevStatus,
         WidgetId::QuickNotesScratchpad,
+        WidgetId::LiveTicker,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1025,6 +1027,7 @@ impl WidgetId {
             WidgetId::ConnectedDevicesBattery => "Connected Devices Battery",
             WidgetId::CodingAgentsDevStatus => "Coding Agents & Dev Status",
             WidgetId::QuickNotesScratchpad => "Quick Notes",
+            WidgetId::LiveTicker => "Live Ticker",
         }
     }
 
@@ -1038,6 +1041,49 @@ impl WidgetId {
             WidgetId::ConnectedDevicesBattery => "BT Battery",
             WidgetId::CodingAgentsDevStatus => "Dev Status",
             WidgetId::QuickNotesScratchpad => "Notes",
+            WidgetId::LiveTicker => "Ticker",
+        }
+    }
+}
+
+/// Configurable feed modes for `WidgetId::LiveTicker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LiveTickerMode {
+    #[default]
+    Currencies,
+    Crypto,
+    Stocks,
+    Sports,
+}
+
+impl LiveTickerMode {
+    pub const ALL: [Self; 4] = [Self::Currencies, Self::Crypto, Self::Stocks, Self::Sports];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Currencies => "Currencies",
+            Self::Crypto => "Crypto",
+            Self::Stocks => "Stocks",
+            Self::Sports => "Live Sports",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Currencies => "FX",
+            Self::Crypto => "Crypto",
+            Self::Stocks => "Stocks",
+            Self::Sports => "Sports",
+        }
+    }
+
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Currencies => Self::Crypto,
+            Self::Crypto => Self::Stocks,
+            Self::Stocks => Self::Sports,
+            Self::Sports => Self::Currencies,
         }
     }
 }
@@ -1127,7 +1173,8 @@ impl WidgetSpan {
             | WidgetId::ConnectedDevicesBattery => Self::Small1x1,
             WidgetId::SystemVitals
             | WidgetId::PowerPerformance
-            | WidgetId::CodingAgentsDevStatus => Self::Wide2x1,
+            | WidgetId::CodingAgentsDevStatus
+            | WidgetId::LiveTicker => Self::Wide2x1,
             WidgetId::QuickNotesScratchpad => Self::Tall1x2,
         }
     }
@@ -1171,7 +1218,7 @@ impl WidgetSlotConfig {
     pub fn new(id: WidgetId) -> Self {
         Self {
             id,
-            enabled: true,
+            enabled: id != WidgetId::LiveTicker,
             detached: false,
             floating_x: None,
             floating_y: None,
@@ -1338,5 +1385,158 @@ pub fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
 
 pub fn format_hex_rgb(rgb: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+pub fn default_focus_distraction_keywords() -> Vec<String> {
+    vec![
+        "youtube".into(),
+        "reddit".into(),
+        "discord".into(),
+        "steam".into(),
+        "twitter".into(),
+        "tiktok".into(),
+    ]
+}
+
+pub fn default_live_ticker_fx_pairs() -> String {
+    "USD/EGP, EUR/EGP".into()
+}
+
+pub fn default_live_ticker_crypto() -> String {
+    "BTC, ETH".into()
+}
+
+pub fn default_live_ticker_stocks() -> String {
+    "NVDA, AAPL".into()
+}
+
+pub fn default_live_ticker_sports() -> String {
+    "Real Madrid, Liverpool, Al Ahly".into()
+}
+
+pub fn default_marquee_speed() -> f32 {
+    28.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VisualizerStyle {
+    #[default]
+    ClassicBars,
+    LiquidWave,
+    DotMatrixOled,
+    MirroredCenterBars,
+    MinimalPulse,
+}
+
+impl VisualizerStyle {
+    pub const ALL: [Self; 5] = [
+        Self::ClassicBars,
+        Self::LiquidWave,
+        Self::DotMatrixOled,
+        Self::MirroredCenterBars,
+        Self::MinimalPulse,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClassicBars => "Classic Bars",
+            Self::LiquidWave => "Liquid Wave",
+            Self::DotMatrixOled => "Dot Matrix",
+            Self::MirroredCenterBars => "Mirrored Bars",
+            Self::MinimalPulse => "Minimal Pulse",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AlbumArtStyle {
+    #[default]
+    Squircle,
+    SpinningVinyl,
+    BlurredHeader,
+}
+
+impl AlbumArtStyle {
+    pub const ALL: [Self; 3] = [Self::Squircle, Self::SpinningVinyl, Self::BlurredHeader];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Squircle => "Squircle",
+            Self::SpinningVinyl => "Spinning Vinyl",
+            Self::BlurredHeader => "Blurred Header",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FontPreset {
+    #[default]
+    GeometricModern,
+    TechMono,
+    EditorialClean,
+}
+
+impl FontPreset {
+    pub const ALL: [Self; 3] = [
+        Self::GeometricModern,
+        Self::TechMono,
+        Self::EditorialClean,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GeometricModern => "Geometric Modern",
+            Self::TechMono => "Tech Mono",
+            Self::EditorialClean => "Editorial Clean",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NotchExpansionStyle {
+    #[default]
+    ElasticStretch,
+    VerticalDrop,
+    CalmFadeScale,
+}
+
+impl NotchExpansionStyle {
+    pub const ALL: [Self; 3] = [
+        Self::ElasticStretch,
+        Self::VerticalDrop,
+        Self::CalmFadeScale,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ElasticStretch => "Elastic Stretch",
+            Self::VerticalDrop => "Vertical Drop",
+            Self::CalmFadeScale => "Calm Fade Scale",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DockBarStyle {
+    #[default]
+    IconsOnly,
+    IconsWithActiveLabel,
+    MinimalDots,
+}
+
+impl DockBarStyle {
+    pub const ALL: [Self; 3] = [
+        Self::IconsOnly,
+        Self::IconsWithActiveLabel,
+        Self::MinimalDots,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IconsOnly => "Icons Only",
+            Self::IconsWithActiveLabel => "Active Label",
+            Self::MinimalDots => "Minimal Dots",
+        }
+    }
 }
 

@@ -1287,6 +1287,7 @@ mod visual_wave4 {
             g.app.local_weather = Some(crate::widgets::hud_monitors::LocalWeatherSnapshot {
                 temp_c: 24.0,
                 label: "Clear Sky".into(),
+                ..Default::default()
             });
             g.app.system_vitals = crate::widgets::hud_monitors::SystemVitals {
                 cpu_pct: 18,

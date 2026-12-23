@@ -55,17 +55,71 @@ pub enum NotchShapeMode {
     #[default]
     MacBookNotch,
     DynamicIsland,
+    MinimalSlimCapsule,
+    PermanentSplitDualPill,
+    FlushTopBar,
 }
 
 #[allow(dead_code)]
 impl NotchShapeMode {
-    pub const ALL: [Self; 2] = [Self::MacBookNotch, Self::DynamicIsland];
+    pub const ALL: [Self; 5] = [
+        Self::MacBookNotch,
+        Self::DynamicIsland,
+        Self::MinimalSlimCapsule,
+        Self::PermanentSplitDualPill,
+        Self::FlushTopBar,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::MacBookNotch => "Classic Notch (Attached)",
             Self::DynamicIsland => "Floating Dynamic Island",
+            Self::MinimalSlimCapsule => "Minimal Slim Capsule",
+            Self::PermanentSplitDualPill => "Permanent Split Dual-Pill",
+            Self::FlushTopBar => "Flush Top Bar",
         }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::MacBookNotch => "Classic",
+            Self::DynamicIsland => "Floating",
+            Self::MinimalSlimCapsule => "Slim Pill",
+            Self::PermanentSplitDualPill => "Dual Pill",
+            Self::FlushTopBar => "Flush Bar",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::MacBookNotch => "Attached to top screen bezel",
+            Self::DynamicIsland => "Detached island w/ soft shadow",
+            Self::MinimalSlimCapsule => "Lower-profile floating pill",
+            Self::PermanentSplitDualPill => "Separated status & info pills",
+            Self::FlushTopBar => "Razor-slim flat top edge bar",
+        }
+    }
+
+    #[inline]
+    pub const fn is_floating(self) -> bool {
+        matches!(
+            self,
+            Self::DynamicIsland | Self::MinimalSlimCapsule | Self::PermanentSplitDualPill
+        )
+    }
+
+    #[inline]
+    pub const fn top_gap_dip(self) -> f32 {
+        match self {
+            Self::DynamicIsland | Self::PermanentSplitDualPill => 8.0,
+            Self::MinimalSlimCapsule => 6.0,
+            Self::MacBookNotch | Self::FlushTopBar => 0.0,
+        }
+    }
+
+    #[inline]
+    pub const fn has_concave_ears(self) -> bool {
+        matches!(self, Self::MacBookNotch)
     }
 }
 
@@ -618,6 +672,13 @@ pub fn default_translate_hotkey() -> HotkeySpec {
     HotkeySpec {
         modifiers: 0x0002 | 0x0001, // Ctrl + Alt + G
         vk: b'G' as u32,
+    }
+}
+
+pub fn default_command_palette_hotkey() -> HotkeySpec {
+    HotkeySpec {
+        modifiers: 0x0001, // Alt + Space
+        vk: 0x20,
     }
 }
 

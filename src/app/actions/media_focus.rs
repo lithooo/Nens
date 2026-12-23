@@ -205,7 +205,8 @@ impl AppState {
             self.collapse_to_pill();
             self.wake_collapsed();
         } else {
-            let opts = RecordJobOptions::from_config(x, y, w, h, &self.config.recorder);
+            let opts = RecordJobOptions::from_config(x, y, w, h, &self.config.recorder)
+                .with_include_nens(self.config.recorder_include_nens);
             self.screen_recorder.start_with_options(hwnd, opts);
             if let Ok(st) = self.screen_recorder.state.lock() {
                 self.rec_state = st.clone();
@@ -1045,7 +1046,29 @@ impl AppState {
             }
             UiAction::RecorderToggleExcludeNotch => {
                 self.config.recorder.exclude_notch = !self.config.recorder.exclude_notch;
+                self.config.recorder_include_nens = !self.config.recorder.exclude_notch;
                 let _ = crate::config::save_config(&self.config);
+                if self.screen_recorder.is_recording() && !hwnd.0.is_null() {
+                    let excl = self.config.recorder.exclude_notch;
+                    crate::win32::window::apply_capture_exclusion(hwnd, excl);
+                    crate::win32::floating_widget::set_all_floating_capture_excluded(excl);
+                }
+                self.dirty = true;
+            }
+            UiAction::RecorderToggleIncludeNens => {
+                self.config.recorder_include_nens = !self.config.recorder_include_nens;
+                self.config.recorder.exclude_notch = !self.config.recorder_include_nens;
+                let _ = crate::config::save_config(&self.config);
+                if self.screen_recorder.is_recording() && !hwnd.0.is_null() {
+                    let excl = !self.config.recorder_include_nens;
+                    crate::win32::window::apply_capture_exclusion(hwnd, excl);
+                    crate::win32::floating_widget::set_all_floating_capture_excluded(excl);
+                }
+                self.set_status(if self.config.recorder_include_nens {
+                    "Nens visible in recordings"
+                } else {
+                    "Nens hidden from recordings"
+                });
                 self.dirty = true;
             }
             UiAction::RecorderToggleCountdown => {
@@ -1277,64 +1300,71 @@ impl AppState {
                 self.dirty = true;
             }
             UiAction::OnboardingSelectStyle(st) => {
-                if self.onboarding_active && self.onboarding_step == 1 {
-                    self.focused_field = FocusedField::OnboardingApiKey;
-                    *wants_focus = true;
-                } else {
-                    self.config.shape_mode = st;
+                self.config.shape_mode = st;
+                let _ = crate::config::save_config(&self.config);
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::OnboardingSelectTheme(th) => {
+                self.config.theme = th;
+                let _ = crate::config::save_config(&self.config);
+                self.dirty = true;
+            }
+            UiAction::OnboardingSelectMonitor(idx) => {
+                if self.monitors.is_empty() || idx < self.monitors.len() {
+                    self.config.monitor_index = idx;
                     let _ = crate::config::save_config(&self.config);
                     self.recompute_targets();
+                    self.dirty = true;
                 }
+            }
+            UiAction::OnboardingToggleTab(pid) => {
+                let enabled_cnt = self.config.pages.iter().filter(|p| p.enabled).count();
+                if let Some(entry) = self.config.pages.iter_mut().find(|p| p.id == pid) {
+                    if entry.enabled && enabled_cnt <= 1 {
+                        return Ok(());
+                    }
+                    entry.enabled = !entry.enabled;
+                    if !entry.enabled && self.active_page == crate::app::CarouselPage::from_page_id(pid) {
+                        if let Some(first_p) = self.config.pages.iter().find(|p| p.enabled) {
+                            self.active_page = crate::app::CarouselPage::from_page_id(first_p.id);
+                        }
+                    }
+                }
+                let _ = crate::config::save_config(&self.config);
+                self.recompute_targets();
                 self.dirty = true;
             }
             UiAction::OnboardingNextStep => {
-                if self.onboarding_step == 1 {
-                    let trimmed = self.onboarding_api_input.trim().to_string();
-                    self.api_key = trimmed.clone();
-                    let _ = crate::config::save_dpapi_key(&trimmed);
-                }
-                if self.onboarding_step < 2 {
-                    self.onboarding_step += 1;
+                let (next_step, finished) = advance_onboarding_step(self.onboarding_step);
+                if !finished {
+                    self.onboarding_step = next_step;
                     self.onboarding_step_dir = 1.0;
                     self.onboarding_step_t.snap(0.0);
                     self.onboarding_step_t.set_target(1.0);
-                    if self.onboarding_step == 2 {
-                        self.refresh_onboarding_qr();
-                    }
-                    self.focused_field = if self.onboarding_step == 1 {
-                        FocusedField::OnboardingApiKey
-                    } else {
-                        FocusedField::None
-                    };
+                    self.focused_field = FocusedField::None;
                 } else {
                     self.onboarding_active = false;
                     self.focused_field = FocusedField::None;
                     self.config.onboarding_completed = true;
                     let _ = crate::config::save_config(&self.config);
                     self.set_status("Welcome to Nens ✓");
+                    self.recompute_targets();
                 }
                 self.dirty = true;
             }
             UiAction::OnboardingPrevStep => {
-                if self.onboarding_step > 0 {
-                    self.onboarding_step -= 1;
+                let prev = retreat_onboarding_step(self.onboarding_step);
+                if prev != self.onboarding_step {
+                    self.onboarding_step = prev;
                     self.onboarding_step_dir = -1.0;
                     self.onboarding_step_t.snap(0.0);
                     self.onboarding_step_t.set_target(1.0);
-                    self.focused_field = if self.onboarding_step == 1 {
-                        FocusedField::OnboardingApiKey
-                    } else {
-                        FocusedField::None
-                    };
+                    self.focused_field = FocusedField::None;
                     self.dirty = true;
                 }
             }
             UiAction::OnboardingSkip | UiAction::OnboardingFinish => {
-                if self.onboarding_step == 1 && !self.onboarding_api_input.trim().is_empty() {
-                    let trimmed = self.onboarding_api_input.trim().to_string();
-                    self.api_key = trimmed.clone();
-                    let _ = crate::config::save_dpapi_key(&trimmed);
-                }
                 self.onboarding_active = false;
                 self.focused_field = FocusedField::None;
                 self.config.onboarding_completed = true;
@@ -1514,6 +1544,58 @@ impl AppState {
                     get_tick_ms(),
                 );
                 self.set_status("Refreshing weather...");
+                self.dirty = true;
+            }
+            UiAction::WidgetToggleClockAnalogFace => {
+                self.config.clock_analog_face = !self.config.clock_analog_face;
+                crate::config::request_debounced_config_save(&self.config, 350);
+                self.set_status(if self.config.clock_analog_face {
+                    "Clock: Analog OLED Face"
+                } else {
+                    "Clock: Digital Face"
+                });
+                self.dirty = true;
+            }
+            UiAction::LiveTickerCycleMode => {
+                self.config.live_ticker_mode = self.config.live_ticker_mode.next();
+                crate::config::request_debounced_config_save(&self.config, 350);
+                let query = crate::widgets::live_ticker::LiveTickerQuery::from_config(&self.config);
+                if query.enabled {
+                    self.live_ticker_last_poll_ms = get_tick_ms();
+                    crate::widgets::live_ticker::spawn_live_ticker_fetch(
+                        hwnd.0 as usize,
+                        query,
+                        self.live_ticker.clone(),
+                    );
+                }
+                self.set_status(format!("Ticker: {}", self.config.live_ticker_mode.label()));
+                self.dirty = true;
+            }
+            UiAction::LiveTickerRefreshNow => {
+                let query = crate::widgets::live_ticker::LiveTickerQuery::from_config(&self.config);
+                if query.enabled {
+                    self.live_ticker_last_poll_ms = get_tick_ms();
+                    crate::widgets::live_ticker::spawn_live_ticker_fetch(
+                        hwnd.0 as usize,
+                        query,
+                        self.live_ticker.clone(),
+                    );
+                    self.set_status(format!("Refreshing {}...", self.config.live_ticker_mode.label()));
+                    self.dirty = true;
+                }
+            }
+            UiAction::VitalsSetProcessSort(mode) => {
+                self.vitals_proc_sort = mode;
+                self.dirty = true;
+            }
+            UiAction::VitalsTerminateProcess(pid, name) => {
+                match crate::widgets::hud_monitors::safe_terminate_process(pid, &name) {
+                    Ok(()) => {
+                        self.vitals_top_processes.retain(|p| p.pid != pid);
+                        self.set_status(format!("Ended {name}"));
+                    }
+                    Err(e) => self.set_status(e),
+                }
                 self.dirty = true;
             }
             UiAction::WidgetLockPc => {
@@ -1865,6 +1947,8 @@ impl AppState {
                 self.calendar_form_end = "10:00".to_string();
                 self.calendar_form_notes.clear();
                 self.calendar_form_color = crate::widgets::calendar::CalendarColorTag::Blue;
+                self.calendar_form_recurrence = crate::widgets::calendar::CalendarRecurrence::None;
+                self.calendar_form_category = crate::widgets::calendar::CalendarCategory::Personal;
                 self.calendar_form_reminder_mins = Some(15);
                 self.calendar_form_error = None;
                 self.focused_field = FocusedField::CalendarTitle;
@@ -1894,6 +1978,8 @@ impl AppState {
                         .unwrap_or_default();
                     self.calendar_form_notes = ev.notes;
                     self.calendar_form_color = ev.color;
+                    self.calendar_form_recurrence = ev.recurrence;
+                    self.calendar_form_category = ev.category;
                     self.calendar_form_reminder_mins = ev.reminder_mins;
                     self.calendar_form_error = None;
                     self.focused_field = FocusedField::CalendarTitle;
@@ -1935,10 +2021,12 @@ impl AppState {
                     match (start_res, end_res) {
                         (Ok(s_min), Ok(e_min)) => {
                             let notes = self.calendar_form_notes.clone();
-                            let color = self.calendar_form_color;
+                            let cat = self.calendar_form_category;
+                            let color = cat.to_color_tag();
+                            let rec = self.calendar_form_recurrence;
                             let rem = self.calendar_form_reminder_mins;
                             if let Some(ref edit_id) = self.calendar_editing_id {
-                                self.calendar_store.update_local_event(
+                                self.calendar_store.update_local_event_with_meta(
                                     edit_id,
                                     title,
                                     ymd,
@@ -1947,10 +2035,12 @@ impl AppState {
                                     notes,
                                     color,
                                     rem,
+                                    rec,
+                                    cat,
                                 );
                                 self.set_status("Event updated");
                             } else {
-                                self.calendar_store.add_local_event(
+                                self.calendar_store.add_local_event_with_meta(
                                     title,
                                     ymd,
                                     s_min,
@@ -1958,6 +2048,8 @@ impl AppState {
                                     notes,
                                     color,
                                     rem,
+                                    rec,
+                                    cat,
                                 );
                                 self.set_status("Event added");
                             }
@@ -2007,6 +2099,15 @@ impl AppState {
                 self.calendar_form_color = self.calendar_form_color.next();
                 self.dirty = true;
             }
+            UiAction::CalendarSetCategory(cat) => {
+                self.calendar_form_category = cat;
+                self.calendar_form_color = cat.to_color_tag();
+                self.dirty = true;
+            }
+            UiAction::CalendarCycleRecurrence => {
+                self.calendar_form_recurrence = self.calendar_form_recurrence.next();
+                self.dirty = true;
+            }
             UiAction::CalendarCycleReminder => {
                 self.calendar_form_reminder_mins = match self.calendar_form_reminder_mins {
                     None => Some(5),
@@ -2025,6 +2126,175 @@ impl AppState {
                     self.set_status("Syncing calendars...");
                 }
                 self.dirty = true;
+            }
+            UiAction::CommandPaletteOpen => {
+                self.open_command_palette(hwnd.0 as usize);
+                *wants_focus = true;
+            }
+            UiAction::CommandPaletteClose => {
+                self.close_command_palette();
+            }
+            UiAction::CommandPaletteSelect(idx) => {
+                if idx < self.cmd_palette_results.len() {
+                    self.cmd_palette_selected = idx;
+                    self.dirty = true;
+                }
+            }
+            UiAction::CommandPaletteExecute(idx) => {
+                if let Some(item) = self.cmd_palette_results.get(idx).cloned() {
+                    use crate::widgets::command_palette::{PaletteActionId, PaletteResultKind};
+                    self.close_command_palette();
+                    match item.kind {
+                        PaletteResultKind::Math { formatted, .. } => {
+                            let _ = clipboard::write_text(hwnd, &formatted);
+                            self.play_ui_sound_kind(UiSoundKind::ClipboardSynced);
+                            self.set_status(format!("Copied = {formatted}"));
+                        }
+                        PaletteResultKind::Setting { id, .. } => {
+                            crate::win32::settings_window::open_or_focus_setting(
+                                hwnd,
+                                &self.config,
+                                &self.api_key,
+                                &self.monitors,
+                                id,
+                            );
+                        }
+                        PaletteResultKind::App { name, path } => {
+                            match crate::widgets::command_palette::launch_indexed_app(&path) {
+                                Ok(()) => self.set_status(format!("Launched {name}")),
+                                Err(e) => self.set_status(e),
+                            }
+                        }
+                        PaletteResultKind::Action(act) => match act {
+                            PaletteActionId::ToggleFocus => {
+                                let _ = self.execute_action(hwnd, UiAction::FocusTimerToggle);
+                            }
+                            PaletteActionId::ToggleRecording => {
+                                let _ = self.execute_action(hwnd, UiAction::HeaderToggleRecorder);
+                            }
+                            PaletteActionId::TakeScreenshot => {
+                                let _ = self.execute_action(hwnd, UiAction::AiStartSnip);
+                            }
+                            PaletteActionId::ScreenOcr => {
+                                let _ = self.execute_action(hwnd, UiAction::AiStartOcr);
+                            }
+                            PaletteActionId::OpenSettings => {
+                                let _ = self.execute_action(
+                                    hwnd,
+                                    UiAction::OpenSettingsSection(SettingsSection::General),
+                                );
+                            }
+                            PaletteActionId::ToggleFloatMode => {
+                                self.expand_page(CarouselPage::Widgets);
+                                let _ = self.execute_action(hwnd, UiAction::WidgetsToggleFloatMode);
+                            }
+                            PaletteActionId::CycleTheme => {
+                                let all = crate::config::ThemeKind::ALL;
+                                let idx = all
+                                    .iter()
+                                    .position(|&t| t == self.config.theme)
+                                    .unwrap_or(0);
+                                let next = all[(idx + 1) % all.len()];
+                                self.config.theme = next;
+                                let _ = crate::config::save_config(&self.config);
+                                self.set_status(format!("Theme: {}", next.label()));
+                            }
+                            PaletteActionId::CyclePowerMode => {
+                                let _ = self.execute_action(hwnd, UiAction::WidgetCycleNotchPowerMode);
+                            }
+                            PaletteActionId::ExportProfile => {
+                                let _ = self.execute_action(hwnd, UiAction::ProfileExport);
+                            }
+                            PaletteActionId::ImportProfile => {
+                                let _ = self.execute_action(hwnd, UiAction::ProfileImport);
+                            }
+                            PaletteActionId::ShowQrGenerator => {
+                                let _ = self.execute_action(hwnd, UiAction::ClipboardOpenQrGenerator);
+                                *wants_focus = true;
+                            }
+                            PaletteActionId::ToggleDnd => {
+                                let _ = self.execute_action(hwnd, UiAction::WidgetToggleDnd);
+                            }
+                            PaletteActionId::ToggleMicMute => {
+                                let _ = self.execute_action(hwnd, UiAction::ToggleSystemMicMute);
+                            }
+                            PaletteActionId::LockPc => {
+                                let _ = self.execute_action(hwnd, UiAction::WidgetLockPc);
+                            }
+                            PaletteActionId::SleepPc => {
+                                let _ = crate::widgets::phone_drop::sleep_workstation();
+                            }
+                            PaletteActionId::OpenPage(pid) => {
+                                self.expand_page(CarouselPage::from_page_id(pid));
+                            }
+                        },
+                    }
+                    self.recompute_targets();
+                    self.dirty = true;
+                }
+            }
+            UiAction::FocusGuardBackToFocus => {
+                self.focus_guard.dismiss(get_tick_ms());
+                self.focus_nudge_label = None;
+                self.expand_page(CarouselPage::Focus);
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::FocusGuardSnooze5m => {
+                self.focus_guard.snooze_5m(get_tick_ms());
+                self.focus_nudge_label = None;
+                self.set_status("Focus Guard snoozed 5m");
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::FocusGuardDismiss => {
+                self.focus_guard.dismiss(get_tick_ms());
+                self.focus_nudge_label = None;
+                self.recompute_targets();
+                self.dirty = true;
+            }
+            UiAction::ProfileExport => {
+                if let Some(path) =
+                    crate::win32::hooks::save_nens_profile_dialog(hwnd, "nens-profile.nensprofile")
+                {
+                    match crate::config::export_nens_profile(&self.config, &path) {
+                        Ok(b) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("profile.nensprofile");
+                            self.set_status(format!(
+                                "Exported {} ({} events)",
+                                fname,
+                                b.calendar_events.len()
+                            ));
+                        }
+                        Err(e) => self.set_status(format!("Profile export failed: {e}")),
+                    }
+                    self.dirty = true;
+                }
+            }
+            UiAction::ProfileImport => {
+                if let Some(path) = crate::win32::hooks::open_nens_profile_dialog(hwnd) {
+                    match crate::config::import_nens_profile(&path, &self.config.phone_drop.pair_token) {
+                        Ok(_) => {
+                            if !hwnd.0.is_null() {
+                                unsafe {
+                                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                        Some(hwnd),
+                                        crate::win32::window::WM_APP_PROFILE_IMPORTED,
+                                        windows::Win32::Foundation::WPARAM(0),
+                                        windows::Win32::Foundation::LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.set_status(format!("Profile import failed: {e}"));
+                            self.dirty = true;
+                        }
+                    }
+                }
             }
             other => return Err(other),
         }

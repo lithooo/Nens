@@ -293,7 +293,10 @@ fn widgets_config_serde_defaults_and_section_reset() {
         serde_json::from_value(json_val).expect("legacy config JSON must deserialize");
     legacy.normalize_widgets();
     assert_eq!(legacy.widgets.len(), WidgetId::ALL.len());
-    assert!(legacy.widgets.iter().all(|w| w.enabled && !w.detached));
+    assert!(legacy
+        .widgets
+        .iter()
+        .all(|w| w.enabled == (w.id != WidgetId::LiveTicker) && !w.detached));
 
     let mut cfg = AppConfig::default();
     cfg.notch_power_mode = NotchPowerMode::Light;

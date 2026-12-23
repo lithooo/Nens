@@ -78,6 +78,9 @@ pub(super) unsafe fn draw_page_ai(
     let allow_ui_hits = interactive && app.lightbox_target.is_none() && !menus_open;
 
     // 1. Quiet Apple Intelligence / Spotlight Header: Model & Persona on left, [Chat | Live] center, utilities on right
+    let hdr_m = tab_header_metrics(CarouselPage::Ai);
+    let act_top = y + hdr_m.action_top_offset_dip;
+    let act_bot = act_top + hdr_m.action_h_dip;
     let inner_l = x + 6.0;
     let inner_r = x + w - 6.0;
     let active_mode = app.ai_mode;
@@ -100,7 +103,7 @@ pub(super) unsafe fn draw_page_ai(
     let mod_lbl = format!("{} ⌄", shorten_model_name(active_model_id));
     let dot_pad = if is_local_provider { 12.0 } else { 0.0 };
     let mod_w = (mod_lbl.chars().count() as f32 * 5.6 + 12.0 + dot_pad).clamp(74.0, 132.0);
-    let mod_r = rect(inner_l, y + 1.0, inner_l + mod_w, y + 23.0);
+    let mod_r = rect(inner_l, act_top, inner_l + mod_w, act_bot);
     let (mh_a, _) = app.control_anim(action_control_id(&UiAction::AiToggleModelMenu));
     if app.ai_show_model_menu || mh_a > 0.04 {
         fill_rounded(
@@ -113,7 +116,7 @@ pub(super) unsafe fn draw_page_ai(
     if is_local_provider {
         fill_rounded(
             dc,
-            rect(mod_r.left + 6.0, y + 9.0, mod_r.left + 12.0, y + 15.0),
+            rect(mod_r.left + 6.0, act_top + 8.0, mod_r.left + 12.0, act_top + 14.0),
             3.0,
             rgba(52, 211, 153, 0.96 * fade),
         );
@@ -128,13 +131,13 @@ pub(super) unsafe fn draw_page_ai(
         true,
     );
     if interactive && app.lightbox_target.is_none() {
-        push_hit(app, cx, sc, mod_r.left, mod_r.top, mod_w, 22.0, UiAction::AiToggleModelMenu);
+        push_hit(app, cx, sc, mod_r.left, mod_r.top, mod_w, hdr_m.action_h_dip, UiAction::AiToggleModelMenu);
     }
 
     // Centered 2-segment OLED mode switcher: Chat · Live
     let sw_w = 112.0_f32;
     let sw_l = (x + (w - sw_w) * 0.5).max(mod_r.right + 8.0);
-    let sw_r_box = rect(sw_l, y + 1.0, sw_l + sw_w, y + 23.0);
+    let sw_r_box = rect(sw_l, act_top, sw_l + sw_w, act_bot);
     let live_dot = if app.live_state.active {
         Some((1usize, rgba(52, 211, 153, fade)))
     } else {
@@ -161,7 +164,7 @@ pub(super) unsafe fn draw_page_ai(
     // Quiet right utility icons in Chat & Live modes: [Copy] [History] [+ New]
     let base_tx = notch_base_tx(app, cx, sc);
     let plus_cx = inner_r - 12.0;
-    let plus_cy = y + 12.0;
+    let plus_cy = y + hdr_m.height_dip * 0.5;
     let hist_cx = plus_cx - 26.0;
     if active_mode == AiMode::Chat {
         let (hh_a, hp_a) = app.control_anim(action_control_id(&UiAction::AiToggleHistoryMenu));
@@ -174,7 +177,7 @@ pub(super) unsafe fn draw_page_ai(
         );
         dc.SetTransform(&base_tx);
         if interactive && app.lightbox_target.is_none() {
-            push_hit(app, cx, sc, hist_cx - 12.0, y + 1.0, 24.0, 22.0, UiAction::AiToggleHistoryMenu);
+            push_hit(app, cx, sc, hist_cx - 12.0, act_top, 24.0, hdr_m.action_h_dip, UiAction::AiToggleHistoryMenu);
         }
 
         if !app.ai_history.is_empty() {
@@ -183,14 +186,16 @@ pub(super) unsafe fn draw_page_ai(
             draw_vector_plus(dc, plus_cx, plus_cy, rgba(255, 255, 255, lerp(0.58, 0.96, nwh) * fade));
             dc.SetTransform(&base_tx);
             if allow_ui_hits {
-                push_hit(app, cx, sc, plus_cx - 12.0, y + 1.0, 24.0, 22.0, UiAction::AiNewChat);
+                push_hit(app, cx, sc, plus_cx - 12.0, act_top, 24.0, hdr_m.action_h_dip, UiAction::AiNewChat);
             }
 
-            let cp_r = rect(hist_cx - 52.0, y + 1.0, hist_cx - 16.0, y + 23.0);
-            let (cph, _) = app.control_anim(action_control_id(&UiAction::AiCopyResponse));
+            let cp_r = rect(hist_cx - 52.0, act_top, hist_cx - 16.0, act_bot);
+            let (cph, cpp) = app.control_anim(action_control_id(&UiAction::AiCopyResponse));
+            dc.SetTransform(&(scale_around_point((cp_r.left + cp_r.right) * 0.5, plus_cy, button_tactile_scale(cph, cpp)) * base_tx));
             draw_text_aligned(dc, &gpu.styles.caption, "Copy", cp_r, rgba(255, 255, 255, lerp(0.48, 0.88, cph) * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+            dc.SetTransform(&base_tx);
             if allow_ui_hits {
-                push_hit(app, cx, sc, cp_r.left, cp_r.top, 36.0, 22.0, UiAction::AiCopyResponse);
+                push_hit(app, cx, sc, cp_r.left, cp_r.top, 36.0, hdr_m.action_h_dip, UiAction::AiCopyResponse);
             }
         }
     }
@@ -1106,10 +1111,14 @@ pub(super) unsafe fn draw_ai_history_popover(
     let chats: Vec<_> = app.ai_saved_chats.iter().take(10).cloned().collect();
     let footer_h = if chats.is_empty() { 0.0 } else { 24.0 };
     let full_pop_h = ((chats.len().max(1) as f32) * row_h) + 12.0 + footer_h;
-    let pop_h = (full_pop_h * hist_bloom).max(20.0);
+    let pop_h = full_pop_h.max(20.0);
     let pop_r = rect(pop_l, y + 26.0, pop_l + pop_w, y + 26.0 + pop_h);
-    fill_rounded(dc, rect(pop_r.left - 3.0, pop_r.top + 4.0, pop_r.right + 3.0, pop_r.bottom + 8.0), 16.0, rgba(0, 0, 0, 0.48 * hf));
+    let base_tx = notch_base_tx(app, cx, sc);
+    let pop_tx = scale_around_point(hist_cx, y + 26.0, lerp(0.95, 1.0, hist_bloom)) * base_tx;
+    dc.SetTransform(&pop_tx);
+    fill_rounded(dc, rect(pop_r.left - 3.0, pop_r.top + 4.0, pop_r.right + 3.0, pop_r.bottom + 8.0), 16.0, rgba(0, 0, 0, 0.52 * hf));
     fill_rounded(dc, pop_r, 14.0, rgba(20, 20, 24, 0.98 * hf));
+    stroke_rounded(dc, pop_r, 14.0, rgba(255, 255, 255, 0.10 * hf), 1.0);
 
     dc.PushAxisAlignedClip(&pop_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if chats.is_empty() {
@@ -1159,6 +1168,7 @@ pub(super) unsafe fn draw_ai_history_popover(
         }
     }
     dc.PopAxisAlignedClip();
+    dc.SetTransform(&notch_base_tx(app, cx, sc));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1190,12 +1200,16 @@ pub(super) unsafe fn draw_ai_model_popover(
         let vis_list_h = total_list_h.min(max_list_h);
         let footer_h = 28.0;
         let full_pop_h = 8.0 + vis_list_h + footer_h;
-        let cur_pop_h = (full_pop_h * model_bloom).max(20.0);
+        let cur_pop_h = full_pop_h.max(20.0);
         let mf = fade * model_bloom;
         let pop_w = 276.0_f32.min(w - 12.0);
         let pop_r = rect(inner_l, y + 26.0, inner_l + pop_w, y + 26.0 + cur_pop_h);
-        fill_rounded(dc, rect(pop_r.left - 3.0, pop_r.top + 4.0, pop_r.right + 3.0, pop_r.bottom + 8.0), 16.0, rgba(0, 0, 0, 0.44 * mf));
+        let base_tx = notch_base_tx(app, cx, sc);
+        let pop_tx = scale_around_point(inner_l + 32.0, y + 26.0, lerp(0.95, 1.0, model_bloom)) * base_tx;
+        dc.SetTransform(&pop_tx);
+        fill_rounded(dc, rect(pop_r.left - 3.0, pop_r.top + 4.0, pop_r.right + 3.0, pop_r.bottom + 8.0), 16.0, rgba(0, 0, 0, 0.52 * mf));
         fill_rounded(dc, pop_r, 14.0, rgba(24, 24, 28, 0.98 * mf));
+        stroke_rounded(dc, pop_r, 14.0, rgba(255, 255, 255, 0.10 * mf), 1.0);
 
         app.ai_model_menu_max_scroll = (total_list_h - vis_list_h).max(0.0);
         app.ai_model_menu_scroll = app.ai_model_menu_scroll.clamp(0.0, app.ai_model_menu_max_scroll);
@@ -1300,6 +1314,7 @@ pub(super) unsafe fn draw_ai_model_popover(
                 push_hit(app, cx, sc, ref_r.left, ref_r.top, ref_r.right - ref_r.left, 21.0, UiAction::AiRefreshModels);
             }
         }
+        dc.SetTransform(&base_tx);
     }
 }
 

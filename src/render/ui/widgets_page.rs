@@ -144,6 +144,14 @@ pub struct WidgetCardSnapshot {
     pub dev_status_file_path: String,
     pub notes_doc: crate::widgets::phone_drop::notes::NotesDocument,
     pub exclude_from_capture: bool,
+    pub live_ticker_mode: crate::config::LiveTickerMode,
+    pub live_ticker: Option<crate::widgets::live_ticker::LiveTickerSnapshot>,
+    pub battery_details: crate::widgets::audio_power::BatteryPowerDetails,
+    pub vitals_top_processes: Vec<crate::widgets::hud_monitors::TopProcessEntry>,
+    pub vitals_proc_sort: crate::widgets::hud_monitors::ProcessSortMode,
+    pub clock_analog_face: bool,
+    pub weather_ambient_motion: bool,
+    pub phase_secs: f32,
 }
 
 impl WidgetCardSnapshot {
@@ -176,8 +184,191 @@ impl WidgetCardSnapshot {
             dev_status_file_path: app.config.dev_status_file_path.clone(),
             notes_doc: app.notes_doc.clone(),
             exclude_from_capture: app.config.exclude_from_capture,
+            live_ticker_mode: app.config.live_ticker_mode,
+            live_ticker: app.live_ticker.clone(),
+            battery_details: app.battery_details,
+            vitals_top_processes: app.vitals_top_processes.clone(),
+            vitals_proc_sort: app.vitals_proc_sort,
+            clock_analog_face: app.config.clock_analog_face,
+            weather_ambient_motion: app.config.weather_ambient_motion,
+            phase_secs: (crate::app::get_tick_ms() as f32) / 1000.0,
         }
     }
+}
+
+/// Ambient vector weather micro-motion runs ONLY in `NotchPowerMode::Normal` when enabled;
+/// strictly paused in `Light` and `UltraBatterySaver`.
+#[must_use]
+pub const fn is_weather_ambient_motion_active(
+    enabled: bool,
+    power_mode: NotchPowerMode,
+) -> bool {
+    enabled && matches!(power_mode, NotchPowerMode::Normal)
+}
+
+unsafe fn draw_weather_ambient_motion(
+    dc: &ID2D1DeviceContext,
+    card_r: D2D_RECT_F,
+    cond_label: &str,
+    phase_s: f32,
+    fade: f32,
+) {
+    let w = (card_r.right - card_r.left).max(40.0);
+    let h = (card_r.bottom - card_r.top).max(40.0);
+    let low = cond_label.to_ascii_lowercase();
+    dc.PushAxisAlignedClip(&card_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if low.contains("rain") || low.contains("drizzle") || low.contains("shower") || low.contains("storm") {
+        if let Some(br) = solid_brush(dc, rgba(147, 197, 253, 0.16 * fade)) {
+            for i in 0..8usize {
+                let fx = ((i as f32 * 0.13 + 0.06) % 0.92) * w;
+                let t = ((phase_s * 0.95 + i as f32 * 0.19) % 1.0 + 1.0) % 1.0;
+                let x0 = card_r.left + fx;
+                let y0 = card_r.top + t * (h + 18.0) - 14.0;
+                dc.DrawLine(
+                    Vector2::new(x0, y0),
+                    Vector2::new(x0 - 3.5, y0 + 11.0),
+                    &*br,
+                    1.1,
+                    None,
+                );
+            }
+        }
+    } else if low.contains("night") {
+        for i in 0..6usize {
+            let sx = card_r.left + w * (0.14 + (i as f32 * 0.15) % 0.78);
+            let sy = card_r.top + h * (0.20 + ((i * 37) as f32 % 58.0) / 100.0);
+            let tw = 0.35 + 0.65 * (0.5 + 0.5 * (phase_s * 2.1 + i as f32 * 1.3).sin());
+            let r_s = 1.0 + 0.7 * tw;
+            fill_rounded(
+                dc,
+                rect(sx - r_s, sy - r_s, sx + r_s, sy + r_s),
+                r_s,
+                rgba(226, 232, 240, 0.22 * tw * fade),
+            );
+        }
+    } else if low.contains("cloud") || low.contains("fog") || low.contains("overcast") {
+        let drift = ((phase_s * 0.12).sin() * 0.5 + 0.5) * (w * 0.28);
+        let cx0 = card_r.left + w * 0.18 + drift;
+        let cy0 = card_r.top + h * 0.26;
+        fill_rounded(
+            dc,
+            rect(cx0, cy0, cx0 + 44.0, cy0 + 14.0),
+            7.0,
+            rgba(255, 255, 255, 0.045 * fade),
+        );
+        fill_rounded(
+            dc,
+            rect(cx0 + 12.0, cy0 - 6.0, cx0 + 34.0, cy0 + 8.0),
+            7.0,
+            rgba(255, 255, 255, 0.045 * fade),
+        );
+    } else {
+        // Clear day: calm soft solar breathe glow in upper-right corner
+        let pulse = 0.85 + 0.15 * (phase_s * 1.1).sin();
+        paint_radial_glow(
+            dc,
+            card_r.right - 22.0,
+            card_r.top + 24.0,
+            34.0 * pulse,
+            26.0 * pulse,
+            rgba(251, 191, 36, 0.07 * fade),
+        );
+    }
+    dc.PopAxisAlignedClip();
+}
+
+unsafe fn draw_analog_clock_face(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    hour: u16,
+    min: u16,
+    sec: u16,
+    ms: u16,
+    static_mode: bool,
+    accent: (f32, f32, f32),
+    fade: f32,
+) {
+    let r = radius.max(16.0);
+    fill_rounded(
+        dc,
+        rect(cx - r, cy - r, cx + r, cy + r),
+        r,
+        rgba(12, 12, 15, 0.94 * fade),
+    );
+    if let Some(ring_br) = solid_brush(dc, rgba(255, 255, 255, 0.18 * fade)) {
+        dc.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2::new(cx, cy),
+                radiusX: r,
+                radiusY: r,
+            },
+            &*ring_br,
+            1.2,
+            None,
+        );
+    }
+    if let Some(tick_br) = solid_brush(dc, rgba(255, 255, 255, 0.42 * fade)) {
+        for i in 0..12usize {
+            let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::TAU / 12.0);
+            let major = i % 3 == 0;
+            let r_in = r * if major { 0.76 } else { 0.84 };
+            let r_out = r * 0.92;
+            dc.DrawLine(
+                Vector2::new(cx + r_in * ang.cos(), cy + r_in * ang.sin()),
+                Vector2::new(cx + r_out * ang.cos(), cy + r_out * ang.sin()),
+                &*tick_br,
+                if major { 1.4 } else { 0.9 },
+                None,
+            );
+        }
+    }
+    let sec_f = if static_mode {
+        sec as f32
+    } else {
+        sec as f32 + ms as f32 / 1000.0
+    };
+    let min_f = min as f32 + sec_f / 60.0;
+    let hr_f = (hour % 12) as f32 + min_f / 60.0;
+
+    let hr_ang = -std::f32::consts::FRAC_PI_2 + (hr_f / 12.0) * std::f32::consts::TAU;
+    let min_ang = -std::f32::consts::FRAC_PI_2 + (min_f / 60.0) * std::f32::consts::TAU;
+    let sec_ang = -std::f32::consts::FRAC_PI_2 + (sec_f / 60.0) * std::f32::consts::TAU;
+
+    if let Some(h_br) = solid_brush(dc, rgba(248, 250, 252, 0.96 * fade)) {
+        dc.DrawLine(
+            Vector2::new(cx, cy),
+            Vector2::new(cx + r * 0.50 * hr_ang.cos(), cy + r * 0.50 * hr_ang.sin()),
+            &*h_br,
+            2.1,
+            None,
+        );
+    }
+    if let Some(m_br) = solid_brush(dc, rgba(226, 232, 240, 0.92 * fade)) {
+        dc.DrawLine(
+            Vector2::new(cx, cy),
+            Vector2::new(cx + r * 0.72 * min_ang.cos(), cy + r * 0.72 * min_ang.sin()),
+            &*m_br,
+            1.5,
+            None,
+        );
+    }
+    if let Some(s_br) = solid_brush(dc, rgba_f(accent.0, accent.1, accent.2, 0.96 * fade)) {
+        dc.DrawLine(
+            Vector2::new(cx - r * 0.14 * sec_ang.cos(), cy - r * 0.14 * sec_ang.sin()),
+            Vector2::new(cx + r * 0.80 * sec_ang.cos(), cy + r * 0.80 * sec_ang.sin()),
+            &*s_br,
+            1.0,
+            None,
+        );
+    }
+    fill_rounded(
+        dc,
+        rect(cx - 2.0, cy - 2.0, cx + 2.0, cy + 2.0),
+        2.0,
+        rgba_f(accent.0, accent.1, accent.2, fade),
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -517,13 +708,13 @@ pub fn compute_8dir_resize_target(
 pub fn apply_widget_resize_anchor(
     cfg: &mut crate::config::AppConfig,
     bt_battery_count: usize,
-    orig_order: &[WidgetId; 8],
+    orig_order: &[WidgetId],
     id: WidgetId,
     target: ResizeGridTarget,
     grid_cols: usize,
 ) {
     cfg.normalize_widgets();
-    let mut restored: Vec<WidgetSlotConfig> = Vec::with_capacity(8);
+    let mut restored: Vec<WidgetSlotConfig> = Vec::with_capacity(WidgetId::ALL.len());
     for &oid in orig_order {
         restored.push(cfg.widget_slot(oid));
     }
@@ -908,6 +1099,19 @@ unsafe fn draw_quick_action_glyph(
     let Some(br) = solid_brush(dc, col) else { return };
     match kind {
         0 => {
+            // Screenshot Snip & Annotate frame + corner marks
+            stroke_rounded(dc, rect(cx - 5.2, cy - 4.0, cx + 5.2, cy + 4.0), 2.0, col, 1.35);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx, cy),
+                    radiusX: 1.9,
+                    radiusY: 1.9,
+                },
+                &*br,
+            );
+            fill_rounded(dc, rect(cx - 2.0, cy - 5.4, cx + 2.0, cy - 3.8), 0.9, col);
+        }
+        1 => {
             // Mic
             fill_rounded(dc, rect(cx - 2.3, cy - 5.8, cx + 2.3, cy + 0.8), 2.3, col);
             dc.DrawLine(Vector2::new(cx - 4.2, cy - 0.5), Vector2::new(cx - 4.2, cy + 1.8), &*br, 1.35, None);
@@ -920,7 +1124,7 @@ unsafe fn draw_quick_action_glyph(
                 }
             }
         }
-        1 => {
+        2 => {
             // Lock PC
             let body = rect(cx - 4.8, cy - 1.0, cx + 4.8, cy + 5.4);
             fill_rounded(dc, body, 2.2, col);
@@ -928,7 +1132,7 @@ unsafe fn draw_quick_action_glyph(
             dc.DrawLine(Vector2::new(cx - 2.8, cy - 4.4), Vector2::new(cx + 2.8, cy - 4.4), &*br, 1.4, None);
             dc.DrawLine(Vector2::new(cx + 2.8, cy - 4.4), Vector2::new(cx + 2.8, cy - 1.0), &*br, 1.4, None);
         }
-        2 => {
+        3 => {
             // DND Crescent Moon
             dc.FillEllipse(
                 &D2D1_ELLIPSE {
@@ -1027,7 +1231,13 @@ pub(crate) unsafe fn draw_widget_card_core(
     let hdr_bot = card_r.top + 22.0;
     let body_top = card_r.top + 24.0;
     let body_bot = card_r.bottom - 8.0;
-    let header_right_reserve = if show_popout_badge || edit_mode_t > 0.15 {
+    let header_right_reserve = if id == WidgetId::LiveTicker {
+        if show_popout_badge || edit_mode_t > 0.15 {
+            86.0
+        } else {
+            64.0
+        }
+    } else if show_popout_badge || edit_mode_t > 0.15 {
         36.0
     } else if id == WidgetId::Clock {
         28.0
@@ -1055,6 +1265,14 @@ pub(crate) unsafe fn draw_widget_card_core(
 
     match id {
         WidgetId::Weather => {
+            if let Some(w_snap) = &snap.local_weather {
+                if is_weather_ambient_motion_active(
+                    snap.weather_ambient_motion,
+                    snap.effective_power_mode,
+                ) {
+                    draw_weather_ambient_motion(dc, card_r, &w_snap.label, snap.phase_secs, fade);
+                }
+            }
             let city_lbl = if snap.prayer_city.trim().is_empty() {
                 "Auto Location".to_string()
             } else {
@@ -1195,13 +1413,13 @@ pub(crate) unsafe fn draw_widget_card_core(
                         );
                     }
                     WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull => {
-                        draw_weather_glyph(dc, card_r.left + pad_x + 18.0, body_top + 22.0, &w_cond, fade);
+                        draw_weather_glyph(dc, card_r.left + pad_x + 18.0, body_top + 20.0, &w_cond, fade);
                         draw_tnum_or_aligned(
                             dc,
                             tnum_ctx,
                             fonts.hero,
                             &format!("{w_disp}{w_unit}"),
-                            rect(card_r.left + pad_x + 42.0, body_top + 4.0, card_r.right - 130.0, body_top + 38.0),
+                            rect(card_r.left + pad_x + 42.0, body_top + 2.0, card_r.right - 140.0, body_top + 36.0),
                             rgba(255, 255, 255, 0.98 * fade),
                             DWRITE_TEXT_ALIGNMENT_LEADING,
                         );
@@ -1209,48 +1427,108 @@ pub(crate) unsafe fn draw_widget_card_core(
                             dc,
                             fonts.title,
                             &w_cond,
-                            rect(card_r.right - 150.0, body_top + 8.0, card_r.right - pad_x, body_top + 32.0),
+                            rect(card_r.right - 156.0, body_top + 4.0, card_r.right - pad_x, body_top + 24.0),
                             rgba(147, 197, 253, 0.96 * fade),
                             DWRITE_TEXT_ALIGNMENT_TRAILING,
-                            true,
-                        );
-                        let info_r = rect(card_r.left + pad_x, body_top + 52.0, card_r.right - pad_x, body_bot - 34.0);
-                        fill_rounded(dc, info_r, 11.0, rgba(24, 24, 28, 0.94 * fade));
-                        draw_text_aligned(
-                            dc,
-                            fonts.label,
-                            &format!("Location: {city_lbl}"),
-                            rect(info_r.left + 12.0, info_r.top + 8.0, info_r.right - 12.0, info_r.top + 26.0),
-                            rgba(244, 244, 248, 0.92 * fade),
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
                             true,
                         );
                         draw_text_aligned(
                             dc,
                             fonts.meta,
-                            &format!("Sky: {w_cond} · Open-Meteo Live"),
-                            rect(info_r.left + 12.0, info_r.top + 28.0, info_r.right - 12.0, info_r.top + 46.0),
+                            &city_lbl,
+                            rect(card_r.right - 156.0, body_top + 24.0, card_r.right - pad_x, body_top + 39.0),
                             rgba(148, 163, 184, 0.84 * fade),
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
                             true,
                         );
-                        if tier == WidgetLayoutTier::FeatureFull && info_r.bottom - info_r.top >= 74.0 {
+
+                        // Humidity % + Wind speed stat strip
+                        let stat_y = body_top + 40.0;
+                        let stat_h = 20.0_f32;
+                        let hum_str = w_snap
+                            .humidity_pct
+                            .map(|h| format!("Humidity {h}%"))
+                            .unwrap_or_else(|| "Humidity --".into());
+                        let wind_str = w_snap
+                            .wind_kmh
+                            .map(|w| format!("Wind {w:.0} km/h"))
+                            .unwrap_or_else(|| "Wind --".into());
+                        let half_sw = ((tw - pad_x * 2.0 - 6.0) * 0.5).max(70.0);
+                        let hum_r = rect(card_r.left + pad_x, stat_y, card_r.left + pad_x + half_sw, stat_y + stat_h);
+                        let wind_r = rect(hum_r.right + 6.0, stat_y, card_r.right - pad_x, stat_y + stat_h);
+                        fill_rounded(dc, hum_r, 7.0, rgba(24, 24, 28, 0.94 * fade));
+                        fill_rounded(dc, wind_r, 7.0, rgba(24, 24, 28, 0.94 * fade));
+                        draw_tnum_or_aligned(dc, tnum_ctx, fonts.meta, &hum_str, hum_r, rgba(186, 230, 253, 0.92 * fade), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        draw_tnum_or_aligned(dc, tnum_ctx, fonts.meta, &wind_str, wind_r, rgba(203, 213, 225, 0.90 * fade), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+                        // 6-Hour Hourly Strip
+                        let strip_top = stat_y + stat_h + 6.0;
+                        let strip_bot = (body_bot - 26.0).max(strip_top + 42.0);
+                        let info_r = rect(card_r.left + pad_x, strip_top, card_r.right - pad_x, strip_bot);
+                        fill_rounded(dc, info_r, 10.0, rgba(24, 24, 28, 0.94 * fade));
+                        if !w_snap.hourly.is_empty() {
+                            let h_count = w_snap.hourly.len().min(6);
+                            let col_gap = 4.0_f32;
+                            let col_w = ((info_r.right - info_r.left - 12.0 - col_gap * (h_count.saturating_sub(1) as f32)) / h_count.max(1) as f32).max(24.0);
+                            for (hi, hp) in w_snap.hourly.iter().take(h_count).enumerate() {
+                                let hx = info_r.left + 6.0 + hi as f32 * (col_w + col_gap);
+                                let hcol_r = rect(hx, info_r.top + 4.0, hx + col_w, info_r.bottom - 4.0);
+                                draw_tnum_or_aligned(
+                                    dc,
+                                    tnum_ctx,
+                                    fonts.meta,
+                                    &hp.hour_label,
+                                    rect(hcol_r.left, hcol_r.top, hcol_r.right, hcol_r.top + 14.0),
+                                    rgba(148, 163, 184, 0.84 * fade),
+                                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                                );
+                                let hicon = crate::widgets::hud_monitors::wmo_weather_icon_char(hp.weather_code);
+                                draw_text_aligned(
+                                    dc,
+                                    fonts.label,
+                                    hicon,
+                                    rect(hcol_r.left, hcol_r.top + 14.0, hcol_r.right, hcol_r.bottom - 18.0),
+                                    rgba(147, 197, 253, 0.96 * fade),
+                                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                                    true,
+                                );
+                                let htemp_lbl = if let Some(pop) = hp.precip_prob.filter(|&p| p > 0) {
+                                    if col_w >= 46.0 {
+                                        format!("{:.0}° ·{pop}%", hp.temp_c)
+                                    } else {
+                                        format!("{:.0}°", hp.temp_c)
+                                    }
+                                } else {
+                                    format!("{:.0}°", hp.temp_c)
+                                };
+                                draw_tnum_or_aligned(
+                                    dc,
+                                    tnum_ctx,
+                                    fonts.meta,
+                                    &htemp_lbl,
+                                    rect(hcol_r.left, hcol_r.bottom - 17.0, hcol_r.right, hcol_r.bottom),
+                                    rgba(244, 244, 248, 0.95 * fade),
+                                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                                );
+                            }
+                        } else {
                             draw_text_aligned(
                                 dc,
                                 fonts.meta,
-                                "Click anywhere on card to refresh forecast",
-                                rect(info_r.left + 12.0, info_r.bottom - 24.0, info_r.right - 12.0, info_r.bottom - 6.0),
-                                rgba(148, 163, 184, 0.72 * fade),
-                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                                "6h hourly forecast · Tap below to refresh",
+                                info_r,
+                                rgba(148, 163, 184, 0.80 * fade),
+                                DWRITE_TEXT_ALIGNMENT_CENTER,
                                 true,
                             );
                         }
-                        let foot_r = rect(card_r.left + pad_x, body_bot - 26.0, card_r.right - pad_x, body_bot);
-                        fill_rounded(dc, foot_r, 9.0, rgba(26, 26, 29, 0.96 * fade));
+
+                        let foot_r = rect(card_r.left + pad_x, body_bot - 22.0, card_r.right - pad_x, body_bot);
+                        fill_rounded(dc, foot_r, 8.0, rgba(26, 26, 29, 0.96 * fade));
                         draw_text_aligned(
                             dc,
-                            fonts.label,
-                            "Refresh Weather",
+                            fonts.meta,
+                            "Refresh 6h Forecast",
                             foot_r,
                             rgba(147, 197, 253, 0.95 * fade),
                             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1341,12 +1619,45 @@ pub(crate) unsafe fn draw_widget_card_core(
 
             let ind_cx = card_r.right - (if show_popout_badge || edit_mode_t > 0.15 { 46.0 } else { 16.0 });
             let ind_cy = card_r.top + 14.0;
+            if !is_editing {
+                let chip_r = rect(ind_cx - 42.0, card_r.top + 6.5, ind_cx - 12.0, card_r.top + 21.5);
+                fill_rounded(
+                    dc,
+                    chip_r,
+                    7.0,
+                    if snap.clock_analog_face {
+                        rgba_f(acc_r, acc_g, acc_b, 0.24 * fade)
+                    } else {
+                        rgba(255, 255, 255, 0.08 * fade)
+                    },
+                );
+                draw_text_aligned(
+                    dc,
+                    fonts.meta,
+                    if snap.clock_analog_face { "Ana" } else { "Dig" },
+                    chip_r,
+                    if snap.clock_analog_face {
+                        rgba_f(acc_r, acc_g, acc_b, 0.96 * fade)
+                    } else {
+                        rgba(226, 232, 240, 0.78 * fade)
+                    },
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                hits.push(FloatingWidgetHit {
+                    x: chip_r.left,
+                    y: chip_r.top,
+                    w: 30.0,
+                    h: 15.0,
+                    action: UiAction::WidgetToggleClockAnalogFace,
+                });
+            }
             if floating_mode {
                 draw_text_aligned(
                     dc,
                     fonts.meta,
                     "Clock",
-                    rect(card_r.left + pad_x, hdr_top, ind_cx - 10.0, hdr_bot),
+                    rect(card_r.left + pad_x, hdr_top, ind_cx - 46.0, hdr_bot),
                     rgba(255, 255, 255, 0.58 * fade),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     true,
@@ -1357,6 +1668,113 @@ pub(crate) unsafe fn draw_widget_card_core(
             let bar_l = card_r.left + pad_x;
             let bar_r = card_r.right - pad_x;
             let bar_y = card_r.bottom - 10.0;
+            let static_clk = snap.effective_power_mode == NotchPowerMode::UltraBatterySaver;
+            if snap.clock_analog_face {
+                match tier {
+                    WidgetLayoutTier::Compact1x1 => {
+                        let dial_cy = (body_top + (bar_y - 16.0)) * 0.5;
+                        let dial_r = (((bar_y - 18.0) - body_top) * 0.46).clamp(16.0, 24.0);
+                        draw_analog_clock_face(
+                            dc,
+                            (card_r.left + card_r.right) * 0.5,
+                            dial_cy,
+                            dial_r,
+                            st.wHour,
+                            min,
+                            st.wSecond,
+                            st.wMilliseconds,
+                            static_clk,
+                            (acc_r, acc_g, acc_b),
+                            fade,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            &short_date,
+                            rect(bar_l, bar_y - 15.0, bar_r, bar_y - 1.0),
+                            rgba(226, 232, 240, 0.82 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                    }
+                    WidgetLayoutTier::Wide2x1 | WidgetLayoutTier::FullWide3x1 => {
+                        let dial_r = ((body_bot - body_top - 10.0) * 0.45).clamp(17.0, 24.0);
+                        let dial_cx = bar_l + dial_r + 6.0;
+                        let dial_cy = (body_top + bar_y - 6.0) * 0.5;
+                        draw_analog_clock_face(
+                            dc,
+                            dial_cx,
+                            dial_cy,
+                            dial_r,
+                            st.wHour,
+                            min,
+                            st.wSecond,
+                            st.wMilliseconds,
+                            static_clk,
+                            (acc_r, acc_g, acc_b),
+                            fade,
+                        );
+                        let tx_l = dial_cx + dial_r + 12.0;
+                        draw_text_aligned(
+                            dc,
+                            fonts.bold,
+                            &full_date,
+                            rect(tx_l, body_top + 4.0, bar_r, body_top + 22.0),
+                            rgba(226, 232, 240, 0.90 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                        draw_tnum_or_aligned(
+                            dc,
+                            tnum_ctx,
+                            fonts.meta,
+                            &format!("{} · Day {day_pct}%", if is_daytime { "Daytime" } else { "Night" }),
+                            rect(tx_l, body_top + 24.0, bar_r, body_bot - 12.0),
+                            rgba(148, 163, 184, 0.86 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                    }
+                    WidgetLayoutTier::Tall1x2 | WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull => {
+                        let dial_r = (((body_bot - body_top) * 0.34).min((bar_r - bar_l) * 0.34)).clamp(24.0, 44.0);
+                        let dial_cx = (bar_l + bar_r) * 0.5;
+                        let dial_cy = body_top + dial_r + 8.0;
+                        draw_analog_clock_face(
+                            dc,
+                            dial_cx,
+                            dial_cy,
+                            dial_r,
+                            st.wHour,
+                            min,
+                            st.wSecond,
+                            st.wMilliseconds,
+                            static_clk,
+                            (acc_r, acc_g, acc_b),
+                            fade,
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.bold,
+                            &full_date,
+                            rect(bar_l, dial_cy + dial_r + 8.0, bar_r, dial_cy + dial_r + 28.0),
+                            rgba(226, 232, 240, 0.92 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                        let day_y = (dial_cy + dial_r + 32.0).min(body_bot - 34.0);
+                        let day_card = rect(bar_l, day_y, bar_r, (body_bot - 14.0).max(day_y + 22.0));
+                        fill_rounded(dc, day_card, 10.0, rgba(24, 24, 28, 0.92 * fade));
+                        draw_tnum_or_aligned(
+                            dc,
+                            tnum_ctx,
+                            fonts.meta,
+                            &format!("{} · Day {day_pct}% elapsed", if is_daytime { "Daytime" } else { "Night" }),
+                            day_card,
+                            rgba(203, 213, 225, 0.88 * fade),
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                    }
+                }
+            } else {
             match tier {
                 WidgetLayoutTier::Compact1x1 => {
                     let meta_top = card_r.bottom - 29.0;
@@ -1469,6 +1887,7 @@ pub(crate) unsafe fn draw_widget_card_core(
                     );
                 }
             }
+            }
             fill_rounded(dc, rect(bar_l, bar_y, bar_r, bar_y + 3.5), 1.8, rgba(255, 255, 255, 0.12 * fade));
             fill_rounded(
                 dc,
@@ -1492,14 +1911,22 @@ pub(crate) unsafe fn draw_widget_card_core(
             let footer_top = card_r.bottom - 18.0;
             let vitals_body_w = (tw - pad_x * 2.0).max(64.0);
             let vitals_body_h = (footer_top - body_top - 4.0).max(32.0);
-            let layout_mode = compute_system_vitals_layout(tier, vitals_body_w, vitals_body_h);
+            let show_top_procs = matches!(tier, WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull)
+                && vitals_body_h >= 126.0;
+            let procs_section_h = if show_top_procs { 84.0 } else { 0.0 };
+            let top_vitals_h = if show_top_procs {
+                (vitals_body_h - procs_section_h - 6.0).max(46.0)
+            } else {
+                vitals_body_h
+            };
+            let layout_mode = compute_system_vitals_layout(tier, vitals_body_w, top_vitals_h);
 
             match layout_mode {
                 SystemVitalsVisualMode::HorizontalBars { cols, row_h } => {
                     let gap_x = 10.0_f32;
                     let col_w = ((vitals_body_w - gap_x * (cols.saturating_sub(1) as f32)) / cols.max(1) as f32).max(50.0);
                     let rows_per_col = 4_usize.div_ceil(cols.max(1));
-                    let eff_row_h = ((vitals_body_h / rows_per_col.max(1) as f32).min(row_h)).max(11.0);
+                    let eff_row_h = ((top_vitals_h / rows_per_col.max(1) as f32).min(row_h)).max(11.0);
                     for (vi, (lbl, pct_opt, col)) in vitals_items.into_iter().enumerate() {
                         let ci = vi % cols.max(1);
                         let ri = vi / cols.max(1);
@@ -1579,10 +2006,11 @@ pub(crate) unsafe fn draw_widget_card_core(
                     ..
                 } => {
                     let cell_w = vitals_body_w / cols.max(1) as f32;
-                    let show_panel = matches!(tier, WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull)
+                    let show_panel = !show_top_procs
+                        && matches!(tier, WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull)
                         && rows == 1
-                        && vitals_body_h >= ring_r * 2.0 + 62.0;
-                    let ring_zone_h = if show_panel { vitals_body_h - 38.0 } else { vitals_body_h };
+                        && top_vitals_h >= ring_r * 2.0 + 62.0;
+                    let ring_zone_h = if show_panel { top_vitals_h - 38.0 } else { top_vitals_h };
                     let row_h = ring_zone_h / rows.max(1) as f32;
                     let pct_font = if use_label_font { fonts.label } else { fonts.meta };
                     let half_vw = (inner_clear_diameter * 0.5).max(16.0);
@@ -1636,6 +2064,144 @@ pub(crate) unsafe fn draw_widget_card_core(
                     }
                 }
             }
+            if show_top_procs {
+                let proc_top = (footer_top - procs_section_h - 4.0).max(body_top + top_vitals_h + 4.0);
+                let proc_box = rect(card_r.left + pad_x, proc_top, card_r.right - pad_x, footer_top - 4.0);
+                fill_rounded(dc, proc_box, 10.0, rgba(24, 24, 28, 0.94 * fade));
+                draw_text_aligned(
+                    dc,
+                    fonts.meta,
+                    "Top Processes",
+                    rect(proc_box.left + 9.0, proc_box.top + 3.0, proc_box.right - 84.0, proc_box.top + 18.0),
+                    rgba(148, 163, 184, 0.88 * fade),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+                // CPU | RAM sort toggle pills
+                let cpu_sort_r = rect(proc_box.right - 74.0, proc_box.top + 3.0, proc_box.right - 41.0, proc_box.top + 18.0);
+                let ram_sort_r = rect(proc_box.right - 39.0, proc_box.top + 3.0, proc_box.right - 6.0, proc_box.top + 18.0);
+                let cpu_sel = snap.vitals_proc_sort == crate::widgets::hud_monitors::ProcessSortMode::Cpu;
+                fill_rounded(
+                    dc,
+                    cpu_sort_r,
+                    5.0,
+                    if cpu_sel { rgba_f(acc_r, acc_g, acc_b, 0.28 * fade) } else { rgba(34, 34, 39, 0.9 * fade) },
+                );
+                fill_rounded(
+                    dc,
+                    ram_sort_r,
+                    5.0,
+                    if !cpu_sel { rgba_f(acc_r, acc_g, acc_b, 0.28 * fade) } else { rgba(34, 34, 39, 0.9 * fade) },
+                );
+                draw_text_aligned(
+                    dc,
+                    fonts.meta,
+                    "CPU",
+                    cpu_sort_r,
+                    if cpu_sel { rgba(255, 255, 255, 0.98 * fade) } else { rgba(161, 161, 175, 0.84 * fade) },
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                draw_text_aligned(
+                    dc,
+                    fonts.meta,
+                    "RAM",
+                    ram_sort_r,
+                    if !cpu_sel { rgba(255, 255, 255, 0.98 * fade) } else { rgba(161, 161, 175, 0.84 * fade) },
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                if !is_editing {
+                    hits.push(FloatingWidgetHit {
+                        x: cpu_sort_r.left,
+                        y: cpu_sort_r.top,
+                        w: cpu_sort_r.right - cpu_sort_r.left,
+                        h: 16.0,
+                        action: UiAction::VitalsSetProcessSort(crate::widgets::hud_monitors::ProcessSortMode::Cpu),
+                    });
+                    hits.push(FloatingWidgetHit {
+                        x: ram_sort_r.left,
+                        y: ram_sort_r.top,
+                        w: ram_sort_r.right - ram_sort_r.left,
+                        h: 16.0,
+                        action: UiAction::VitalsSetProcessSort(crate::widgets::hud_monitors::ProcessSortMode::Ram),
+                    });
+                }
+
+                let rows_top = proc_box.top + 20.0;
+                let row_h = ((proc_box.bottom - rows_top - 4.0) / 3.0).clamp(16.0, 22.0);
+                if snap.vitals_top_processes.is_empty() {
+                    draw_text_aligned(
+                        dc,
+                        fonts.meta,
+                        "Sampling active processes...",
+                        rect(proc_box.left + 9.0, rows_top, proc_box.right - 9.0, proc_box.bottom - 4.0),
+                        rgba(148, 163, 184, 0.72 * fade),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
+                } else {
+                    for (pi, p) in snap.vitals_top_processes.iter().take(3).enumerate() {
+                        let py = rows_top + pi as f32 * row_h;
+                        let protected = crate::widgets::hud_monitors::is_protected_process(&p.name);
+                        let end_w = 34.0_f32;
+                        let metric_w = 78.0_f32;
+                        let name_right = (proc_box.right - end_w - metric_w - 14.0).max(proc_box.left + 64.0);
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            &p.name,
+                            rect(proc_box.left + 9.0, py, name_right, py + row_h),
+                            rgba(244, 244, 248, 0.92 * fade),
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            true,
+                        );
+                        let m_lbl = format!("{:.0}% · {}M", p.cpu_pct, p.ram_mb);
+                        draw_tnum_or_aligned(
+                            dc,
+                            tnum_ctx,
+                            fonts.meta,
+                            &m_lbl,
+                            rect(name_right + 2.0, py, proc_box.right - end_w - 12.0, py + row_h),
+                            rgba(161, 161, 175, 0.88 * fade),
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        );
+                        let end_r = rect(proc_box.right - end_w - 6.0, py + 1.5, proc_box.right - 6.0, py + row_h - 1.5);
+                        fill_rounded(
+                            dc,
+                            end_r,
+                            5.0,
+                            if protected {
+                                rgba(36, 36, 42, 0.75 * fade)
+                            } else {
+                                rgba(244, 63, 94, 0.24 * fade)
+                            },
+                        );
+                        draw_text_aligned(
+                            dc,
+                            fonts.meta,
+                            if protected { "Sys" } else { "End" },
+                            end_r,
+                            if protected {
+                                rgba(148, 163, 184, 0.60 * fade)
+                            } else {
+                                rgba(254, 202, 202, 0.96 * fade)
+                            },
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            true,
+                        );
+                        if !is_editing && !protected {
+                            hits.push(FloatingWidgetHit {
+                                x: end_r.left,
+                                y: end_r.top,
+                                w: end_w,
+                                h: row_h - 3.0,
+                                action: UiAction::VitalsTerminateProcess(p.pid, p.name.clone()),
+                            });
+                        }
+                    }
+                }
+            }
             let nens_usage_str = if let Some((ram_mb, cpu_t, gpu_t)) = snap.system_stats {
                 let cpu_pct = (cpu_t as f32 / 10.0).max(0.0);
                 if matches!(tier, WidgetLayoutTier::Compact1x1 | WidgetLayoutTier::Tall1x2) {
@@ -1651,7 +2217,14 @@ pub(crate) unsafe fn draw_widget_card_core(
             draw_tnum_or_aligned(dc, tnum_ctx, fonts.meta, &nens_usage_str, usage_r, rgba(161, 161, 170, 0.88 * fade), DWRITE_TEXT_ALIGNMENT_LEADING);
         }
         WidgetId::QuickActions => {
-            let q_items: [(&str, &str, bool, D2D1_COLOR_F, UiAction); 4] = [
+            let q_items: [(&str, &str, bool, D2D1_COLOR_F, UiAction); 5] = [
+                (
+                    "Screenshot",
+                    "Snip",
+                    false,
+                    rgba(56, 189, 248, fade),
+                    UiAction::AiStartSnip,
+                ),
                 (
                     if snap.mic_muted { "Mic Muted" } else { "Mute Mic" },
                     if snap.mic_muted { "Muted" } else { "Mic" },
@@ -1687,7 +2260,7 @@ pub(crate) unsafe fn draw_widget_card_core(
                 WidgetLayoutTier::Compact1x1 => {
                     let btn_w = (tw - qa_pad * 2.0 - qa_gap) * 0.5;
                     let btn_h = ((th - 31.0 - qa_gap) * 0.5).clamp(24.0, 40.0);
-                    for (qi, (_qlbl, qshort, qon, qcol, qact)) in q_items.into_iter().enumerate() {
+                    for (qi, (_qlbl, qshort, qon, qcol, qact)) in q_items.into_iter().take(4).enumerate() {
                         let col = qi % 2;
                         let row = qi / 2;
                         let bx = card_r.left + qa_pad + col as f32 * (btn_w + qa_gap);
@@ -1733,9 +2306,9 @@ pub(crate) unsafe fn draw_widget_card_core(
                     }
                 }
                 WidgetLayoutTier::FullWide3x1 => {
-                    let btn_w = (tw - qa_pad * 2.0 - qa_gap * 3.0) * 0.25;
+                    let btn_w = (tw - qa_pad * 2.0 - qa_gap * 4.0) / 5.0;
                     let btn_h = (body_bot - body_top).clamp(28.0, 68.0);
-                    for (qi, (qlbl, _qshort, qon, qcol, qact)) in q_items.into_iter().enumerate() {
+                    for (qi, (qlbl, qshort, qon, qcol, qact)) in q_items.into_iter().enumerate() {
                         let bx = card_r.left + qa_pad + qi as f32 * (btn_w + qa_gap);
                         let by = body_top;
                         let br = rect(bx, by, bx + btn_w, by + btn_h);
@@ -1761,7 +2334,7 @@ pub(crate) unsafe fn draw_widget_card_core(
                         draw_text_aligned(
                             dc,
                             fonts.label,
-                            qlbl,
+                            if btn_w < 84.0 { qshort } else { qlbl },
                             rect(bx + 4.0, by + btn_h * 0.55, br.right - 4.0, br.bottom - 4.0),
                             if qon { rgba(255, 255, 255, 0.98 * fade) } else { rgba(226, 232, 240, 0.88 * fade) },
                             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1780,7 +2353,7 @@ pub(crate) unsafe fn draw_widget_card_core(
                 }
                 WidgetLayoutTier::Tall1x2 => {
                     let btn_w = (tw - qa_pad * 2.0).max(60.0);
-                    let btn_h = ((body_bot - body_top - qa_gap * 3.0) / 4.0).clamp(24.0, 56.0);
+                    let btn_h = ((body_bot - body_top - qa_gap * 4.0) / 5.0).clamp(22.0, 46.0);
                     for (qi, (qlbl, _qshort, qon, qcol, qact)) in q_items.into_iter().enumerate() {
                         let bx = card_r.left + qa_pad;
                         let by = body_top + qi as f32 * (btn_h + qa_gap);
@@ -1825,13 +2398,15 @@ pub(crate) unsafe fn draw_widget_card_core(
                     }
                 }
                 WidgetLayoutTier::Wide2x1 | WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull => {
-                    let btn_w = (tw - qa_pad * 2.0 - qa_gap) * 0.5;
                     let btn_h = ((body_bot - body_top - qa_gap) * 0.5).clamp(24.0, 96.0);
-                    for (qi, (qlbl, _qshort, qon, qcol, qact)) in q_items.into_iter().enumerate() {
-                        let col = qi % 2;
-                        let row = qi / 2;
-                        let bx = card_r.left + qa_pad + col as f32 * (btn_w + qa_gap);
-                        let by = body_top + row as f32 * (btn_h + qa_gap);
+                    for (qi, (qlbl, qshort, qon, qcol, qact)) in q_items.into_iter().enumerate() {
+                        let (bx, by, btn_w) = if qi < 3 {
+                            let w3 = (tw - qa_pad * 2.0 - qa_gap * 2.0) / 3.0;
+                            (card_r.left + qa_pad + qi as f32 * (w3 + qa_gap), body_top, w3)
+                        } else {
+                            let w2 = (tw - qa_pad * 2.0 - qa_gap) * 0.5;
+                            (card_r.left + qa_pad + (qi - 3) as f32 * (w2 + qa_gap), body_top + btn_h + qa_gap, w2)
+                        };
                         let br = rect(bx, by, bx + btn_w, by + btn_h);
                         fill_rounded(
                             dc,
@@ -1854,9 +2429,9 @@ pub(crate) unsafe fn draw_widget_card_core(
                         );
                         draw_text_aligned(
                             dc,
-                            fonts.label,
-                            qlbl,
-                            rect(bx + 28.0, br.top, br.right - 6.0, br.bottom),
+                            if btn_w < 90.0 { fonts.meta } else { fonts.label },
+                            if btn_w < 90.0 { qshort } else { qlbl },
+                            rect(bx + 26.0, br.top, br.right - 6.0, br.bottom),
                             if qon {
                                 rgba(255, 255, 255, 0.98 * fade)
                             } else {
@@ -2040,15 +2615,48 @@ pub(crate) unsafe fn draw_widget_card_core(
                     let cycle_top = if extra_card {
                         let info_r = rect(card_r.left + pad_x, seg_y + seg_h + 10.0, card_r.right - pad_x, body_bot - 38.0);
                         fill_rounded(dc, info_r, 10.0, rgba(24, 24, 28, 0.92 * fade));
-                        draw_tnum_or_aligned(
-                            dc,
-                            tnum_ctx,
-                            fonts.label,
-                            &format!("Source: {power_src} · Active Plan: {}", snap.windows_power_plan.label()),
-                            rect(info_r.left + 12.0, info_r.top, info_r.right - 12.0, info_r.bottom),
-                            rgba(226, 232, 240, 0.90 * fade),
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
-                        );
+                        let mut bat_line = format!("Source: {power_src}");
+                        if snap.system_vitals.battery_pct.is_some() {
+                            if let Some(w_lbl) = crate::widgets::audio_power::format_battery_watts(&snap.battery_details) {
+                                bat_line.push_str(&format!(" · {w_lbl}"));
+                            }
+                            if let Some(rem) = snap.battery_details.remaining_secs {
+                                bat_line.push_str(&format!(
+                                    " · {} left",
+                                    crate::widgets::audio_power::format_battery_remaining(rem)
+                                ));
+                            }
+                        }
+                        if info_r.bottom - info_r.top >= 46.0 {
+                            draw_tnum_or_aligned(
+                                dc,
+                                tnum_ctx,
+                                fonts.label,
+                                &bat_line,
+                                rect(info_r.left + 12.0, info_r.top + 6.0, info_r.right - 12.0, info_r.top + 26.0),
+                                rgba(226, 232, 240, 0.94 * fade),
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                            );
+                            draw_text_aligned(
+                                dc,
+                                fonts.meta,
+                                &format!("Active Plan: {}", snap.windows_power_plan.label()),
+                                rect(info_r.left + 12.0, info_r.top + 26.0, info_r.right - 12.0, info_r.bottom - 4.0),
+                                rgba(161, 161, 175, 0.86 * fade),
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                                true,
+                            );
+                        } else {
+                            draw_tnum_or_aligned(
+                                dc,
+                                tnum_ctx,
+                                fonts.label,
+                                &format!("{bat_line} · {}", snap.windows_power_plan.label()),
+                                rect(info_r.left + 12.0, info_r.top, info_r.right - 12.0, info_r.bottom),
+                                rgba(226, 232, 240, 0.90 * fade),
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                            );
+                        }
                         body_bot - 30.0
                     } else {
                         (seg_y + seg_h + 8.0).min(body_bot - 28.0)
@@ -2326,6 +2934,253 @@ pub(crate) unsafe fn draw_widget_card_core(
                 });
             }
         }
+        WidgetId::LiveTicker => {
+            let mode = snap.live_ticker_mode;
+            let pill_w = 50.0_f32;
+            let pill_right = card_r.right - if show_popout_badge || edit_mode_t > 0.15 { 32.0 } else { pad_x };
+            let mode_r = rect(pill_right - pill_w, hdr_top - 1.0, pill_right, hdr_bot + 1.0);
+            fill_rounded(dc, mode_r, 6.5, rgba_f(acc_r, acc_g, acc_b, 0.22 * fade));
+            stroke_rounded(dc, mode_r, 6.5, rgba_f(acc_r, acc_g, acc_b, 0.45 * fade), 0.8);
+            draw_text_aligned(
+                dc,
+                fonts.meta,
+                mode.short_label(),
+                mode_r,
+                rgba(244, 244, 248, 0.96 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if !is_editing {
+                hits.push(FloatingWidgetHit {
+                    x: mode_r.left - 2.0,
+                    y: mode_r.top - 2.0,
+                    w: pill_w + 4.0,
+                    h: 20.0,
+                    action: UiAction::LiveTickerCycleMode,
+                });
+            }
+
+            let matched_snap = snap
+                .live_ticker
+                .as_ref()
+                .filter(|s| s.mode == mode);
+            let items: &[crate::widgets::live_ticker::TickerItem] = matched_snap
+                .map(|s| s.items.as_slice())
+                .unwrap_or(&[]);
+
+            let chg_color = |chg_opt: Option<f32>, is_live: bool| -> D2D1_COLOR_F {
+                if is_live {
+                    rgba(52, 211, 153, 0.98 * fade)
+                } else if let Some(c) = chg_opt {
+                    if c > 0.005 {
+                        rgba(52, 211, 153, 0.96 * fade)
+                    } else if c < -0.005 {
+                        rgba(251, 113, 133, 0.96 * fade)
+                    } else {
+                        rgba(161, 161, 170, 0.90 * fade)
+                    }
+                } else {
+                    rgba(147, 197, 253, 0.92 * fade)
+                }
+            };
+
+            if items.is_empty() {
+                let msg = matched_snap
+                    .and_then(|s| s.offline_error.as_deref())
+                    .unwrap_or("Syncing live feed...");
+                draw_text_aligned(
+                    dc,
+                    fonts.label,
+                    msg,
+                    rect(card_r.left + pad_x, body_top + 6.0, card_r.right - pad_x, body_bot - 22.0),
+                    rgba(203, 213, 225, 0.80 * fade),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                let ref_r = rect(card_r.left + pad_x, body_bot - 22.0, card_r.right - pad_x, body_bot);
+                fill_rounded(dc, ref_r, 8.0, rgba(26, 26, 29, 0.96 * fade));
+                draw_text_aligned(
+                    dc,
+                    fonts.meta,
+                    "Tap to Refresh",
+                    ref_r,
+                    rgba(147, 197, 253, 0.94 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                if !is_editing {
+                    hits.push(FloatingWidgetHit {
+                        x: ref_r.left,
+                        y: ref_r.top,
+                        w: ref_r.right - ref_r.left,
+                        h: ref_r.bottom - ref_r.top,
+                        action: UiAction::LiveTickerRefreshNow,
+                    });
+                }
+            } else {
+                let show_footer = matches!(
+                    tier,
+                    WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull | WidgetLayoutTier::Tall1x2
+                );
+                let list_bot = if show_footer { body_bot - 18.0 } else { body_bot };
+                match tier {
+                    WidgetLayoutTier::Compact1x1 => {
+                        let max_rows = 2;
+                        let row_h = ((list_bot - body_top) / max_rows as f32).clamp(22.0, 32.0);
+                        for (ti, it) in items.iter().take(max_rows).enumerate() {
+                            let ry = body_top + ti as f32 * row_h;
+                            draw_text_aligned(
+                                dc,
+                                fonts.meta,
+                                &it.symbol,
+                                rect(card_r.left + pad_x, ry, card_r.left + tw * 0.48, ry + row_h),
+                                rgba(226, 232, 240, 0.86 * fade),
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                                true,
+                            );
+                            let val_col = if it.is_live {
+                                rgba(52, 211, 153, 0.98 * fade)
+                            } else {
+                                rgba(255, 255, 255, 0.96 * fade)
+                            };
+                            draw_tnum_or_aligned(
+                                dc,
+                                tnum_ctx,
+                                fonts.bold,
+                                &it.primary,
+                                rect(card_r.left + tw * 0.44, ry, card_r.right - pad_x, ry + row_h),
+                                val_col,
+                                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            );
+                        }
+                    }
+                    WidgetLayoutTier::Wide2x1 | WidgetLayoutTier::FullWide3x1 => {
+                        let cols = if tier == WidgetLayoutTier::FullWide3x1 { 3 } else { 2 };
+                        let gap_x = 8.0_f32;
+                        let card_w = ((tw - pad_x * 2.0 - gap_x * (cols as f32 - 1.0)) / cols as f32).max(76.0);
+                        for (ti, it) in items.iter().take(cols).enumerate() {
+                            let bx = card_r.left + pad_x + ti as f32 * (card_w + gap_x);
+                            let br = rect(bx, body_top + 2.0, bx + card_w, list_bot - 2.0);
+                            fill_rounded(dc, br, 9.0, rgba(24, 24, 28, 0.94 * fade));
+                            draw_text_aligned(
+                                dc,
+                                fonts.meta,
+                                &it.symbol,
+                                rect(br.left + 8.0, br.top + 4.0, br.right - 8.0, br.top + 18.0),
+                                rgba(161, 161, 175, 0.88 * fade),
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                                true,
+                            );
+                            draw_tnum_or_aligned(
+                                dc,
+                                tnum_ctx,
+                                fonts.title,
+                                &it.primary,
+                                rect(br.left + 8.0, br.top + 18.0, br.right - 8.0, br.bottom - 14.0),
+                                rgba(255, 255, 255, 0.98 * fade),
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                            );
+                            let sec_txt = if it.is_live {
+                                format!("● {}", it.secondary)
+                            } else {
+                                it.secondary.clone()
+                            };
+                            draw_tnum_or_aligned(
+                                dc,
+                                tnum_ctx,
+                                fonts.meta,
+                                &sec_txt,
+                                rect(br.left + 8.0, br.bottom - 16.0, br.right - 8.0, br.bottom - 3.0),
+                                chg_color(it.change_pct, it.is_live),
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                            );
+                        }
+                    }
+                    WidgetLayoutTier::Tall1x2 | WidgetLayoutTier::Large2x2 | WidgetLayoutTier::FeatureFull => {
+                        let max_rows = match tier {
+                            WidgetLayoutTier::Tall1x2 => 4,
+                            WidgetLayoutTier::Large2x2 => 4,
+                            WidgetLayoutTier::FeatureFull => 6,
+                            _ => 3,
+                        };
+                        let avail_h = (list_bot - body_top - 4.0).max(32.0);
+                        let row_h = (avail_h / max_rows.max(1) as f32).clamp(22.0, 34.0);
+                        for (ti, it) in items.iter().take(max_rows).enumerate() {
+                            let ry = body_top + 2.0 + ti as f32 * row_h;
+                            let rr = rect(card_r.left + pad_x, ry, card_r.right - pad_x, ry + row_h - 4.0);
+                            fill_rounded(dc, rr, 8.0, rgba(24, 24, 28, 0.92 * fade));
+                            draw_text_aligned(
+                                dc,
+                                fonts.label,
+                                &it.symbol,
+                                rect(rr.left + 9.0, rr.top, rr.left + (rr.right - rr.left) * 0.44, rr.bottom),
+                                rgba(244, 244, 248, 0.94 * fade),
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                                true,
+                            );
+                            let mid_x = rr.left + (rr.right - rr.left) * 0.44;
+                            let right_meta_w = if tier == WidgetLayoutTier::Tall1x2 { 44.0 } else { 64.0 };
+                            draw_tnum_or_aligned(
+                                dc,
+                                tnum_ctx,
+                                fonts.bold,
+                                &it.primary,
+                                rect(mid_x, rr.top, rr.right - right_meta_w - 6.0, rr.bottom),
+                                rgba(255, 255, 255, 0.98 * fade),
+                                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            );
+                            let sec_txt = if it.is_live {
+                                format!("● {}", it.secondary)
+                            } else {
+                                it.secondary.clone()
+                            };
+                            draw_tnum_or_aligned(
+                                dc,
+                                tnum_ctx,
+                                fonts.meta,
+                                &sec_txt,
+                                rect(rr.right - right_meta_w, rr.top, rr.right - 8.0, rr.bottom),
+                                chg_color(it.change_pct, it.is_live),
+                                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            );
+                        }
+                    }
+                }
+                if show_footer {
+                    let is_stale = matched_snap.is_some_and(|s| s.stale);
+                    let foot_lbl = if is_stale {
+                        matched_snap
+                            .and_then(|s| s.offline_error.as_deref())
+                            .unwrap_or("Cached · Tap to refresh")
+                    } else {
+                        "Live 60s · Tap to refresh"
+                    };
+                    let foot_r = rect(card_r.left + pad_x, body_bot - 15.0, card_r.right - pad_x, card_r.bottom - 4.0);
+                    draw_text_aligned(
+                        dc,
+                        fonts.meta,
+                        foot_lbl,
+                        foot_r,
+                        if is_stale {
+                            rgba(251, 191, 36, 0.88 * fade)
+                        } else {
+                            rgba(161, 161, 170, 0.82 * fade)
+                        },
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        true,
+                    );
+                    if !is_editing {
+                        hits.push(FloatingWidgetHit {
+                            x: foot_r.left,
+                            y: foot_r.top - 2.0,
+                            w: foot_r.right - foot_r.left,
+                            h: 18.0,
+                            action: UiAction::LiveTickerRefreshNow,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // Header Float Mode animated pop-out badge (hidden by default in normal mode!)
@@ -2555,42 +3410,44 @@ pub(super) unsafe fn draw_page_widgets(
     let edit_t = app.widgets_edit_t.value.clamp(0.0, 1.0);
     let float_mode_t = app.widgets_float_mode_t.value.clamp(0.0, 1.0);
 
-    // Header Strip:
+    // Header Strip aligned to unified 9-tab baseline:
     // - Normal / Float Mode: "Widgets" + [Dock All] + [Float] + [Edit]
     // - Edit Mode: "Edit Widgets" + hint + [Reset] + [Done]
-    let hdr_h = 24.0_f32;
-    let hdr_y = y + 2.0;
+    let hdr_m = tab_header_metrics(CarouselPage::Widgets);
+    let hdr_h = hdr_m.height_dip;
+    let hdr_y = y + hdr_m.action_top_offset_dip;
+    let hdr_bot = hdr_y + hdr_m.action_h_dip;
     let edit_w = if edit_mode { 58.0 } else { 60.0 };
-    let edit_r = rect(x + w - 8.0 - edit_w, hdr_y, x + w - 8.0, hdr_y + 22.0);
+    let edit_r = rect(x + w - 8.0 - edit_w, hdr_y, x + w - 8.0, hdr_bot);
     let float_w = 64.0_f32;
     let reset_w = 56.0_f32;
     let dock_w = 68.0_f32;
     let show_dock_all = detached_count > 0 && !edit_mode;
 
     let second_r = if edit_mode {
-        rect(edit_r.left - 6.0 - reset_w, hdr_y, edit_r.left - 6.0, hdr_y + 22.0)
+        rect(edit_r.left - 6.0 - reset_w, hdr_y, edit_r.left - 6.0, hdr_bot)
     } else {
-        rect(edit_r.left - 6.0 - float_w, hdr_y, edit_r.left - 6.0, hdr_y + 22.0)
+        rect(edit_r.left - 6.0 - float_w, hdr_y, edit_r.left - 6.0, hdr_bot)
     };
-    let dock_r = rect(second_r.left - 6.0 - dock_w, hdr_y, second_r.left - 6.0, hdr_y + 22.0);
+    let dock_r = rect(second_r.left - 6.0 - dock_w, hdr_y, second_r.left - 6.0, hdr_bot);
     let title_right = if show_dock_all { dock_r.left - 8.0 } else { second_r.left - 8.0 };
 
     if edit_mode {
         draw_text_aligned(
             dc,
-            &gpu.styles.bold,
+            &gpu.styles.title,
             "Edit Widgets",
-            rect(x + 8.0, hdr_y, (x + 110.0).min(title_right), hdr_y + 22.0),
+            rect(x + 8.0, y + hdr_m.title_y_offset_dip, (x + 124.0).min(title_right), y + hdr_h),
             rgba(244, 246, 252, 0.96 * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
         );
-        if title_right > x + 126.0 {
+        if title_right > x + 136.0 {
             draw_text_aligned(
                 dc,
                 &gpu.styles.small,
                 "Drag cards to reorder · Drag edges to resize",
-                rect(x + 106.0, hdr_y + 1.0, title_right, hdr_y + 22.0),
+                rect(x + 122.0, hdr_y, title_right, hdr_bot),
                 rgba(148, 163, 184, 0.80 * fade),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
@@ -2599,9 +3456,9 @@ pub(super) unsafe fn draw_page_widgets(
     } else {
         draw_text_aligned(
             dc,
-            &gpu.styles.bold,
+            &gpu.styles.title,
             "Widgets",
-            rect(x + 8.0, hdr_y, title_right, hdr_y + 22.0),
+            rect(x + 8.0, y + hdr_m.title_y_offset_dip, title_right, y + hdr_h),
             rgba(244, 246, 252, 0.94 * fade),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             true,
@@ -2609,7 +3466,9 @@ pub(super) unsafe fn draw_page_widgets(
     }
 
     if show_dock_all {
-        fill_rounded(dc, dock_r, 8.0, rgba(24, 24, 29, 0.94 * fade));
+        let (dh, dp) = app.control_anim(action_control_id(&UiAction::WidgetDockAll));
+        dc.SetTransform(&(scale_around_point((dock_r.left + dock_r.right) * 0.5, (dock_r.top + dock_r.bottom) * 0.5, button_tactile_scale(dh, dp)) * base_tx));
+        fill_rounded(dc, dock_r, 8.0, rgba(24, 24, 29, (0.90 + 0.08 * dh) * fade));
         stroke_rounded(dc, dock_r, 8.0, rgba(255, 255, 255, 0.08 * fade), 0.85);
         draw_text_aligned(
             dc,
@@ -2620,13 +3479,15 @@ pub(super) unsafe fn draw_page_widgets(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
+        dc.SetTransform(&base_tx);
         if interactive {
-            push_hit(app, cx, sc, dock_r.left, dock_r.top, dock_w, 22.0, UiAction::WidgetDockAll);
+            push_hit(app, cx, sc, dock_r.left, dock_r.top, dock_w, hdr_m.action_h_dip, UiAction::WidgetDockAll);
         }
     }
 
     if edit_mode {
-        let (rh, _) = app.control_anim(action_control_id(&UiAction::WidgetsResetLayout));
+        let (rh, rp) = app.control_anim(action_control_id(&UiAction::WidgetsResetLayout));
+        dc.SetTransform(&(scale_around_point((second_r.left + second_r.right) * 0.5, (second_r.top + second_r.bottom) * 0.5, button_tactile_scale(rh, rp)) * base_tx));
         fill_rounded(dc, second_r, 8.0, rgba(24, 24, 29, (0.86 + 0.12 * rh) * fade));
         stroke_rounded(dc, second_r, 8.0, rgba(255, 255, 255, 0.10 * fade), 0.9);
         draw_text_aligned(
@@ -2638,12 +3499,14 @@ pub(super) unsafe fn draw_page_widgets(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
+        dc.SetTransform(&base_tx);
         if interactive {
-            push_hit(app, cx, sc, second_r.left, second_r.top, reset_w, 22.0, UiAction::WidgetsResetLayout);
+            push_hit(app, cx, sc, second_r.left, second_r.top, reset_w, hdr_m.action_h_dip, UiAction::WidgetsResetLayout);
         }
     } else {
-        let (fh, _) = app.control_anim(action_control_id(&UiAction::WidgetsToggleFloatMode));
+        let (fh, fp) = app.control_anim(action_control_id(&UiAction::WidgetsToggleFloatMode));
         let float_on = app.widgets_float_mode;
+        dc.SetTransform(&(scale_around_point((second_r.left + second_r.right) * 0.5, (second_r.top + second_r.bottom) * 0.5, button_tactile_scale(fh, fp)) * base_tx));
         fill_rounded(
             dc,
             second_r,
@@ -2688,12 +3551,14 @@ pub(super) unsafe fn draw_page_widgets(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             true,
         );
+        dc.SetTransform(&base_tx);
         if interactive {
-            push_hit(app, cx, sc, second_r.left, second_r.top, float_w, 22.0, UiAction::WidgetsToggleFloatMode);
+            push_hit(app, cx, sc, second_r.left, second_r.top, float_w, hdr_m.action_h_dip, UiAction::WidgetsToggleFloatMode);
         }
     }
 
-    let (eh, _) = app.control_anim(action_control_id(&UiAction::WidgetsToggleCustomize));
+    let (eh, ep) = app.control_anim(action_control_id(&UiAction::WidgetsToggleCustomize));
+    dc.SetTransform(&(scale_around_point((edit_r.left + edit_r.right) * 0.5, (edit_r.top + edit_r.bottom) * 0.5, button_tactile_scale(eh, ep)) * base_tx));
     fill_rounded(
         dc,
         edit_r,
@@ -2737,8 +3602,9 @@ pub(super) unsafe fn draw_page_widgets(
             true,
         );
     }
+    dc.SetTransform(&base_tx);
     if interactive {
-        push_hit(app, cx, sc, edit_r.left, edit_r.top, edit_w, 22.0, UiAction::WidgetsToggleCustomize);
+        push_hit(app, cx, sc, edit_r.left, edit_r.top, edit_w, hdr_m.action_h_dip, UiAction::WidgetsToggleCustomize);
     }
 
     let grid_x = x + 6.0;
@@ -2840,6 +3706,39 @@ pub(super) unsafe fn draw_page_widgets(
     let resize_opt = app.widget_resize;
     let clip_r = rect(grid_x - 2.0, grid_y - 2.0, grid_x + grid_w + 4.0, grid_y + view_h + 2.0);
     dc.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    // Subtle 3x3 snap grid dots & cell boundaries while Edit Mode is active
+    if edit_t > 0.01 {
+        let guide_cols = metrics.cols.max(3).min(3);
+        let guide_rows = metrics.total_rows.max(3);
+        let guide_stroke = rgba(255, 255, 255, 0.06 * edit_t * fade);
+        let dot_col = rgba(255, 255, 255, 0.24 * edit_t * fade);
+        for rr_i in 0..guide_rows {
+            for cc_i in 0..guide_cols {
+                let gx0 = grid_x + cc_i as f32 * (metrics.cell_w + metrics.gap);
+                let gy0 = grid_y + rr_i as f32 * (metrics.cell_h + metrics.gap) - scroll_y;
+                if gy0 + metrics.cell_h < grid_y || gy0 > grid_y + view_h {
+                    continue;
+                }
+                stroke_rounded(
+                    dc,
+                    rect(gx0, gy0, gx0 + metrics.cell_w, gy0 + metrics.cell_h),
+                    12.0,
+                    guide_stroke,
+                    0.85,
+                );
+                for (dx, dy) in [
+                    (gx0 + 6.0, gy0 + 6.0),
+                    (gx0 + metrics.cell_w - 6.0, gy0 + 6.0),
+                    (gx0 + 6.0, gy0 + metrics.cell_h - 6.0),
+                    (gx0 + metrics.cell_w - 6.0, gy0 + metrics.cell_h - 6.0),
+                    (gx0 + metrics.cell_w * 0.5, gy0 + metrics.cell_h * 0.5),
+                ] {
+                    fill_rounded(dc, rect(dx - 0.9, dy - 0.9, dx + 0.9, dy + 0.9), 0.9, dot_col);
+                }
+            }
+        }
+    }
 
     let mut dragged_slot: Option<(BentoGridSlot, f32, f32, f32, f32)> = None;
     let mut resized_slot: Option<(BentoGridSlot, f32, f32, f32, f32)> = None;

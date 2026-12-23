@@ -168,11 +168,37 @@ impl AppState {
                 is_transformable: is_img,
                 is_link,
                 is_clip: true,
+                is_batch: false,
+                can_merge_pdf: false,
                 url,
             });
         }
 
         let is_phone_card = (card_key & 0x4000_0000_0000_0000) != 0;
+        let selected = if is_phone_card {
+            &self.phone_selected_paths
+        } else {
+            &self.shelf_selected_paths
+        };
+        if selected.len() >= 2 {
+            let mergeable_cnt = selected
+                .iter()
+                .filter(|p| crate::widgets::pdf_merge::is_pdf_mergeable_path(p))
+                .count();
+            return Some(ShelfCtxMenu {
+                target: ShelfCtxTarget::BatchSelected,
+                x,
+                y,
+                is_image: false,
+                is_transformable: false,
+                is_link: false,
+                is_clip: false,
+                is_batch: true,
+                can_merge_pdf: mergeable_cnt >= 2,
+                url: None,
+            });
+        }
+
         let raw_id = card_key & 0x3FFF_FFFF_FFFF_FFFF;
         if raw_id == 0 {
             return None;
@@ -206,6 +232,8 @@ impl AppState {
             is_transformable,
             is_link: false,
             is_clip: false,
+            is_batch: false,
+            can_merge_pdf: false,
             url: None,
         })
     }
@@ -827,6 +855,7 @@ impl AppState {
                     } else {
                         self.shelf_scroll = raw;
                     }
+                    self.mark_scrollbar_active(OledScrollId::ShelfList);
                 }
                 self.dirty = true;
             }
@@ -1228,7 +1257,7 @@ impl AppState {
             UiAction::LightboxScrollDelta(delta) => {
                 self.lightbox_scroll = (self.lightbox_scroll + delta).clamp(0.0, self.lightbox_max_scroll);
                 *wants_focus = true;
-                self.dirty = true;
+                self.mark_scrollbar_active(OledScrollId::LightboxText);
             }
             UiAction::ShelfContinuityCamera => {
                 if let Some((dev, tok)) = self.require_paired_phone(hwnd) {
@@ -1653,6 +1682,7 @@ impl AppState {
             }
             UiAction::ClipboardShowQr(text) => {
                 if !text.trim().is_empty() {
+                    self.qr_generator_open = false;
                     self.clipboard_qr_text = Some(text);
                     self.clipboard_qr_t.set_target(1.0);
                     self.dirty = true;
@@ -1660,6 +1690,179 @@ impl AppState {
             }
             UiAction::ClipboardCloseQr => {
                 self.clipboard_qr_t.set_target(0.0);
+                if matches!(
+                    self.focused_field,
+                    FocusedField::QrCustomInput | FocusedField::QrWifiSsid | FocusedField::QrWifiPass
+                ) {
+                    self.focused_field = FocusedField::None;
+                }
+                self.dirty = true;
+            }
+            UiAction::ClipboardOpenQrGenerator => {
+                if self.lifecycle != NotchLifecycle::Expanded {
+                    self.expand_page(CarouselPage::Shelf);
+                }
+                self.cmd_palette_open = false;
+                self.notif_inbox_open = false;
+                self.qr_generator_open = true;
+                if self.qr_custom_text.trim().is_empty() {
+                    if let Some(clip) = self.clipboard_history.items.iter().find_map(|e| match &e.payload {
+                        ClipboardPayload::Text(t) if !t.trim().is_empty() && t.len() <= 400 => Some(t.trim().to_string()),
+                        _ => None,
+                    }) {
+                        self.qr_custom_text = clip;
+                    }
+                }
+                self.clipboard_qr_text = self.active_qr_payload().or_else(|| Some(String::new()));
+                self.clipboard_qr_t.set_target(1.0);
+                self.focused_field = if self.qr_wifi_mode {
+                    FocusedField::QrWifiSsid
+                } else {
+                    FocusedField::QrCustomInput
+                };
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::ClipboardQrToggleWifiMode => {
+                self.qr_wifi_mode = !self.qr_wifi_mode;
+                self.clipboard_qr_text = self.active_qr_payload().or_else(|| Some(String::new()));
+                self.focused_field = if self.qr_wifi_mode {
+                    FocusedField::QrWifiSsid
+                } else {
+                    FocusedField::QrCustomInput
+                };
+                *wants_focus = true;
+                self.dirty = true;
+            }
+            UiAction::ClipboardQrFocusField(f) => {
+                if matches!(
+                    f,
+                    FocusedField::QrCustomInput | FocusedField::QrWifiSsid | FocusedField::QrWifiPass
+                ) {
+                    self.focused_field = f;
+                    *wants_focus = true;
+                    self.dirty = true;
+                }
+            }
+            UiAction::ClipboardCopyQrImage => {
+                if let Some(payload) = self.active_qr_payload() {
+                    if let Some(mat) = crate::widgets::pdf_merge::generate_qr_matrix(&payload) {
+                        let (qw, qh, bgra) = crate::widgets::pdf_merge::render_qr_matrix_to_bgra(&mat, 384);
+                        match crate::win32::ocr::bgra_to_png_bytes(qw, qh, &bgra) {
+                            Ok(png) => {
+                                let img = crate::widgets::gemini::ImageAttachment {
+                                    bytes: png,
+                                    mime_type: "image/png".into(),
+                                    label: "qr_code.png".into(),
+                                    width: qw,
+                                    height: qh,
+                                };
+                                match clipboard::write_image(hwnd, &img) {
+                                    Ok(()) => {
+                                        self.play_ui_sound_kind(UiSoundKind::ClipboardSynced);
+                                        self.set_status("Copied QR image to clipboard ✓");
+                                    }
+                                    Err(e) => self.set_status(format!("Copy QR failed: {e}")),
+                                }
+                            }
+                            Err(e) => self.set_status(format!("Encode QR failed: {e}")),
+                        }
+                    } else {
+                        self.set_status("QR payload too long or empty");
+                    }
+                } else {
+                    self.set_status("Enter text or Wi-Fi SSID first");
+                }
+                self.dirty = true;
+            }
+            UiAction::ShelfClearSelection => {
+                if self.shelf_mode == ShelfMode::Phone {
+                    self.phone_selected_paths.clear();
+                    self.phone_select_mode = false;
+                } else {
+                    self.shelf_selected_paths.clear();
+                    self.shelf_select_mode = false;
+                }
+                self.dirty = true;
+            }
+            UiAction::ShelfCopySelectedPaths => {
+                let paths = if self.shelf_mode == ShelfMode::Phone {
+                    &self.phone_selected_paths
+                } else {
+                    &self.shelf_selected_paths
+                };
+                if paths.is_empty() {
+                    self.set_status("No Shelf items selected");
+                } else {
+                    let joined = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\r\n");
+                    let _ = clipboard::write_text(hwnd, &joined);
+                    self.play_ui_sound_kind(UiSoundKind::ClipboardSynced);
+                    self.set_status(format!("Copied {} path(s) ✓", paths.len()));
+                }
+                self.dirty = true;
+            }
+            UiAction::ShelfRemoveSelected => {
+                if self.shelf_mode == ShelfMode::Phone {
+                    let count = self.phone_selected_paths.len();
+                    self.phone_received_items
+                        .retain(|it| !self.phone_selected_paths.iter().any(|p| p == &it.path));
+                    self.phone_selected_paths.clear();
+                    self.phone_select_mode = false;
+                    self.set_status(format!("Removed {count} item(s) from view"));
+                } else {
+                    let count = self.shelf_selected_paths.len();
+                    let sel = std::mem::take(&mut self.shelf_selected_paths);
+                    self.shelf.items.retain(|it| !sel.iter().any(|p| p == &it.path));
+                    self.shelf.save();
+                    self.shelf_select_mode = false;
+                    self.set_status(format!("Removed {count} item(s) from Shelf"));
+                }
+                self.dirty = true;
+            }
+            UiAction::ShelfMergeSelectedPdf => {
+                if self.pdf_merge_busy {
+                    self.set_status("PDF merge already running...");
+                } else {
+                    let sel = if self.shelf_mode == ShelfMode::Phone {
+                        &self.phone_selected_paths
+                    } else {
+                        &self.shelf_selected_paths
+                    };
+                    let mergeable: Vec<PathBuf> = sel
+                        .iter()
+                        .filter(|p| p.is_file() && crate::widgets::pdf_merge::is_pdf_mergeable_path(p))
+                        .cloned()
+                        .collect();
+                    if mergeable.len() < 2 {
+                        self.set_status("Select 2+ images or PDFs to merge");
+                    } else {
+                        self.pdf_merge_busy = true;
+                        let out_path = crate::widgets::pdf_merge::default_merged_pdf_output_path();
+                        let hwnd_raw = hwnd.0 as usize;
+                        self.set_status(format!("Merging {} files to PDF...", mergeable.len()));
+                        std::thread::Builder::new()
+                            .name("NensPdfMerge".into())
+                            .spawn(move || {
+                                let res = crate::widgets::pdf_merge::merge_files_to_pdf(&mergeable, &out_path);
+                                crate::widgets::pdf_merge::set_pdf_merge_result(res);
+                                if hwnd_raw != 0 {
+                                    unsafe {
+                                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                            Some(windows::Win32::Foundation::HWND(hwnd_raw as _)),
+                                            crate::widgets::pdf_merge::WM_APP_PDF_MERGE_DONE,
+                                            windows::Win32::Foundation::WPARAM(0),
+                                            windows::Win32::Foundation::LPARAM(0),
+                                        );
+                                    }
+                                }
+                            })
+                            .ok();
+                    }
+                }
                 self.dirty = true;
             }
             UiAction::ShelfToggleSelectMode => {
@@ -1809,6 +2012,21 @@ impl AppState {
                 }
                 self.dirty = true;
             }
+            UiAction::PhoneClipboardUndo => {
+                if let Some(prev) = self.phone_clip_undo_prev.take() {
+                    let now = get_tick_ms();
+                    self.record_remote_clip_text(&prev, now);
+                    self.clipboard_history.suppress_next_update = true;
+                    let _ = clipboard::write_text(hwnd, &prev);
+                    self.phone_continuity_banner = None;
+                    if self.hud_kind == Some(HudKind::PhoneContinuity) {
+                        self.hud_kind = None;
+                    }
+                    self.recompute_targets();
+                    self.set_status("Restored previous clipboard");
+                    self.dirty = true;
+                }
+            }
             UiAction::ShelfCtxClose => {
                 self.shelf_ctx_menu = None;
                 self.shelf_ctx_menu_t.set_target(0.0);
@@ -1951,7 +2169,12 @@ impl AppState {
             | ShelfCtxAction::LinkOpenUrl
             | ShelfCtxAction::LinkCopyCleanUrl
             | ShelfCtxAction::ClipRestore
-            | ShelfCtxAction::ClipQuickLook => {}
+            | ShelfCtxAction::ClipQuickLook
+            | ShelfCtxAction::ShowQr
+            | ShelfCtxAction::BatchZip
+            | ShelfCtxAction::BatchMergePdf
+            | ShelfCtxAction::BatchCopyPaths
+            | ShelfCtxAction::BatchRemove => {}
         }
     }
 
@@ -1960,6 +2183,7 @@ impl AppState {
             ShelfCtxTarget::File(idx) => self.shelf.items.get(idx).map(|i| i.path.clone()),
             ShelfCtxTarget::PhoneFile(idx) => self.phone_received_items.get(idx).map(|i| i.path.clone()),
             ShelfCtxTarget::Clip(id) => self.resolve_clip_image_temp_path(id),
+            ShelfCtxTarget::BatchSelected => None,
         }
     }
 
@@ -1970,6 +2194,37 @@ impl AppState {
         act: ShelfCtxAction,
     ) {
         match act {
+            ShelfCtxAction::ShowQr => match target {
+                ShelfCtxTarget::Clip(id) => {
+                    if let Some(txt) = self.clipboard_history.items.iter().find(|e| e.id == id).and_then(|e| match &e.payload {
+                        ClipboardPayload::Text(t) => Some(t.trim().to_string()),
+                        _ => None,
+                    }) {
+                        let _ = self.execute_action(hwnd, UiAction::ClipboardShowQr(txt));
+                    }
+                }
+                ShelfCtxTarget::File(_) | ShelfCtxTarget::PhoneFile(_) => {
+                    if let Some(path) = self.resolve_target_file_path(target) {
+                        let _ = self.execute_action(
+                            hwnd,
+                            UiAction::ClipboardShowQr(path.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+                ShelfCtxTarget::BatchSelected => {}
+            },
+            ShelfCtxAction::BatchZip => {
+                let _ = self.execute_action(hwnd, UiAction::ShelfPackSelectedZip);
+            }
+            ShelfCtxAction::BatchMergePdf => {
+                let _ = self.execute_action(hwnd, UiAction::ShelfMergeSelectedPdf);
+            }
+            ShelfCtxAction::BatchCopyPaths => {
+                let _ = self.execute_action(hwnd, UiAction::ShelfCopySelectedPaths);
+            }
+            ShelfCtxAction::BatchRemove => {
+                let _ = self.execute_action(hwnd, UiAction::ShelfRemoveSelected);
+            }
             ShelfCtxAction::LinkOpenUrl => {
                 if let ShelfCtxTarget::Clip(id) = target {
                     if let Some(url) = self.clipboard_history.items.iter().find(|e| e.id == id).and_then(|e| match e.smart_kind() {
@@ -2023,6 +2278,7 @@ impl AppState {
                 ShelfCtxTarget::Clip(id) => {
                     self.open_lightbox(hwnd, LightboxTarget::Clipboard(id));
                 }
+                ShelfCtxTarget::BatchSelected => {}
             },
             ShelfCtxAction::ImageOcr => match target {
                 ShelfCtxTarget::File(_) | ShelfCtxTarget::PhoneFile(_) => {
@@ -2042,6 +2298,7 @@ impl AppState {
                         self.set_status("Extracting text (OCR)...");
                     }
                 }
+                ShelfCtxTarget::BatchSelected => {}
             },
             ShelfCtxAction::ImageCompress
             | ShelfCtxAction::ImageOpenTransform

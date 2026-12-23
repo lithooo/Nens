@@ -44,6 +44,7 @@ pub const HOTKEY_QUICK_AI_ID: i32 = 0x4E44;
 pub const HOTKEY_RECORDER_ID: i32 = 0x4E45;
 pub const HOTKEY_DICTATION_ID: i32 = 0x4E46;
 pub const HOTKEY_TRANSLATE_ID: i32 = 0x4E47;
+pub const HOTKEY_COMMAND_PALETTE_ID: i32 = 0x4E48;
 pub const WM_APP_TRAY: u32 = 0x8000 + 30;
 pub const WM_APP_OUTSIDE_CLICK: u32 = 0x8000 + 37;
 
@@ -182,6 +183,16 @@ pub fn register_translate_hotkey(hwnd: HWND, spec: HotkeySpec) -> Result<(), Str
     register_hotkey_id(hwnd, HOTKEY_TRANSLATE_ID, "Instant AR/EN Translator", spec)
 }
 
+pub fn register_command_palette_hotkey(hwnd: HWND, spec: HotkeySpec) -> Result<(), String> {
+    register_hotkey_id(hwnd, HOTKEY_COMMAND_PALETTE_ID, "Command Palette", spec)
+}
+
+pub fn unregister_command_palette_hotkey(hwnd: HWND) {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_COMMAND_PALETTE_ID);
+    }
+}
+
 fn register_hotkey_id(hwnd: HWND, id: i32, label: &str, spec: HotkeySpec) -> Result<(), String> {
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), id);
@@ -214,6 +225,7 @@ pub fn unregister_all_hotkeys(hwnd: HWND) {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_RECORDER_ID);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_DICTATION_ID);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TRANSLATE_ID);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_COMMAND_PALETTE_ID);
     }
 }
 
@@ -699,6 +711,58 @@ pub fn open_json_backup_dialog(owner: HWND) -> Option<PathBuf> {
         let filters = [COMDLG_FILTERSPEC {
             pszName: PCWSTR(j_n.as_ptr()),
             pszSpec: PCWSTR(j_s.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok()?;
+        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
+        Some(PathBuf::from(path_str))
+    }
+}
+
+pub fn save_nens_profile_dialog(owner: HWND, default_name: &str) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dialog.SetOptions(FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
+        let name_w: Vec<u16> = format!("{default_name}\0").encode_utf16().collect();
+        let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
+        let ext_w: Vec<u16> = "nensprofile\0".encode_utf16().collect();
+        let _ = dialog.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
+        let p_n: Vec<u16> = "Nens Profile (*.nensprofile)\0".encode_utf16().collect();
+        let p_s: Vec<u16> = "*.nensprofile\0".encode_utf16().collect();
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(p_n.as_ptr()),
+            pszSpec: PCWSTR(p_s.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok()?;
+        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
+        Some(PathBuf::from(path_str))
+    }
+}
+
+pub fn open_nens_profile_dialog(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog
+            .SetOptions(FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST)
+            .ok()?;
+        let p_n: Vec<u16> = "Nens Profile (*.nensprofile)\0".encode_utf16().collect();
+        let p_s: Vec<u16> = "*.nensprofile;*.json\0".encode_utf16().collect();
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(p_n.as_ptr()),
+            pszSpec: PCWSTR(p_s.as_ptr()),
         }];
         let _ = dialog.SetFileTypes(&filters);
         if dialog.Show(Some(owner)).is_err() {

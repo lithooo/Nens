@@ -1357,7 +1357,9 @@ pub use image::{
     apply_rotate_bgra, build_multi_image_pdf, build_zip_archive, build_zip_from_entries,
     remove_background_local, write_sample_studio_png,
 };
+pub(crate) use image::{decode_file_bgra, encode_bgra_jpeg};
 pub use pdf_ffmpeg::{find_ffmpeg_binary, install_portable_ffmpeg};
+pub(crate) use pdf_ffmpeg::render_pdf_selected_pages_bgra;
 #[cfg(test)]
 pub use pdf_ffmpeg::parse_page_range;
 

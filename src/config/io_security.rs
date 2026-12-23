@@ -59,6 +59,19 @@ pub fn cf_tunnel_key_file_path() -> PathBuf {
     app_data_dir().join("cf_tunnel.key")
 }
 
+/// Normalizes and deduplicates Focus Distraction Guard keywords/process names case-insensitively.
+pub fn normalize_focus_keywords(list: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut cleaned = Vec::with_capacity(list.len());
+    for raw in list.iter() {
+        let kw = raw.trim().to_ascii_lowercase();
+        if !kw.is_empty() && seen.insert(kw.clone()) {
+            cleaned.push(kw);
+        }
+    }
+    *list = cleaned;
+}
+
 /// Normalizes and deduplicates per-app auto-hide `.exe` names case-insensitively.
 pub fn normalize_hidden_apps_list(list: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
@@ -184,6 +197,11 @@ pub fn load_config_and_key() -> (AppConfig, String) {
     cfg.visualizer_sensitivity = cfg.visualizer_sensitivity.clamp(0.3, 2.5);
     cfg.lyrics_font_scale = cfg.lyrics_font_scale.clamp(0.75, 1.50);
     cfg.float_lyrics_max_width = cfg.float_lyrics_max_width.clamp(320.0, 720.0);
+    cfg.marquee_speed_px_s = if cfg.marquee_speed_px_s.is_finite() {
+        cfg.marquee_speed_px_s.clamp(16.0, 64.0)
+    } else {
+        default_marquee_speed()
+    };
     cfg.top_edge_hint_opacity = cfg.top_edge_hint_opacity.clamp(0.05, 1.0);
     cfg.hover_open_delay_ms = cfg.hover_open_delay_ms.min(800);
     cfg.hidden_trigger_width_px = cfg.hidden_trigger_width_px.clamp(36.0, 180.0);
@@ -202,6 +220,7 @@ pub fn load_config_and_key() -> (AppConfig, String) {
     cfg.drag_detect_margin_px = cfg.drag_detect_margin_px.clamp(16, 96);
     cfg.excluded_monitors.retain(|s| !s.trim().is_empty());
     normalize_hidden_apps_list(&mut cfg.hidden_apps);
+    normalize_focus_keywords(&mut cfg.focus_distraction_keywords);
     cfg.normalize_pages();
     cfg.normalize_widgets();
 
@@ -467,6 +486,11 @@ pub fn sanitize_loaded_config(cfg: &mut AppConfig) {
     cfg.visualizer_sensitivity = cfg.visualizer_sensitivity.clamp(0.3, 2.5);
     cfg.lyrics_font_scale = cfg.lyrics_font_scale.clamp(0.75, 1.50);
     cfg.float_lyrics_max_width = cfg.float_lyrics_max_width.clamp(320.0, 720.0);
+    cfg.marquee_speed_px_s = if cfg.marquee_speed_px_s.is_finite() {
+        cfg.marquee_speed_px_s.clamp(16.0, 64.0)
+    } else {
+        default_marquee_speed()
+    };
     cfg.top_edge_hint_opacity = cfg.top_edge_hint_opacity.clamp(0.05, 1.0);
     cfg.hover_open_delay_ms = cfg.hover_open_delay_ms.min(800);
     cfg.hidden_trigger_width_px = cfg.hidden_trigger_width_px.clamp(36.0, 180.0);
@@ -485,6 +509,7 @@ pub fn sanitize_loaded_config(cfg: &mut AppConfig) {
     cfg.drag_detect_margin_px = cfg.drag_detect_margin_px.clamp(16, 96);
     cfg.excluded_monitors.retain(|s| !s.trim().is_empty());
     normalize_hidden_apps_list(&mut cfg.hidden_apps);
+    normalize_focus_keywords(&mut cfg.focus_distraction_keywords);
     cfg.normalize_pages();
     cfg.normalize_widgets();
     if cfg.cached_ai_models.is_empty() {
@@ -559,6 +584,191 @@ pub fn import_config_backup(path: &Path, current_pair_token: &str) -> Result<App
     save_config(&cfg)?;
     logger::info(&format!("[backup] imported config backup from {}", path.display()));
     Ok(cfg)
+}
+
+pub const NENS_PROFILE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NensProfileBundle {
+    #[serde(default = "default_profile_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub exported_at_epoch: u64,
+    pub config: AppConfig,
+    #[serde(default)]
+    pub calendar_events: Vec<crate::widgets::calendar::CalendarEvent>,
+    #[serde(default)]
+    pub pinned_snippets: Vec<String>,
+    #[serde(default)]
+    pub notes: Option<crate::widgets::phone_drop::notes::NotesDocument>,
+}
+
+fn default_profile_schema_version() -> u32 {
+    NENS_PROFILE_SCHEMA_VERSION
+}
+
+fn load_pinned_text_snippets() -> Vec<String> {
+    let p = pinned_clipboard_file_path();
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<crate::widgets::clipboard_history::ClipboardEntry>>(&raw) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            crate::widgets::clipboard_history::ClipboardPayload::Text(t) if !t.trim().is_empty() => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+fn restore_pinned_text_snippets(snippets: &[String]) {
+    let p = pinned_clipboard_file_path();
+    let existing: Vec<crate::widgets::clipboard_history::ClipboardEntry> = fs::read_to_string(&p)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let now_secs = crate::widgets::clipboard_history::now_epoch_secs();
+    for (idx, text) in snippets.iter().enumerate() {
+        if text.trim().is_empty() || !seen.insert(text.clone()) {
+            continue;
+        }
+        let preview = if text.chars().count() > 140 {
+            let mut s: String = text.chars().take(139).collect();
+            s.push('…');
+            s
+        } else {
+            text.clone()
+        };
+        out.push(crate::widgets::clipboard_history::ClipboardEntry {
+            id: (idx + 1) as u64,
+            payload: crate::widgets::clipboard_history::ClipboardPayload::Text(text.clone()),
+            time_label: "Pinned".into(),
+            preview,
+            pinned: true,
+            created_epoch_secs: now_secs,
+            url_meta: None,
+            cached_smart_kind: Default::default(),
+        });
+    }
+    // Preserve any existing pinned image entries that aren't represented in text snippets
+    for mut item in existing {
+        if matches!(item.payload, crate::widgets::clipboard_history::ClipboardPayload::Image(_)) {
+            item.pinned = true;
+            item.id = (out.len() + 1) as u64;
+            out.push(item);
+        }
+    }
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&out) {
+        let _ = fs::write(&p, json);
+    }
+}
+
+pub fn export_nens_profile_to(
+    cfg: &AppConfig,
+    calendar_events: &[crate::widgets::calendar::CalendarEvent],
+    pinned_snippets: &[String],
+    notes: Option<&crate::widgets::phone_drop::notes::NotesDocument>,
+    path: &Path,
+) -> Result<NensProfileBundle, String> {
+    let mut sanitized = cfg.clone();
+    sanitized.gemini_api_key.clear();
+    sanitized.phone_drop.pair_token.clear();
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bundle = NensProfileBundle {
+        schema_version: NENS_PROFILE_SCHEMA_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        exported_at_epoch: epoch,
+        config: sanitized,
+        calendar_events: calendar_events.to_vec(),
+        pinned_snippets: pinned_snippets.to_vec(),
+        notes: notes.cloned(),
+    };
+    let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("nensprofile.tmp");
+    if fs::write(&tmp, &json).is_ok() {
+        if fs::rename(&tmp, path).is_ok() {
+            logger::info(&format!("[profile] exported .nensprofile to {}", path.display()));
+            return Ok(bundle);
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    fs::write(path, json).map_err(|e| format!("Failed writing profile {}: {e}", path.display()))?;
+    logger::info(&format!("[profile] exported .nensprofile to {}", path.display()));
+    Ok(bundle)
+}
+
+pub fn export_nens_profile(cfg: &AppConfig, path: &Path) -> Result<NensProfileBundle, String> {
+    let cal = crate::widgets::calendar::CalendarStore::load();
+    let snippets = load_pinned_text_snippets();
+    let notes = crate::widgets::phone_drop::notes::load_notes_doc_at(&notes_file_path());
+    export_nens_profile_to(cfg, &cal.events, &snippets, Some(&notes), path)
+}
+
+pub fn parse_and_validate_nens_profile(
+    raw: &str,
+    current_pair_token: &str,
+) -> Result<NensProfileBundle, String> {
+    let mut bundle = serde_json::from_str::<NensProfileBundle>(raw)
+        .map_err(|e| format!("Invalid .nensprofile JSON: {e}"))?;
+    if bundle.schema_version == 0 || bundle.schema_version > NENS_PROFILE_SCHEMA_VERSION {
+        return Err(format!(
+            "Unsupported .nensprofile schema version: {}",
+            bundle.schema_version
+        ));
+    }
+    sanitize_loaded_config(&mut bundle.config);
+    if bundle.config.phone_drop.pair_token.trim().is_empty() {
+        bundle.config.phone_drop.pair_token = if !current_pair_token.trim().is_empty() {
+            current_pair_token.to_string()
+        } else {
+            generate_pairing_token_256()
+        };
+    }
+    Ok(bundle)
+}
+
+pub fn import_nens_profile(path: &Path, current_pair_token: &str) -> Result<NensProfileBundle, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading profile {}: {e}", path.display()))?;
+    let bundle = parse_and_validate_nens_profile(&raw, current_pair_token)?;
+
+    // Apply atomically: config, calendar local events, pinned snippets, notes, startup key
+    save_config(&bundle.config)?;
+
+    let mut cal = crate::widgets::calendar::CalendarStore::load();
+    cal.events = bundle.calendar_events.clone();
+    cal.save();
+
+    restore_pinned_text_snippets(&bundle.pinned_snippets);
+
+    if let Some(ref notes) = bundle.notes {
+        let _ = crate::widgets::phone_drop::notes::save_notes_doc_at(&notes_file_path(), notes);
+    }
+
+    let _ = set_startup_enabled(bundle.config.launch_at_startup);
+    logger::info(&format!(
+        "[profile] imported .nensprofile from {} (events={}, snippets={})",
+        path.display(),
+        bundle.calendar_events.len(),
+        bundle.pinned_snippets.len()
+    ));
+    Ok(bundle)
 }
 
 pub fn save_dpapi_key(key: &str) -> Result<(), String> {

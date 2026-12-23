@@ -50,10 +50,10 @@ pub(super) unsafe fn render_settings(g: &mut SettingsBridge) {
             None,
         );
         draw_text_aligned(&dc, &r.f_h2, "Nens", rect(64.0, 14.0, sidebar_w - 14.0, 36.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.5.1", rect(64.0, 35.0, sidebar_w - 14.0, 52.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.6.0", rect(64.0, 35.0, sidebar_w - 14.0, 52.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     } else {
         draw_text_aligned(&dc, &r.f_h2, "Nens", rect(18.0, 15.0, sidebar_w - 14.0, 38.0), rgba(255, 255, 255, 0.96), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.5.1", rect(18.0, 36.0, sidebar_w - 14.0, 53.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        draw_text_aligned(&dc, &r.f_small, "Control Studio · v1.6.0", rect(18.0, 36.0, sidebar_w - 14.0, 53.0), rgba(142, 142, 160, 0.85), DWRITE_TEXT_ALIGNMENT_LEADING, true);
     }
 
     // Pinned OLED Search Box at top of sidebar

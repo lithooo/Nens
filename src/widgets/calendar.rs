@@ -50,6 +50,7 @@ impl CalendarColorTag {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             CalendarColorTag::Blue => "Blue",
@@ -82,6 +83,90 @@ impl Default for CalendarEventSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CalendarRecurrence {
+    #[default]
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl CalendarRecurrence {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 4] = [Self::None, Self::Daily, Self::Weekly, Self::Monthly];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No Repeat",
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "Once",
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+        }
+    }
+
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::None => Self::Daily,
+            Self::Daily => Self::Weekly,
+            Self::Weekly => Self::Monthly,
+            Self::Monthly => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CalendarCategory {
+    #[default]
+    Personal,
+    Work,
+    Study,
+    Other,
+}
+
+impl CalendarCategory {
+    pub const ALL: [Self; 4] = [Self::Personal, Self::Work, Self::Study, Self::Other];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Personal => "Personal",
+            Self::Work => "Work",
+            Self::Study => "Study",
+            Self::Other => "Other",
+        }
+    }
+
+    /// Subtle OLED dot accents (Cyan, Amber, Emerald, Violet).
+    pub fn dot_rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Personal => (56, 189, 248), // Cyan
+            Self::Work => (251, 191, 36),     // Amber
+            Self::Study => (52, 211, 153),    // Emerald
+            Self::Other => (167, 139, 250),   // Violet
+        }
+    }
+
+    pub fn to_color_tag(self) -> CalendarColorTag {
+        match self {
+            Self::Personal => CalendarColorTag::Blue,
+            Self::Work => CalendarColorTag::Amber,
+            Self::Study => CalendarColorTag::Emerald,
+            Self::Other => CalendarColorTag::Purple,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEvent {
     #[serde(default)]
@@ -108,6 +193,10 @@ pub struct CalendarEvent {
     pub reminder_mins: Option<u32>,
     #[serde(default)]
     pub source: CalendarEventSource,
+    #[serde(default)]
+    pub recurrence: CalendarRecurrence,
+    #[serde(default)]
+    pub category: CalendarCategory,
 }
 
 fn default_ymd() -> (i32, u8, u8) {
@@ -123,6 +212,39 @@ impl CalendarEvent {
         match &self.source {
             CalendarEventSource::Local => "Local",
             CalendarEventSource::Subscribed(name) => name.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn display_rgb(&self) -> (u8, u8, u8) {
+        if self.is_local() {
+            self.category.dot_rgb()
+        } else {
+            self.color.rgb()
+        }
+    }
+}
+
+/// Returns `true` if `ev` occurs on `target_ymd`, expanding `Daily`, `Weekly`, and `Monthly` recurrences.
+#[must_use]
+pub fn event_occurs_on_ymd(ev: &CalendarEvent, target_ymd: (i32, u8, u8)) -> bool {
+    match ev.recurrence {
+        CalendarRecurrence::None => ev.date_ymd == target_ymd,
+        CalendarRecurrence::Daily => {
+            ymd_to_days(target_ymd.0, target_ymd.1, target_ymd.2)
+                >= ymd_to_days(ev.date_ymd.0, ev.date_ymd.1, ev.date_ymd.2)
+        }
+        CalendarRecurrence::Weekly => {
+            let diff = ymd_to_days(target_ymd.0, target_ymd.1, target_ymd.2)
+                - ymd_to_days(ev.date_ymd.0, ev.date_ymd.1, ev.date_ymd.2);
+            diff >= 0 && diff % 7 == 0
+        }
+        CalendarRecurrence::Monthly => {
+            if target_ymd < ev.date_ymd {
+                return false;
+            }
+            let dim = days_in_month(target_ymd.0, target_ymd.1);
+            target_ymd.2 == ev.date_ymd.2.min(dim)
         }
     }
 }
@@ -158,7 +280,7 @@ impl CalendarStore {
         std::fs::write(path, json).map_err(|e| format!("Calendar write failed: {e}"))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn add_local_event(
         &mut self,
         title: String,
@@ -168,6 +290,32 @@ impl CalendarStore {
         notes: String,
         color: CalendarColorTag,
         reminder_mins: Option<u32>,
+    ) -> CalendarEvent {
+        self.add_local_event_with_meta(
+            title,
+            date_ymd,
+            start_min,
+            end_min,
+            notes,
+            color,
+            reminder_mins,
+            CalendarRecurrence::None,
+            CalendarCategory::Personal,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_local_event_with_meta(
+        &mut self,
+        title: String,
+        date_ymd: (i32, u8, u8),
+        start_min: Option<u16>,
+        end_min: Option<u16>,
+        notes: String,
+        color: CalendarColorTag,
+        reminder_mins: Option<u32>,
+        recurrence: CalendarRecurrence,
+        category: CalendarCategory,
     ) -> CalendarEvent {
         let id = next_event_id();
         let ev = CalendarEvent {
@@ -182,12 +330,14 @@ impl CalendarStore {
             color,
             reminder_mins,
             source: CalendarEventSource::Local,
+            recurrence,
+            category,
         };
         self.events.push(ev.clone());
         ev
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn update_local_event(
         &mut self,
         id: &str,
@@ -199,6 +349,34 @@ impl CalendarStore {
         color: CalendarColorTag,
         reminder_mins: Option<u32>,
     ) -> bool {
+        self.update_local_event_with_meta(
+            id,
+            title,
+            date_ymd,
+            start_min,
+            end_min,
+            notes,
+            color,
+            reminder_mins,
+            CalendarRecurrence::None,
+            CalendarCategory::Personal,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_local_event_with_meta(
+        &mut self,
+        id: &str,
+        title: String,
+        date_ymd: (i32, u8, u8),
+        start_min: Option<u16>,
+        end_min: Option<u16>,
+        notes: String,
+        color: CalendarColorTag,
+        reminder_mins: Option<u32>,
+        recurrence: CalendarRecurrence,
+        category: CalendarCategory,
+    ) -> bool {
         if let Some(ev) = self.events.iter_mut().find(|e| e.id == id && e.is_local()) {
             ev.title = title.trim().to_string();
             ev.date_ymd = date_ymd;
@@ -207,6 +385,8 @@ impl CalendarStore {
             ev.notes = notes.trim().to_string();
             ev.color = color;
             ev.reminder_mins = reminder_mins;
+            ev.recurrence = recurrence;
+            ev.category = category;
             true
         } else {
             false
@@ -291,8 +471,12 @@ pub fn merge_events_for_day(
     let mut out: Vec<CalendarEvent> = local_events
         .iter()
         .chain(synced_events.iter())
-        .filter(|e| e.date_ymd == ymd)
+        .filter(|e| event_occurs_on_ymd(e, ymd))
         .cloned()
+        .map(|mut ev| {
+            ev.date_ymd = ymd;
+            ev
+        })
         .collect();
     out.sort_by(|a, b| {
         let ka = (a.start_min.unwrap_or(0), a.start_min.is_some());
@@ -302,6 +486,7 @@ pub fn merge_events_for_day(
     out
 }
 
+#[allow(dead_code)]
 pub fn day_event_colors(
     local_events: &[CalendarEvent],
     synced_events: &[CalendarEvent],
@@ -309,7 +494,7 @@ pub fn day_event_colors(
 ) -> Vec<CalendarColorTag> {
     let mut colors = Vec::new();
     for ev in local_events.iter().chain(synced_events.iter()) {
-        if ev.date_ymd == ymd && !colors.contains(&ev.color) {
+        if event_occurs_on_ymd(ev, ymd) && !colors.contains(&ev.color) {
             colors.push(ev.color);
             if colors.len() >= 3 {
                 break;
@@ -317,6 +502,26 @@ pub fn day_event_colors(
         }
     }
     colors
+}
+
+pub fn day_event_dot_rgbs(
+    local_events: &[CalendarEvent],
+    synced_events: &[CalendarEvent],
+    ymd: (i32, u8, u8),
+) -> Vec<(u8, u8, u8)> {
+    let mut dots = Vec::new();
+    for ev in local_events.iter().chain(synced_events.iter()) {
+        if event_occurs_on_ymd(ev, ymd) {
+            let rgb = ev.display_rgb();
+            if !dots.contains(&rgb) {
+                dots.push(rgb);
+                if dots.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    dots
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,18 +564,20 @@ pub fn find_active_or_upcoming_event(
     let mut best_upcoming: Option<(i32, UpcomingCalendarEvent)> = None;
 
     for ev in local_events.iter().chain(synced_events.iter()) {
-        if ev.date_ymd != now_ymd {
+        if !event_occurs_on_ymd(ev, now_ymd) {
             continue;
         }
-        let Some(start) = ev.start_min else {
+        let mut occ_ev = ev.clone();
+        occ_ev.date_ymd = now_ymd;
+        let Some(start) = occ_ev.start_min else {
             continue;
         };
         let start_m = start as i32;
-        let end_m = ev.end_min.map(|e| e as i32).unwrap_or(start_m + 30);
+        let end_m = occ_ev.end_min.map(|e| e as i32).unwrap_or(start_m + 30);
 
         if now_m >= start_m && now_m < end_m {
             let candidate = UpcomingCalendarEvent {
-                event: ev.clone(),
+                event: occ_ev,
                 is_in_progress: true,
                 mins_until_start: start_m - now_m,
                 mins_remaining: (end_m - now_m).max(1),
@@ -383,7 +590,7 @@ pub fn find_active_or_upcoming_event(
             }
         } else if start_m > now_m && (start_m - now_m) <= lead {
             let candidate = UpcomingCalendarEvent {
-                event: ev.clone(),
+                event: occ_ev,
                 is_in_progress: false,
                 mins_until_start: start_m - now_m,
                 mins_remaining: (end_m - start_m).max(0),
@@ -1029,6 +1236,8 @@ pub fn parse_ics_events(
                 color,
                 reminder_mins: None,
                 source: CalendarEventSource::Subscribed(source_label.to_string()),
+                recurrence: CalendarRecurrence::None,
+                category: CalendarCategory::Personal,
             });
         }
     }

@@ -160,11 +160,12 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTypography,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -237,6 +238,7 @@ pub struct GpuRenderer {
     pub dpi_scale: f32,
     pub font_scale: f32,
     pub lyrics_font_scale: f32,
+    pub font_preset: crate::config::FontPreset,
     logged_present_err: bool,
 
     // GPU Bitmap caches
@@ -381,7 +383,7 @@ impl GpuRenderer {
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?
         };
-        let styles = create_text_styles(&dwrite, 1.0, 1.0)?;
+        let styles = create_text_styles(&dwrite, 1.0, 1.0, crate::config::FontPreset::GeometricModern)?;
         let tnum_typography = unsafe {
             dwrite.CreateTypography().ok().and_then(|typo| {
                 let feat = DWRITE_FONT_FEATURE {
@@ -484,6 +486,7 @@ impl GpuRenderer {
             dpi_scale: scale,
             font_scale: 1.0,
             lyrics_font_scale: 1.0,
+            font_preset: crate::config::FontPreset::GeometricModern,
             logged_present_err: false,
             media_art_rev: 0,
             media_art_bmp: None,
@@ -812,7 +815,7 @@ impl GpuRenderer {
         if (clamped - self.font_scale).abs() < 0.015 {
             return;
         }
-        if let Ok(styles) = create_text_styles(&self.dwrite, clamped, self.lyrics_font_scale) {
+        if let Ok(styles) = create_text_styles(&self.dwrite, clamped, self.lyrics_font_scale, self.font_preset) {
             self.styles = styles;
             self.font_scale = clamped;
         }
@@ -823,9 +826,19 @@ impl GpuRenderer {
         if (clamped - self.lyrics_font_scale).abs() < 0.015 {
             return;
         }
-        if let Ok(styles) = create_text_styles(&self.dwrite, self.font_scale, clamped) {
+        if let Ok(styles) = create_text_styles(&self.dwrite, self.font_scale, clamped, self.font_preset) {
             self.styles = styles;
             self.lyrics_font_scale = clamped;
+        }
+    }
+
+    pub fn set_font_preset(&mut self, preset: crate::config::FontPreset) {
+        if preset == self.font_preset {
+            return;
+        }
+        if let Ok(styles) = create_text_styles(&self.dwrite, self.font_scale, self.lyrics_font_scale, preset) {
+            self.styles = styles;
+            self.font_preset = preset;
         }
     }
 
@@ -1411,10 +1424,29 @@ fn create_target_bitmap(
     }
 }
 
+fn dwrite_has_font_family(dwrite: &IDWriteFactory, family: &str) -> bool {
+    let mut coll: Option<IDWriteFontCollection> = None;
+    let fam_w: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if dwrite.GetSystemFontCollection(&mut coll, false).is_err() {
+            return false;
+        }
+        if let Some(col) = coll {
+            let mut idx = 0u32;
+            let mut exists = windows::core::BOOL(0);
+            if col.FindFamilyName(PCWSTR(fam_w.as_ptr()), &mut idx, &mut exists).is_ok() {
+                return exists.as_bool();
+            }
+        }
+    }
+    false
+}
+
 fn create_text_styles(
     dwrite: &IDWriteFactory,
     font_scale: f32,
     lyrics_font_scale: f32,
+    preset: crate::config::FontPreset,
 ) -> Result<TextStyles, String> {
     let fs = font_scale.clamp(0.85, 1.25);
     let lfs = lyrics_font_scale.clamp(0.75, 1.50);
@@ -1444,17 +1476,27 @@ fn create_text_styles(
             Ok(fmt)
         }
     };
+    let mono_family = if dwrite_has_font_family(dwrite, "Cascadia Mono") {
+        "Cascadia Mono"
+    } else {
+        "Consolas"
+    };
+    let (hdr_fam, body_fam, lyric_fam) = match preset {
+        crate::config::FontPreset::GeometricModern => ("Segoe UI", "Segoe UI", "Segoe UI"),
+        crate::config::FontPreset::TechMono => (mono_family, "Segoe UI", mono_family),
+        crate::config::FontPreset::EditorialClean => ("Georgia", "Segoe UI", "Georgia"),
+    };
     Ok(TextStyles {
-        title: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?,
-        body: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_REGULAR, 12.0)?,
-        bold: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?,
-        small: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_MEDIUM, 10.5)?,
-        caption: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_REGULAR, 9.8)?,
-        mono: make("Consolas", "en-us", DWRITE_FONT_WEIGHT_REGULAR, 11.5)?,
-        pixel: make("Consolas", "en-us", DWRITE_FONT_WEIGHT_BOLD, 12.8 * lfs)?,
-        hero: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_BOLD, 22.0)?,
-        display: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_BOLD, 25.0)?,
-        lyric_active: make("Segoe UI", "en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5 * lfs)?,
+        title: make(hdr_fam, "en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?,
+        body: make(body_fam, "en-us", DWRITE_FONT_WEIGHT_REGULAR, 12.0)?,
+        bold: make(hdr_fam, "en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?,
+        small: make(body_fam, "en-us", DWRITE_FONT_WEIGHT_MEDIUM, 10.5)?,
+        caption: make(body_fam, "en-us", DWRITE_FONT_WEIGHT_REGULAR, 9.8)?,
+        mono: make(mono_family, "en-us", DWRITE_FONT_WEIGHT_REGULAR, 11.5)?,
+        pixel: make(mono_family, "en-us", DWRITE_FONT_WEIGHT_BOLD, 12.8 * lfs)?,
+        hero: make(hdr_fam, "en-us", DWRITE_FONT_WEIGHT_BOLD, 22.0)?,
+        display: make(hdr_fam, "en-us", DWRITE_FONT_WEIGHT_BOLD, 25.0)?,
+        lyric_active: make(lyric_fam, "en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5 * lfs)?,
         ar_hero: make("Sakkal Majalla", "ar-eg", DWRITE_FONT_WEIGHT_BOLD, 34.0)?,
         ar_title: make("Sakkal Majalla", "ar-eg", DWRITE_FONT_WEIGHT_BOLD, 21.0)?,
         ar_body: make("Sakkal Majalla", "ar-eg", DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.5)?,

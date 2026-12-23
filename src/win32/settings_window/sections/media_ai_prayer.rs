@@ -260,6 +260,42 @@ pub(super) unsafe fn draw_media_and_hud(
         ],
     );
 
+    // Visualizer & Album Art Style
+    y = draw_card_header(dc, r, x, y, w, "Audio Visualizer & Album Art Styles");
+    let va_h = 186.0_f32;
+    draw_card_box(dc, rect(x, y, x + w, y + va_h));
+    g.record_anchor("med_vis_style", y - cy_base, 92.0);
+    g.record_anchor("med_album_art_style", y + 94.0 - cy_base, 90.0);
+    draw_card_highlight_if_active(dc, g, "med_vis_style", rect(x + 2.0, y + 2.0, x + w - 2.0, y + 90.0), 12.0);
+    draw_card_highlight_if_active(dc, g, "med_album_art_style", rect(x + 2.0, y + 94.0, x + w - 2.0, y + va_h - 2.0), 12.0);
+
+    draw_text_aligned(dc, &r.f_body, "Audio Visualizer Style", rect(x + 16.0, y + 10.0, x + w - 16.0, y + 30.0), rgba(244, 244, 248, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    draw_text_aligned(dc, &r.f_small, "Pick Classic Bars, Liquid Wave, OLED Dot Matrix, Mirrored Center Bars, or Minimal Pulse.", rect(x + 16.0, y + 29.0, x + w - 16.0, y + 46.0), rgba(148, 154, 174, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    let vs_w = (w - 32.0 - 24.0) / 5.0;
+    for (vi, &vs) in config::VisualizerStyle::ALL.iter().enumerate() {
+        let bx = x + 16.0 + vi as f32 * (vs_w + 6.0);
+        let br = rect(bx, y + 50.0, bx + vs_w, y + 80.0);
+        let sel = g.config.visualizer_style == vs;
+        fill_rounded(dc, br, 8.0, if sel { rgba(244, 63, 94, 0.88) } else { rgba(26, 26, 29, 1.0) });
+        draw_text_aligned(dc, if sel { &r.f_bold } else { &r.f_small }, vs.label(), br, rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        g.hit_boxes.push(HitBox { x: br.left, y: br.top, w: vs_w, h: 30.0, action: SettingsAction::SetVisualizerStyle(vs), slider: None });
+    }
+    draw_row_divider(dc, x, y + 92.0, w);
+
+    let aa_y = y + 94.0;
+    draw_text_aligned(dc, &r.f_body, "Media Album Art Style", rect(x + 16.0, aa_y + 10.0, x + w - 16.0, aa_y + 30.0), rgba(244, 244, 248, 0.98), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    draw_text_aligned(dc, &r.f_small, "Display rounded Squircle cover art, a Spinning Vinyl disc while playing, or a Media-only Blurred Header wash.", rect(x + 16.0, aa_y + 29.0, x + w - 16.0, aa_y + 46.0), rgba(148, 154, 174, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    let aa_w = (w - 32.0 - 12.0) / 3.0;
+    for (ai, &aa) in config::AlbumArtStyle::ALL.iter().enumerate() {
+        let bx = x + 16.0 + ai as f32 * (aa_w + 6.0);
+        let br = rect(bx, aa_y + 50.0, bx + aa_w, aa_y + 80.0);
+        let sel = g.config.album_art_style == aa;
+        fill_rounded(dc, br, 8.0, if sel { rgba(244, 63, 94, 0.88) } else { rgba(26, 26, 29, 1.0) });
+        draw_text_aligned(dc, if sel { &r.f_bold } else { &r.f_small }, aa.label(), br, rgba(255, 255, 255, if sel { 1.0 } else { 0.84 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        g.hit_boxes.push(HitBox { x: br.left, y: br.top, w: aa_w, h: 30.0, action: SettingsAction::SetAlbumArtStyle(aa), slider: None });
+    }
+    y += va_h + CARD_GAP;
+
     // 4. Synced & Floating Lyrics
     y = draw_card_header(dc, r, x, y, w, "Floating & Synced Lyrics");
     y = draw_settings_card(
@@ -293,6 +329,14 @@ pub(super) unsafe fn draw_media_and_hud(
                 ratio: ((g.config.float_lyrics_max_width - 320.0) / (720.0 - 320.0)).clamp(0.0, 1.0),
                 val_label: format!("{}px", g.config.float_lyrics_max_width.round() as i32),
                 kind: SliderKind::FloatLyricsMaxW,
+            },
+            CardRow::Slider {
+                id: "med_marquee_speed",
+                title: "Track Title Marquee Speed",
+                subtitle: "Scroll speed in px/s when media titles overflow (pauses smoothly while hovering).",
+                ratio: ((g.config.marquee_speed_px_s - 16.0) / (64.0 - 16.0)).clamp(0.0, 1.0),
+                val_label: format!("{} px/s", g.config.marquee_speed_px_s.round() as i32),
+                kind: SliderKind::MarqueeSpeed,
             },
         ],
     );
@@ -526,6 +570,27 @@ pub(super) unsafe fn draw_media_and_hud(
                 subtitle: "Remind you to unplug at 80% or plug in at 20% to extend battery lifespan.",
                 on: g.config.battery_health_alerts_enabled,
                 action: SettingsAction::ToggleBatteryHealthAlerts,
+            },
+            CardRow::Toggle {
+                id: "mh_bat_80",
+                title: "Battery 80% Charge Limit Alert",
+                subtitle: "Show a one-shot Notch reminder at 80% on AC to unplug and protect battery health (resets below 75%).",
+                on: g.config.battery_80_alert_enabled,
+                action: SettingsAction::ToggleBattery80Alert,
+            },
+            CardRow::Toggle {
+                id: "mh_bat_20",
+                title: "Battery Low 20% Warning Alert",
+                subtitle: "Show a warning pill at 20% on battery with live Watts and estimated time remaining (resets above 25%).",
+                on: g.config.battery_low_20_alert_enabled,
+                action: SettingsAction::ToggleBatteryLow20Alert,
+            },
+            CardRow::Toggle {
+                id: "mh_bt_low",
+                title: "Bluetooth Device Low Battery (<15%)",
+                subtitle: "Alert once when a connected Bluetooth mouse, headset, or keyboard drops below 15%.",
+                on: g.config.bt_low_battery_alert_enabled,
+                action: SettingsAction::ToggleBtLowBatteryAlert,
             },
             CardRow::Toggle {
                 id: "hud_resource_spike",
@@ -770,6 +835,7 @@ pub(super) unsafe fn draw_widgets_and_calendar(
                 config::WidgetId::Clock => "Live clock, date, day/night icon, and daily progress bar.",
                 config::WidgetId::SystemVitals => "Live CPU, RAM, GPU, and battery rings plus Nens memory stats.",
                 config::WidgetId::QuickActions => "One-tap Mute Mic, Lock PC, DND, and Bluetooth toggles.",
+                config::WidgetId::LiveTicker => "Live FX currencies, crypto prices, stock tickers, or sports scores (60s refresh when enabled).",
             };
             let sh = measure_wrapped_text_h(&r.dwrite, &r.f_small, sub, w_text_w).max(15.0);
             let rh = (11.0 + 20.0 + 2.0 + sh + 11.0).max(58.0);
@@ -834,14 +900,69 @@ pub(super) unsafe fn draw_widgets_and_calendar(
         y,
         w,
         cy_base,
-        &[CardRow::Toggle {
-            id: "wc_clock_12h",
-            title: "12-Hour Clock Format",
-            subtitle: "Display AM/PM 12-hour time in the Clock widget and header (off = 24-hour).",
-            on: g.config.clock_12h_format,
-            action: SettingsAction::ToggleClock12hFormat,
-        }],
+        &[
+            CardRow::Toggle {
+                id: "wc_clock_12h",
+                title: "12-Hour Clock Format",
+                subtitle: "Display AM/PM 12-hour time in the Clock widget and header (off = 24-hour).",
+                on: g.config.clock_12h_format,
+                action: SettingsAction::ToggleClock12hFormat,
+            },
+            CardRow::Toggle {
+                id: "wc_clock_analog",
+                title: "Minimal Analog Clock Face",
+                subtitle: "Switch the Clock widget between crisp Digital time and a Minimal OLED Analog dial.",
+                on: g.config.clock_analog_face,
+                action: SettingsAction::ToggleClockAnalogFace,
+            },
+            CardRow::Toggle {
+                id: "wc_weather_motion",
+                title: "Ambient Vector Weather Motion",
+                subtitle: "Subtle rain streaks, twinkling night stars, and drifting clouds in Weather (paused in Light / Battery Saver).",
+                on: g.config.weather_ambient_motion,
+                action: SettingsAction::ToggleWeatherAmbientMotion,
+            },
+        ],
     );
+
+    // Live Ticker Configuration
+    y = draw_card_header(dc, r, x, y, w, "Live Ticker · Watchlist & Mode");
+    let lt_h = 136.0_f32;
+    let lt_box = rect(x, y, x + w, y + lt_h);
+    draw_card_box(dc, lt_box);
+    g.record_anchor("wc_live_ticker", y - cy_base, lt_h);
+    draw_card_highlight_if_active(dc, g, "wc_live_ticker", lt_box, 14.0);
+    let lt_modes = config::LiveTickerMode::ALL;
+    let lt_gap = 6.0_f32;
+    let lt_btn_w = (w - 32.0 - lt_gap * (lt_modes.len() as f32 - 1.0)) / lt_modes.len() as f32;
+    for (mi, &mode) in lt_modes.iter().enumerate() {
+        let bx = x + 16.0 + mi as f32 * (lt_btn_w + lt_gap);
+        let br = rect(bx, y + 12.0, bx + lt_btn_w, y + 42.0);
+        let sel = g.config.live_ticker_mode == mode;
+        fill_rounded(dc, br, 8.0, if sel { rgba(59, 130, 246, 0.88) } else { rgba(26, 26, 30, 1.0) });
+        draw_text_aligned(dc, if sel { &r.f_bold } else { &r.f_small }, mode.label(), br, rgba(255, 255, 255, if sel { 1.0 } else { 0.82 }), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        g.hit_boxes.push(HitBox { x: br.left, y: br.top, w: lt_btn_w, h: 30.0, action: SettingsAction::SetLiveTickerMode(mode), slider: None });
+    }
+    let (lt_hint, lt_placeholder) = match g.config.live_ticker_mode {
+        config::LiveTickerMode::Currencies => ("Comma-separated FX pairs (keyless open.er-api):", "USD/EGP, EUR/EGP"),
+        config::LiveTickerMode::Crypto => ("Comma-separated CoinGecko symbols:", "BTC, ETH"),
+        config::LiveTickerMode::Stocks => ("Comma-separated stock tickers:", "NVDA, AAPL"),
+        config::LiveTickerMode::Sports => ("Comma-separated favorite teams or leagues:", "Real Madrid, Liverpool, Al Ahly"),
+    };
+    draw_text_aligned(dc, &r.f_small, lt_hint, rect(x + 16.0, y + 52.0, x + w - 16.0, y + 70.0), rgba(148, 154, 174, 0.92), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    let lt_inp_w = (w - 116.0).max(120.0);
+    let lt_inp_r = rect(x + 16.0, y + 76.0, x + 16.0 + lt_inp_w, y + 110.0);
+    let lt_foc = g.focused == EditField::LiveTickerConfigInput;
+    fill_rounded(dc, lt_inp_r, 8.0, rgba(10, 10, 13, 1.0));
+    stroke_rounded(dc, lt_inp_r, 8.0, if lt_foc { rgba(59, 130, 246, 0.92) } else { rgba(255, 255, 255, 0.10) }, if lt_foc { 1.4 } else { 1.0 });
+    let lt_disp = if g.live_ticker_input_buf.is_empty() { lt_placeholder } else { g.live_ticker_input_buf.as_str() };
+    draw_text_aligned(dc, &r.f_small, lt_disp, rect(lt_inp_r.left + 10.0, lt_inp_r.top, lt_inp_r.right - 10.0, lt_inp_r.bottom), if g.live_ticker_input_buf.is_empty() { rgba(130, 136, 154, 0.80) } else { rgba(244, 244, 248, 0.96) }, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    g.hit_boxes.push(HitBox { x: lt_inp_r.left, y: lt_inp_r.top, w: lt_inp_r.right - lt_inp_r.left, h: 34.0, action: SettingsAction::FocusField(EditField::LiveTickerConfigInput), slider: None });
+    let lt_apply_r = rect(lt_inp_r.right + 10.0, y + 76.0, x + w - 16.0, y + 110.0);
+    fill_rounded(dc, lt_apply_r, 8.0, rgba(59, 130, 246, 0.90));
+    draw_text_aligned(dc, &r.f_bold, "Apply", lt_apply_r, rgba(255, 255, 255, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER, true);
+    g.hit_boxes.push(HitBox { x: lt_apply_r.left, y: lt_apply_r.top, w: lt_apply_r.right - lt_apply_r.left, h: 34.0, action: SettingsAction::ApplyLiveTickerConfig, slider: None });
+    y += lt_h + CARD_GAP;
 
     // Coding Agents Note & File Path
     y = draw_card_header(dc, r, x, y, w, "Coding Agents & Dev Status Note");

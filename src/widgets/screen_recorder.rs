@@ -110,6 +110,11 @@ impl RecordJobOptions {
             click_ripple_enabled: cfg.click_ripple_enabled,
         }
     }
+
+    pub fn with_include_nens(mut self, include_nens: bool) -> Self {
+        self.exclude_notch = !include_nens;
+        self
+    }
 }
 
 /// Computes output even pixel dimensions matching target preset while preserving source aspect ratio.
@@ -269,17 +274,26 @@ impl ScreenRecorder {
         let out_path = make_recording_output_path(opts.format);
         self.paused.store(false, Ordering::SeqCst);
 
-        if opts.exclude_notch && !hwnd.0.is_null() {
-            let aff_res = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE_VAL) };
+        if !hwnd.0.is_null() {
+            let target_aff = if opts.exclude_notch {
+                WDA_EXCLUDEFROMCAPTURE_VAL
+            } else {
+                WDA_NONE_VAL
+            };
+            let aff_res = unsafe { SetWindowDisplayAffinity(hwnd, target_aff) };
+            self.excluded_hwnd = Some(hwnd.0 as usize);
             match aff_res {
                 Ok(()) => {
-                    self.excluded_hwnd = Some(hwnd.0 as usize);
-                    crate::logger::event("[recorder] SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) enabled");
+                    crate::logger::event(&format!(
+                        "[recorder] SetWindowDisplayAffinity(exclude_notch={}) applied",
+                        opts.exclude_notch
+                    ));
                 }
                 Err(e) => {
-                    crate::logger::warn(&format!("[recorder] WDA_EXCLUDEFROMCAPTURE unavailable: {e}"));
+                    crate::logger::warn(&format!("[recorder] SetWindowDisplayAffinity unavailable: {e}"));
                 }
             }
+            crate::win32::floating_widget::set_all_floating_capture_excluded(opts.exclude_notch);
         }
 
         if let Ok(mut g) = self.state.lock() {
@@ -385,6 +399,9 @@ impl ScreenRecorder {
                     WDA_NONE_VAL
                 };
                 let _ = unsafe { SetWindowDisplayAffinity(hwnd, target_aff) };
+                crate::win32::floating_widget::set_all_floating_capture_excluded(
+                    keep_exclude_from_capture,
+                );
                 crate::logger::event(&format!(
                     "[recorder] restored display affinity keep_excluded={keep_exclude_from_capture}"
                 ));
@@ -666,7 +683,7 @@ fn record_gif_loop(
 
     let cap = unsafe { GdiCapture::new(opts.src_w, opts.src_h, gw, gh, true)? };
     let mut indexed = vec![0u8; (gw * gh) as usize];
-    let gif_fps = opts.fps.clamp(10, 24);
+    let gif_fps = opts.fps.clamp(12, 15);
     let frame_period_ns = 1_000_000_000u64 / gif_fps as u64;
     let clock = RecClock::new();
     let max_secs = if opts.max_duration_secs > 0 {

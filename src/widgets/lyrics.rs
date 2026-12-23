@@ -192,6 +192,21 @@ pub fn active_line_index(lines: &[LrcLine], pos_ms: i64) -> Option<usize> {
     }
 }
 
+/// Computes normalized [0.0, 1.0] sweep progress across the active LRC line window.
+pub fn compute_lyric_line_progress(lines: &[LrcLine], active_idx: usize, pos_ms: i64) -> f32 {
+    let Some(curr) = lines.get(active_idx) else {
+        return 0.0;
+    };
+    let start_ms = curr.time_ms;
+    let end_ms = lines
+        .get(active_idx + 1)
+        .map(|n| n.time_ms)
+        .filter(|&t| t > start_ms)
+        .unwrap_or(start_ms + 3200);
+    let dur = (end_ms - start_ms).max(1) as f32;
+    ((pos_ms - start_ms) as f32 / dur).clamp(0.0, 1.0)
+}
+
 pub fn spawn_lyrics_fetch(
     hwnd_raw: usize,
     mailbox: LyricsMailbox,

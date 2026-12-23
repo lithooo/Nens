@@ -281,6 +281,7 @@ impl HijriDate {
         format!("{} {}", self.month_name(), self.day)
     }
 
+    #[allow(dead_code)]
     pub fn format_short_ar(self) -> String {
         to_arabic_digits(&format!("{} {}", self.day, self.month_name_ar()))
     }
@@ -289,6 +290,24 @@ impl HijriDate {
     pub fn format_full(self) -> String {
         format!("{} {} {} AH", self.day, self.month_name(), self.year)
     }
+
+    pub fn format_full_ar(self) -> String {
+        to_arabic_digits(&format!("{} {} {} هـ", self.day, self.month_name_ar(), self.year))
+    }
+}
+
+/// Returns `"<Prayer> in <N>m"` when `<= 15` minutes (`1..=900` seconds) remain until the next Fard Adhan.
+#[must_use]
+pub fn prayer_pre_countdown_text(
+    next_prayer: PrayerKind,
+    seconds_remaining: i32,
+    enabled: bool,
+) -> Option<String> {
+    if !enabled || !next_prayer.is_fard() || !(1..=900).contains(&seconds_remaining) {
+        return None;
+    }
+    let mins = ((seconds_remaining + 59) / 60).clamp(1, 15);
+    Some(format!("{} in {}m", next_prayer.label(), mins))
 }
 
 /// Converts a Gregorian `(year, month, day)` date to the Islamic Hijri calendar (Kuwaiti algorithm).

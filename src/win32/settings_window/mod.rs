@@ -232,6 +232,8 @@ impl SettingsSection {
             SettingsSection::Appearance => {
                 cfg.shape_mode = d.shape_mode;
                 cfg.theme = d.theme;
+                cfg.font_preset = d.font_preset;
+                cfg.dock_bar_style = d.dock_bar_style;
                 cfg.custom_accent_hex = d.custom_accent_hex;
                 cfg.accent_override = d.accent_override;
                 cfg.oled_pixel_shift_enabled = d.oled_pixel_shift_enabled;
@@ -253,6 +255,7 @@ impl SettingsSection {
             }
             SettingsSection::MotionAndFeel => {
                 cfg.motion_preset = d.motion_preset;
+                cfg.notch_expansion_style = d.notch_expansion_style;
                 cfg.spring_speed_scale = d.spring_speed_scale;
                 cfg.bouncy_animations_enabled = d.bouncy_animations_enabled;
                 cfg.animated_tab_icons_enabled = d.animated_tab_icons_enabled;
@@ -268,17 +271,29 @@ impl SettingsSection {
                 cfg.reset_section(ConfigSectionId::MusicLyrics);
                 cfg.reset_section(ConfigSectionId::HudPopups);
                 cfg.otp_detector_enabled = d.otp_detector_enabled;
+                cfg.marquee_speed_px_s = d.marquee_speed_px_s;
+                cfg.battery_80_alert_enabled = d.battery_80_alert_enabled;
+                cfg.battery_low_20_alert_enabled = d.battery_low_20_alert_enabled;
+                cfg.bt_low_battery_alert_enabled = d.bt_low_battery_alert_enabled;
             }
             SettingsSection::WidgetsAndCalendar => {
                 cfg.reset_section(ConfigSectionId::Pages);
                 cfg.reset_section(ConfigSectionId::Widgets);
                 cfg.reset_section(ConfigSectionId::Calendar);
                 cfg.clock_12h_format = d.clock_12h_format;
+                cfg.live_ticker_mode = d.live_ticker_mode;
+                cfg.live_ticker_fx_pairs = d.live_ticker_fx_pairs;
+                cfg.live_ticker_crypto = d.live_ticker_crypto;
+                cfg.live_ticker_stocks = d.live_ticker_stocks;
+                cfg.live_ticker_sports = d.live_ticker_sports;
+                cfg.clock_analog_face = d.clock_analog_face;
+                cfg.weather_ambient_motion = d.weather_ambient_motion;
             }
             SettingsSection::Productivity => {
                 cfg.reset_section(ConfigSectionId::ShelfClipboard);
                 cfg.reset_section(ConfigSectionId::Recorder);
                 cfg.reset_section(ConfigSectionId::Prayer);
+                cfg.prayer_pre_countdown_enabled = d.prayer_pre_countdown_enabled;
                 cfg.ocr_language = d.ocr_language;
                 cfg.ocr_use_gemini_vision = d.ocr_use_gemini_vision;
                 cfg.ocr_vision_fallback = d.ocr_vision_fallback;
@@ -286,6 +301,7 @@ impl SettingsSection {
             SettingsSection::AiPhoneMascot => {
                 cfg.reset_section(ConfigSectionId::Ai);
                 cfg.reset_section(ConfigSectionId::PhoneDrop);
+                cfg.phone_drop_instant_clipboard_sync = d.phone_drop_instant_clipboard_sync;
                 cfg.mascot_eyes_enabled = d.mascot_eyes_enabled;
                 cfg.mascot_peek_enabled = d.mascot_peek_enabled;
                 cfg.mascot_peek_interval_secs = d.mascot_peek_interval_secs;
@@ -305,6 +321,8 @@ impl SettingsSection {
                 cfg.recorder_hotkey = d.recorder_hotkey;
                 cfg.dictation_hotkey = d.dictation_hotkey;
                 cfg.translate_hotkey = d.translate_hotkey;
+                cfg.command_palette_enabled = d.command_palette_enabled;
+                cfg.command_palette_hotkey = d.command_palette_hotkey;
             }
         }
     }
@@ -328,6 +346,8 @@ pub(super) enum EditField {
     DevStatusFilePath,
     CalendarIcsInput,
     CustomAccentHex,
+    FocusGuardKeywordInput,
+    LiveTickerConfigInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,6 +360,7 @@ pub(super) enum RecordTarget {
     RecorderHotkey,
     DictationHotkey,
     TranslateHotkey,
+    CommandPaletteHotkey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +390,7 @@ pub(super) enum SliderKind {
     MediaBgCustomB,
     UiSoundVolume,
     DragDetectMargin,
+    MarqueeSpeed,
 }
 
 #[derive(Debug, Clone)]
@@ -579,6 +601,29 @@ pub(super) enum SettingsAction {
     ToggleSubtleDotGrid,
     ToggleCompactAlbumProgressRing,
     ResetCurrentSection,
+    ExportNensProfile,
+    ImportNensProfile,
+    ToggleFocusMuteNotifications,
+    ToggleFocusDistractionGuard,
+    AddFocusGuardKeyword,
+    RemoveFocusGuardKeyword(usize),
+    ToggleRecIncludeNens,
+    ToggleCommandPalette,
+    SetLiveTickerMode(config::LiveTickerMode),
+    ApplyLiveTickerConfig,
+    ToggleBattery80Alert,
+    ToggleBatteryLow20Alert,
+    ToggleBtLowBatteryAlert,
+    TogglePrayerPreCountdown,
+    TogglePhoneInstantClipboardSync,
+    SetVisualizerStyle(config::VisualizerStyle),
+    SetAlbumArtStyle(config::AlbumArtStyle),
+    SetFontPreset(config::FontPreset),
+    SetNotchExpansionStyle(config::NotchExpansionStyle),
+    SetDockBarStyle(config::DockBarStyle),
+    ToggleClockAnalogFace,
+    ToggleWeatherAmbientMotion,
+    ToggleLiveNotchPreviewExpand,
 }
 
 #[derive(Debug, Clone)]
@@ -683,8 +728,10 @@ pub(super) struct SettingsBridge {
     pub(super) cf_tunnel_url_buf: String,
     pub(super) cf_tunnel_token_buf: String,
     pub(super) hidden_app_buf: String,
+    pub(super) focus_guard_input_buf: String,
     pub(super) calendar_ics_buf: String,
     pub(super) custom_accent_hex_buf: String,
+    pub(super) live_ticker_input_buf: String,
     pub(super) cf_token_saved: bool,
     pub(super) show_cf_token: bool,
     pub(super) search_query: String,
@@ -730,6 +777,10 @@ pub(super) struct SettingsBridge {
     pub(super) dd_scroll_track: Option<SettingsScrollTrack>,
     pub(super) dragging_settings_scroll: Option<(bool, f32)>,
     pub(super) expanded_drawers: [bool; AdvancedDrawerId::COUNT],
+    pub(super) drawer_springs: [Spring; AdvancedDrawerId::COUNT],
+    pub(super) drawer_content_heights: [f32; AdvancedDrawerId::COUNT],
+    pub(super) preview_expand_t: Spring,
+    pub(super) preview_expanded: bool,
     pub(super) search_anchors: Vec<(&'static str, f32, f32)>,
     pub(super) pending_scroll_id: Option<&'static str>,
     pub(super) target_scroll_y: Option<f32>,
@@ -784,8 +835,10 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             cf_tunnel_url_buf: String::new(),
             cf_tunnel_token_buf: String::new(),
             hidden_app_buf: String::new(),
+            focus_guard_input_buf: String::new(),
             calendar_ics_buf: String::new(),
             custom_accent_hex_buf: String::new(),
+            live_ticker_input_buf: SettingsBridge::active_live_ticker_str(&AppConfig::default()),
             cf_token_saved: false,
             show_cf_token: false,
             search_query: String::new(),
@@ -831,6 +884,10 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
             dd_scroll_track: None,
             dragging_settings_scroll: None,
             expanded_drawers: [false; AdvancedDrawerId::COUNT],
+            drawer_springs: std::array::from_fn(|_| Spring::from_freq_damping(0.0, 26.0, 0.86)),
+            drawer_content_heights: [0.0; AdvancedDrawerId::COUNT],
+            preview_expand_t: Spring::from_freq_damping(0.0, 20.0, 0.78),
+            preview_expanded: false,
             search_anchors: Vec::with_capacity(96),
             pending_scroll_id: None,
             target_scroll_y: None,
@@ -840,6 +897,15 @@ pub(super) fn get_bridge() -> &'static Arc<Mutex<SettingsBridge>> {
 }
 
 impl SettingsBridge {
+    pub(super) fn active_live_ticker_str(cfg: &AppConfig) -> String {
+        match cfg.live_ticker_mode {
+            config::LiveTickerMode::Currencies => cfg.live_ticker_fx_pairs.clone(),
+            config::LiveTickerMode::Crypto => cfg.live_ticker_crypto.clone(),
+            config::LiveTickerMode::Stocks => cfg.live_ticker_stocks.clone(),
+            config::LiveTickerMode::Sports => cfg.live_ticker_sports.clone(),
+        }
+    }
+
     pub(super) fn sync_motion_preview_tuning(&mut self) {
         let speed = self.config.spring_speed_scale.clamp(0.5, 2.0);
         let damp = self.config.spring_damping_scale.clamp(0.75, 1.35);
@@ -871,7 +937,16 @@ impl SettingsBridge {
     }
 
     pub(super) fn set_drawer_open(&mut self, id: AdvancedDrawerId, open: bool) {
-        self.expanded_drawers[id.index()] = open;
+        let idx = id.index();
+        self.expanded_drawers[idx] = open;
+        let tgt = if open { 1.0 } else { 0.0 };
+        if self.config.notch_power_mode == NotchPowerMode::UltraBatterySaver
+            || self.config.motion_preset == MotionPreset::ReducedMotion
+        {
+            self.drawer_springs[idx].snap(tgt);
+        } else {
+            self.drawer_springs[idx].set_target(tgt);
+        }
     }
 
     pub(super) fn record_anchor(&mut self, id: &'static str, content_y: f32, h: f32) {
@@ -1006,6 +1081,8 @@ pub(super) fn sync_preview_timer(hwnd: HWND, sec: SettingsSection) {
             .map(|g| {
                 !g.sidebar_pill_y.is_settled()
                     || !g.section_trans_t.is_settled()
+                    || !g.preview_expand_t.is_settled()
+                    || g.drawer_springs.iter().any(|s| !s.is_settled())
                     || g.target_scroll_y.is_some()
                     || g.highlight_target.is_some()
             })
@@ -1147,7 +1224,9 @@ pub fn open_or_focus(
             g.cf_token_saved = config::has_dpapi_cf_tunnel_token();
             g.show_cf_token = false;
             g.hidden_app_buf.clear();
+            g.focus_guard_input_buf.clear();
             g.custom_accent_hex_buf = cfg.custom_accent_hex.clone().unwrap_or_default();
+            g.live_ticker_input_buf = SettingsBridge::active_live_ticker_str(cfg);
             g.section = section;
             g.focused = EditField::None;
             g.recording = RecordTarget::None;
@@ -1271,6 +1350,35 @@ pub fn open_or_focus(
     }
 }
 
+pub fn open_or_focus_setting(
+    notch_hwnd: HWND,
+    cfg: &AppConfig,
+    api_key: &str,
+    monitors: &[MonitorRect],
+    setting_id: &'static str,
+) {
+    let entry_opt = SETTING_SEARCH_INDEX.iter().find(|e| e.id == setting_id);
+    let section = entry_opt.map(|e| e.category).unwrap_or(SettingsSection::General);
+    open_or_focus(notch_hwnd, cfg, api_key, monitors, section);
+    if let Some(entry) = entry_opt {
+        if let Ok(mut g) = get_bridge().lock() {
+            g.search_query.clear();
+            g.focused = EditField::None;
+            if let Some(d) = entry.in_advanced_drawer {
+                g.set_drawer_open(d, true);
+            }
+            g.pending_scroll_id = Some(entry.id);
+            g.target_scroll_y = None;
+            g.highlight_target = Some((entry.id, crate::app::get_tick_ms()));
+        }
+        if let Some(hwnd) = active_settings_hwnd() {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1350,6 +1458,21 @@ unsafe extern "system" fn settings_wnd_proc(
                 if let Ok(mut g) = get_bridge().lock() {
                     g.sidebar_pill_y.step(0.016);
                     g.section_trans_t.step(0.016);
+                    let snap_instant = g.config.notch_power_mode == NotchPowerMode::UltraBatterySaver
+                        || g.config.motion_preset == MotionPreset::ReducedMotion;
+                    if snap_instant {
+                        let ptgt = g.preview_expand_t.target;
+                        g.preview_expand_t.snap(ptgt);
+                        for ds in &mut g.drawer_springs {
+                            let dtgt = ds.target;
+                            ds.snap(dtgt);
+                        }
+                    } else {
+                        g.preview_expand_t.step(0.016);
+                        for ds in &mut g.drawer_springs {
+                            ds.step(0.016);
+                        }
+                    }
                     active_sec = g.section;
                     if let Some(tgt_y) = g.target_scroll_y {
                         let clamped = tgt_y.clamp(0.0, g.max_scroll_y.max(0.0));
@@ -1387,6 +1510,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     let spring_active = !g.sidebar_pill_y.is_settled()
                         || !g.section_trans_t.is_settled()
+                        || !g.preview_expand_t.is_settled()
+                        || g.drawer_springs.iter().any(|s| !s.is_settled())
                         || g.target_scroll_y.is_some()
                         || g.highlight_target.is_some();
                     need_fast_timer = spring_active;

@@ -120,24 +120,56 @@ pub(super) unsafe fn draw_page_record(
     let acc = harmonized_accent(app);
     let (acc_r, acc_g, acc_b) = acc;
     let base_tx = notch_base_tx(app, cx, sc);
-    let bar_h = 26.0;
+    let hdr_m = tab_header_metrics(CarouselPage::Record);
+    let bar_h = hdr_m.height_dip;
+    let act_top = y_in + hdr_m.action_top_offset_dip;
+    let act_bot = act_top + hdr_m.action_h_dip;
     let rec = app.config.recorder.clone();
 
     draw_text_aligned(
         dc,
-        &gpu.styles.bold,
+        &gpu.styles.title,
         "Screen & GIF Recorder",
-        rect(x, y_in + 2.0, x + w - 140.0, y_in + 2.0 + bar_h),
+        rect(x, y_in + hdr_m.title_y_offset_dip, x + w - 172.0, y_in + bar_h),
         rgba(255, 255, 255, 0.94 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
-    let rbadge_lbl = if app.rec_state.active {
-        format!("● REC  {} · {}fps", rec.format.short_label(), rec.fps.value())
+    let effective_fps = if rec.format == RecFormat::Gif {
+        rec.fps.value().clamp(12, 15)
     } else {
-        format!("{} · {} · {}fps", rec.format.short_label(), rec.resolution.short_label(), rec.fps.value())
+        rec.fps.value()
     };
-    let rbadge_r = rect(x + w - 134.0, y_in + 3.0, x + w, y_in + bar_h + 1.0);
+    let rbadge_lbl = if app.rec_state.active {
+        format!("● REC  {} · {}fps", rec.format.short_label(), effective_fps)
+    } else {
+        format!("{} · {} · {}fps", rec.format.short_label(), rec.resolution.short_label(), effective_fps)
+    };
+    let inc_act = UiAction::RecorderToggleIncludeNens;
+    let inc_on = app.config.recorder_include_nens;
+    let (ihov, iprs) = app.control_anim(action_control_id(&inc_act));
+    let inc_r = rect(x + w - 166.0, act_top, x + w - 140.0, act_bot);
+    dc.SetTransform(&(scale_around_point((inc_r.left + inc_r.right) * 0.5, (inc_r.top + inc_r.bottom) * 0.5, button_tactile_scale_bounce(app, action_control_id(&inc_act), ihov, iprs)) * base_tx));
+    fill_rounded(
+        dc,
+        inc_r,
+        11.0,
+        if inc_on {
+            rgba_f(acc_r, acc_g, acc_b, lerp(0.24, 0.34, ihov) * fade)
+        } else {
+            rgba(255, 255, 255, lerp(0.06, 0.12, ihov) * fade)
+        },
+    );
+    let icx = (inc_r.left + inc_r.right) * 0.5;
+    let icy = (inc_r.top + inc_r.bottom) * 0.5;
+    let eye_col = if inc_on { rgba(255, 255, 255, 0.96 * fade) } else { rgba(161, 161, 170, 0.85 * fade) };
+    stroke_rounded(dc, rect(icx - 5.5, icy - 3.2, icx + 5.5, icy + 3.2), 3.2, eye_col, 1.3);
+    fill_rounded(dc, rect(icx - 1.6, icy - 1.6, icx + 1.6, icy + 1.6), 1.6, eye_col);
+    dc.SetTransform(&base_tx);
+    if interactive {
+        push_hit(app, cx, sc, inc_r.left, inc_r.top, 26.0, hdr_m.action_h_dip, inc_act);
+    }
+    let rbadge_r = rect(x + w - 134.0, act_top, x + w, act_bot);
     fill_rounded(
         dc,
         rbadge_r,
@@ -313,7 +345,7 @@ pub(super) unsafe fn draw_page_record(
         ("Cursor", rec.show_cursor, UiAction::RecorderToggleCursor),
         ("Sys Aud", rec.record_system_audio, UiAction::RecorderToggleSysAudio),
         ("Mic", rec.record_mic_audio, UiAction::RecorderToggleMicAudio),
-        ("No Notch", rec.exclude_notch, UiAction::RecorderToggleExcludeNotch),
+        ("Show Nens", app.config.recorder_include_nens, UiAction::RecorderToggleIncludeNens),
         ("3s Timer", rec.countdown_enabled, UiAction::RecorderToggleCountdown),
         ("Auto Shelf", rec.auto_add_shelf, UiAction::RecorderToggleAutoShelf),
         ("Ripple", rec.click_ripple_enabled, UiAction::RecorderToggleClickRipple),
@@ -548,8 +580,8 @@ pub(super) unsafe fn draw_page_record(
             continue;
         }
         let m_a = menu_t_val * fade;
-        let m_scale = lerp(0.92, 1.0, menu_t_val);
-        let m_slide = lerp(8.0, 0.0, menu_t_val);
+        let m_scale = lerp(0.95, 1.0, menu_t_val);
+        let m_slide = lerp(6.0, 0.0, menu_t_val);
         let max_extra = devs.len().min(4);
         let row_h = 24.0_f32;
         let pop_w = (right_w * 0.66).clamp(210.0, 290.0);
@@ -562,12 +594,14 @@ pub(super) unsafe fn draw_page_record(
         let pop_b = (anchor_r.top - 4.0).max(y_in + pop_h + 4.0);
         let pop_t = (pop_b - pop_h).max(y_in + 2.0);
         let pop_r = rect(pop_l, pop_t, pop_l + pop_w, pop_b);
-        let pop_tx = scale_around_point((pop_r.left + pop_r.right) * 0.5, (pop_r.top + pop_r.bottom) * 0.5, m_scale)
+        let anchor_origin_x = (anchor_r.left + anchor_r.right) * 0.5;
+        let pop_tx = scale_around_point(anchor_origin_x, pop_b, m_scale)
             * Matrix3x2::translation(0.0, m_slide)
             * base_tx;
         dc.SetTransform(&pop_tx);
+        fill_rounded(dc, rect(pop_r.left - 3.0, pop_r.top + 3.0, pop_r.right + 3.0, pop_r.bottom + 7.0), 16.0, rgba(0, 0, 0, 0.52 * m_a));
         fill_rounded(dc, pop_r, 14.0, rgba(16, 16, 20, 0.98 * m_a));
-        stroke_rounded(dc, pop_r, 14.0, rgba(255, 255, 255, 0.12 * m_a), 0.9);
+        stroke_rounded(dc, pop_r, 14.0, rgba(255, 255, 255, 0.10 * m_a), 1.0);
         draw_text_aligned(
             dc,
             &gpu.styles.bold,

@@ -67,7 +67,7 @@ pub(in crate::render::ui) unsafe fn draw_mascot_eyes(
         MascotContextOverride::DragTrack => (MascotExpression::SurprisedWide, 0.0),
         MascotContextOverride::TransferJoy => (MascotExpression::SparkleStarry, 0.0),
         MascotContextOverride::LowBatteryAlert => (MascotExpression::SoftBlink, 0.0),
-        MascotContextOverride::PomodoroFocused => (MascotExpression::SoftBlink, 0.0),
+        MascotContextOverride::PomodoroFocused => (MascotExpression::SoftBlink, 0.34),
         MascotContextOverride::NotificationPeek => (MascotExpression::CuriousLook, 0.0),
         MascotContextOverride::LateNightSleepy => (MascotExpression::SleepyDoze, 0.0),
         MascotContextOverride::None => (
@@ -76,6 +76,12 @@ pub(in crate::render::ui) unsafe fn draw_mascot_eyes(
         ),
     };
 
+    let media_energy = if ctx_on && app.media.has_session && app.media.is_playing && !app.is_ultra_battery_saver() {
+        (app.spectrum.iter().sum::<f32>() / 5.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let media_bounce_y = -(media_energy * (app.phase_radians.sin().abs() as f32) * 2.1 * eye_scale);
     let hover_curious_perk = if ctx_ov == MascotContextOverride::None
         && app.mouse_inside_notch
         && app.config.mascot_cursor_tracking
@@ -91,14 +97,22 @@ pub(in crate::render::ui) unsafe fn draw_mascot_eyes(
         gpu.round_stroke.as_ref(),
         dc,
         ex_cx,
-        ex_cy,
+        ex_cy + media_bounce_y,
         fade,
-        eye_scale,
+        eye_scale * (1.0 + media_energy * 0.045),
         eff_tint,
         eff_expr,
         app.mascot_eyes.expr_phase,
-        app.mascot_eyes.gaze_x.value,
-        app.mascot_eyes.gaze_y.value,
+        if ctx_ov == MascotContextOverride::PomodoroFocused {
+            app.mascot_eyes.gaze_x.value * 0.25
+        } else {
+            app.mascot_eyes.gaze_x.value
+        },
+        if ctx_ov == MascotContextOverride::PomodoroFocused {
+            0.05
+        } else {
+            app.mascot_eyes.gaze_y.value
+        },
         app.mascot_eyes.blink_t,
         app.mascot_eyes.sleep_t.value,
         if ctx_ov == MascotContextOverride::None { app.mascot_eyes.wink_t } else { 0.0 },
@@ -205,8 +219,16 @@ pub unsafe fn draw_mascot_eyes_expr(
         paint_radial_glow(dc, ex, ey, base_w * 1.32, base_h * 1.12, glow_col);
 
         let arc_amt = eye_wink.max(squint);
-        let capsule_alpha = (1.0 - ((arc_amt - 0.15) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        let arc_alpha = ((arc_amt - 0.12) / 0.48).clamp(0.0, 1.0);
+        let capsule_alpha = if expr == MascotExpression::SoftBlink && (squint - 0.34).abs() < 0.05 {
+            1.0
+        } else {
+            (1.0 - ((arc_amt - 0.15) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        };
+        let arc_alpha = if expr == MascotExpression::SoftBlink && (squint - 0.34).abs() < 0.05 {
+            0.0
+        } else {
+            ((arc_amt - 0.12) / 0.48).clamp(0.0, 1.0)
+        };
 
         if capsule_alpha > 0.02 {
             let side_eye_squash = match expr {

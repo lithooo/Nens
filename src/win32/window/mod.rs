@@ -147,10 +147,11 @@ use crate::win32::fullscreen::{
 };
 use crate::win32::hooks::{
     add_tray_icon, capture_selected_text_non_destructive, play_prayer_chime, register_ai_hotkey,
-    register_dictation_hotkey, register_ocr_hotkey, register_quick_ai_hotkey,
-    register_recorder_hotkey, register_snip_hotkey, register_translate_hotkey, remove_tray_icon,
-    set_outside_click_hook_enabled, show_tray_menu, unregister_all_hotkeys,
-    update_notch_screen_bounds, HOTKEY_AI_ID, HOTKEY_DICTATION_ID, HOTKEY_OCR_ID,
+    register_command_palette_hotkey, register_dictation_hotkey, register_ocr_hotkey,
+    register_quick_ai_hotkey, register_recorder_hotkey, register_snip_hotkey,
+    register_translate_hotkey, remove_tray_icon, set_outside_click_hook_enabled, show_tray_menu,
+    unregister_all_hotkeys, unregister_command_palette_hotkey, update_notch_screen_bounds,
+    HOTKEY_AI_ID, HOTKEY_COMMAND_PALETTE_ID, HOTKEY_DICTATION_ID, HOTKEY_OCR_ID,
     HOTKEY_QUICK_AI_ID, HOTKEY_RECORDER_ID, HOTKEY_SNIP_ID, HOTKEY_TRANSLATE_ID,
     WM_APP_OUTSIDE_CLICK, WM_APP_TRAY,
 };
@@ -172,6 +173,7 @@ pub const WM_APP_WALLPAPER_PALETTE: u32 = 0x8000 + 76;
 pub const WM_APP_CHECK_UPDATES_NOW: u32 = 0x8000 + 77;
 pub const WM_APP_TELEMETRY_UPDATED: u32 = 0x8000 + 84;
 pub const WM_APP_CALENDAR_SYNC_REQ: u32 = 0x8000 + 88;
+pub const WM_APP_PROFILE_IMPORTED: u32 = 0x8000 + 93;
 
 pub(super) static UPDATE_CHECK_MAILBOX: std::sync::OnceLock<UpdateMailbox> = std::sync::OnceLock::new();
 pub(super) static UPDATE_PROGRESS_SLOT: std::sync::OnceLock<UpdateProgressSlot> = std::sync::OnceLock::new();
@@ -378,6 +380,9 @@ pub fn register_and_create_window(app_state: AppState) -> Result<SharedCtx, Stri
         let _ = register_recorder_hotkey(hwnd, app.config.recorder_hotkey);
         let _ = register_dictation_hotkey(hwnd, app.config.dictation_hotkey);
         let _ = register_translate_hotkey(hwnd, app.config.translate_hotkey);
+        if app.config.command_palette_enabled {
+            let _ = register_command_palette_hotkey(hwnd, app.config.command_palette_hotkey);
+        }
         if app.config.shelf_auto_clean_mins > 0 {
             app.shelf.prune_expired(
                 app.config.shelf_auto_clean_mins,
@@ -585,6 +590,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 unregister_all_hotkeys(hwnd);
                 remove_tray_icon(hwnd);
+                crate::widgets::focus_guard::set_windows_toast_quiet(false);
             });
             crate::config::flush_debounced_config_save();
             PostQuitMessage(0);

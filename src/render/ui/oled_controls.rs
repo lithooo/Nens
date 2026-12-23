@@ -8,6 +8,34 @@ use crate::util::spring::lerp;
 
 use super::primitives::{fill_rounded, paint_radial_glow, rect, scale_bounds_dip};
 
+/// Duration in milliseconds an active OLED scrollbar stays visible before fading out.
+pub const SCROLLBAR_AUTO_FADE_HOLD_MS: u64 = 900;
+/// Duration in milliseconds of the smooth fade-out transition after inactivity.
+pub const SCROLLBAR_AUTO_FADE_OUT_MS: u64 = 320;
+
+/// Computes the auto-fade scrollbar opacity (`0.0..=1.0`) from the last scroll/hover timestamp.
+#[must_use]
+pub fn compute_auto_fade_scrollbar_alpha(
+    now_ms: u64,
+    last_active_ms: u64,
+    hovered: bool,
+    dragging: bool,
+) -> f32 {
+    if hovered || dragging {
+        return 1.0;
+    }
+    if last_active_ms == 0 {
+        return 0.0;
+    }
+    let elapsed = now_ms.saturating_sub(last_active_ms);
+    if elapsed <= SCROLLBAR_AUTO_FADE_HOLD_MS {
+        1.0
+    } else {
+        (1.0 - (elapsed - SCROLLBAR_AUTO_FADE_HOLD_MS) as f32 / SCROLLBAR_AUTO_FADE_OUT_MS as f32)
+            .clamp(0.0, 1.0)
+    }
+}
+
 /// Pure-OLED vertical scrollbar renderer (`stateless` helper shared by both Notch views & Settings).
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_oled_scrollbar_visual(
@@ -28,16 +56,18 @@ pub(crate) unsafe fn draw_oled_scrollbar_visual(
         return;
     }
     let active = if dragging { 1.0 } else { hover_01.clamp(0.0, 1.0) };
-    let w = lerp(2.5, 5.5, active);
+    let w = lerp(3.0, 4.5, active);
     let r_rad = w * 0.5;
     let tx0 = right_x - w;
-    let track_rect = rect(tx0, top_y, right_x, top_y + track_h);
-    fill_rounded(
-        dc,
-        track_rect,
-        r_rad,
-        rgba(255, 255, 255, lerp(0.05, 0.14, active) * fade),
-    );
+    if active > 0.04 {
+        let track_rect = rect(tx0, top_y, right_x, top_y + track_h);
+        fill_rounded(
+            dc,
+            track_rect,
+            r_rad,
+            rgba(255, 255, 255, lerp(0.0, 0.12, active) * fade),
+        );
+    }
 
     let content_h = (view_h + max_scroll).max(view_h).max(1.0);
     let ratio = (view_h / content_h).clamp(0.12, 1.0);
@@ -54,7 +84,7 @@ pub(crate) unsafe fn draw_oled_scrollbar_visual(
             rgba(255, 255, 255, 0.92 * fade)
         }
     } else {
-        rgba(255, 255, 255, lerp(0.28, 0.68, active) * fade)
+        rgba(255, 255, 255, lerp(0.42, 0.78, active) * fade)
     };
     if active > 0.15 {
         let glow_col = if let Some((ar, ag, ab)) = accent {
@@ -67,8 +97,8 @@ pub(crate) unsafe fn draw_oled_scrollbar_visual(
     fill_rounded(dc, rect(tx0, ty, right_x, ty + thumb_h), r_rad, thumb_col);
 }
 
-/// Draws a draggable, hover-expanding Pure-OLED vertical scrollbar inside the Notch
-/// and registers its transformed DIP hit-track into `app.scrollbar_tracks`.
+/// Draws a draggable, hover-expanding `3px` Pure-OLED vertical scrollbar inside the Notch
+/// (auto-fading cleanly after `~900ms` of inactivity) and registers its hit-track into `app.scrollbar_tracks`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::render::ui) unsafe fn draw_oled_scrollbar(
     dc: &ID2D1DeviceContext,
@@ -89,22 +119,30 @@ pub(in crate::render::ui) unsafe fn draw_oled_scrollbar(
     if max_scroll <= 1.0 || fade <= 0.01 {
         return;
     }
-    let anim = app.scrollbar_anims[id.index()].clamp(0.0, 1.0);
+    let idx = id.index();
+    let anim = app.scrollbar_anims[idx].clamp(0.0, 1.0);
     let dragging = app.dragging_scrollbar.is_some_and(|(s, _)| s == id);
+    let vis_a = if dragging {
+        1.0
+    } else {
+        app.scrollbar_vis_alpha[idx].clamp(0.0, 1.0)
+    };
 
-    draw_oled_scrollbar_visual(
-        dc,
-        right_x,
-        top_y,
-        bot_y,
-        scroll,
-        max_scroll,
-        view_h,
-        anim,
-        dragging,
-        fade,
-        accent,
-    );
+    if vis_a > 0.01 {
+        draw_oled_scrollbar_visual(
+            dc,
+            right_x,
+            top_y,
+            bot_y,
+            scroll,
+            max_scroll,
+            view_h,
+            anim,
+            dragging,
+            fade * vis_a,
+            accent,
+        );
+    }
 
     if sc > 0.25 && fade > 0.35 {
         let (tl, tt, tr, tb) = scale_bounds_dip(

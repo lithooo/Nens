@@ -119,13 +119,16 @@ pub(super) unsafe fn draw_page_focus(
     interactive: bool,
 ) {
     let base_tx = notch_base_tx(app, cx, sc);
-    let bar_h = 26.0;
+    let hdr_m = tab_header_metrics(CarouselPage::Focus);
+    let bar_h = hdr_m.height_dip;
+    let act_top = y_in + hdr_m.action_top_offset_dip;
+    let act_bot = act_top + hdr_m.action_h_dip;
 
     draw_text_aligned(
         dc,
         &gpu.styles.title,
         "Focus",
-        rect(x, y_in + 1.0, x + 76.0, y_in + 2.0 + bar_h),
+        rect(x, y_in + hdr_m.title_y_offset_dip, x + 76.0, y_in + bar_h),
         rgba(248, 250, 252, 0.96 * fade),
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
@@ -142,10 +145,10 @@ pub(super) unsafe fn draw_page_focus(
     });
     let deep_w = if deep_on { 82.0 } else { 80.0 };
     let fbadge_w = if focus_playing { 74.0 } else { 64.0 };
-    let deep_r = rect(x + w - deep_w, y_in + 2.0, x + w, y_in + bar_h + 1.0);
-    let fbadge_r = rect(deep_r.left - 6.0 - fbadge_w, y_in + 2.0, deep_r.left - 6.0, y_in + bar_h + 1.0);
+    let deep_r = rect(x + w - deep_w, act_top, x + w, act_bot);
+    let fbadge_r = rect(deep_r.left - 6.0 - fbadge_w, act_top, deep_r.left - 6.0, act_bot);
     let shut_w = if shutdown_rem_secs.is_some() { 94.0 } else { 0.0 };
-    let shut_r = rect(fbadge_r.left - 6.0 - shut_w, y_in + 2.0, fbadge_r.left - 6.0, y_in + bar_h + 1.0);
+    let shut_r = rect(fbadge_r.left - 6.0 - shut_w, act_top, fbadge_r.left - 6.0, act_bot);
     let seg_l = x + 66.0;
     let seg_max_w = 152.0_f32;
     let seg_right_limit = if shutdown_rem_secs.is_some() {
@@ -153,7 +156,7 @@ pub(super) unsafe fn draw_page_focus(
     } else {
         fbadge_r.left - 10.0
     };
-    let seg_r = rect(seg_l, y_in + 2.0, seg_right_limit.min(seg_l + seg_max_w), y_in + bar_h + 1.0);
+    let seg_r = rect(seg_l, act_top, seg_right_limit.min(seg_l + seg_max_w), act_bot);
     if seg_r.right - seg_r.left >= 96.0 {
         let timer_lbl = crate::i18n::tr(app.config.language, FocusSubTab::Timer.label());
         let sounds_lbl = crate::i18n::tr(app.config.language, FocusSubTab::Sounds.label());

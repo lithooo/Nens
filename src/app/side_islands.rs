@@ -110,6 +110,22 @@ impl AppState {
         None
     }
 
+    /// Returns `[0.0, 1.0]` normalized completion fraction for the active Focus/Timer/Stopwatch session.
+    #[must_use]
+    pub fn left_island_progress_frac(&self) -> f32 {
+        if self.focus_timer_running || self.focus_side_paused {
+            let total = (self.focus_timer_total_secs.max(1)) as f32;
+            (1.0 - self.focus_timer_rem_secs / total).clamp(0.0, 1.0)
+        } else if self.quick_timer_running || self.quick_timer_side_paused {
+            let total = (self.quick_timer_total_secs.max(1)) as f32;
+            (1.0 - self.quick_timer_rem_secs / total).clamp(0.0, 1.0)
+        } else if self.stopwatch_running || self.stopwatch_side_paused {
+            ((self.stopwatch_elapsed_secs % 60.0) / 60.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     pub fn side_focus_active(&self) -> bool {
         self.left_island_timer_snapshot().is_some()
             && !self.fullscreen_hidden

@@ -12,6 +12,23 @@ pub use ui_actions::*;
 pub const CANVAS_LOGICAL_W: f32 = 1120.0;
 pub const CANVAS_LOGICAL_H: f32 = 540.0;
 
+/// Advances the 3-step first-run onboarding wizard (`0 -> 1 -> 2 -> finish`),
+/// returning `(next_step, finished)`.
+#[must_use]
+pub const fn advance_onboarding_step(step: u8) -> (u8, bool) {
+    if step < 2 {
+        (step + 1, false)
+    } else {
+        (2, true)
+    }
+}
+
+/// Retreats the 3-step first-run onboarding wizard back by one step (`2 -> 1 -> 0`).
+#[must_use]
+pub const fn retreat_onboarding_step(step: u8) -> u8 {
+    step.saturating_sub(1)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotchLifecycle {
     Hidden,
@@ -387,8 +404,10 @@ pub enum PillContentKey {
     GeminiLive,
     MediaTrack(u64),
     ProcessMonitor,
+    PrayerCountdown,
     CalendarUpcoming,
     WidgetDockHover,
+    FocusDistractionNudge,
     Idle,
 }
 
@@ -716,6 +735,10 @@ pub enum FocusedField {
     CalendarStart,
     CalendarEnd,
     CalendarNotes,
+    CommandPalette,
+    QrCustomInput,
+    QrWifiSsid,
+    QrWifiPass,
 }
 
 impl FocusedField {
@@ -824,6 +847,7 @@ pub enum ShelfCtxTarget {
     File(usize),
     PhoneFile(usize),
     Clip(u64),
+    BatchSelected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -839,6 +863,11 @@ pub enum ShelfCtxAction {
     LinkCopyCleanUrl,
     ClipRestore,
     ClipQuickLook,
+    ShowQr,
+    BatchZip,
+    BatchMergePdf,
+    BatchCopyPaths,
+    BatchRemove,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -850,6 +879,8 @@ pub struct ShelfCtxMenu {
     pub is_transformable: bool,
     pub is_link: bool,
     pub is_clip: bool,
+    pub is_batch: bool,
+    pub can_merge_pdf: bool,
     pub url: Option<String>,
 }
 
@@ -960,7 +991,7 @@ pub struct WidgetResizeState {
     pub preview_col: usize,
     pub preview_row: usize,
     pub preview_span: crate::config::WidgetSpan,
-    pub orig_order: [crate::config::WidgetId; 8],
+    pub orig_order: [crate::config::WidgetId; crate::config::WidgetId::ALL.len()],
     pub orig_rect_dip: (f32, f32, f32, f32),
     pub changed: bool,
 }
@@ -1617,6 +1648,8 @@ pub struct AppState {
     pub dragging_scrollbar: Option<(OledScrollId, f32)>,
     pub scrollbar_tracks: Vec<ScrollbarTrack>,
     pub scrollbar_anims: [f32; 8],
+    pub scrollbar_last_active_ms: [u64; 8],
+    pub scrollbar_vis_alpha: [f32; 8],
 
     // Wave 11.1 State
     pub display_off: bool,
@@ -1684,6 +1717,8 @@ pub struct AppState {
     pub calendar_form_end: String,
     pub calendar_form_notes: String,
     pub calendar_form_color: crate::widgets::calendar::CalendarColorTag,
+    pub calendar_form_recurrence: crate::widgets::calendar::CalendarRecurrence,
+    pub calendar_form_category: crate::widgets::calendar::CalendarCategory,
     pub calendar_form_reminder_mins: Option<u32>,
     pub calendar_form_error: Option<String>,
 
@@ -1699,4 +1734,32 @@ pub struct AppState {
     pub calendar_sel_vis: Spring,
     pub calendar_sel_initialized: bool,
     pub calendar_agenda_t: Spring,
+
+    // Wave 14.1 Command Palette, Focus Distraction Guard & QR Generator
+    pub cmd_palette_open: bool,
+    pub cmd_palette_t: Spring,
+    pub cmd_palette_query: String,
+    pub cmd_palette_selected: usize,
+    pub cmd_palette_scroll: f32,
+    pub cmd_palette_results: Vec<crate::widgets::command_palette::PaletteResult>,
+    pub focus_guard: crate::widgets::focus_guard::FocusDistractionGuard,
+    pub last_focus_guard_poll_ms: u64,
+    pub focus_nudge_t: Spring,
+    pub focus_nudge_label: Option<String>,
+    pub qr_generator_open: bool,
+    pub qr_wifi_mode: bool,
+    pub qr_custom_text: String,
+    pub qr_wifi_ssid: String,
+    pub qr_wifi_pass: String,
+    pub pdf_merge_busy: bool,
+
+    // Wave 14.2 Live Ticker, Battery Watts/BT Alerts, Calendar Recurrence, Top Processes, Clipboard Undo
+    pub live_ticker: Option<crate::widgets::live_ticker::LiveTickerSnapshot>,
+    pub live_ticker_last_poll_ms: u64,
+    pub battery_details: crate::widgets::audio_power::BatteryPowerDetails,
+    pub bt_low_battery_tracker: crate::widgets::hud_monitors::BtLowBatteryTracker,
+    pub vitals_top_processes: Vec<crate::widgets::hud_monitors::TopProcessEntry>,
+    pub vitals_proc_sort: crate::widgets::hud_monitors::ProcessSortMode,
+    pub phone_clip_undo_prev: Option<String>,
+    pub vinyl_angle_rad: f32,
 }

@@ -29,8 +29,9 @@ use crate::app::{
     ShelfMode, UiAction, CANVAS_LOGICAL_H, CANVAS_LOGICAL_W,
 };
 use crate::config::{
-    AccentColorMode, AiMode, FloatingLyricsStyle, FocusSoundKind, MascotExpression, MediaBgMode,
-    MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution, RecTarget,
+    AccentColorMode, AiMode, AlbumArtStyle, FloatingLyricsStyle, FocusSoundKind, MascotExpression,
+    MediaBgMode, MediaBgPreset, MotionPreset, NotchShapeMode, RecFormat, RecFps, RecResolution,
+    RecTarget,
 };
 use crate::widgets::phone_drop::{friendly_phone_display_name, PhoneConnectionRoute};
 use crate::logger;
@@ -73,6 +74,43 @@ pub(super) unsafe fn draw_page_music(
     let lm = app.lyrics_morph_t.value.clamp(0.0, 1.0);
     let left_col_w = lerp(w, w * 0.46, lm);
     let (acc_r, acc_g, acc_b) = harmonized_accent(app);
+
+    // Media AlbumArtStyle::BlurredHeader — strictly gated to Media tab (never leaks into other tabs)
+    if app.config.album_art_style == AlbumArtStyle::BlurredHeader
+        && !app.is_ultra_battery_saver()
+        && is_media_ambient_allowed(
+            app.lifecycle,
+            app.active_page,
+            true,
+            app.webcam_overlay_open
+                || app.notif_inbox_open
+                || app.onboarding_active
+                || app.lightbox_target.is_some(),
+        )
+    {
+        if let Some(bmp) = &gpu.media_art_bmp {
+            let hdr_r = rect(x - 16.0, y - 38.0, x + w + 16.0, y + h * 0.64);
+            dc.PushAxisAlignedClip(&hdr_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            ID2D1RenderTarget::DrawBitmap(
+                dc,
+                bmp,
+                Some(&hdr_r),
+                (0.20 * fade).clamp(0.0, 1.0),
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+            if let Some(fade_br) = create_vertical_gradient(
+                dc,
+                hdr_r.top,
+                hdr_r.bottom,
+                rgba(0, 0, 0, 0.25 * fade),
+                rgba(0, 0, 0, 0.98 * fade),
+            ) {
+                dc.FillRectangle(&hdr_r, &fade_br);
+            }
+            dc.PopAxisAlignedClip();
+        }
+    }
 
     if !app.media.has_session && lm < 0.25 {
         let art_sz = (h - 32.0).clamp(92.0, 128.0);
@@ -164,16 +202,101 @@ pub(super) unsafe fn draw_page_music(
         && gpu.media_art_bmp.is_some();
     let xf = app.art_crossfade_t.value.clamp(0.0, 1.0);
     if !morphing_music_art {
-        if xf < 0.99 {
-            if let Some(prev_bmp) = &gpu.prev_media_art_bmp {
-                draw_rounded_bitmap(dc, prev_bmp, art_r, art_rad, art_dim * (1.0 - xf));
+        if app.config.album_art_style == AlbumArtStyle::SpinningVinyl {
+            let vcx = art_x + art_sz * 0.5;
+            let vcy = art_y + art_sz * 0.5;
+            let vr = art_sz * 0.5;
+            fill_rounded(dc, art_r, vr, rgba(14, 14, 18, art_dim));
+            if let Ok(disc_geom) = gpu.d2d_factory.CreateEllipseGeometry(&D2D1_ELLIPSE {
+                point: Vector2::new(vcx, vcy),
+                radiusX: vr,
+                radiusY: vr,
+            }) {
+                let mut v_layer = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: art_r,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(disc_geom.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: art_dim,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                let mut saved_tx = Matrix3x2::identity();
+                dc.GetTransform(&mut saved_tx);
+                dc.PushLayer(&v_layer, None);
+                std::mem::ManuallyDrop::drop(&mut v_layer.geometricMask);
+                let rot_tx = Matrix3x2::translation(-vcx, -vcy)
+                    * Matrix3x2::rotation(app.vinyl_angle_rad)
+                    * Matrix3x2::translation(vcx, vcy)
+                    * saved_tx;
+                dc.SetTransform(&rot_tx);
+                if xf < 0.99 {
+                    if let Some(prev_bmp) = &gpu.prev_media_art_bmp {
+                        draw_rounded_bitmap(dc, prev_bmp, art_r, vr, 1.0 - xf);
+                    }
+                }
+                if let Some(bmp) = &gpu.media_art_bmp {
+                    draw_rounded_bitmap(
+                        dc,
+                        bmp,
+                        art_r,
+                        vr,
+                        if gpu.prev_media_art_bmp.is_some() { xf } else { 1.0 },
+                    );
+                } else {
+                    draw_vector_note(dc, art_r, rgba_f(acc_r, acc_g, acc_b, 0.72));
+                }
+                dc.SetTransform(&saved_tx);
+                dc.PopLayer();
             }
-        }
-        if let Some(bmp) = &gpu.media_art_bmp {
-            draw_rounded_bitmap(dc, bmp, art_r, art_rad, art_dim * if gpu.prev_media_art_bmp.is_some() { xf } else { 1.0 });
+            // Subtle vinyl grooves & center spindle hole
+            if let Some(gr_br) = solid_brush(dc, rgba(0, 0, 0, 0.34 * art_dim)) {
+                for gr_f in [0.84_f32, 0.66, 0.46] {
+                    dc.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2::new(vcx, vcy),
+                            radiusX: vr * gr_f,
+                            radiusY: vr * gr_f,
+                        },
+                        &*gr_br,
+                        0.9,
+                        None,
+                    );
+                }
+            }
+            let sp_r = (vr * 0.20).clamp(6.0, 9.5);
+            fill_rounded(
+                dc,
+                rect(vcx - sp_r, vcy - sp_r, vcx + sp_r, vcy + sp_r),
+                sp_r,
+                rgba(10, 10, 12, 0.96 * art_dim),
+            );
+            stroke_rounded(
+                dc,
+                rect(vcx - sp_r, vcy - sp_r, vcx + sp_r, vcy + sp_r),
+                sp_r,
+                rgba(255, 255, 255, 0.24 * art_dim),
+                1.0,
+            );
+            let hole_r = (sp_r * 0.38).max(2.2);
+            fill_rounded(
+                dc,
+                rect(vcx - hole_r, vcy - hole_r, vcx + hole_r, vcy + hole_r),
+                hole_r,
+                rgba(0, 0, 0, 0.98 * art_dim),
+            );
         } else {
-            fill_rounded(dc, art_r, art_rad, rgba(255, 255, 255, 0.08 * art_dim));
-            draw_vector_note(dc, art_r, rgba_f(acc_r, acc_g, acc_b, 0.72 * art_dim));
+            if xf < 0.99 {
+                if let Some(prev_bmp) = &gpu.prev_media_art_bmp {
+                    draw_rounded_bitmap(dc, prev_bmp, art_r, art_rad, art_dim * (1.0 - xf));
+                }
+            }
+            if let Some(bmp) = &gpu.media_art_bmp {
+                draw_rounded_bitmap(dc, bmp, art_r, art_rad, art_dim * if gpu.prev_media_art_bmp.is_some() { xf } else { 1.0 });
+            } else {
+                fill_rounded(dc, art_r, art_rad, rgba(255, 255, 255, 0.08 * art_dim));
+                draw_vector_note(dc, art_r, rgba_f(acc_r, acc_g, acc_b, 0.72 * art_dim));
+            }
         }
     }
     if interactive && app.lightbox_target.is_none() {
@@ -225,6 +348,8 @@ pub(super) unsafe fn draw_page_music(
         .wrapping_add(app.media.artwork_revision)
         .wrapping_mul(31)
         .wrapping_add(u64::from(app.media.is_playing));
+    let title_dst = rect(title_x, title_y, title_right.max(title_x + 40.0), title_y + 24.0);
+    let title_hov = cursor_in_logical_rect(app.cursor_pos, app.notch_top_y_dip, cx, sc, title_dst);
     let mut trk = std::mem::take(&mut app.expanded_media_marquee);
     draw_text_marquee_tracked(
         gpu,
@@ -233,11 +358,13 @@ pub(super) unsafe fn draw_page_music(
         &mut trk,
         &title,
         ctx_key,
-        rect(title_x, title_y, title_right.max(title_x + 40.0), title_y + 24.0),
+        title_dst,
         rgba(255, 255, 255, 0.96 * fade),
         get_tick_ms(),
         container_moving,
         marquee_on,
+        app.config.marquee_speed_px_s,
+        title_hov,
     );
     app.expanded_media_marquee = trk;
 
@@ -688,8 +815,8 @@ pub(super) unsafe fn draw_page_music(
     let out_t = app.audio_output_t.value.clamp(0.0, 1.0);
     if out_t > 0.015 {
         let o_a = out_t * fade;
-        let o_scale = lerp(0.92, 1.0, out_t);
-        let o_slide = lerp(8.0, 0.0, out_t);
+        let o_scale = lerp(0.95, 1.0, out_t);
+        let o_slide = lerp(6.0, 0.0, out_t);
         let devs = app.audio_output_devices.clone();
         let rows_n = devs.len().clamp(1, 5);
         let pop_w = (w * 0.58).clamp(240.0, 340.0);
@@ -701,11 +828,13 @@ pub(super) unsafe fn draw_page_music(
             (y + h - 32.0).max(y + 44.0),
         );
         let base_tx = notch_base_tx(app, cx, sc);
-        let pop_tx = scale_around_point((pop_r.left + pop_r.right) * 0.5, (pop_r.top + pop_r.bottom) * 0.5, o_scale)
+        let pop_tx = scale_around_point(pop_r.right - 28.0, pop_r.bottom, o_scale)
             * Matrix3x2::translation(0.0, o_slide)
             * base_tx;
         dc.SetTransform(&pop_tx);
+        fill_rounded(dc, rect(pop_r.left - 3.0, pop_r.top + 3.0, pop_r.right + 3.0, pop_r.bottom + 7.0), 17.0, rgba(0, 0, 0, 0.50 * o_a));
         fill_rounded(dc, pop_r, 15.0, rgba(18, 18, 20, 0.98 * o_a));
+        stroke_rounded(dc, pop_r, 15.0, rgba(255, 255, 255, 0.10 * o_a), 1.0);
 
         draw_text_aligned(
             dc,
@@ -1205,10 +1334,56 @@ pub(super) unsafe fn draw_music_lyrics_pane(
                     alpha,
                 );
 
+                let is_active_karaoke = cur_idx == Some(i) && !app.is_ultra_battery_saver();
                 let line_scale = 1.0 + 0.075 * active_amt;
                 let is_rtl = contains_arabic_rtl(&line.text);
                 let anchor_y = ly + rh * 0.5;
-                if is_rtl {
+                if is_active_karaoke {
+                    let prog = crate::widgets::lyrics::compute_lyric_line_progress(
+                        &lines_snap,
+                        i,
+                        (app.media.live_position_ms() + app.lyrics_offset_ms).max(0),
+                    );
+                    let dim_col = rgba_f(col.r, col.g, col.b, alpha * 0.42);
+                    let span_rect = if is_rtl {
+                        let (rtl_left, anchor_x) = padded_rtl_lyric_span(vp.left, vp.right, line_scale);
+                        dc.SetTransform(&(scale_around_point(anchor_x, anchor_y, line_scale) * base_tx));
+                        rect(rtl_left, ly + 2.0, anchor_x, ly + rh)
+                    } else {
+                        let anchor_x = vp.left + 2.0;
+                        dc.SetTransform(&(scale_around_point(anchor_x, anchor_y, line_scale) * base_tx));
+                        let scaled_right = vp.left + 2.0 + ((vp.right - vp.left - 18.0) / line_scale);
+                        rect(vp.left + 2.0, ly + 2.0, scaled_right, ly + rh)
+                    };
+                    draw_wrapped_text_rtl(dc, &gpu.styles.lyric_active, &line.text, span_rect, dim_col, is_rtl);
+                    let span_w = (span_rect.right - span_rect.left).max(1.0);
+                    let meas_w = measure_single_line_w_bidi(&gpu.dwrite, &gpu.styles.lyric_active, &line.text, rh, is_rtl).min(span_w);
+                    let feather = (meas_w * 0.16).clamp(10.0, 26.0);
+                    let (kx0, kx1) = if is_rtl {
+                        let front = span_rect.right - prog * (meas_w + feather);
+                        (front + feather, front)
+                    } else {
+                        let front = span_rect.left + prog * (meas_w + feather);
+                        (front - feather, front)
+                    };
+                    if let Some(kmask) = create_horizontal_alpha_mask(dc, &[(0.0, 1.0), (1.0, 0.0)], kx0, kx1) {
+                        let mut klp = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: span_rect,
+                            geometricMask: std::mem::ManuallyDrop::new(None),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(Some(kmask.into())),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        dc.PushLayer(&klp, None);
+                        std::mem::ManuallyDrop::drop(&mut klp.opacityBrush);
+                        draw_wrapped_text_rtl(dc, &gpu.styles.lyric_active, &line.text, span_rect, col, is_rtl);
+                        dc.PopLayer();
+                    } else {
+                        draw_wrapped_text_rtl(dc, &gpu.styles.lyric_active, &line.text, span_rect, col, is_rtl);
+                    }
+                } else if is_rtl {
                     let (rtl_left, anchor_x) = padded_rtl_lyric_span(vp.left, vp.right, line_scale);
                     dc.SetTransform(&(scale_around_point(anchor_x, anchor_y, line_scale) * base_tx));
                     draw_wrapped_text_rtl(

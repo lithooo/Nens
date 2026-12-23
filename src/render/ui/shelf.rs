@@ -75,8 +75,11 @@ pub(super) unsafe fn draw_page_shelf(
     let allow_hits = interactive && app.lightbox_target.is_none() && !phone_open;
 
     // Clean Apple Header: "Shelf" + iOS Liquid Segmented Control [Files | Clipboard] + quiet borderless Clear icon
+    let hdr_m = tab_header_metrics(CarouselPage::Shelf);
+    let act_top = y + hdr_m.action_top_offset_dip;
+    let act_bot = act_top + hdr_m.action_h_dip;
     let rtl = crate::i18n::is_rtl(app.config.language);
-    let title_r = mirror_rect_x(rect(x + 6.0, y, x + 94.0, y + 26.0), x + w * 0.5, rtl);
+    let title_r = mirror_rect_x(rect(x + 6.0, y + hdr_m.title_y_offset_dip, x + 94.0, y + hdr_m.height_dip), x + w * 0.5, rtl);
     draw_text_aligned(
         dc,
         &gpu.styles.title,
@@ -89,7 +92,7 @@ pub(super) unsafe fn draw_page_shelf(
 
     let seg_w = 224.0;
     let notes_w = 54.0;
-    let notes_r = rect(x + w - 88.0, y + 2.0, x + w - 34.0, y + 24.0);
+    let notes_r = rect(x + w - 88.0, act_top, x + w - 34.0, act_bot);
     let seg_x = (x + (w - seg_w) * 0.5).min(notes_r.left - 8.0 - seg_w).max(x + 66.0);
     draw_ios_segmented_control_3(
         gpu,
@@ -97,7 +100,7 @@ pub(super) unsafe fn draw_page_shelf(
         app,
         cx,
         sc,
-        rect(seg_x, y + 1.0, seg_x + seg_w, y + 25.0),
+        rect(seg_x, act_top, seg_x + seg_w, act_bot),
         app.seg_shelf_t.value,
         ("Files", UiAction::SetShelfMode(ShelfMode::Files)),
         ("Clipboard", UiAction::SetShelfMode(ShelfMode::Clipboard)),
@@ -106,7 +109,9 @@ pub(super) unsafe fn draw_page_shelf(
         allow_hits,
     );
 
-    let (nh, _) = app.control_anim(action_control_id(&UiAction::ShelfToggleNotes));
+    let (nh, np) = app.control_anim(action_control_id(&UiAction::ShelfToggleNotes));
+    let base_tx_hdr = notch_base_tx(app, cx, sc);
+    dc.SetTransform(&(scale_around_point((notes_r.left + notes_r.right) * 0.5, (notes_r.top + notes_r.bottom) * 0.5, button_tactile_scale(nh, np)) * base_tx_hdr));
     fill_rounded(
         dc,
         notes_r,
@@ -126,8 +131,9 @@ pub(super) unsafe fn draw_page_shelf(
         DWRITE_TEXT_ALIGNMENT_CENTER,
         true,
     );
+    dc.SetTransform(&base_tx_hdr);
     if allow_hits {
-        push_hit(app, cx, sc, notes_r.left, notes_r.top, notes_w, 22.0, UiAction::ShelfToggleNotes);
+        push_hit(app, cx, sc, notes_r.left, notes_r.top, notes_w, hdr_m.action_h_dip, UiAction::ShelfToggleNotes);
     }
 
     let clr_id = action_control_id(&UiAction::PhoneGalleryRefresh);
@@ -427,83 +433,119 @@ pub(super) unsafe fn draw_page_shelf(
         };
 
         let bar_y = body_y;
-        let filter_slice: &[ShelfFileFilter] = if is_phone {
-            &ShelfFileFilter::ALL_PHONE
-        } else {
-            &ShelfFileFilter::ALL
-        };
-        let mut filter_buf: [(&'static str, UiAction); 5] = [
-            ("", UiAction::NoOp),
-            ("", UiAction::NoOp),
-            ("", UiAction::NoOp),
-            ("", UiAction::NoOp),
-            ("", UiAction::NoOp),
-        ];
-        let filter_n = filter_slice.len().min(5);
-        for (fi, &f) in filter_slice[..filter_n].iter().enumerate() {
-            filter_buf[fi] = (f.label(), UiAction::SetShelfFileFilter(f));
-        }
-        let filter_items = &filter_buf[..filter_n];
-        let filter_right = if selected_count > 0 {
-            x + w - 134.0
-        } else {
-            x + w - 62.0
-        };
-        draw_ios_segmented_control_n(
-            gpu,
-            dc,
-            app,
-            cx,
-            sc,
-            rect(x + 8.0, bar_y, filter_right.max(x + 120.0), bar_y + 21.0),
-            seg_val,
-            &filter_items,
-            Some((acc_r, acc_g, acc_b)),
-            None,
-            fade,
-            allow_hits,
-        );
-        let sel_l = filter_right.max(x + 120.0) + 4.0;
-        let sel_w = 48.0_f32;
-        let sel_r = rect(sel_l, bar_y, sel_l + sel_w, bar_y + 21.0);
-        fill_rounded(
-            dc,
-            sel_r,
-            10.5,
-            if select_mode {
-                rgba_f(acc_r, acc_g, acc_b, 0.30 * fade)
-            } else {
-                rgba(26, 26, 29, 0.94 * fade)
-            },
-        );
-        draw_text_aligned(
-            dc,
-            &gpu.styles.caption,
-            if select_mode { "Done" } else { "Select" },
-            sel_r,
-            rgba(244, 244, 245, 0.94 * fade),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            true,
-        );
-        if allow_hits {
-            push_hit(app, cx, sc, sel_r.left, sel_r.top, sel_w, 21.0, UiAction::ShelfToggleSelectMode);
-        }
         if selected_count > 0 {
-            let zip_l = sel_l + sel_w + 4.0;
-            let zip_w = (x + w - 8.0 - zip_l).max(58.0);
-            let zip_r = rect(zip_l, bar_y, zip_l + zip_w, bar_y + 21.0);
-            fill_rounded(dc, zip_r, 10.5, rgba(48, 209, 88, 0.28 * fade));
+            let sel_vec = if is_phone {
+                &app.phone_selected_paths
+            } else {
+                &app.shelf_selected_paths
+            };
+            let mergeable_cnt = sel_vec
+                .iter()
+                .filter(|p| crate::widgets::pdf_merge::is_pdf_mergeable_path(p))
+                .count();
+            let batch_r = rect(x + 8.0, bar_y, x + w - 8.0, bar_y + 21.0);
+            fill_rounded(dc, batch_r, 10.5, rgba(18, 18, 22, 0.96 * fade));
             draw_text_aligned(
                 dc,
                 &gpu.styles.caption,
-                &format!("ZIP ({selected_count})"),
-                zip_r,
-                rgba(209, 250, 229, 0.98 * fade),
+                &format!("{selected_count} selected"),
+                rect(batch_r.left + 8.0, bar_y, batch_r.left + 90.0, bar_y + 21.0),
+                rgba_f(acc_r, acc_g, acc_b, 0.96 * fade),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+            let mut bx_r = batch_r.right - 4.0;
+            let mut btns: Vec<(&str, f32, D2D1_COLOR_F, UiAction)> = Vec::new();
+            btns.push(("Delete", 48.0, rgba(244, 63, 94, 0.24 * fade), UiAction::ShelfRemoveSelected));
+            if mergeable_cnt >= 2 {
+                btns.push((
+                    if app.pdf_merge_busy { "Merging..." } else { "Merge PDF" },
+                    68.0,
+                    rgba_f(acc_r, acc_g, acc_b, 0.30 * fade),
+                    UiAction::ShelfMergeSelectedPdf,
+                ));
+            }
+            btns.push(("Zip", 36.0, rgba(48, 209, 88, 0.26 * fade), UiAction::ShelfPackSelectedZip));
+            btns.push(("Copy", 42.0, rgba(255, 255, 255, 0.10 * fade), UiAction::ShelfCopySelectedPaths));
+            btns.push(("Clear", 44.0, rgba(255, 255, 255, 0.08 * fade), UiAction::ShelfClearSelection));
+            for (lbl, bw, bg, act) in btns {
+                let bl = bx_r - bw;
+                if bl <= batch_r.left + 84.0 {
+                    break;
+                }
+                let br = rect(bl, bar_y + 2.0, bx_r, bar_y + 19.0);
+                fill_rounded(dc, br, 8.5, bg);
+                draw_text_aligned(
+                    dc,
+                    &gpu.styles.caption,
+                    lbl,
+                    br,
+                    rgba(248, 250, 252, 0.96 * fade),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    true,
+                );
+                if allow_hits {
+                    push_hit(app, cx, sc, br.left, br.top, bw, 17.0, act);
+                }
+                bx_r = bl - 4.0;
+            }
+        } else {
+            let filter_slice: &[ShelfFileFilter] = if is_phone {
+                &ShelfFileFilter::ALL_PHONE
+            } else {
+                &ShelfFileFilter::ALL
+            };
+            let mut filter_buf: [(&'static str, UiAction); 5] = [
+                ("", UiAction::NoOp),
+                ("", UiAction::NoOp),
+                ("", UiAction::NoOp),
+                ("", UiAction::NoOp),
+                ("", UiAction::NoOp),
+            ];
+            let filter_n = filter_slice.len().min(5);
+            for (fi, &f) in filter_slice[..filter_n].iter().enumerate() {
+                filter_buf[fi] = (f.label(), UiAction::SetShelfFileFilter(f));
+            }
+            let filter_items = &filter_buf[..filter_n];
+            let filter_right = x + w - 62.0;
+            draw_ios_segmented_control_n(
+                gpu,
+                dc,
+                app,
+                cx,
+                sc,
+                rect(x + 8.0, bar_y, filter_right.max(x + 120.0), bar_y + 21.0),
+                seg_val,
+                &filter_items,
+                Some((acc_r, acc_g, acc_b)),
+                None,
+                fade,
+                allow_hits,
+            );
+            let sel_l = filter_right.max(x + 120.0) + 4.0;
+            let sel_w = 48.0_f32;
+            let sel_r = rect(sel_l, bar_y, sel_l + sel_w, bar_y + 21.0);
+            fill_rounded(
+                dc,
+                sel_r,
+                10.5,
+                if select_mode {
+                    rgba_f(acc_r, acc_g, acc_b, 0.30 * fade)
+                } else {
+                    rgba(26, 26, 29, 0.94 * fade)
+                },
+            );
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                if select_mode { "Done" } else { "Select" },
+                sel_r,
+                rgba(244, 244, 245, 0.94 * fade),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 true,
             );
             if allow_hits {
-                push_hit(app, cx, sc, zip_r.left, zip_r.top, zip_w, 21.0, UiAction::ShelfPackSelectedZip);
+                push_hit(app, cx, sc, sel_r.left, sel_r.top, sel_w, 21.0, UiAction::ShelfToggleSelectMode);
             }
         }
         let _ = active_filter;
@@ -594,19 +636,28 @@ pub(super) unsafe fn draw_page_shelf(
 
             if filtered_indices.is_empty() {
                 app.shelf_max_scroll = 0.0;
-                let empty_filter_msg = if is_phone {
-                    format!("No {} files received from Phone.", active_filter.label())
+                let (e_kind, e_title, empty_filter_msg) = if is_phone {
+                    (
+                        EmptyStateKind::ShelfPhone,
+                        "No Matching Phone Files",
+                        format!("No {} files received from Phone.", active_filter.label()),
+                    )
                 } else {
-                    format!("No {} files in Shelf.", active_filter.label())
+                    (
+                        EmptyStateKind::ShelfFiles,
+                        "No Matching Files",
+                        format!("No {} files in Shelf.", active_filter.label()),
+                    )
                 };
-                draw_text_aligned(
+                draw_empty_state(
+                    gpu,
                     dc,
-                    &gpu.styles.body,
+                    rect(gx + 16.0, gy + filter_dy + 4.0, gx + gw - 16.0, gy + gh + filter_dy - 4.0),
+                    e_kind,
+                    e_title,
                     &empty_filter_msg,
-                    rect(gx + 16.0, gy + filter_dy, gx + gw - 16.0, gy + gh + filter_dy),
-                    rgba(255, 255, 255, 0.44 * filter_fade),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
+                    (acc_r, acc_g, acc_b),
+                    filter_fade,
                 );
                 dc.SetTransform(&notch_base_tx(app, cx, sc));
                 dc.PopAxisAlignedClip();
@@ -665,18 +716,32 @@ pub(super) unsafe fn draw_page_shelf(
                 let lift_tx = scale_around_point(cx_c + card_w * 0.5, cy_c + card_h * 0.5, lerp(1.0, 1.022, hov) * pop_s * dismiss_sc) * base_tx;
                 dc.SetTransform(&lift_tx);
 
+                let is_multi_checked = if is_phone {
+                    app.phone_selected_paths.iter().any(|p| p == &app.active_shelf_items()[idx].path)
+                } else {
+                    app.shelf_selected_paths.iter().any(|p| p == &app.active_shelf_items()[idx].path)
+                };
                 let cr = rect(cx_c, cy_c, cx_c + card_w, cy_c + card_h);
-                if is_sel || hov > 0.02 {
+                if is_multi_checked || is_sel || hov > 0.02 {
                     fill_rounded(
                         dc,
                         cr,
                         14.0,
-                        if is_sel {
+                        if is_multi_checked || is_sel {
                             rgba_f(acc_r, acc_g, acc_b, 0.16 * card_fade)
                         } else {
                             rgba(18, 18, 20, hov * card_fade)
                         },
                     );
+                    if is_multi_checked {
+                        stroke_rounded(
+                            dc,
+                            cr,
+                            14.0,
+                            rgba_f(acc_r, acc_g, acc_b, 0.92 * card_fade),
+                            1.5,
+                        );
+                    }
                 }
 
                 let icon_sz = 40.0;
@@ -774,9 +839,9 @@ pub(super) unsafe fn draw_page_shelf(
                         }
                     }
 
-                    // Neat 2-line centered filename below the large icon
+                    // Neat 2-line centered filename below the large icon (with BiDi RTL/LTR awareness)
                     let lbl_bot = if hov > 0.25 { cy_c + card_h - 19.0 } else { cy_c + card_h - 4.0 };
-                    draw_text_aligned(
+                    draw_text_bidi_aligned(
                         dc,
                         &gpu.styles.caption,
                         &item.name,
@@ -1008,8 +1073,9 @@ pub(super) unsafe fn draw_page_shelf(
         ShelfMode::Clipboard => {
             app.shelf_max_scroll = 0.0;
             let top_bar_h = 26.0;
-            let clear_w = 132.0;
-            let search_w = (gw - clear_w - 8.0).max(110.0);
+            let qr_btn_w = 48.0;
+            let clear_w = 126.0;
+            let search_w = (gw - qr_btn_w - clear_w - 14.0).max(110.0);
             let search_r = rect(gx, list_r.top + 2.0, gx + search_w, list_r.top + top_bar_h);
             let search_focused = app.focused_field == FocusedField::ClipSearch;
             fill_rounded(
@@ -1083,6 +1149,22 @@ pub(super) unsafe fn draw_page_shelf(
                     draw_text_aligned(dc, &gpu.styles.caption, "×", cx_r, rgba(255, 255, 255, 0.78 * fade), DWRITE_TEXT_ALIGNMENT_CENTER, true);
                     push_hit(app, cx, sc, cx_r.left, cx_r.top, 18.0, 20.0, UiAction::ClipClearSearch);
                 }
+            }
+
+            let qr_r = rect(search_r.right + 6.0, list_r.top + 2.0, search_r.right + 6.0 + qr_btn_w, list_r.top + top_bar_h);
+            let (qrh, _) = app.control_anim(action_control_id(&UiAction::ClipboardOpenQrGenerator));
+            fill_rounded(dc, qr_r, 12.0, rgba_f(acc_r, acc_g, acc_b, lerp(0.16, 0.28, qrh) * fade));
+            draw_text_aligned(
+                dc,
+                &gpu.styles.caption,
+                "QR",
+                qr_r,
+                rgba(248, 250, 252, 0.96 * fade),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            if allow_hits {
+                push_hit(app, cx, sc, qr_r.left, qr_r.top, qr_btn_w, top_bar_h - 2.0, UiAction::ClipboardOpenQrGenerator);
             }
 
             let clr_r = rect(gx + gw - clear_w, list_r.top + 2.0, gx + gw, list_r.top + top_bar_h);
@@ -1607,7 +1689,14 @@ pub(super) unsafe fn draw_page_shelf(
     dc.SetTransform(&notch_base_tx(app, cx, sc));
     if let Some(menu) = app.shelf_ctx_menu.clone() {
         let mut items: Vec<(&'static str, ShelfCtxAction)> = Vec::new();
-        if menu.is_image {
+        if menu.is_batch {
+            items.push(("Compress to ZIP", ShelfCtxAction::BatchZip));
+            if menu.can_merge_pdf {
+                items.push(("Merge to PDF", ShelfCtxAction::BatchMergePdf));
+            }
+            items.push(("Copy Paths", ShelfCtxAction::BatchCopyPaths));
+            items.push(("Remove Selected", ShelfCtxAction::BatchRemove));
+        } else if menu.is_image {
             items.push(("Copy Text (OCR)", ShelfCtxAction::ImageOcr));
             items.push(("Quick Compress", ShelfCtxAction::ImageCompress));
             items.push(("Open in Transform", ShelfCtxAction::ImageOpenTransform));
@@ -1618,14 +1707,17 @@ pub(super) unsafe fn draw_page_shelf(
                 items.push(("Quick Look", ShelfCtxAction::FileQuickLook));
                 items.push(("Copy Path", ShelfCtxAction::FileCopyPath));
                 items.push(("Reveal in Explorer", ShelfCtxAction::FileReveal));
+                items.push(("Show QR Code", ShelfCtxAction::ShowQr));
             }
         } else if menu.is_link {
             items.push(("Open URL", ShelfCtxAction::LinkOpenUrl));
             items.push(("Copy Clean URL", ShelfCtxAction::LinkCopyCleanUrl));
+            items.push(("Show QR Code", ShelfCtxAction::ShowQr));
             items.push(("Copy / Restore", ShelfCtxAction::ClipRestore));
         } else if menu.is_clip {
             items.push(("Copy / Restore", ShelfCtxAction::ClipRestore));
             items.push(("Quick Look", ShelfCtxAction::ClipQuickLook));
+            items.push(("Show QR Code", ShelfCtxAction::ShowQr));
         } else {
             items.push(("Quick Look", ShelfCtxAction::FileQuickLook));
             if menu.is_transformable {
@@ -1633,6 +1725,7 @@ pub(super) unsafe fn draw_page_shelf(
             }
             items.push(("Copy Path", ShelfCtxAction::FileCopyPath));
             items.push(("Reveal in Explorer", ShelfCtxAction::FileReveal));
+            items.push(("Show QR Code", ShelfCtxAction::ShowQr));
         }
         if !items.is_empty() {
             let ctx_t = app.shelf_ctx_menu_t.value.clamp(0.0, 1.0);
@@ -1647,14 +1740,14 @@ pub(super) unsafe fn draw_page_shelf(
             if interactive {
                 push_hit(app, cx, sc, x, y, w, h, UiAction::ShelfCtxClose);
             }
-            let ctx_tx = scale_around_point(mx + menu_w * 0.5, my + menu_h * 0.5, lerp(0.94, 1.0, ctx_t))
+            let ctx_tx = scale_around_point(mx, my, lerp(0.95, 1.0, ctx_t))
                 * notch_base_tx(app, cx, sc);
             dc.SetTransform(&ctx_tx);
             fill_rounded(
                 dc,
                 rect(mx - 2.0, my + 2.0, mx + menu_w + 2.0, my + menu_h + 6.0),
                 12.0,
-                rgba(0, 0, 0, 0.55 * ctx_a),
+                rgba(0, 0, 0, 0.52 * ctx_a),
             );
             fill_rounded(
                 dc,
@@ -1666,7 +1759,7 @@ pub(super) unsafe fn draw_page_shelf(
                 dc,
                 rect(mx, my, mx + menu_w, my + menu_h),
                 11.0,
-                rgba(255, 255, 255, 0.08 * ctx_a),
+                rgba(255, 255, 255, 0.10 * ctx_a),
                 1.0,
             );
             for (i, &(label, act)) in items.iter().enumerate() {
@@ -2046,7 +2139,7 @@ unsafe fn draw_shelf_notes_view(
                     true,
                 );
             }
-            draw_text_aligned(
+            draw_text_bidi_auto(
                 dc,
                 &gpu.styles.caption,
                 &item.text,
@@ -2056,7 +2149,6 @@ unsafe fn draw_shelf_notes_view(
                 } else {
                     rgba(248, 250, 252, 0.92 * fade)
                 },
-                DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             );
             let del_r = rect(row_r.right - 22.0, ry + 3.0, row_r.right - 2.0, ry + row_h - 3.0);

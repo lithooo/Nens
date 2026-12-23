@@ -98,6 +98,7 @@ pub const fn floating_widget_dimensions(id: WidgetId) -> (f32, f32) {
         WidgetId::ConnectedDevicesBattery => (252.0, 134.0),
         WidgetId::CodingAgentsDevStatus => (264.0, 136.0),
         WidgetId::QuickNotesScratchpad => (256.0, 138.0),
+        WidgetId::LiveTicker => (270.0, 118.0),
     }
 }
 
@@ -773,7 +774,8 @@ unsafe fn spawn_floating_host(
 pub fn sync_floating_widgets(owner_hwnd: HWND, app: &AppState) {
     let snap = WidgetCardSnapshot::from_app(app);
     let ultra = app.is_ultra_battery_saver();
-    let exclude = app.config.exclude_from_capture;
+    let exclude = app.config.exclude_from_capture
+        && !(app.screen_recorder.is_recording() && app.config.recorder_include_nens);
 
     let mut desired: Vec<WidgetSlotConfig> = Vec::new();
     for &w in &app.config.widgets {
@@ -1000,6 +1002,31 @@ pub fn sync_floating_widgets(owner_hwnd: HWND, app: &AppState) {
         if !h.is_invalid() {
             unsafe {
                 let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+    }
+}
+
+/// Applies capture exclusion (`WDA_EXCLUDEFROMCAPTURE` vs `WDA_NONE`) across all active
+/// floating widget HWNDs without holding the `FLOAT_MGR` mutex across Win32 calls.
+pub fn set_all_floating_capture_excluded(exclude: bool) {
+    let hwnds: Vec<usize> = if let Ok(mut g) = mgr().lock() {
+        g.hosts
+            .values_mut()
+            .map(|h| {
+                h.exclude_from_capture = exclude;
+                h.hwnd
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let aff = if exclude { WDA_EXCLUDE_VAL } else { WDA_NONE_VAL };
+    for raw in hwnds {
+        let h = HWND(raw as _);
+        if !h.is_invalid() {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(h, aff);
             }
         }
     }

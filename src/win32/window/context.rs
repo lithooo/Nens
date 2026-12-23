@@ -589,6 +589,7 @@ impl WindowContext {
             self.app.config.font_scale * self.app.config.ui_density.font_scale_mul(),
         );
         self.gpu.set_lyrics_font_scale(self.app.config.lyrics_font_scale);
+        self.gpu.set_font_preset(self.app.config.font_preset);
 
         let mon = self.app.active_monitor();
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
@@ -606,7 +607,7 @@ impl WindowContext {
         let win_w = (CANVAS_LOGICAL_W * scale).ceil() as i32;
         let win_h = (CANVAS_LOGICAL_H * scale).ceil() as i32;
         let mon_w = mon.rect.right - mon.rect.left;
-        let is_island = self.app.config.shape_mode == NotchShapeMode::DynamicIsland;
+        let is_island = self.app.config.shape_mode.is_floating();
         let x = if is_island {
             if let Some(xf) = self.app.config.island_custom_x_frac {
                 mon.rect.left + ((mon_w - win_w) as f32 * xf.clamp(0.05, 0.95)).round() as i32
@@ -621,6 +622,8 @@ impl WindowContext {
                 .config
                 .island_custom_y_px
                 .unwrap_or_else(|| self.app.config.top_offset_px.clamp(0.0, 24.0))
+        } else if self.app.config.shape_mode == NotchShapeMode::FlushTopBar {
+            0.0
         } else {
             self.app.config.top_offset_px.clamp(0.0, 24.0)
         };
@@ -673,11 +676,10 @@ impl WindowContext {
                 let ds = self.app.droplet_stretch.value.clamp(0.0, 1.0);
                 let is_eyes_isolated = self.app.lifecycle == NotchLifecycle::EyesPeek
                     || (self.app.lifecycle == NotchLifecycle::Hidden && self.app.eyes_peek_isolated);
-                let is_island = !is_eyes_isolated && self.app.config.shape_mode == NotchShapeMode::DynamicIsland;
-                let top_dip = if is_island {
-                    8.0 * sc * vis.clamp(0.0, 1.0)
-                } else {
+                let top_dip = if is_eyes_isolated {
                     0.0
+                } else {
+                    self.app.config.shape_mode.top_gap_dip() * sc * vis.clamp(0.0, 1.0)
                 };
                 let bulge_x = if is_eyes_isolated || ds > 0.35 {
                     0.0
@@ -1311,7 +1313,18 @@ impl WindowContext {
                 && self.app.lifecycle != NotchLifecycle::Hidden
                 && self.app.lifecycle != NotchLifecycle::EyesPeek
                 && !self.app.fullscreen_hidden);
+        let vitals_slot = self.app.config.widget_slot(crate::config::WidgetId::SystemVitals);
+        let vitals_large_span = matches!(
+            vitals_slot.effective_span(),
+            crate::config::WidgetSpan::Large2x2
+                | crate::config::WidgetSpan::WideTall3x2
+                | crate::config::WidgetSpan::Wide2x3
+                | crate::config::WidgetSpan::FullGrid3x3
+        );
         let vitals_active = float_vitals || (!self.app.fullscreen_hidden && widgets_open);
+        let vitals_top_procs_active = vitals_large_span
+            && vitals_slot.enabled
+            && (float_vitals || (!self.app.fullscreen_hidden && widgets_open));
         let widgets_bt_active = float_bt
             || (widgets_open
                 && self
@@ -1337,12 +1350,17 @@ impl WindowContext {
             privacy_enabled: self.app.config.privacy_indicators_enabled
                 || self.app.config.meeting_auto_dnd_enabled,
             vitals_active,
+            vitals_top_procs_active,
+            vitals_proc_sort: self.app.vitals_proc_sort,
             stats_active,
             stats_net_enabled: self.app.config.show_network_in_monitor
                 || self.app.config.show_telemetry_pill,
             proc_mon_enabled: self.app.config.process_monitor_enabled,
             widgets_bt_active,
+            bt_low_alert_enabled: self.app.config.bt_low_battery_alert_enabled,
             widgets_power_active,
+            bat_details_active: self.app.battery.has_battery
+                && (widgets_power_active || self.app.config.battery_low_20_alert_enabled),
             widgets_dev_active,
             brightness_enabled: self.app.config.hud.brightness,
             spike_alert_enabled: self.app.config.resource_spike_alert_enabled,

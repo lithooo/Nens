@@ -249,10 +249,13 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         let visible_prayer = (c.app.lifecycle == NotchLifecycle::Expanded
                             && c.app.active_page == CarouselPage::Prayer)
                             || (c.app.lifecycle == NotchLifecycle::Collapsed
-                                && c.app.config.show_prayer_in_idle_pill
+                                && (c.app.config.show_prayer_in_idle_pill
+                                    || c.app.config.prayer_pre_countdown_enabled)
                                 && cur_min != c.last_prayer_minute);
                         if visible_prayer {
                             c.last_prayer_minute = cur_min;
+                            c.app.recompute_targets();
+                            c.sync_window_geometry();
                             c.app.dirty = true;
                         }
                     }
@@ -276,6 +279,49 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         }
                     } else if c.app.toast_pill_t.target > 0.01 {
                         c.app.toast_pill_t.set_target(0.0);
+                    }
+
+                    // Keep Windows per-user toast quiet synced + poll Focus Distraction Guard (~1.5s)
+                    let focus_quiet = crate::widgets::focus_guard::should_suppress_focus_notifications(
+                        c.app.focus_timer_running,
+                        c.app.config.focus_mute_notifications,
+                    );
+                    crate::widgets::focus_guard::set_windows_toast_quiet(focus_quiet);
+                    if c.app.focus_timer_running && c.app.config.focus_distraction_guard_enabled {
+                        if now.saturating_sub(c.app.last_focus_guard_poll_ms) >= 1500 {
+                            c.app.last_focus_guard_poll_ms = now;
+                            let sampled = crate::widgets::focus_guard::sample_foreground_app()
+                                .unwrap_or_default();
+                            let _ = c.app.focus_guard.poll_sample(
+                                now,
+                                true,
+                                true,
+                                &sampled.0,
+                                &sampled.1,
+                                &c.app.config.focus_distraction_keywords,
+                            );
+                            let next_label = c.app.focus_guard.active_nudge().map(|s| s.to_string());
+                            if next_label != c.app.focus_nudge_label {
+                                let show = next_label.is_some();
+                                c.app.focus_nudge_label = next_label;
+                                c.app.focus_nudge_t.set_target(if show { 1.0 } else { 0.0 });
+                                if show {
+                                    c.app.wake_collapsed();
+                                }
+                                c.app.recompute_targets();
+                                c.sync_window_geometry();
+                                c.app.dirty = true;
+                            }
+                        }
+                    } else {
+                        c.app.focus_guard.reset();
+                        if c.app.focus_nudge_label.is_some() {
+                            c.app.focus_nudge_label = None;
+                            c.app.focus_nudge_t.set_target(0.0);
+                            c.app.recompute_targets();
+                            c.sync_window_geometry();
+                            c.app.dirty = true;
+                        }
                     }
 
                     let widgets_open = c.app.lifecycle == NotchLifecycle::Expanded
@@ -317,6 +363,25 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         if c.app.maybe_trigger_daily_glance(false) {
                             c.sync_window_geometry();
                         }
+                    }
+
+                    // Live Ticker 60s off-thread polling — strictly gated by WidgetId::LiveTicker enabled ("Off Switch = Off").
+                    if crate::widgets::live_ticker::is_live_ticker_polling_allowed(&c.app.config)
+                        && !c.app.display_off
+                    {
+                        let due = c.app.live_ticker.as_ref().is_none_or(|s| s.mode != c.app.config.live_ticker_mode)
+                            || now.saturating_sub(c.app.live_ticker_last_poll_ms) >= 60_000;
+                        if due {
+                            c.app.live_ticker_last_poll_ms = now;
+                            let query = crate::widgets::live_ticker::LiveTickerQuery::from_config(&c.app.config);
+                            crate::widgets::live_ticker::spawn_live_ticker_fetch(
+                                c.hwnd.0 as usize,
+                                query,
+                                c.app.live_ticker.clone(),
+                            );
+                        }
+                    } else if c.app.live_ticker.is_some() {
+                        c.app.live_ticker = None;
                     }
 
                     // Extended idle/hidden (>10s closed): release disposable thumbnail caches and trim OS working set once
@@ -431,6 +496,17 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.app.update_liquid_palette(c.gpu.media_palette);
                     c.app.sync_remote_pc_status();
                     c.app.maybe_fetch_lyrics(c.hwnd.0 as usize);
+                    if crate::widgets::live_ticker::is_live_ticker_polling_allowed(&c.app.config) {
+                        c.app.live_ticker_last_poll_ms = get_tick_ms();
+                        let query = crate::widgets::live_ticker::LiveTickerQuery::from_config(&c.app.config);
+                        crate::widgets::live_ticker::spawn_live_ticker_fetch(
+                            c.hwnd.0 as usize,
+                            query,
+                            c.app.live_ticker.clone(),
+                        );
+                    } else {
+                        c.app.live_ticker = None;
+                    }
                     c.sync_fullscreen_visibility();
                     if !c.app.config.onboarding_completed && !c.app.onboarding_active {
                         c.app.onboarding_active = true;
@@ -801,6 +877,8 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     let prev_rec = c.app.config.recorder_hotkey;
                     let prev_dict = c.app.config.dictation_hotkey;
                     let prev_tr = c.app.config.translate_hotkey;
+                    let prev_cp_en = c.app.config.command_palette_enabled;
+                    let prev_cp_hk = c.app.config.command_palette_hotkey;
                     c.app.config = upd.config;
                     c.app.api_key = upd.api_key;
                     apply_capture_exclusion(c.hwnd, c.app.config.exclude_from_capture);
@@ -844,6 +922,29 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     }
                     if c.app.config.translate_hotkey != prev_tr {
                         let _ = register_translate_hotkey(c.hwnd, c.app.config.translate_hotkey);
+                    }
+                    if c.app.config.command_palette_enabled != prev_cp_en
+                        || c.app.config.command_palette_hotkey != prev_cp_hk
+                    {
+                        if c.app.config.command_palette_enabled {
+                            let _ = register_command_palette_hotkey(
+                                c.hwnd,
+                                c.app.config.command_palette_hotkey,
+                            );
+                        } else {
+                            unregister_command_palette_hotkey(c.hwnd);
+                        }
+                    }
+                    crate::widgets::focus_guard::set_windows_toast_quiet(
+                        crate::widgets::focus_guard::should_suppress_focus_notifications(
+                            c.app.focus_timer_running,
+                            c.app.config.focus_mute_notifications,
+                        ),
+                    );
+                    if c.app.screen_recorder.is_recording() {
+                        let exclude = c.app.config.exclude_from_capture && !c.app.config.recorder_include_nens;
+                        apply_capture_exclusion(c.hwnd, exclude);
+                        crate::win32::floating_widget::set_all_floating_capture_excluded(exclude);
                     }
                     c.app
                         .notification_monitor
@@ -938,6 +1039,17 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         Some(c.app.phone_charging),
                     );
                     c.app.maybe_fetch_lyrics(c.hwnd.0 as usize);
+                    if crate::widgets::live_ticker::is_live_ticker_polling_allowed(&c.app.config) {
+                        c.app.live_ticker_last_poll_ms = get_tick_ms();
+                        let query = crate::widgets::live_ticker::LiveTickerQuery::from_config(&c.app.config);
+                        crate::widgets::live_ticker::spawn_live_ticker_fetch(
+                            c.hwnd.0 as usize,
+                            query,
+                            c.app.live_ticker.clone(),
+                        );
+                    } else {
+                        c.app.live_ticker = None;
+                    }
                     c.sync_fullscreen_visibility();
                     if !c.app.config.onboarding_completed && !c.app.onboarding_active {
                         c.app.onboarding_active = true;
@@ -1081,6 +1193,10 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                 }
                 if let Some(n) = batch.into_iter().last() {
                     if !c.app.deep_focus_active
+                        && !crate::widgets::focus_guard::should_suppress_focus_notifications(
+                            c.app.focus_timer_running,
+                            c.app.config.focus_mute_notifications,
+                        )
                         && !crate::widgets::hud_monitors::should_suppress_notif_for_meeting(
                             c.app.config.meeting_auto_dnd_enabled,
                             c.app.meeting_active,
@@ -1199,6 +1315,16 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
             if let Some(snap) = take_weather_update() {
                 with_ctx(|c| {
                     c.app.local_weather = Some(snap);
+                    c.app.dirty = true;
+                });
+            }
+            LRESULT(0)
+        }
+        x if x == crate::widgets::live_ticker::WM_APP_LIVE_TICKER_UPDATED => {
+            if let Some(snap) = crate::widgets::live_ticker::take_live_ticker_update() {
+                with_ctx(|c| {
+                    c.app.live_ticker = Some(snap);
+                    crate::win32::floating_widget::sync_floating_widgets(c.hwnd, &c.app);
                     c.app.dirty = true;
                 });
             }
@@ -1464,7 +1590,10 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                         ContinuityEvent::ClipboardText { text, phone_name, via_route, pin } => {
                             if crate::widgets::phone_drop::looks_like_binary_clipboard_garbage(&text) {
                                 logger::warn("[continuity] ignored binary/corrupted text clipboard from phone");
-                            } else {
+                            } else if c.app.config.phone_drop_instant_clipboard_sync {
+                                let prev_clip = clipboard::read_text(c.hwnd)
+                                    .filter(|p| !p.is_empty() && p != &text);
+                                c.app.phone_clip_undo_prev = prev_clip;
                                 c.app.record_remote_clip_text(&text, now);
                                 if pin {
                                     c.app.clipboard_history.pin_text_snippet(c.hwnd, &text);
@@ -1479,17 +1608,28 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                     phone_name: fname.clone(),
                                     preview,
                                     via_route,
-                                    expires_ms: now + 4400,
+                                    expires_ms: now + 5500,
                                 });
                                 c.app.set_status(if pin {
                                     format!("Pinned snippet from {fname}")
                                 } else {
-                                    format!("Clipboard synced from {fname}")
+                                    "Copied from Phone".into()
                                 });
                                 if !c.app.fullscreen_hidden {
                                     let _ = ShowWindow(c.hwnd, SW_SHOWNA);
-                                    c.app.show_hud(HudKind::PhoneContinuity, 4400);
+                                    c.app.show_hud(HudKind::PhoneContinuity, 5500);
                                     c.sync_window_geometry();
+                                }
+                            } else {
+                                c.app.phone_clip_undo_prev = None;
+                                if c.app.config.clipboard_history_enabled {
+                                    c.app.record_remote_clip_text(&text, now);
+                                    if pin {
+                                        c.app.clipboard_history.pin_text_snippet(c.hwnd, &text);
+                                    } else {
+                                        c.app.clipboard_history.push_text_snippet(&text);
+                                    }
+                                    c.app.set_status("Saved phone snippet to Shelf History");
                                 }
                             }
                         }
@@ -1630,6 +1770,10 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                                 voice_note_secs,
                             );
                             if !c.app.deep_focus_active
+                                && !crate::widgets::focus_guard::should_suppress_focus_notifications(
+                                    c.app.focus_timer_running,
+                                    c.app.config.focus_mute_notifications,
+                                )
                                 && !crate::widgets::hud_monitors::should_suppress_notif_for_meeting(
                                     c.app.config.meeting_auto_dnd_enabled,
                                     c.app.meeting_active,
@@ -2186,7 +2330,21 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.app.system_vitals = v;
                     c.app.dirty = true;
                 }
+                if let Some(tp) = snap.top_processes.take() {
+                    c.app.vitals_top_processes = tp;
+                    c.app.dirty = true;
+                }
                 if let Some(bt_bats) = snap.bt_batteries.take() {
+                    let now_bt = crate::app::get_tick_ms();
+                    if let Some((dev_name, pct)) = c.app.bt_low_battery_tracker.evaluate(
+                        &bt_bats,
+                        c.app.config.bt_low_battery_alert_enabled,
+                        now_bt,
+                    ) {
+                        c.app.battery_health_msg = format!("Low Battery: {dev_name} ({pct}%)");
+                        c.app.show_hud(HudKind::BatteryHealth, 5200);
+                        c.sync_window_geometry();
+                    }
                     if c.app.bt_battery_devices != bt_bats {
                         c.app.bt_battery_devices = bt_bats;
                         c.app.dirty = true;
@@ -2195,6 +2353,12 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                 if let Some(plan) = snap.power_plan.take() {
                     if c.app.windows_power_plan != plan {
                         c.app.windows_power_plan = plan;
+                        c.app.dirty = true;
+                    }
+                }
+                if let Some(bd) = snap.battery_details.take() {
+                    if c.app.battery_details != bd {
+                        c.app.battery_details = bd;
                         c.app.dirty = true;
                     }
                 }
@@ -2372,6 +2536,73 @@ pub(super) unsafe fn try_handle_system_or_app_msg(
                     c.sync_window_geometry();
                     c.app.dirty = true;
                 }
+            });
+            LRESULT(0)
+        }
+        x if x == crate::widgets::command_palette::WM_APP_CMD_PALETTE_INDEX_READY => {
+            with_ctx(|c| {
+                if c.app.cmd_palette_open {
+                    c.app.refresh_command_palette_results();
+                    c.app.dirty = true;
+                }
+            });
+            LRESULT(0)
+        }
+        x if x == crate::widgets::pdf_merge::WM_APP_PDF_MERGE_DONE => {
+            let res = crate::widgets::pdf_merge::take_pdf_merge_result();
+            with_ctx(|c| {
+                c.app.pdf_merge_busy = false;
+                if let Some(r) = res {
+                    match r {
+                        Ok((path, pages)) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("merged.pdf")
+                                .to_string();
+                            c.app.shelf.add_paths(vec![path]);
+                            c.app.shelf_selected_paths.clear();
+                            c.app.set_status(format!(
+                                "Merged {pages} page{} -> {fname}",
+                                if pages == 1 { "" } else { "s" }
+                            ));
+                        }
+                        Err(err) => {
+                            c.app.set_status(format!("PDF merge failed: {err}"));
+                        }
+                    }
+                }
+                c.app.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_APP_PROFILE_IMPORTED => {
+            with_ctx(|c| {
+                let (cfg, key) = crate::config::load_config_and_key();
+                c.app.config = cfg;
+                c.app.api_key = key;
+                c.app.calendar_store = crate::widgets::calendar::CalendarStore::load();
+                c.app.clipboard_history = crate::widgets::clipboard_history::ClipboardHistory::new();
+                c.app.notes_doc = crate::widgets::phone_drop::notes::load_notes_doc();
+                let _ = register_ai_hotkey(c.hwnd, c.app.config.ai_hotkey);
+                let _ = register_snip_hotkey(c.hwnd, c.app.config.snip_hotkey);
+                let _ = register_ocr_hotkey(c.hwnd, c.app.config.ocr_hotkey);
+                let _ = register_quick_ai_hotkey(c.hwnd, c.app.config.ai_quick_action_hotkey);
+                let _ = register_recorder_hotkey(c.hwnd, c.app.config.recorder_hotkey);
+                let _ = register_dictation_hotkey(c.hwnd, c.app.config.dictation_hotkey);
+                let _ = register_translate_hotkey(c.hwnd, c.app.config.translate_hotkey);
+                if c.app.config.command_palette_enabled {
+                    let _ = register_command_palette_hotkey(c.hwnd, c.app.config.command_palette_hotkey);
+                } else {
+                    unregister_command_palette_hotkey(c.hwnd);
+                }
+                apply_capture_exclusion(c.hwnd, c.app.config.exclude_from_capture);
+                crate::win32::floating_widget::sync_floating_widgets(c.hwnd, &c.app);
+                c.app.ensure_valid_active_page();
+                c.app.apply_motion_preset();
+                c.app.recompute_targets();
+                c.sync_window_geometry();
+                c.app.set_status("Profile imported & applied!");
             });
             LRESULT(0)
         }

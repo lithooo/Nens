@@ -206,6 +206,15 @@ pub(super) unsafe fn draw_side_dynamic_islands(
         let is_cd = app.rec_countdown_until_ms.is_some();
         let dot_cy = top + h * 0.5;
         let dot_cx = left + 15.0 * sc;
+        let rec_ring_frac = if is_cd {
+            app.rec_countdown_until_ms
+                .map(|u| (1.0 - u.saturating_sub(now_tick) as f32 / 3000.0).clamp(0.05, 1.0))
+                .unwrap_or(0.5)
+        } else if app.config.recorder.max_duration_secs > 0 {
+            (app.rec_state.elapsed_secs / app.config.recorder.max_duration_secs as f32).clamp(0.02, 1.0)
+        } else {
+            ((app.rec_state.elapsed_secs % 60.0) / 60.0).clamp(0.04, 1.0)
+        };
         let dot_col = if is_cd {
             rgba(251, 191, 36, rec_vis)
         } else if app.rec_state.paused {
@@ -214,10 +223,20 @@ pub(super) unsafe fn draw_side_dynamic_islands(
             let pulse = 0.58 + 0.42 * (app.spinner_radians * 1.4).sin();
             rgba(244, 63, 94, rec_vis * pulse)
         };
+        draw_circular_progress_ring(
+            dc,
+            dot_cx,
+            dot_cy,
+            7.2 * sc,
+            rec_ring_frac,
+            1.8,
+            rgba(244, 63, 94, 0.92 * rec_vis),
+            rgba(255, 255, 255, 0.14 * rec_vis),
+        );
         fill_rounded(
             dc,
-            rect(dot_cx - 4.0 * sc, dot_cy - 4.0 * sc, dot_cx + 4.0 * sc, dot_cy + 4.0 * sc),
-            4.0 * sc,
+            rect(dot_cx - 3.6 * sc, dot_cy - 3.6 * sc, dot_cx + 3.6 * sc, dot_cy + 3.6 * sc),
+            3.6 * sc,
             dot_col,
         );
 
@@ -382,18 +401,22 @@ pub(super) unsafe fn draw_side_dynamic_islands(
         } else {
             rgba(52, 211, 153, 0.96 * foc_vis)
         };
-        stroke_rounded(
+        let ring_frac = app.left_island_progress_frac().max(0.03);
+        draw_circular_progress_ring(
             dc,
-            rect(dot_cx - 4.5 * sc, dot_cy - 4.5 * sc, dot_cx + 4.5 * sc, dot_cy + 4.5 * sc),
-            4.5 * sc,
+            dot_cx,
+            dot_cy,
+            7.2 * sc,
+            ring_frac,
+            1.8,
             accent,
-            1.6,
+            rgba(255, 255, 255, 0.14 * foc_vis),
         );
         if is_running {
             fill_rounded(
                 dc,
-                rect(dot_cx - 2.0 * sc, dot_cy - 2.0 * sc, dot_cx + 2.0 * sc, dot_cy + 2.0 * sc),
-                2.0 * sc,
+                rect(dot_cx - 2.6 * sc, dot_cy - 2.6 * sc, dot_cx + 2.6 * sc, dot_cy + 2.6 * sc),
+                2.6 * sc,
                 accent,
             );
         }
